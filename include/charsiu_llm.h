@@ -1234,7 +1234,17 @@ struct llama_state {
 	/* CHARSIU_NPU_QUANT: a second copy of each routed tensor, in the
 	 * format the hardware takes. Built on first use. */
 	struct charsiu_npu_pool pool;
+
+	/*
+	 * THE RK3588 BACKEND (src/npu3588.c), open only when the SoC is an
+	 * rk3588 and CHARSIU_NPU=1; pool.dev is then NULL and stays NULL, so
+	 * nothing of the RK3576 path runs. NULL everywhere else.
+	 */
+	struct npu3588 *r88;
 };
+
+/* whether this state's projections go to the RK3588 backend */
+int llama_npu_is_rk3588(const struct llama_state *s);
 
 int  llama_load(struct llama_model *m, const char *path);
 void llama_free(struct llama_model *m);

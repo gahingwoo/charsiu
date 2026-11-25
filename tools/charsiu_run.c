@@ -1427,7 +1427,12 @@ int main(int argc, char **argv)
 
 		if (temp > 0.0f)
 			;
-		else if (why) {
+		else if (llama_npu_is_rk3588(st)) {
+			/* the verify pass is not proven on that backend yet */
+			if (!quiet)
+				fprintf(stderr, "charsiu: speculation (auto) "
+					"off on the rk3588 NPU backend\n");
+		} else if (why) {
 			if (!quiet)
 				fprintf(stderr, "charsiu: speculation (auto) "
 					"off, the batched forward refuses "
@@ -1446,6 +1451,9 @@ int main(int argc, char **argv)
 		if (temp > 0.0f)
 			fprintf(stderr, "charsiu: --spec is greedy only and "
 				"--temp was given; not speculating\n");
+		else if (llama_npu_is_rk3588(st))
+			fprintf(stderr, "charsiu: --spec off, not on the "
+				"rk3588 NPU backend yet\n");
 		else if (why)
 			fprintf(stderr, "charsiu: --spec off, the batched "
 				"forward refuses this model (%s)\n", why);
