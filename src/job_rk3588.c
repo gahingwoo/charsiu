@@ -21,6 +21,17 @@
  * ONE TASK ONLY. rkt_split_tasks slices the input height when the input does
  * not fit the CBUF beside the weights. That path is not ported, and
  * rk3588_emit_matmul refuses a shape that would need it.
+ *
+ * THE int32 ARM (mm->out_i32) is a second program, and it is not Mesa's. It is
+ * rocket-userspace's gen_gemm_int8 with emit_conv_task (src/npu_regcmd.c,
+ * Copyright (C) 2026 The rocket-userspace authors, MIT; read at 3f20be2,
+ * 2026-11-25), which reports it bit-exact on RK3588 boards: int8 in, the raw
+ * int32 accumulator out, nothing after the MAC but a write. Where it differs
+ * from the Mesa control below, the i32 side takes rocket-userspace's value and
+ * says so at the register; tools/rk3588_rku_diff.sh holds the two programs
+ * equal, write for write. The register prelude Mesa writes before the
+ * S_POINTERs (the CBUF, DCOMP and CONV_CON1 writes it repeats later) is left
+ * out of the i32 program, as rocket-userspace leaves it out.
  */
 #include <math.h>
 #include <string.h>
@@ -58,6 +69,9 @@ size_t rk3588_input_bytes(const struct rk3588_mm *mm)
 
 size_t rk3588_output_bytes(const struct rk3588_mm *mm)
 {
+	/* the C2 = 4 int32 cube: n channels, four to a 16 byte atom */
+	if (mm->out_i32)
+		return (size_t)mm->w * mm->h * ALIGN_UP(mm->n, 32) * sizeof(int32_t);
 	return (size_t)mm->w * mm->h *
 	       DIV_ROUND_UP(mm->n, RK3588_FEATURE_ATOM) * 2 * RK3588_FEATURE_ATOM;
 }
@@ -152,6 +166,27 @@ void rk3588_unpack_output(const struct rk3588_mm *mm, const uint8_t *raw, uint8_
 			}
 }
 
+/* the C2 = 4 int32 cube: ((o / 4) * h + y) * w + x atoms of four */
+void rk3588_unpack_output_i32(const struct rk3588_mm *mm, const int32_t *raw, int32_t *C)
+{
+	for (unsigned y = 0; y < mm->h; y++)
+		for (unsigned x = 0; x < mm->w; x++)
+			for (unsigned o = 0; o < mm->n; o++) {
+				size_t at = (((size_t)(o / 4) * mm->h + y) * mm->w + x) * 4 + o % 4;
+
+				C[((size_t)y * mm->w + x) * mm->n + o] = raw[at];
+			}
+}
+
+void rk3588_pad_k(const uint8_t *src, unsigned rows, unsigned k, unsigned kp,
+		  uint8_t fill, uint8_t *dst)
+{
+	for (unsigned r = 0; r < rows; r++) {
+		memcpy(dst + (size_t)r * kp, src + (size_t)r * k, k);
+		memset(dst + (size_t)r * kp + k, fill, kp - k);
+	}
+}
+
 static uint32_t fui(float f)
 {
 	uint32_t u;
@@ -223,13 +258,26 @@ static unsigned weight_banks(const struct rk3588_mm *mm, unsigned n)
 			    RK3588_CBUF_ENTRIES_PER_BANK) + 1;
 }
 
+/*
+ * the banks the input is given: its own, plus the slack. The i32 arm sizes its
+ * own the way rocket-userspace's mm_cbuf does, ceil(bytes / bank), which is
+ * Mesa's entry count whenever K % 128 == 0 and can be one less otherwise.
+ */
+static unsigned data_banks(const struct rk3588_mm *mm)
+{
+	if (mm->out_i32)
+		return DIV_ROUND_UP(mm->w * mm->h * mm->k, RK3588_CBUF_BANK_SIZE) +
+		       mm->in_slack;
+	return input_banks(mm) + mm->in_slack;
+}
+
 /* rkt_split_tasks' one-task case */
 static int fits_one_task(const struct rk3588_mm *mm, unsigned n)
 {
 	unsigned wb = weight_banks(mm, n);
 
 	return wb + 1 < RK3588_CBUF_BANKS &&
-	       input_banks(mm) <= RK3588_CBUF_BANKS - wb;
+	       data_banks(mm) <= RK3588_CBUF_BANKS - wb;
 }
 
 unsigned rk3588_max_tile_n(const struct rk3588_mm *mm)
@@ -257,6 +305,8 @@ unsigned rk3588_plan_tiles(const struct rk3588_mm *mm, unsigned nt,
 		nt = rk3588_max_tile_n(mm);
 	if (!nt || nt % 32 || !fits_one_task(mm, MIN(nt, mm->n)))
 		return 0;
+	if (mm->out_i32 && (mm->n % 32 || mm->k % RK3588_I32_KALIGN))
+		return 0;
 	for (unsigned n0 = 0; n0 < mm->n; n0 += nt, count++) {
 		struct rk3588_mm sub = *mm;
 
@@ -280,8 +330,11 @@ void rk3588_tile_mm(const struct rk3588_mm *mm, const struct rk3588_tile *t,
 	sub->n = t->n;
 	sub->weight_addr = mm->weight_addr + (uint32_t)t->woff;
 	sub->bias_addr = mm->bias_addr + t->n0 * (uint32_t)sizeof(int32_t);
+	/* a channel group is a surface of w * h atoms of 16 bytes either way:
+	 * 16 int8 channels, or 4 int32 */
 	sub->output_addr = mm->output_addr +
-			   (t->n0 / RK3588_FEATURE_ATOM) * mm->h * mm->w * RK3588_FEATURE_ATOM;
+			   (t->n0 / (mm->out_i32 ? 4 : RK3588_FEATURE_ATOM)) *
+			   mm->h * mm->w * RK3588_FEATURE_ATOM;
 }
 
 void rk3588_pack_weights_tiled(const struct rk3588_mm *mm,
@@ -302,7 +355,8 @@ size_t rk3588_emit_matmul(const struct rk3588_mm *mm, uint64_t *out, size_t max)
 	unsigned w = mm->w, h = mm->h;
 	unsigned ic = in_channels(mm), oc = out_channels(mm);
 	unsigned kernels = ALIGN_UP(mm->n, 2);
-	unsigned in_banks = input_banks(mm);
+	unsigned in_banks = data_banks(mm);
+	int i32 = !!mm->out_i32;
 
 	/* fill_task, 1x1, stride 1, no padding, input_channels_real > 1 */
 	unsigned line_stride = w * RK3588_FEATURE_ATOM / 4;
@@ -311,26 +365,46 @@ size_t rk3588_emit_matmul(const struct rk3588_mm *mm, uint64_t *out, size_t max)
 	unsigned out_surf_stride = w * RK3588_FEATURE_ATOM * h / RK3588_FEATURE_ATOM;
 	unsigned data_entries = DIV_ROUND_UP(w * 2 * DIV_ROUND_UP(mm->k, RK3588_FEATURE_ATOM), 8);
 	unsigned surfaces_per_row = w * h * 2;
-	unsigned scale, shift;
+	unsigned grains = 50 + 1 + 1;
+	unsigned scale = 0, shift = 1;
 	unsigned con0;
 
 	if (mm->k < 2 || !w || !h || !mm->n)
+		return 0;
+	if (i32 && (mm->k % RK3588_I32_KALIGN || mm->n % 32))
 		return 0;
 	/* rkt_split_tasks: one task when the whole input fits beside the weights */
 	if (!fits_one_task(mm, mm->n))
 		return 0;
 	con0 = ((RK3588_CBUF_BANKS - in_banks) << 4) | in_banks;
 
-	rk3588_out_cvt(mm, &scale, &shift);
+	if (i32) {
+		/*
+		 * rocket-userspace's feature_surf_stride: line * (h - 4) / 4,
+		 * negative below four rows and written as a 28-bit two's
+		 * complement. Mesa's truncating form (0 below four rows) agrees
+		 * at every h % 4 == 0; they report this one exact at M 1..17.
+		 */
+		surf_stride = (uint32_t)((long)line_stride * ((long)h - 4) / 4) & 0x0fffffff;
+		/* their FEATURE_GRAINS is the input height plus one */
+		grains = h + 1;
+		/* SURFACE_ADD, eight atoms a pixel for a 4-byte output */
+		surfaces_per_row = w * h * 8;
+	} else {
+		rk3588_out_cvt(mm, &scale, &shift);
+	}
 
-	EMIT(0x1040, con0);                             /* CNA_CBUF_CON0 */
-	EMIT(0x1104, 0);                                /* CNA_DCOMP_REGNUM */
-	EMIT(0x1100, 0);                                /* CNA_DCOMP_CTRL */
-	EMIT(0x100c, 0);                                /* CNA_CONV_CON1 */
+	if (!i32) {
+		/* Mesa's prelude, before the S_POINTERs; it repeats all four later */
+		EMIT(0x1040, con0);                     /* CNA_CBUF_CON0 */
+		EMIT(0x1104, 0);                        /* CNA_DCOMP_REGNUM */
+		EMIT(0x1100, 0);                        /* CNA_DCOMP_CTRL */
+		EMIT(0x100c, 0);                        /* CNA_CONV_CON1 */
+	}
 	EMIT(0x4004, 0xe);                              /* DPU_S_POINTER: pp mode, both pp enables */
 	EMIT(0x5004, 0xe);                              /* DPU_RDMA_RDMA_S_POINTER */
 	EMIT(0x100c, 0);                                /* CNA_CONV_CON1, again, as Mesa */
-	EMIT(0x1010, (50 + 1 + 1) << 4);                /* CNA_CONV_CON2 FEATURE_GRAINS */
+	EMIT(0x1010, grains << 4);                      /* CNA_CONV_CON2 FEATURE_GRAINS */
 	EMIT(0x1014, (1 << 3) | 1);                     /* CNA_CONV_CON3 strides */
 	EMIT(0x1020, (w << 16) | h);                    /* CNA_DATA_SIZE0 */
 	EMIT(0x1024, ((mm->k - 1) << 16) | ic);         /* CNA_DATA_SIZE1 */
@@ -362,16 +436,18 @@ size_t rk3588_emit_matmul(const struct rk3588_mm *mm, uint64_t *out, size_t max)
 	for (unsigned r = 0x1140; r <= 0x117c; r += 4)  /* CNA_DCOMP_AMOUNT0..15 */
 		EMIT(r, 0);
 	EMIT(0x1180, 0);                                /* CNA_CVT_CON5 */
-	EMIT(0x1184, (uint32_t)((int32_t)mm->input_zp - 0x80)); /* CNA_PAD_CON1 */
+	/* CNA_PAD_CON1, the value a border reads; i32 has no zero point */
+	EMIT(0x1184, i32 ? 0 : (uint32_t)((int32_t)mm->input_zp - 0x80));
 
-	EMIT(0x3010, 1);                                /* CORE_MISC_CFG QD_EN */
+	/* CORE_MISC_CFG: rocket-userspace sets QD_EN only for fp16 */
+	EMIT(0x3010, i32 ? 0 : 1);
 	EMIT(0x3014, ((h - 1) << 16) | (w - 1));        /* CORE_DATAOUT_SIZE_0 */
 	EMIT(0x3018, oc - 1);                           /* CORE_DATAOUT_SIZE_1 */
 	EMIT(0x301c, 0);                                /* CORE_CLIP_TRUNCATE */
 	raw(&e, T_CORE, 0x3030, 0);
 
 	EMIT(0x400c, (15 << 5) | (2 << 1));             /* DPU_FEATURE_MODE_CFG */
-	EMIT(0x4010, 0);                                /* DPU_DATA_FORMAT */
+	EMIT(0x4010, i32 ? 4u << 29 : 0);               /* DPU_DATA_FORMAT OUT_PRECISION int32 */
 	EMIT(0x4014, 0);                                /* DPU_OFFSET_PEND */
 	EMIT(0x4020, mm->output_addr);                  /* DPU_DST_BASE_ADDR */
 	EMIT(0x4024, out_surf_stride << 4);             /* DPU_DST_SURF_STRIDE */
@@ -379,12 +455,16 @@ size_t rk3588_emit_matmul(const struct rk3588_mm *mm, uint64_t *out, size_t max)
 	EMIT(0x4034, h - 1);                            /* DPU_DATA_CUBE_HEIGHT */
 	EMIT(0x4038, 0);                                /* DPU_DATA_CUBE_NOTCH_ADDR */
 	EMIT(0x403c, ((mm->n - 1) << 16) | (oc - 1));   /* DPU_DATA_CUBE_CHANNEL */
-	EMIT(0x4040, (2 << 16) | (1 << 8) | (1 << 6) | (1 << 4)); /* DPU_BS_CFG */
+	/* DPU_BS_CFG: the bias add for int8; for i32 every BS stage bypassed */
+	EMIT(0x4040, i32 ? (1 << 6) | (1 << 4) | (1 << 1) | 1
+			 : (2 << 16) | (1 << 8) | (1 << 6) | (1 << 4));
 	EMIT(0x4044, 0);                                /* DPU_BS_ALU_CFG */
 	EMIT(0x4048, 0);                                /* DPU_BS_MUL_CFG */
 	EMIT(0x404c, 0);                                /* DPU_BS_RELUX_CMP_VALUE */
-	EMIT(0x4050, (1 << 8) | (1 << 5) | (1 << 2));   /* DPU_BS_OW_CFG */
-	EMIT(0x4054, (uint32_t)(0x80 - (int32_t)mm->weight_zp) & 0xffff); /* DPU_BS_OW_OP */
+	/* DPU_BS_OW_CFG: SIZE_E 1 x3 for int8; 7 x3 and OD_BYPASS for i32 */
+	EMIT(0x4050, i32 ? (7 << 8) | (7 << 5) | (7 << 2) | (1 << 1)
+			 : (1 << 8) | (1 << 5) | (1 << 2));
+	EMIT(0x4054, i32 ? 0 : (uint32_t)(0x80 - (int32_t)mm->weight_zp) & 0xffff); /* DPU_BS_OW_OP */
 	EMIT(0x4058, oc - 1);                           /* DPU_WDMA_SIZE_0 */
 	EMIT(0x405c, ((h - 1) << 16) | (w - 1));        /* DPU_WDMA_SIZE_1 */
 	EMIT(0x4060, (1 << 6) | (1 << 4) | (1 << 1) | 1); /* DPU_BN_CFG, all bypassed */
@@ -395,9 +475,10 @@ size_t rk3588_emit_matmul(const struct rk3588_mm *mm, uint64_t *out, size_t max)
 	EMIT(0x4074, 0);                                /* DPU_EW_CVT_OFFSET_VALUE */
 	EMIT(0x4078, 1);                                /* DPU_EW_CVT_SCALE_VALUE */
 	EMIT(0x407c, 0);                                /* DPU_EW_RELUX_CMP_VALUE */
-	EMIT(0x4080, (uint32_t)((int32_t)mm->output_zp - 0x80)); /* DPU_OUT_CVT_OFFSET */
-	EMIT(0x4084, scale);                            /* DPU_OUT_CVT_SCALE */
-	EMIT(0x4088, shift - 1);                        /* DPU_OUT_CVT_SHIFT */
+	/* DPU_OUT_CVT_*: the requantiser for int8, the identity for i32 */
+	EMIT(0x4080, i32 ? 0 : (uint32_t)((int32_t)mm->output_zp - 0x80));
+	EMIT(0x4084, i32 ? 1 : scale);
+	EMIT(0x4088, shift - 1);
 	for (unsigned r = 0x4090; r <= 0x40ac; r += 4)  /* DPU_EW_OP_VALUE_0..7 */
 		EMIT(r, 0);
 	EMIT(0x40c0, surfaces_per_row << 4);            /* DPU_SURFACE_ADD */
@@ -409,8 +490,8 @@ size_t rk3588_emit_matmul(const struct rk3588_mm *mm, uint64_t *out, size_t max)
 	EMIT(0x5010, h - 1);                            /* RDMA_DATA_CUBE_HEIGHT */
 	EMIT(0x5014, oc - 1);                           /* RDMA_DATA_CUBE_CHANNEL */
 	EMIT(0x5018, 0);                                /* RDMA_SRC_BASE_ADDR */
-	EMIT(0x501c, 1 << 1);                           /* RDMA_BRDMA_CFG DATA_USE 1 */
-	EMIT(0x5020, mm->bias_addr);                    /* RDMA_BS_BASE_ADDR */
+	EMIT(0x501c, i32 ? 0 : 1 << 1);                 /* RDMA_BRDMA_CFG: no bias read for i32 */
+	EMIT(0x5020, i32 ? 0 : mm->bias_addr);          /* RDMA_BS_BASE_ADDR */
 	EMIT(0x5028, 0);                                /* RDMA_NRDMA_CFG */
 	EMIT(0x502c, 0);                                /* RDMA_BN_BASE_ADDR */
 	EMIT(0x5034, 1);                                /* RDMA_ERDMA_CFG DISABLE */

@@ -26,6 +26,18 @@
  * a right answer from a wrong one and the PASS is void. The output must also
  * carry at least 32 distinct values, so a row of saturated or zero outputs
  * cannot pass.
+ *
+ *   rk3588_gemm_test --i32 [--no-slack] [K] [N]
+ *   rk3588_gemm_test --i32 [--no-slack] --tiled [K] [N] [tile N]
+ *
+ * --i32 IS THE RAW ACCUMULATOR (rk3588_mm.out_i32), and its oracle has no
+ * tolerance: every int32 must EQUAL the CPU's sum of (A - 0x80) * (B - 0x80),
+ * with A and B drawn over the whole int8 range. K is zero padded on the host
+ * to a multiple of 32. The rotated-B reference must still score mostly wrong
+ * and the output carry at least 32 distinct values (half the cells if fewer),
+ * as above. Its control is w = 1, h = 4, the shape decode pads M = 1 to, and
+ * its tiled shapes are M = 4 and 16 down the height, the layout
+ * rocket-userspace runs. --no-slack drops the extra input bank.
  */
 #define _POSIX_C_SOURCE 200809L
 #include <math.h>
@@ -38,6 +50,9 @@
 #include "charsiu_rk3588.h"
 
 #define REG_WORDS 512
+
+static int g_i32;            /* --i32 */
+static unsigned g_slack = 1; /* --no-slack makes it 0; the int8 arm ignores it */
 
 struct score {
 	unsigned exact, near, wrong, distinct;
@@ -114,6 +129,121 @@ static int passes(struct score s, size_t n)
 	return !s.wrong && s.exact * 10 >= n * 9 && s.distinct >= floor;
 }
 
+/* the int32 oracle: sum over the logical K, B's rows rotated by rot */
+static void reference_i32(unsigned m, unsigned k, unsigned n, const uint8_t *A,
+			  const uint8_t *B, unsigned rot, int32_t *C)
+{
+	for (unsigned r = 0; r < m; r++)
+		for (unsigned o = 0; o < n; o++) {
+			const uint8_t *b = B + (size_t)((o + rot) % n) * k;
+			int32_t acc = 0;
+
+			for (unsigned i = 0; i < k; i++)
+				acc += ((int)A[(size_t)r * k + i] - 0x80) * ((int)b[i] - 0x80);
+			C[(size_t)r * n + o] = acc;
+		}
+}
+
+static int cmp_i32(const void *a, const void *b)
+{
+	int32_t x = *(const int32_t *)a, y = *(const int32_t *)b;
+
+	return x < y ? -1 : x > y;
+}
+
+/* exact or wrong, nothing between; distinct counted on a sorted copy */
+static struct score compare_i32(const int32_t *got, const int32_t *want, size_t n)
+{
+	struct score s = { 0 };
+	int32_t *t = malloc(n * sizeof(*t));
+
+	for (size_t i = 0; i < n; i++) {
+		if (got[i] == want[i]) s.exact++;
+		else s.wrong++;
+	}
+	if (t) {
+		memcpy(t, got, n * sizeof(*t));
+		qsort(t, n, sizeof(*t), cmp_i32);
+		for (size_t i = 0; i < n; i++)
+			s.distinct += !i || t[i] != t[i - 1];
+		free(t);
+	}
+	return s;
+}
+
+static int passes_i32(struct score s, size_t n)
+{
+	unsigned floor = n / 2 < 32 ? (unsigned)(n / 2) : 32;
+
+	return !s.wrong && s.distinct >= floor;
+}
+
+/*
+ * The i32 arm's operands: A and B over the whole int8 range, then K padded to
+ * a multiple of 32 with 0x80 (zero). mm->k becomes the padded K; *k keeps the
+ * logical one, which is what the oracle sums over.
+ */
+static int make_i32_operands(struct rk3588_mm *mm, unsigned m, uint8_t **A, uint8_t **B,
+			     uint8_t **Ap, uint8_t **Bp)
+{
+	unsigned k = mm->k, kp = (k + RK3588_I32_KALIGN - 1) / RK3588_I32_KALIGN * RK3588_I32_KALIGN;
+
+	*A = malloc((size_t)m * k);
+	*B = malloc((size_t)mm->n * k);
+	*Ap = malloc((size_t)m * kp);
+	*Bp = malloc((size_t)mm->n * kp);
+	if (!*A || !*B || !*Ap || !*Bp)
+		return -1;
+	for (size_t i = 0; i < (size_t)m * k; i++) (*A)[i] = (uint8_t)(0x80 + rnd(-128, 127));
+	for (size_t i = 0; i < (size_t)mm->n * k; i++) (*B)[i] = (uint8_t)(0x80 + rnd(-128, 127));
+	rk3588_pad_k(*A, m, k, kp, 0x80, *Ap);
+	rk3588_pad_k(*B, mm->n, k, kp, 0x80, *Bp);
+	mm->k = kp;
+	mm->out_i32 = 1;
+	mm->in_slack = g_slack;
+	return 0;
+}
+
+/* score an i32 output; prints the verdict, returns 1 pass, 0 fail or void */
+static int score_i32(const struct rk3588_mm *mm, const void *raw, unsigned k,
+		     const uint8_t *A, const uint8_t *B)
+{
+	unsigned m = mm->w * mm->h;
+	size_t cells = (size_t)m * mm->n;
+	int32_t *C = malloc(cells * sizeof(*C)), *R = malloc(cells * sizeof(*R));
+	struct score s, x;
+	int ok = 0;
+
+	if (!C || !R) {
+		printf("out of memory\n");
+		goto out;
+	}
+	rk3588_unpack_output_i32(mm, raw, C);
+	reference_i32(m, k, mm->n, A, B, 0, R);
+	s = compare_i32(C, R, cells);
+	ok = passes_i32(s, cells);
+	printf("%7u equal %6u wrong  %5u distinct  %s", s.exact, s.wrong, s.distinct,
+	       ok ? "PASS" : "FAIL");
+	if (ok) {
+		reference_i32(m, k, mm->n, A, B, 1, R);
+		x = compare_i32(C, R, cells);
+		if (x.wrong * 2 < cells) {
+			printf("  VOID: the rotated reference scores %u wrong of %zu", x.wrong, cells);
+			ok = 0;
+		}
+	} else if (s.wrong) {
+		printf("\n      got :");
+		for (unsigned i = 0; i < 6 && i < cells; i++) printf(" %8d", C[i]);
+		printf("\n      want:");
+		reference_i32(m, k, mm->n, A, B, 0, R);
+		for (unsigned i = 0; i < 6 && i < cells; i++) printf(" %8d", R[i]);
+	}
+	printf("\n");
+out:
+	free(C); free(R);
+	return ok;
+}
+
 /* returns 1 pass, 0 fail, -1 the run itself failed */
 static int run(struct charsiu_device *dev, unsigned w, unsigned h,
 	       unsigned k, unsigned n, const char *label)
@@ -125,11 +255,19 @@ static int run(struct charsiu_device *dev, unsigned w, unsigned h,
 	};
 	struct charsiu_bo in = { 0 }, wt = { 0 }, bs = { 0 }, ob = { 0 }, reg = { 0 };
 	unsigned m = w * h;
-	uint8_t *A = malloc((size_t)m * k), *B = malloc((size_t)n * k);
+	uint8_t *A = NULL, *B = NULL, *Ap = NULL, *Bp = NULL;
 	uint8_t *C = malloc((size_t)m * n), *R = malloc((size_t)m * n);
 	uint8_t *X = malloc((size_t)m * n);
 	size_t nreg;
 	int rc = -1;
+
+	if (g_i32) {
+		if (make_i32_operands(&mm, m, &A, &B, &Ap, &Bp))
+			goto oom;
+	} else {
+		A = malloc((size_t)m * k);
+		B = malloc((size_t)n * k);
+	}
 
 	/*
 	 * A POWER OF TWO SCALE SIZED TO K. An accumulator over K products of
@@ -140,18 +278,22 @@ static int run(struct charsiu_device *dev, unsigned w, unsigned h,
 	 */
 	mm.output_scale = exp2f(roundf(log2f(21.0f * sqrtf((float)k) / 40.0f)));
 
+oom:
 	printf("  %-22s w=%-3u h=%-3u M=%-4u ", label, w, h, m);
 	if (!A || !B || !C || !R || !X) {
 		printf("out of memory\n");
 		goto out;
 	}
-	for (size_t i = 0; i < (size_t)m * k; i++) A[i] = (uint8_t)(0x80 + rnd(-8, 7));
-	for (size_t i = 0; i < (size_t)n * k; i++) B[i] = (uint8_t)(0x80 + rnd(-8, 7));
+	if (!g_i32) {
+		for (size_t i = 0; i < (size_t)m * k; i++) A[i] = (uint8_t)(0x80 + rnd(-8, 7));
+		for (size_t i = 0; i < (size_t)n * k; i++) B[i] = (uint8_t)(0x80 + rnd(-8, 7));
+	}
 
+	/* the i32 output gets a bank of margin past its cube, as rocket-userspace's does */
 	if (charsiu_bo_alloc(dev, rk3588_input_bytes(&mm) + 4096, &in) ||
 	    charsiu_bo_alloc(dev, rk3588_weight_bytes(&mm) + 4096, &wt) ||
 	    charsiu_bo_alloc(dev, rk3588_bias_bytes(&mm) + 4096, &bs) ||
-	    charsiu_bo_alloc(dev, rk3588_output_bytes(&mm) + 4096, &ob) ||
+	    charsiu_bo_alloc(dev, rk3588_output_bytes(&mm) + 32768, &ob) ||
 	    charsiu_bo_alloc(dev, REG_WORDS * 8, &reg)) {
 		printf("a buffer would not allocate\n");
 		goto out;
@@ -163,16 +305,19 @@ static int run(struct charsiu_device *dev, unsigned w, unsigned h,
 
 	charsiu_bo_prep(dev, &in, 1000000000);
 	memset(in.map, 0, in.size);
-	rk3588_pack_input(&mm, A, in.map);
+	rk3588_pack_input(&mm, g_i32 ? Ap : A, in.map);
 	charsiu_bo_fini(dev, &in);
 
 	charsiu_bo_prep(dev, &wt, 1000000000);
 	memset(wt.map, 0, wt.size);
-	rk3588_pack_weights(&mm, B, wt.map);
+	rk3588_pack_weights(&mm, g_i32 ? Bp : B, wt.map);
 	charsiu_bo_fini(dev, &wt);
 
 	charsiu_bo_prep(dev, &bs, 1000000000);
-	rk3588_fill_bias(&mm, B, NULL, bs.map);
+	if (g_i32)
+		memset(bs.map, 0, bs.size);   /* not read: the i32 program has no bias */
+	else
+		rk3588_fill_bias(&mm, B, NULL, bs.map);
 	charsiu_bo_fini(dev, &bs);
 
 	/* a pattern, not zero, so "the NPU wrote nothing" cannot read as 0x80 */
@@ -201,6 +346,11 @@ static int run(struct charsiu_device *dev, unsigned w, unsigned h,
 	}
 	if (charsiu_bo_prep(dev, &ob, 2000000000)) {
 		printf("timed out waiting for the output\n");
+		goto out;
+	}
+	if (g_i32) {
+		rc = score_i32(&mm, ob.map, k, A, B);
+		charsiu_bo_fini(dev, &ob);
 		goto out;
 	}
 	rk3588_unpack_output(&mm, ob.map, C);
@@ -239,7 +389,7 @@ out:
 	if (bs.handle) charsiu_bo_free(dev, &bs);
 	if (wt.handle) charsiu_bo_free(dev, &wt);
 	if (in.handle) charsiu_bo_free(dev, &in);
-	free(A); free(B); free(C); free(R); free(X);
+	free(A); free(B); free(C); free(R); free(X); free(Ap); free(Bp);
 	return rc;
 }
 
@@ -285,13 +435,20 @@ static int run_tiled(struct charsiu_device *dev, unsigned w, unsigned h,
 	struct charsiu_bo in = { 0 }, wt = { 0 }, bs = { 0 }, ob = { 0 }, reg = { 0 };
 	unsigned m = w * h, count;
 	size_t wbytes = 0, stride = 0;
-	uint8_t *A = malloc((size_t)m * k), *B = malloc((size_t)n * k);
+	uint8_t *A = NULL, *B = NULL, *Ap = NULL, *Bp = NULL;
 	uint8_t *C = malloc((size_t)m * n), *R = malloc((size_t)m * n);
 	uint8_t *X = malloc((size_t)m * n);
 	double t[TIMED_REPS];
 	int rc = -1;
 
 	mm.output_scale = exp2f(roundf(log2f(21.0f * sqrtf((float)k) / 40.0f)));
+	if (g_i32) {
+		if (make_i32_operands(&mm, m, &A, &B, &Ap, &Bp))
+			A = NULL;   /* reported as out of memory below */
+	} else {
+		A = malloc((size_t)m * k);
+		B = malloc((size_t)n * k);
+	}
 	count = rk3588_plan_tiles(&mm, nt, tiles, MAX_TILES, &wbytes);
 	printf("  K=%-5u N=%-5u M=%-3u (w=%u h=%u)  %3u tiles of %-3u %-6s ",
 	       k, n, m, w, h, count, count ? tiles[0].n : 0, as_tasks ? "tasks" : "jobs");
@@ -304,14 +461,16 @@ static int run_tiled(struct charsiu_device *dev, unsigned w, unsigned h,
 		printf("out of memory\n");
 		goto out;
 	}
-	for (size_t i = 0; i < (size_t)m * k; i++) A[i] = (uint8_t)(0x80 + rnd(-8, 7));
-	for (size_t i = 0; i < (size_t)n * k; i++) B[i] = (uint8_t)(0x80 + rnd(-8, 7));
+	if (!g_i32) {
+		for (size_t i = 0; i < (size_t)m * k; i++) A[i] = (uint8_t)(0x80 + rnd(-8, 7));
+		for (size_t i = 0; i < (size_t)n * k; i++) B[i] = (uint8_t)(0x80 + rnd(-8, 7));
+	}
 
 	stride = (REG_WORDS * 8 + 63) & ~(size_t)63;    /* Mesa aligns each stream to 64 */
 	if (charsiu_bo_alloc(dev, rk3588_input_bytes(&mm) + 4096, &in) ||
 	    charsiu_bo_alloc(dev, wbytes + 4096, &wt) ||
 	    charsiu_bo_alloc(dev, rk3588_bias_bytes(&mm) + 4096, &bs) ||
-	    charsiu_bo_alloc(dev, rk3588_output_bytes(&mm) + 4096, &ob) ||
+	    charsiu_bo_alloc(dev, rk3588_output_bytes(&mm) + 32768, &ob) ||
 	    charsiu_bo_alloc(dev, stride * count, &reg)) {
 		printf("a buffer would not allocate\n");
 		goto out;
@@ -323,16 +482,19 @@ static int run_tiled(struct charsiu_device *dev, unsigned w, unsigned h,
 
 	charsiu_bo_prep(dev, &in, 1000000000);
 	memset(in.map, 0, in.size);
-	rk3588_pack_input(&mm, A, in.map);
+	rk3588_pack_input(&mm, g_i32 ? Ap : A, in.map);
 	charsiu_bo_fini(dev, &in);
 
 	charsiu_bo_prep(dev, &wt, 1000000000);
 	memset(wt.map, 0, wt.size);
-	rk3588_pack_weights_tiled(&mm, tiles, count, B, wt.map);
+	rk3588_pack_weights_tiled(&mm, tiles, count, g_i32 ? Bp : B, wt.map);
 	charsiu_bo_fini(dev, &wt);
 
 	charsiu_bo_prep(dev, &bs, 1000000000);
-	rk3588_fill_bias(&mm, B, NULL, bs.map);
+	if (g_i32)
+		memset(bs.map, 0, bs.size);
+	else
+		rk3588_fill_bias(&mm, B, NULL, bs.map);
 	charsiu_bo_fini(dev, &bs);
 
 	charsiu_bo_prep(dev, &ob, 1000000000);
@@ -385,7 +547,14 @@ static int run_tiled(struct charsiu_device *dev, unsigned w, unsigned h,
 			}
 			if (rep >= 0)
 				t[rep] = now_us() - t0;
-			if (rep == -1) {
+			if (rep == -1 && g_i32) {
+				if (score_i32(&mm, ob.map, k, A, B) != 1) {
+					charsiu_bo_fini(dev, &ob);
+					rc = 0;
+					goto out;
+				}
+				printf("      ");
+			} else if (rep == -1) {
 				size_t cells = (size_t)m * n;
 				struct score s;
 
@@ -421,7 +590,7 @@ out:
 	if (bs.handle) charsiu_bo_free(dev, &bs);
 	if (wt.handle) charsiu_bo_free(dev, &wt);
 	if (in.handle) charsiu_bo_free(dev, &in);
-	free(A); free(B); free(C); free(R); free(X);
+	free(A); free(B); free(C); free(R); free(X); free(Ap); free(Bp);
 	return rc;
 }
 
@@ -439,14 +608,18 @@ static int tiled_main(struct charsiu_device *dev, int argc, char **argv)
 	unsigned nt = argc > 4 ? (unsigned)atoi(argv[4]) : 0;
 	int pass = 0, total = 0;
 
-	printf("RK3588 emitter, N tiled, int8 in and out\n\n");
+	printf("RK3588 emitter, N tiled, %s\n\n", g_i32 ? "int8 in, int32 out" : "int8 in and out");
 	for (unsigned s = 0; s < sizeof(shapes) / sizeof(shapes[0]); s++) {
 		unsigned k = argc > 2 ? (unsigned)atoi(argv[2]) : shapes[s][0];
 		unsigned n = argc > 3 ? (unsigned)atoi(argv[3]) : shapes[s][1];
 
 		for (int as_tasks = 0; as_tasks < 2; as_tasks++) {
 			pass += run_tiled(dev, 1, 4, k, n, nt, as_tasks) == 1; total++;
-			pass += run_tiled(dev, 4, 4, k, n, nt, as_tasks) == 1; total++;
+			if (g_i32)
+				pass += run_tiled(dev, 1, 16, k, n, nt, as_tasks) == 1;
+			else
+				pass += run_tiled(dev, 4, 4, k, n, nt, as_tasks) == 1;
+			total++;
 		}
 		if (argc > 2)
 			break;
@@ -457,11 +630,23 @@ static int tiled_main(struct charsiu_device *dev, int argc, char **argv)
 
 int main(int argc, char **argv)
 {
-	unsigned k = argc > 1 ? (unsigned)atoi(argv[1]) : 256;
-	unsigned n = argc > 2 ? (unsigned)atoi(argv[2]) : 64;
+	unsigned k, n;
 	static const unsigned ms[] = { 1, 2, 3, 4, 8, 16, 32 };
 	struct charsiu_device *dev;
-	int pass = 0, total = 0;
+	int pass = 0, total = 0, j = 1;
+
+	/* --i32 and --no-slack may come anywhere; the rest keep their places */
+	for (int i = 1; i < argc; i++) {
+		if (!strcmp(argv[i], "--i32"))
+			g_i32 = 1;
+		else if (!strcmp(argv[i], "--no-slack"))
+			g_slack = 0;
+		else
+			argv[j++] = argv[i];
+	}
+	argc = j;
+	k = argc > 1 ? (unsigned)atoi(argv[1]) : 256;
+	n = argc > 2 ? (unsigned)atoi(argv[2]) : 64;
 
 	if (argc > 1 && !strcmp(argv[1], "--version")) {
 		printf("%s\n", CHARSIU_BUILD);
@@ -479,10 +664,11 @@ int main(int argc, char **argv)
 		charsiu_close(dev);
 		return rc;
 	}
-	printf("RK3588 emitter, int8 in and out, K=%u N=%u\n\n", k, n);
+	printf("RK3588 emitter, %s, K=%u N=%u\n\n",
+	       g_i32 ? "int8 in, int32 out (rocket-userspace's program)" : "int8 in and out", k, n);
 
-	printf("the control, Mesa's square shape:\n");
-	if (run(dev, 4, 4, k, n, "control") != 1) {
+	printf("the control, %s:\n", g_i32 ? "w = 1, h = 4" : "Mesa's square shape");
+	if ((g_i32 ? run(dev, 1, 4, k, n, "control") : run(dev, 4, 4, k, n, "control")) != 1) {
 		printf("\nTHE CONTROL DID NOT PASS. The emitter is wrong; nothing below "
 		       "would mean anything, so nothing below runs.\n");
 		charsiu_close(dev);

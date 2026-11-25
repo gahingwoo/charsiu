@@ -44,6 +44,25 @@ struct rk3588_mm {
 	float input_scale, weight_scale, output_scale;
 
 	uint32_t input_addr, weight_addr, bias_addr, output_addr;
+
+	/*
+	 * out_i32: THE RAW ACCUMULATOR, which is what charsiu's design reads:
+	 * K is sliced and dequantised on the host, and neither is possible
+	 * through a requantiser (it is not linear). The program is
+	 * rocket-userspace's gen_gemm_int8 (npu_regcmd.c, MIT, see
+	 * job_rk3588.c): DPU OUT_PRECISION int32, every BS/BN/EW stage and the
+	 * bias bypassed, OUT_CVT identity, SIZE_E 7, SURFACE_ADD eight atoms a
+	 * pixel, grains h + 1, the signed surface stride. The zero points, the
+	 * scales and bias_addr are not used: the output is
+	 * sum (A - 0x80) * (B - 0x80). K must be a multiple of 32 (pad it on
+	 * the host, rk3588_pad_k).
+	 *
+	 * in_slack: input banks reserved past the input's own. rocket-userspace
+	 * reserves one for int8 because the feature DMA "reads one bank past
+	 * ceil(bytes/bank) at resonant tile geometries and garbles the tail
+	 * rows". 0 is Mesa's split, which the int8 control runs.
+	 */
+	unsigned out_i32, in_slack;
 };
 
 size_t rk3588_input_bytes(const struct rk3588_mm *mm);
@@ -59,6 +78,13 @@ void rk3588_fill_bias(const struct rk3588_mm *mm, const uint8_t *B,
 		      const int32_t *bias, int32_t *out);
 /* C is M x N uint8 */
 void rk3588_unpack_output(const struct rk3588_mm *mm, const uint8_t *raw, uint8_t *C);
+/* out_i32: C is M x N int32, from the C2 = 4 int32 cube */
+void rk3588_unpack_output_i32(const struct rk3588_mm *mm, const int32_t *raw, int32_t *C);
+
+/* rows x k into rows x kp (kp >= k), the new columns `fill`: 0x80 is zero */
+void rk3588_pad_k(const uint8_t *src, unsigned rows, unsigned k, unsigned kp,
+		  uint8_t fill, uint8_t *dst);
+#define RK3588_I32_KALIGN 32
 
 /* the requantiser's two fields, exposed so a test can model it */
 void rk3588_out_cvt(const struct rk3588_mm *mm, unsigned *scale, unsigned *shift);
