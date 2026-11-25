@@ -24,7 +24,7 @@ charsiu_int4 bench_batch npu_gemm_test npu_slice_test npu_fp16_test
 npu_fence_scan charsiu_matmul vattn_bench acc_index_check fp16_plan
 charsiu_membw npu_qpack_test npu_prep_cost npu_job_cost charsiu_shapes
 npu_out_fmt npu_mixed_test out16_bound bench_gather charsiu_run_scalar
-tokenizer_roundtrip emit_dump"
+tokenizer_roundtrip emit_dump rk3588_gemm_test"
 
 TMP="${TMPDIR:-/tmp}/version_all.$$"
 WAIT="${CHARSIU_VERSION_WAIT:-5}"

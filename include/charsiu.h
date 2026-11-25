@@ -588,7 +588,34 @@ struct charsiu_bo {
 	void *map;              /* the CPU mapping; valid between prep and fini */
 };
 
+/*
+ * WHICH CHIP THE NPU IS. The register stream is per chip (charsiu_rk3588.h
+ * says why), and rocket takes any stream it is handed: the RK3576's on an
+ * RK3588 times out every job. So charsiu_open() runs only on rockchip,rk3576
+ * and charsiu_open_rk3588() only on rockchip,rk3588; anything else says so
+ * once on stderr and returns NULL, which every caller already treats as "no
+ * NPU, use the CPU".
+ *
+ * The answer is the compatible of a core bound to rocket,
+ * <root>/sys/bus/platform/drivers/rocket/<core>/of_node/compatible (the accel
+ * device itself has no of_node: rocket parents it on a bare platform device),
+ * then the board's <root>/proc/device-tree/compatible. charsiu_soc() reads it
+ * with root = CHARSIU_SOC_ROOT (unset: the real one); CHARSIU_SOC=rk3576 or
+ * rk3588 overrides the reading outright. `what`, if given, says where the
+ * answer came from.
+ */
+enum charsiu_soc {
+	CHARSIU_SOC_UNKNOWN = 0,   /* nothing readable */
+	CHARSIU_SOC_RK3576,
+	CHARSIU_SOC_RK3588,
+	CHARSIU_SOC_OTHER,         /* readable, and neither */
+};
+enum charsiu_soc charsiu_soc_detect(const char *root, char *what, size_t n);
+enum charsiu_soc charsiu_soc(char *what, size_t n);
+const char *charsiu_soc_name(enum charsiu_soc soc);
+
 struct charsiu_device *charsiu_open(const char *path);
+struct charsiu_device *charsiu_open_rk3588(const char *path);
 void charsiu_close(struct charsiu_device *dev);
 
 /*

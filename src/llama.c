@@ -4030,7 +4030,9 @@ struct llama_state *llama_state_new(const struct llama_model *m, int n_ctx)
 		llama_auto_kmax(m);
 		s->pool.dev = charsiu_npu_open(widest, maxn, s->pool.cap);
 		if (!s->pool.dev) {
-			fprintf(stderr, "charsiu: no NPU; staying on the CPU\n");
+			/* on another SoC the open has already said why, once */
+			if (charsiu_soc(NULL, 0) == CHARSIU_SOC_RK3576)
+				fprintf(stderr, "charsiu: no NPU; staying on the CPU\n");
 		} else {
 			/*
 			 * SAY HOW MANY ARE COMING. Staging is about twenty

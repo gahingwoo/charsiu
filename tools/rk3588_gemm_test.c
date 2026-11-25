@@ -464,12 +464,13 @@ int main(int argc, char **argv)
 	int pass = 0, total = 0;
 
 	if (argc > 1 && !strcmp(argv[1], "--version")) {
-		printf("rk3588_gemm_test %s\n", CHARSIU_BUILD);
+		printf("%s\n", CHARSIU_BUILD);
 		return 0;
 	}
-	dev = charsiu_open(NULL);
+	/* the reverse of charsiu_open's guard: only an rk3588 gets this stream */
+	dev = charsiu_open_rk3588(NULL);
 	if (!dev) {
-		fprintf(stderr, "no NPU: could not open an accel node\n");
+		fprintf(stderr, "no RK3588 NPU: not an rk3588, or no accel node opened\n");
 		return 1;
 	}
 	if (argc > 1 && !strcmp(argv[1], "--tiled")) {

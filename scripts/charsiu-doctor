@@ -90,13 +90,43 @@ else
 	bad "$ACCEL is missing, so the rocket driver did not bind"
 fi
 
+# WHICH CHIP. charsiu's NPU register stream is the RK3576's, and rocket runs
+# whatever it is given: on an RK3588 every job times out. The runtime reads
+# the same two places (charsiu_soc_detect in src/device.c) and, on anything
+# but an rk3576, says so once and stays on the CPU. CHARSIU_SOC_ROOT is the
+# same test hook it takes.
+R="${CHARSIU_SOC_ROOT:-}"
+SOC=
+for c in "$R"/sys/bus/platform/drivers/rocket/*/of_node/compatible; do
+	[ -r "$c" ] || continue
+	SOC=$(tr '\0' '\n' < "$c" | sed -n 's/^rockchip,\(rk35[0-9]*\)-rknn-core$/\1/p' | head -1)
+	[ -n "$SOC" ] || SOC=other
+	break
+done
+if [ -z "$SOC" ] && [ -r "$R/proc/device-tree/compatible" ]; then
+	SOC=other
+	for e in $(tr '\0' ' ' < "$R/proc/device-tree/compatible"); do
+		case "$e" in
+		rockchip,rk3576) SOC=rk3576 ;;
+		rockchip,rk3588|rockchip,rk3588s) SOC=rk3588 ;;
+		esac
+	done
+fi
+[ -n "${CHARSIU_SOC:-}" ] && SOC=$CHARSIU_SOC
+case "${SOC:-}" in
+rk3576) ok "the SoC is an RK3576, the chip charsiu's NPU path is written for" ;;
+"")     warn "could not tell which SoC this is (no rocket core and no /proc/device-tree); charsiu will not use the NPU" ;;
+*)      bad "the SoC is ${SOC}, not an RK3576: charsiu's NPU register stream does not run on it, so charsiu runs on the CPU here whatever [npu] enable says" ;;
+esac
+
 ncore=0
+[ "${SOC:-}" = rk3576 ] &&
 for d in /sys/bus/platform/devices/27700000.npu /sys/bus/platform/devices/27708000.npu; do
 	[ -d "$d" ] || continue
 	ncore=$((ncore + 1))
 	[ -e "$d/driver" ] || warn "${d##*/} exists but has no driver bound"
 done
-case "$ncore" in
+[ "${SOC:-}" = rk3576 ] && case "$ncore" in
 2) ok "both NPU cores are present (27700000.npu, 27708000.npu)" ;;
 1) warn "only ONE NPU core is enabled. charsiu's int4 decode wants both, and one core is about 1.4x slower" ;;
 0) bad "no NPU core in the device tree" ;;
