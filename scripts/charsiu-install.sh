@@ -427,7 +427,8 @@ would() {
 # out again because this script runs piped into sh with no library beside
 # it: each attempt gives up below 1 KB/s for 30 s (a connection that stops
 # delivering never ends by itself), the next one resumes with a range
-# request, and 5 attempts in a row that bring nothing end it.
+# request, and CHARSIU_GET_GIVEUP_SECS (300) seconds with nothing new end
+# it, waiting at most CHARSIU_GET_BACKOFF_SECS (20) between attempts.
 fetch_size() {
 	[ -f "$1" ] || { echo 0; return; }
 	_fs=$(stat -c %s "$1" 2>/dev/null) || _fs=$(ls -ln "$1" 2>/dev/null | awk 'NR==1 {print $5}')
@@ -447,6 +448,8 @@ fetch() {  # fetch URL OUT
 	_fsecs=${CHARSIU_STALL_SECS:-30}
 	_fdry=0; _ftry=1
 	_fprev=$(fetch_size "$2")
+	_fgiveup=${CHARSIU_GET_GIVEUP_SECS:-300}; _fcap=${CHARSIU_GET_BACKOFF_SECS:-20}
+	_fsince=$(date +%s)
 	while :; do
 		_frc=0
 		if [ "$_ft" = curl ]; then
@@ -465,14 +468,21 @@ fetch() {  # fetch URL OUT
 		*) return "$_frc" ;;
 		esac
 		_fnow=$(fetch_size "$2")
-		if [ "$_fnow" -gt "$_fprev" ]; then _fdry=0; else _fdry=$((_fdry + 1)); fi
+		if [ "$_fnow" -gt "$_fprev" ]; then _fdry=0; _fsince=$(date +%s); else _fdry=$((_fdry + 1)); fi
 		_fprev=$_fnow
-		[ "$_fdry" -ge "${CHARSIU_GET_TRIES:-5}" ] && return "$_frc"
+		_fwait=1; _fi=1
+		while [ "$_fi" -lt "$_fdry" ] && [ "$_fwait" -lt "$_fcap" ]; do _fwait=$((_fwait * 2)); _fi=$((_fi + 1)); done
+		[ "$_fwait" -gt "$_fcap" ] && _fwait=$_fcap
+		_fidle=$(( $(date +%s) - _fsince ))
+		if [ $((_fidle + _fwait)) -ge "$_fgiveup" ]; then
+			echo "  nothing new for $_fidle s ($_ft $_frc): giving up" >&2
+			return "$_frc"
+		fi
 		_ftry=$((_ftry + 1))
 		if [ "$_frc" = 28 ] || [ "$_ft" = wget ]; then _fwhy="connection stalled"
 		else _fwhy="connection dropped ($_ft $_frc)"; fi
-		echo "  $_fwhy, resuming at $((_fnow / 1048576)) MB (attempt $_ftry)" >&2
-		sleep $((_fdry * 2 + 1))
+		echo "  $_fwhy, resuming at $((_fnow / 1048576)) MB in $_fwait s (attempt $_ftry)" >&2
+		sleep "$_fwait"
 	done
 }
 api() {
