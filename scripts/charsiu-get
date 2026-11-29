@@ -143,8 +143,12 @@ fetcher() {
 # not one, so `charsiu pull` sat at the same megabyte for good after a Wi-Fi
 # blip. Each attempt now gives up below CHARSIU_STALL_BPS (1024) bytes a
 # second for CHARSIU_STALL_SECS (30) seconds, and the loop here resumes it
-# with a range request. It keeps going while attempts bring new bytes and
-# stops after CHARSIU_GET_TRIES (5) attempts in a row that bring none.
+# with a range request. A stall and a dropped or refused connection are
+# the same to it: it keeps going until no new byte has arrived for
+# CHARSIU_GET_GIVEUP_SECS (300) seconds, waiting 1, 2, 4, ... seconds
+# between attempts, at most CHARSIU_GET_BACKOFF_SECS (20). Giving up after
+# 5 attempts in a row with nothing new, about a minute, ended a pull on a
+# home network that dropped out for longer.
 #
 # NOT curl --retry: curl's own retry throws away what the failed attempt
 # wrote and starts that attempt over, so a stall at 600 MB of a resumed
@@ -162,6 +166,8 @@ get_url() {
 	_gu_secs=${CHARSIU_STALL_SECS:-30}
 	_gu_dry=0; _gu_try=1
 	_gu_prev=$(file_bytes "$2")
+	_gu_giveup=${CHARSIU_GET_GIVEUP_SECS:-300}; _gu_cap=${CHARSIU_GET_BACKOFF_SECS:-20}
+	_gu_since=$(date +%s)
 	while :; do
 		_gu_rc=0
 		case "$_gu_tool" in
@@ -184,14 +190,21 @@ get_url() {
 		*) return "$_gu_rc" ;;
 		esac
 		_gu_now=$(file_bytes "$2")
-		if [ "$_gu_now" -gt "$_gu_prev" ]; then _gu_dry=0; else _gu_dry=$((_gu_dry + 1)); fi
+		if [ "$_gu_now" -gt "$_gu_prev" ]; then _gu_dry=0; _gu_since=$(date +%s); else _gu_dry=$((_gu_dry + 1)); fi
 		_gu_prev=$_gu_now
-		[ "$_gu_dry" -ge "${CHARSIU_GET_TRIES:-5}" ] && return "$_gu_rc"
+		_gu_wait=1; _gu_i=1
+		while [ "$_gu_i" -lt "$_gu_dry" ] && [ "$_gu_wait" -lt "$_gu_cap" ]; do _gu_wait=$((_gu_wait * 2)); _gu_i=$((_gu_i + 1)); done
+		[ "$_gu_wait" -gt "$_gu_cap" ] && _gu_wait=$_gu_cap
+		_gu_idle=$(( $(date +%s) - _gu_since ))
+		if [ $((_gu_idle + _gu_wait)) -ge "$_gu_giveup" ]; then
+			say "nothing new for $_gu_idle s ($_gu_tool $_gu_rc): giving up" >&2
+			return "$_gu_rc"
+		fi
 		_gu_try=$((_gu_try + 1))
 		if [ "$_gu_rc" = 28 ] || [ "$_gu_tool" = wget ]; then _gu_why="connection stalled"
 		else _gu_why="connection dropped ($_gu_tool $_gu_rc)"; fi
-		say "$_gu_why, resuming at $((_gu_now / 1048576)) MB (attempt $_gu_try)" >&2
-		sleep $((_gu_dry * 2 + 1))
+		say "$_gu_why, resuming at $((_gu_now / 1048576)) MB in $_gu_wait s (attempt $_gu_try, nothing new for $_gu_idle s of $_gu_giveup)" >&2
+		sleep "$_gu_wait"
 	done
 }
 
