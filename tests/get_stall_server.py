@@ -10,12 +10,17 @@
 #   /stallN/F    the first N requests for F send 1/4 of what is left, then
 #                hold the socket open and send nothing more
 #   /dead/F      every request sends the headers and then nothing
+#   /outN/F      an outage: the first request for F sends 1/4 of it and
+#                resets the connection (curl 56), then the server stops
+#                listening for N seconds (curl 7) and serves F after that
 #
 # A file under 1 MB, an API answer, is always served whole.
 #
 # The port the system picked is written to PORTFILE.
 import http.server
 import os
+import socket
+import struct
 import sys
 import threading
 import time
@@ -23,6 +28,9 @@ import time
 ROOT = sys.argv[1]
 SEEN = {}
 LOCK = threading.Lock()
+# set by an /outN/ request: the number of seconds to stop listening for
+OUTAGE = []
+OUTAGE_EV = threading.Event()
 
 
 class H(http.server.BaseHTTPRequestHandler):
@@ -61,8 +69,11 @@ class H(http.server.BaseHTTPRequestHandler):
             n = SEEN.get(self.path, 0)
             SEEN[self.path] = n + 1
         stall = False
+        reset = False
         if len(data) < 1048576:
             pass
+        elif mode.startswith('out') and n == 0:
+            body, reset = body[:len(body) // 4], True
         elif mode == 'dead':
             body, stall = b'', True
         elif mode.startswith('stall') and n < int(mode[5:]):
@@ -72,7 +83,20 @@ class H(http.server.BaseHTTPRequestHandler):
             self.wfile.flush()
             if stall:
                 time.sleep(600)
+            if reset:
+                # RST, not FIN: what a router dropping out looks like
+                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
+                self.connection.close()
+                self.close_connection = True
+                OUTAGE.append(int(mode[3:]))
+                OUTAGE_EV.set()
         except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def finish(self):
+        try:
+            super().finish()
+        except (OSError, ValueError):
             pass
 
 
@@ -81,7 +105,17 @@ class S(http.server.ThreadingHTTPServer):
 
 
 srv = S(('127.0.0.1', 0), H)
+port = srv.server_address[1]
 with open(sys.argv[2] + '.tmp', 'w') as f:
-    f.write(str(srv.server_address[1]))
+    f.write(str(port))
 os.rename(sys.argv[2] + '.tmp', sys.argv[2])
-srv.serve_forever()
+while True:
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    OUTAGE_EV.wait()
+    OUTAGE_EV.clear()
+    # the outage: nothing listens on the port until it is over
+    srv.shutdown()
+    srv.server_close()
+    time.sleep(OUTAGE.pop())
+    srv = S(('127.0.0.1', port), H)
