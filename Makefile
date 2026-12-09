@@ -150,6 +150,14 @@ $(BUILD)/vattn_bench: tools/vattn_bench.c src/vision.c src/image.c $(LLM) | $(BU
 $(BUILD)/vattn_bench.aarch64: tools/vattn_bench.c src/vision.c src/image.c $(LLM) | $(BUILD)
 	$(CROSS)gcc $(CFLAGS) -Ithird_party -static -o $@ $^ -lm -lpthread
 
+# CHARSIU_NPU_PACK2 priced on the CPU alone, old pack against new over a whole
+# prompt's slices, in plain memory: runs on the desk and, static, on a board
+$(BUILD)/pack2_bench: tools/pack2_bench.c $(LLM) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ -lm -lpthread
+
+$(BUILD)/pack2_bench.aarch64: tools/pack2_bench.c $(LLM) | $(BUILD)
+	$(CROSS)gcc $(CFLAGS) -static -o $@ $^ -lm -lpthread
+
 # CLIP IS TWO TOWERS AND ONE SPACE, and the text one is not the language
 # model's: causal, pooled at the end of text token, its own BPE.
 $(BUILD)/charsiu_clip: tools/charsiu_clip.c src/vision.c src/clip.c src/image.c $(LLM) | $(BUILD)
@@ -401,7 +409,7 @@ $(BUILD)/tokenizer_roundtrip: tools/tokenizer_roundtrip.c $(LLM) | $(BUILD)
 $(BUILD)/charsiu_serve.aarch64: tools/charsiu_serve.c $(LLM) | $(BUILD)
 	$(CROSS)gcc $(CFLAGS) -static -o $@ $^ -lm -lpthread
 
-test: $(BUILD)/pack_int4 $(BUILD)/reuse_key $(BUILD)/argmax_fused $(BUILD)/overlap_guard $(BUILD)/pack_stride $(BUILD)/even_ks $(BUILD)/pack_f16w $(BUILD)/pack_w8 $(BUILD)/patch_waddr $(BUILD)/softmax_half $(BUILD)/pack_f16run $(BUILD)/sentinel $(BUILD)/coef_scales $(BUILD)/fp16_plan $(BUILD)/fp16_regrow $(BUILD)/fp16_regrow_fuzz $(BUILD)/pack_groups $(BUILD)/axpy8 $(BUILD)/attn_two_thresholds $(BUILD)/dattn_exact $(BUILD)/attn_tile $(BUILD)/acc_index_check $(BUILD)/vattn_bench $(BUILD)/charsiu_run_scalar $(BUILD)/soc_guard $(BUILD)/rk3588_i32_host $(BUILD)/npu3588_host
+test: $(BUILD)/pack_int4 $(BUILD)/reuse_key $(BUILD)/argmax_fused $(BUILD)/overlap_guard $(BUILD)/pack_stride $(BUILD)/even_ks $(BUILD)/pack_f16w $(BUILD)/pack_w8 $(BUILD)/patch_waddr $(BUILD)/softmax_half $(BUILD)/pack_f16run $(BUILD)/sentinel $(BUILD)/coef_scales $(BUILD)/fp16_plan $(BUILD)/fp16_regrow $(BUILD)/fp16_regrow_fuzz $(BUILD)/pack_groups $(BUILD)/pack2 $(BUILD)/axpy8 $(BUILD)/attn_two_thresholds $(BUILD)/dattn_exact $(BUILD)/attn_tile $(BUILD)/acc_index_check $(BUILD)/vattn_bench $(BUILD)/charsiu_run_scalar $(BUILD)/soc_guard $(BUILD)/rk3588_i32_host $(BUILD)/npu3588_host
 #
 # THE WIDTH LAW, WHICH NOTHING RAN. tools/acc_index_check.c says of itself
 # that it ASSERTS the law rather than only printing it, and that it is the
@@ -428,6 +436,7 @@ test: $(BUILD)/pack_int4 $(BUILD)/reuse_key $(BUILD)/argmax_fused $(BUILD)/overl
 	./$(BUILD)/fp16_regrow
 	./$(BUILD)/fp16_regrow_fuzz
 	./$(BUILD)/pack_groups
+	./$(BUILD)/pack2
 	./$(BUILD)/axpy8
 	./$(BUILD)/attn_two_thresholds
 	./$(BUILD)/dattn_exact
@@ -464,7 +473,7 @@ test: $(BUILD)/pack_int4 $(BUILD)/reuse_key $(BUILD)/argmax_fused $(BUILD)/overl
 	python3 -P tools/check_ascii.py --self-test
 	python3 -P tools/check_ascii.py
 #
-# THE PACK CHECKED AGAINST ITS OWN RULES. vendor-quality-provenance.md
+# THE PACK CHECKED AGAINST ITS OWN RULES. the old provenance notes (git history)
 # specified "every perplexity must name a file whose md5 appears in the
 # reproduction section" on 09-11 and nobody implemented it. Run for the first
 # time on 09-12 it failed at once: both corpora were scored by every
@@ -526,6 +535,11 @@ $(BUILD)/axpy8: tests/axpy8.c | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^
 
 $(BUILD)/pack_groups: tests/pack_groups.c src/regcmd.c src/job.c | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ -lm
+
+# CHARSIU_NPU_PACK2's rows split, direct read and device copy against the pack
+# they replace, both devices' whole objects, rows 1..160, the real K
+$(BUILD)/pack2: tests/pack2.c src/regcmd.c src/job.c | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ -lm
 
 # the group's four buffers are addressed by arithmetic, and arithmetic that
@@ -597,3 +611,8 @@ clean:
 	rm -rf $(BUILD)
 
 .PHONY: all board test clean
+
+# THE POOL'S OWN PRICE, a dispatch with nothing in it. Named charsiu_run_pool*
+# on the board so the shared board's lock check sees it.
+$(BUILD)/pool_bench.aarch64: tools/pool_bench.c src/vision.c src/image.c $(LLM) | $(BUILD)
+	$(CROSS)gcc $(CFLAGS) -Ithird_party -static -o $@ $^ -lm -lpthread

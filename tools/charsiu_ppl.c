@@ -63,7 +63,7 @@
  * The loop above is one position at a time on purpose: it prices the WEIGHTS.
  * But a prompt does not run that way -- llama_prefill_batch takes it in chunks
  * with m > 1, which is a different matmul on different hardware registers, and
- * PLAN.md's whole int4-against-int8 recommendation is about that path. Its
+ * the old PLAN.md's whole int4-against-int8 recommendation is about that path. Its
  * quality had never been measured.
  *
  * --batch runs the same corpus through llama_verify_batch, the all-rows form
@@ -249,7 +249,12 @@ int main(int argc, char **argv)
 			int w = n - a < chunk ? n - a : chunk;
 			int r;
 
-			if (llama_verify_batch(st, &m, ids + a, w, a, lga)) {
+			/* a perplexity pass is a prompt, not a decode step:
+			 * the same pool mask llama_prefill_batch_keep runs */
+			llama_prefill_scope(w);
+			r = llama_verify_batch(st, &m, ids + a, w, a, lga);
+			llama_prefill_scope(0);
+			if (r) {
 				fprintf(stderr, "batched pass failed at %d\n", a);
 				return 1;
 			}

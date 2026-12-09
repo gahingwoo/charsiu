@@ -330,10 +330,28 @@ void charsiu_npu_close(struct charsiu_npu *g);
  */
 void charsiu_npu_idle(struct charsiu_npu *g, int idle);
 int  charsiu_npu_add(struct charsiu_npu *g, const struct npu_tensor *t);
+/* allocate and fault in what a batched call of m rows on tensor id will ask
+ * for, so its first call does not (CHARSIU_NPU_PREWARM) */
+int  charsiu_npu_prewarm(struct charsiu_npu *g, int id, unsigned m);
+/* the rows of the batched chunk being run while tensors stage, 0 outside one */
+extern unsigned charsiu_pool_prewarm_m;
 /* int4 takes the float activation; int8 needs q1 realised first */
 int  charsiu_npu_needs_q1(const struct charsiu_npu *g);
+int  charsiu_npu_needs_q1_id(const struct charsiu_npu *g, int id);
 int  charsiu_npu_matvec(struct charsiu_npu *g, int id,
 			const struct charsiu_act *a, float *y);
+/*
+ * One projection in two parts, one core each, split where the deal already
+ * split its K slices (see npudev.c). kparts says whether tensor id can be,
+ * and the activation column where part 1 starts; part_go packs and submits
+ * part 0 or 1 from a->f (only the columns that part reads need be written
+ * yet); part_end waits and gathers into y exactly as charsiu_npu_matvec does.
+ * part_end must follow a successful part_go 0, even if part 1 failed.
+ */
+int  charsiu_npu_kparts(const struct charsiu_npu *g, int id, unsigned *kcol);
+int  charsiu_npu_part_go(struct charsiu_npu *g, int id,
+			 const struct charsiu_act *a, unsigned part);
+int  charsiu_npu_part_end(struct charsiu_npu *g, int id, float *y);
 /*
  * M rows through one set of weights, which is the whole of prefill. X is m by
  * the tensor's K and Y is m by its N, both row major. Decode does not use this
@@ -707,6 +725,7 @@ void charsiu_npu_batch_pack_split(struct charsiu_npu *g, double *emit,
 				  double *fini, int reset);
 /* how much of prep is the output buffer allocation, and how often */
 double charsiu_npu_batch_alloc(struct charsiu_npu *g, unsigned *n, int reset);
+double charsiu_npu_batch_prewarmed(const struct charsiu_npu *g, unsigned *n);
 /* several independent projections of the same activation, one submit, one fence */
 int  charsiu_npu_matvec_group(struct charsiu_npu *g, const int *ids, unsigned n,
 			      const struct charsiu_act *a, float **ys);
@@ -1303,6 +1322,10 @@ int charsiu_env_flag(const char *name, int dflt);
  * prompt is done; it is a hint about the NEXT prefill and nothing else.
  */
 void llama_prefill_hint(struct llama_state *s, int total);
+/* n > 0 while a batched prompt chunk of n rows runs: the pool takes the
+ * process's whole mask (CHARSIU_PREFILL_WIDE, CHARSIU_PREFILL_POOL_CPUS) and
+ * a tensor staged meanwhile pre-warms its buffers at n; 0 ends it */
+void llama_prefill_scope(int n);
 
 int llama_prefill_batch(struct llama_state *s, const struct llama_model *m,
 			const int32_t *toks, int n, int pos0);
