@@ -328,6 +328,24 @@ $(BUILD)/npu_gemm_test: tools/npu_gemm_test.c $(LLM) | $(BUILD)
 $(BUILD)/rk3588_gemm_test: tools/rk3588_gemm_test.c src/job_rk3588.c src/device.c | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ -lm
 
+# The same, static, for the board (docs/rk3588-day-one.md, step 1 and 2).
+$(BUILD)/rk3588_gemm_test.aarch64: tools/rk3588_gemm_test.c src/job_rk3588.c src/device.c | $(BUILD)
+	$(CROSS)gcc $(CFLAGS) -static -o $@ $^ -lm
+
+# THE RK3588 BOARD KIT: what tools/rk3588_day_one.sh runs, in one directory.
+# KIT is outside the tree; the model is not copied (it is large).
+KIT ?= $(HOME)/Desktop/charsiu-rk3588-kit
+rk3588-kit: $(BUILD)/rk3588_gemm_test.aarch64 $(BUILD)/charsiu_ppl.aarch64 $(BUILD)/charsiu_run.aarch64
+	rm -rf $(KIT) && mkdir -p $(KIT)
+	cp $(BUILD)/rk3588_gemm_test.aarch64 $(KIT)/rk3588_gemm_test
+	cp $(BUILD)/charsiu_ppl.aarch64 $(KIT)/charsiu_ppl
+	cp $(BUILD)/charsiu_run.aarch64 $(KIT)/charsiu_run
+	cp scripts/charsiu-doctor scripts/charsiu-lib.sh tests/corpus/long.txt docs/rk3588-day-one.md $(KIT)/
+	cp tools/rk3588_day_one.sh $(KIT)/run-day-one.sh
+	chmod 755 $(KIT)/run-day-one.sh $(KIT)/charsiu-doctor
+	cd $(KIT) && sha256sum rk3588_gemm_test charsiu_ppl charsiu_run charsiu-doctor \
+		charsiu-lib.sh long.txt rk3588-day-one.md run-day-one.sh > SHA256SUMS
+
 # The RK3588 stream as text, one write a line, for diffing against another
 # encoder (tools/rk3588_rku_diff.sh). Links no device.
 $(BUILD)/rk3588_emit_dump: tools/rk3588_emit_dump.c src/job_rk3588.c | $(BUILD)
@@ -610,7 +628,7 @@ $(BUILD)/even_ks: tests/even_ks.c src/kslice.h | $(BUILD)
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all board test clean
+.PHONY: all board test clean rk3588-kit
 
 # THE POOL'S OWN PRICE, a dispatch with nothing in it. Named charsiu_run_pool*
 # on the board so the shared board's lock check sees it.
