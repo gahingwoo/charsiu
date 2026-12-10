@@ -371,6 +371,15 @@ size_t rk3588_emit_matmul(const struct rk3588_mm *mm, uint64_t *out, size_t max)
 
 	if (mm->k < 2 || !w || !h || !mm->n)
 		return 0;
+	/*
+	 * The field widths (registers.xml; rocket-userspace's emit_conv_task
+	 * refuses the same): input width and height 11 bits in CNA_DATA_SIZE0,
+	 * CBUF_CON1's data entries 14, FEATURE_GRAINS 10. A wide layout reaches
+	 * the first two long before the CBUF says no, and a value that does
+	 * not fit would be written masked, as some other shape.
+	 */
+	if (w > 0x7ff || h > 0x7ff || data_entries > 0x3fff || (i32 && h + 1 > 0x3ff))
+		return 0;
 	if (i32 && (mm->k % RK3588_I32_KALIGN || mm->n % 32))
 		return 0;
 	/* rkt_split_tasks: one task when the whole input fits beside the weights */
