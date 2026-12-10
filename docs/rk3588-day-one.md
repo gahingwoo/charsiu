@@ -11,19 +11,24 @@ On silicon, 2026-12-10, LCKFB TaishanPi 4M (RK3588, 8 GB), Armbian edge
 7.3.8, mainline rocket: steps 0 to 4 below pass. charsiu_ppl gives
 f0073e7c9771faf8 on the CPU and on the NPU at one, two and three cores, token
 loop and --batch, with no call refused, and a three-core run raises all three
-NPU interrupt lines. Speed (step 5), same boot, interleaved, Qwen3-0.6B-Q4_0,
--n 64, --spec 0, taskset -c 4-7, w8a8 on every arm, three cores:
+NPU interrupt lines. Speed (step 5), one boot, CPU governor `performance`
+(the `ondemand` governor throttled every CPU arm 2-3x in r435-r444, so the CPU
+figures from those rounds are low), 4 threads on the A76, NPU on three cores
+with DVFS up to 1 GHz, 164-token prompt then 64 tokens (r445):
 
-    decode tok/s        CPU 9.4-11.3   NPU 200 MHz 9.4-9.7   NPU with DVFS 18.5-19.0
-    164-token prompt    CPU 6.8 s      NPU 200 MHz 0.9-1.0 s  NPU with DVFS 0.74-0.82 s
+    model         llama.cpp CPU Q4_0     charsiu CPU w8a8     charsiu NPU w8a8
+    Qwen3-0.6B    56.1 tok/s, 0.56 s     20.6, 3.3 s          22.7, 0.62 s
+    Llama-3.2-1B  30.0, 1.02 s           15.4, 7.5 s          16.2, 0.81 s
+    Qwen3-1.7B    19.3, 1.69 s           10.8, 10.2 s         11.3, 1.09 s
 
-Mainline pins the NPU at 200 MHz; the DVFS row is Igor Paunovic's posted,
-unmerged rocket DVFS series (simple_ondemand, up to 1 GHz). The board logs are
-r435-r440 in linux-rk3576-npu. What got it there: a second out/reg scratch for
-the output projection (every prep synced the whole BO), q/k/v and gate/up as
-one job a core, and packing at load (staging about 4.3 s; later prompts no
-longer pay it), and for prompts the host side on the thread pool and lean
-sync. At 600 MHz and above a decode call is bytes, not tasks.
+llama.cpp's Q4_0 CPU path decodes 1.7-2.5x faster than the NPU (no int4 on
+the RK3588 NPU, so int8 weights are twice the bytes); the NPU wins the prompt
+from 1B up. Mainline pins the NPU at 200 MHz; the NPU column needs Igor
+Paunovic's posted, unmerged rocket DVFS series. What got the NPU there: a
+second out/reg scratch for the output projection, q/k/v and gate/up as one job
+a core, packing at load, the host side on the thread pool, lean sync, layout w
+for prompts, and weight streaming for decode (section 5b). At 600 MHz and
+above a decode call is bytes, not tasks.
 
 The order below stops at the first step that fails, because every
 later step reads the earlier one's result.
