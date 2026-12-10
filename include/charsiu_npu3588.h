@@ -114,6 +114,16 @@ unsigned npu3588_matmul_group(struct npu3588 *r, const struct npu_tensor *const 
  */
 int npu3588_prepare(struct npu3588 *r, const struct npu_tensor *t);
 /*
+ * Give the device every weight slab the CPU has written and not given it yet
+ * (CHARSIU_NPU3588_FUSE). The staging calls it once after npu3588_prepare of
+ * every tensor, so the cache maintenance of a whole slab (the sync is charged
+ * on the whole buffer) is paid in the staging and not by the first prompt.
+ * Without it each slab is given at the first submit that reads it, as before;
+ * a slab written later (a tensor packed on first use) still is. No-op without
+ * FUSE, and with CHARSIU_NPU3588_SLAB_FLUSH=0 (the control).
+ */
+void npu3588_flush(struct npu3588 *r);
+/*
  * The rows one batched job carries: NPU3588_MMAX, or fewer when
  * CHARSIU_NPU3588_KSLICE leaves a 128-row input no room. A batched call of m
  * rows is ceil(m / this) rounds.

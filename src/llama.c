@@ -2905,6 +2905,8 @@ static void r88_stage_all(struct llama_state *s)
 				on++;
 		}
 	}
+	/* FUSE's slabs go to the device here, not at the prompt's first submits */
+	npu3588_flush(s->r88);
 	dq = charsiu_pool_stage_ms - q0;
 	dt = now_ms() - t0;
 	charsiu_pool_stage_ms += dt - dq;

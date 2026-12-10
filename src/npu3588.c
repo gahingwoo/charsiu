@@ -307,6 +307,8 @@ struct npu3588 {
 	int fuse;
 	long spin_us;
 	unsigned long rc_hits, rc_miss;
+	/* CHARSIU_NPU3588_FUSE: slabs given to the device by npu3588_flush and at a submit */
+	unsigned long slab_fini_flush, slab_fini_submit;
 #ifdef CHARSIU_RK3588_SIM
 	/* CHARSIU_NPU3588_SIM_FAIL=core,job: that core's job-th job fails at its wait */
 	int fail_core;
@@ -895,8 +897,10 @@ void npu3588_report(const struct npu3588 *r)
 				used += r->core[c].slab[i].used;
 			}
 		fprintf(stderr, "charsiu: rk3588 NPU weight slabs (CHARSIU_NPU3588_FUSE): %u of %u MiB "
-			"(%.1f MiB), %.1f MiB packed in them\n", n, SLAB_BYTES >> 20,
-			(double)got / 1048576.0, (double)used / 1048576.0);
+			"(%.1f MiB), %.1f MiB packed in them; given to the device %lu times "
+			"at the end of staging, %lu at a submit\n", n, SLAB_BYTES >> 20,
+			(double)got / 1048576.0, (double)used / 1048576.0,
+			r->slab_fini_flush, r->slab_fini_submit);
 	}
 	if (r->prof) {
 		char lb[64];
@@ -1935,6 +1939,7 @@ static int run_job_on(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 			if (e->sub[c] && k->slab[e->slab[c]].dirty) {
 				hw_fini(r, k, &k->slab[e->slab[c]].bo);
 				k->slab[e->slab[c]].dirty = 0;
+				r->slab_fini_submit++;
 			}
 			/* members in one slab share a handle, and a job lists it once */
 			for (unsigned j = 1; j < nin; j++)
@@ -2408,6 +2413,24 @@ int npu3588_prepare(struct npu3588 *r, const struct npu_tensor *t)
 		r->pack_open_ms += now_ms() - t0;
 	}
 	return 0;
+}
+
+void npu3588_flush(struct npu3588 *r)
+{
+	/* CHARSIU_NPU3588_SLAB_FLUSH=0 is the control: slabs given at a submit, as before */
+	if (!r || r->dead || !charsiu_env_flag("CHARSIU_NPU3588_SLAB_FLUSH", 1))
+		return;
+	for (unsigned c = 0; c < r->ncores; c++) {
+		struct r88_core *k = &r->core[c];
+
+		for (unsigned i = 0; i < k->nslab; i++) {
+			if (!k->slab[i].dirty)
+				continue;
+			hw_fini(r, k, &k->slab[i].bo);
+			k->slab[i].dirty = 0;
+			r->slab_fini_flush++;
+		}
+	}
 }
 
 unsigned npu3588_rows_a_job(const struct npu3588 *r)
