@@ -21,9 +21,10 @@
 # first tile's width.
 #
 # --stream diffs the streamed-weight task (rk3588_mm.stream: one task wider
-# than its weight banks), at decode's rows and the K slices it may take, up
-# to 4096 channels. rocket-userspace's gen_gemm_int8 streams any weight cube
-# past its banks by itself (mm_cbuf), so both sides get the same N.
+# than its weight banks) up to 4096 channels, at decode's rows and at the K
+# diagonal's pixel counts (2, 3, 6, 8 rows, CHARSIU_NPU3588_KDIAG), at the K
+# slices either may take. rocket-userspace's gen_gemm_int8 streams any weight
+# cube past its banks by itself (mm_cbuf), so both sides get the same N.
 set -u
 RKU=${1:?usage: rk3588_rku_diff.sh ROCKET_USERSPACE_DIR [--control | --stream]}
 MODE=${2:-}
@@ -42,7 +43,8 @@ echo "rocket-userspace $(git -C "$RKU" log -1 --format='%h %cs' 2>/dev/null || e
 if [ "$MODE" = --control ]; then ARM=""; else ARM="--i32 --slack 1"; fi
 MS="1 4 16"; KS="64 1024 2048"; NS="32 512 2048"
 if [ "$MODE" = --stream ]; then
-	ARM="--i32 --slack 1 --stream"; KS="1024 2048 3072 4096"; NS="512 1376 2048 4096"
+	ARM="--i32 --slack 1 --stream"; MS="1 2 3 4 6 8 16"; KS="512 1024 2048 3072 4096"
+	NS="512 1056 1376 2048 3072 4096"
 fi
 same=0; differ=0; refused=0
 for m in $MS; do for k in $KS; do for n in $NS; do

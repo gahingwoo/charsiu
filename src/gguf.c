@@ -1427,25 +1427,100 @@ void charsiu_act_blocks(struct charsiu_act *a)
 	a->quantised = 1;
 }
 
+/*
+ * THE ONE-SCALE CODES, FOUR LANES AT A TIME. The loop below called lrintf
+ * from libm once an element (GCC does not inline it without
+ * -fno-math-errno): 1.94 us a K = 1024 row on the desk against 0.22 for
+ * this, and the TaishanPi 4M's stage profile put "quantising x" at 1.65 ms
+ * of a Qwen3-0.6B decode token (r445). The vector form computes the same
+ * bits: the |x| maximum with vmaxnm, which skips a NaN as `av > amax` does;
+ * x * id in float as before; vcvtn, round to nearest even, which is lrintf
+ * in the default rounding mode; the same clamp. It runs only when id is
+ * finite and above zero, so every finite x * id is within the clamp's reach
+ * and no lane meets a conversion's saturation, which lrintf would wrap
+ * differently; a vector whose maximum is zero or so small that id is
+ * infinite takes the scalar loop. tests/act_q1_neon.c holds the two to every
+ * byte, NaN, infinities and ties included. act_codes returns n when it wrote
+ * the codes, 0 when the scalar loop must run.
+ */
+#if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
+#include <arm_neon.h>
+
+static float act_amax(const float *x, int n)
+{
+	float32x4_t m = vdupq_n_f32(0.0f);
+	float amax;
+	int i = 0;
+
+	for (; i + 4 <= n; i += 4)
+		m = vmaxnmq_f32(m, vabsq_f32(vld1q_f32(x + i)));
+	amax = vmaxnmvq_f32(m);
+	for (; i < n; i++) {
+		float av = x[i] < 0.0f ? -x[i] : x[i];
+
+		if (av > amax)
+			amax = av;
+	}
+	return amax;
+}
+
+static int act_codes(const float *x, int n, float id, int8_t *q)
+{
+	const int32x4_t hi = vdupq_n_s32(127), lo = vdupq_n_s32(-127);
+	const float32x4_t vid = vdupq_n_f32(id);
+	int i = 0;
+
+	if (!(id > 0.0f) || isinf(id))
+		return 0;
+	for (; i + 8 <= n; i += 8) {
+		int32x4_t a = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + i), vid));
+		int32x4_t b = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + i + 4), vid));
+		int16x8_t h;
+
+		a = vminq_s32(vmaxq_s32(a, lo), hi);
+		b = vminq_s32(vmaxq_s32(b, lo), hi);
+		h = vcombine_s16(vmovn_s32(a), vmovn_s32(b));
+		vst1_s8(q + i, vmovn_s16(h));
+	}
+	for (; i < n; i++) {
+		int v = (int)lrintf(x[i] * id);
+
+		if (v > 127) v = 127;
+		if (v < -127) v = -127;
+		q[i] = (int8_t)v;
+	}
+	return n;
+}
+#endif
+
 void charsiu_act_q1(struct charsiu_act *a)
 {
 	const float *x = a->f;
-	int n = a->n;
+	int n = a->n, done = 0;
 
 	if (a->q1_valid || !a->npu_ok)
 		return;
 	float amax = 0.0f, d, id;
 
+#if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
+	amax = act_amax(x, n);
+#else
 	for (int i = 0; i < n; i++) {
 		float av = x[i] < 0.0f ? -x[i] : x[i];
 
 		if (av > amax)
 			amax = av;
 	}
+#endif
 	d = amax / 127.0f;
 	id = d != 0.0f ? 1.0f / d : 0.0f;
 	a->d1 = d;
-	for (int i = 0; i < a->nb * 32; i++) {
+#if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
+	done = act_codes(x, n, id, a->q1);
+	if (done)
+		memset(a->q1 + n, 0, (size_t)(a->nb * 32 - n));
+#endif
+	for (int i = done ? a->nb * 32 : 0; i < a->nb * 32; i++) {
 		int v = i < n ? (int)lrintf(x[i] * id) : 0;
 
 		if (v > 127) v = 127;

@@ -355,15 +355,19 @@ rk3588-kit: $(BUILD)/rk3588_gemm_test.aarch64 $(BUILD)/rk3588_gemm_bench.aarch64
 	cp tools/rk3588_bench_sweep.sh $(KIT)/run-bench-sweep.sh
 	cp tools/rk3588_decode_ab.sh $(KIT)/run-decode-ab.sh
 	cp tools/rk3588_decode_bench.sh $(KIT)/run-decode-bench.sh
+	cp tools/rk3588_prompt_ab.sh $(KIT)/run-prompt-ab.sh
+	cp tools/rk3588_spec_ab.sh $(KIT)/run-spec-ab.sh
 	cp $(BUILD)/charsiu_ppl.aarch64 $(KIT)/charsiu_ppl
 	cp $(BUILD)/charsiu_run.aarch64 $(KIT)/charsiu_run
 	cp scripts/charsiu-doctor scripts/charsiu-lib.sh tests/corpus/long.txt $(KIT)/
 	cp tools/rk3588_day_one.sh $(KIT)/run-day-one.sh
 	chmod 755 $(KIT)/run-day-one.sh $(KIT)/run-bench-sweep.sh $(KIT)/run-decode-ab.sh \
-		$(KIT)/run-decode-bench.sh $(KIT)/charsiu-doctor
+		$(KIT)/run-decode-bench.sh $(KIT)/run-prompt-ab.sh $(KIT)/run-spec-ab.sh \
+		$(KIT)/charsiu-doctor
 	cd $(KIT) && sha256sum rk3588_gemm_test rk3588_gemm_bench charsiu_ppl charsiu_run \
 		charsiu-doctor charsiu-lib.sh long.txt run-day-one.sh \
-		run-bench-sweep.sh run-decode-ab.sh run-decode-bench.sh > SHA256SUMS
+		run-bench-sweep.sh run-decode-ab.sh run-decode-bench.sh run-prompt-ab.sh \
+		run-spec-ab.sh > SHA256SUMS
 
 # The RK3588 stream as text, one write a line, for diffing against another
 # encoder (tools/rk3588_rku_diff.sh). Links no device.
@@ -380,6 +384,10 @@ $(BUILD)/soc_guard: tests/soc_guard.c src/device.c | $(BUILD)
 $(BUILD)/rk3588_i32_host: tests/rk3588_i32_host.c src/job_rk3588.c | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ -lm
 
+# charsiu_act_q1's vector form against the scalar loop it replaced
+$(BUILD)/act_q1_neon: tests/act_q1_neon.c $(LLM) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ -lm -lpthread
+
 # THE RK3588 BACKEND ON THE DESK. Both are built with CHARSIU_RK3588_SIM, which
 # puts src/npu3588_sim.c behind the backend in place of the device: the emitted
 # register stream is executed against the buffer contents. The production
@@ -392,6 +400,11 @@ $(BUILD)/npu3588_host: tests/npu3588_host.c src/npu3588_sim.c $(LLM) | $(BUILD)
 
 $(BUILD)/charsiu_ppl_r88sim: tools/charsiu_ppl.c src/npu3588_sim.c $(LLM) | $(BUILD)
 	$(CC) $(CFLAGS) -DCHARSIU_RK3588_SIM -o $@ $^ -lm -lpthread
+
+# charsiu_run on the simulator, by hand: the text of a run (speculation on the
+# rk3588 backend, CHARSIU_NPU3588_SPEC) against the same binary's plain run.
+$(BUILD)/charsiu_run_r88sim: tools/charsiu_run.c src/vision.c src/image.c src/npu3588_sim.c $(LLM) | $(BUILD)
+	$(CC) $(CFLAGS) -Ithird_party -DCHARSIU_RK3588_SIM -o $@ $^ -lm -lpthread
 
 # NO $(LLM). This one links nothing: it is the two arms of one loop lifted
 # out of npudev.c so a rewrite of them can be proved identical without a
@@ -446,7 +459,7 @@ $(BUILD)/tokenizer_roundtrip: tools/tokenizer_roundtrip.c $(LLM) | $(BUILD)
 $(BUILD)/charsiu_serve.aarch64: tools/charsiu_serve.c $(LLM) | $(BUILD)
 	$(CROSS)gcc $(CFLAGS) -static -o $@ $^ -lm -lpthread
 
-test: $(BUILD)/pack_int4 $(BUILD)/reuse_key $(BUILD)/argmax_fused $(BUILD)/overlap_guard $(BUILD)/pack_stride $(BUILD)/even_ks $(BUILD)/pack_f16w $(BUILD)/pack_w8 $(BUILD)/patch_waddr $(BUILD)/softmax_half $(BUILD)/pack_f16run $(BUILD)/sentinel $(BUILD)/coef_scales $(BUILD)/fp16_plan $(BUILD)/fp16_regrow $(BUILD)/fp16_regrow_fuzz $(BUILD)/pack_groups $(BUILD)/pack2 $(BUILD)/axpy8 $(BUILD)/attn_two_thresholds $(BUILD)/dattn_exact $(BUILD)/attn_tile $(BUILD)/acc_index_check $(BUILD)/vattn_bench $(BUILD)/charsiu_run_scalar $(BUILD)/soc_guard $(BUILD)/rk3588_i32_host $(BUILD)/npu3588_host $(BUILD)/rk3588_gemm_bench_sim
+test: $(BUILD)/pack_int4 $(BUILD)/reuse_key $(BUILD)/argmax_fused $(BUILD)/overlap_guard $(BUILD)/pack_stride $(BUILD)/even_ks $(BUILD)/pack_f16w $(BUILD)/pack_w8 $(BUILD)/patch_waddr $(BUILD)/softmax_half $(BUILD)/pack_f16run $(BUILD)/sentinel $(BUILD)/coef_scales $(BUILD)/fp16_plan $(BUILD)/fp16_regrow $(BUILD)/fp16_regrow_fuzz $(BUILD)/pack_groups $(BUILD)/pack2 $(BUILD)/axpy8 $(BUILD)/attn_two_thresholds $(BUILD)/dattn_exact $(BUILD)/attn_tile $(BUILD)/acc_index_check $(BUILD)/vattn_bench $(BUILD)/charsiu_run_scalar $(BUILD)/soc_guard $(BUILD)/rk3588_i32_host $(BUILD)/npu3588_host $(BUILD)/rk3588_gemm_bench_sim $(BUILD)/act_q1_neon
 #
 # THE WIDTH LAW, WHICH NOTHING RAN. tools/acc_index_check.c says of itself
 # that it ASSERTS the law rather than only printing it, and that it is the
@@ -480,6 +493,7 @@ test: $(BUILD)/pack_int4 $(BUILD)/reuse_key $(BUILD)/argmax_fused $(BUILD)/overl
 	./$(BUILD)/attn_tile
 	./$(BUILD)/soc_guard
 	./$(BUILD)/rk3588_i32_host
+	./$(BUILD)/act_q1_neon
 	./$(BUILD)/npu3588_host
 	./tests/rk3588_gemm_bench_sim.sh ./$(BUILD)/rk3588_gemm_bench_sim
 	./tests/corpus_fixed.sh

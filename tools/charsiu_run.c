@@ -287,6 +287,22 @@ static void prefill_say_widths(const struct prefill_widths *pw)
  */
 #define SPEC_AUTO (-5)
 
+/*
+ * CHARSIU_NPU3588_SPEC=1 lets speculation run on the rk3588 NPU backend;
+ * default off until the board has timed it. The verify pass there is the
+ * batched forward that charsiu_ppl --batch scores, and that is the token
+ * loop's logits to the bit at every chunk width from 2 up (the sim and the
+ * board give the same fnv64 as the token loop), so it can change speed and
+ * not text. Whether a pass of 2 to 6 rows costs little enough over a plain
+ * token to gain is what the board has to say: the batched path does not
+ * take the decode-only knobs (STREAM, DECODE_H, KDIAG, FUSE), and the auto
+ * policy measures both and stops when a pass does not pay.
+ */
+static int r88_spec_ok(void)
+{
+	return charsiu_env_flag("CHARSIU_NPU3588_SPEC", 0);
+}
+
 static int spec_parse(const char *v)
 {
 	char *end;
@@ -1429,7 +1445,7 @@ int main(int argc, char **argv)
 
 		if (temp > 0.0f)
 			;
-		else if (llama_npu_is_rk3588(st)) {
+		else if (llama_npu_is_rk3588(st) && !r88_spec_ok()) {
 			/* the verify pass is not proven on that backend yet */
 			if (!quiet)
 				fprintf(stderr, "charsiu: speculation (auto) "
@@ -1453,9 +1469,10 @@ int main(int argc, char **argv)
 		if (temp > 0.0f)
 			fprintf(stderr, "charsiu: --spec is greedy only and "
 				"--temp was given; not speculating\n");
-		else if (llama_npu_is_rk3588(st))
+		else if (llama_npu_is_rk3588(st) && !r88_spec_ok())
 			fprintf(stderr, "charsiu: --spec off, not on the "
-				"rk3588 NPU backend yet\n");
+				"rk3588 NPU backend yet "
+				"(CHARSIU_NPU3588_SPEC=1 lets it)\n");
 		else if (why)
 			fprintf(stderr, "charsiu: --spec off, the batched "
 				"forward refuses this model (%s)\n", why);
