@@ -63,7 +63,31 @@ struct rk3588_mm {
 	 * rows". 0 is Mesa's split, which the int8 control runs.
 	 */
 	unsigned out_i32, in_slack;
+
+	/*
+	 * stream: one task may carry more output channels than the weight
+	 * banks hold. The input stays resident and the CNA fetches the kernel
+	 * groups through the weight banks it leaves, so a task covers up to
+	 * RK3588_STREAM_NMAX channels instead of what fits beside the input.
+	 * The register program is the same one (the CBUF split already gives
+	 * the weights every bank the input does not take); only the shapes
+	 * the emitter accepts grow. The rules are rocket-userspace's mm_cbuf
+	 * (src/npu_regcmd.c, read at 12254e4) for int8: a kernel of at most
+	 * one bank, and when the weights do not fit, weight banks of at least
+	 * one 32-kernel atom (never fewer than two) plus one: "int8 at exactly
+	 * the floor ran to the watchdog at (M 256, K 1120) and (M 200, K 1376)
+	 * and was exact one bank above it". No WEIGHT_REUSE (never set here).
+	 * They run it by default for int8 and report it bit-exact at 18 shapes
+	 * (rocket_matmul.c, stream_on_geom); 4096 channels is the widest they
+	 * measured.
+	 */
+	unsigned stream;
 };
+
+#define RK3588_STREAM_NMAX 4096u
+
+/* the weight banks a streamed task of K channels needs, before the one extra */
+unsigned rk3588_stream_weight_banks(unsigned k);
 
 size_t rk3588_input_bytes(const struct rk3588_mm *mm);
 size_t rk3588_weight_bytes(const struct rk3588_mm *mm);
