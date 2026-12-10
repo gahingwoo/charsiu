@@ -91,15 +91,19 @@ because every call was refused is not a pass.
     done
 
 Only after step 3 passes. CHARSIU_NPU3588_CORES (1 to 3, default 1; any
-other value is refused on stderr and read as 1) opens one fd a core, gives
-each core a disjoint share of every tensor's output channels (packed only on
-that core, so the weights take one copy in all), and submits one job a core
-a call before waiting on any. All four runs must print f0073e7c9771faf8 with
+other value is refused on stderr and read as 1) opens one fd a core, cuts
+each call's output channels into the tiles one core would run and gives
+each core an even run of them, and submits one job a core a call before
+waiting on any. Each core packs only the channels it can be given, so the
+weights take one copy plus up to a tile of overlap at each boundary between
+cores (Qwen3-0.6B: 568 MiB on one core, 613 MiB over two, 671 MiB over
+three; the per core line prints each core's share). All four runs must print f0073e7c9771faf8 with
 0 refused to the CPU and no "OFF after a failure". Also read the
 "rk3588 NPU per core" line: every core must show jobs and tasks. On the desk
-the token loop gives 12411 jobs on every core (55188 tasks each on three
-cores, 69552 on two) and --batch 197 jobs on every core (898 tasks each on
-three, 1137 on two). A matching hash with one core doing everything is not
+the token loop gives 12411 jobs on every core and 135576 tasks in all at
+every core count (42840, 49896 and 42840 on three; 69552 and 66024 on two),
+and --batch 197 jobs on every core and 2274 tasks in all (702, 870 and 702
+on three; 1137 each on two). A matching hash with one core doing everything is not
 a pass. If two passes and three does not, keep the failing log and dmesg:
 the three fds share the rocket scheduler, and which core runs a job is
 rocket's choice, not the fd's.
@@ -111,9 +115,9 @@ rocket's choice, not the fd's.
 - Read the per-call floor first (submit plus wait on an empty job), since on
   the RK3576 that floor decided decode.
 - Then the same on two and three cores (CHARSIU_NPU3588_CORES), each only
-  after step 4 passed at that count. Splitting a share into tiles costs
-  tasks: on the desk the token loop runs 135576 tasks on one core, 139104 on
-  two and 165564 on three, because each share is tiled on its own.
+  after step 4 passed at that count. The split adds no tasks (the cores run
+  one core's tiles between them), but a call waits for its slowest core, and
+  a tensor of four tiles on three cores still gives one core two.
 
 ## What is not supported on this backend yet
 
