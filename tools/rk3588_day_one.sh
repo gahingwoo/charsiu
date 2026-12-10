@@ -58,7 +58,9 @@ say "  model md5 $m..., corpus sha256 $(echo "$c" | cut -c1-12)..."
 
 n=$(ls /dev/accel/accel* 2>/dev/null | wc -l)
 [ "$n" -ge 1 ] || stop 0 "no /dev/accel/accel*: rocket is not loaded or did not probe"
-[ "$n" -eq 3 ] || say "  WARN: $n accel nodes, the doc expects 3 (one a core)"
+cores=$(ls -d /sys/bus/platform/drivers/rocket/*.npu 2>/dev/null | wc -l)
+[ "$cores" -eq 3 ] || say "  WARN: rocket has $cores core(s) bound, an RK3588 has 3"
+say "  rocket cores bound: $cores (mainline registers one accel node for all of them)"
 say "  $n accel node(s): $(ls /dev/accel/ | tr '\n' ' ')"
 dmesg 2>/dev/null | grep -i -E 'rocket|rknn' > "$LOG/0-dmesg.txt"
 grep -qi 'fault' "$LOG/0-dmesg.txt" && say "  WARN: dmesg has a fault line next to rocket (0-dmesg.txt)"
