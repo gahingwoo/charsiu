@@ -2849,6 +2849,70 @@ static int npu_call_worth(uint64_t mac, const char *name)
 	return 0;
 }
 
+/*
+ * EVERY PROJECTION PACKED AT LOAD, on the RK3588 backend. Lazily, the first
+ * prompt paid for it: about 3.3 s of a 5 token prompt on a TaishanPi 4M, the
+ * rk3588 tile layout of every weight, on top of the pool's own quantising.
+ * These are the tensors the forward passes would hand npu_get, gated the way
+ * matvec_again gates them, so the same set is packed -- the same bytes, only
+ * earlier -- and anything this misses is still packed on first use.
+ * CHARSIU_NPU3588_EAGER=0 is the lazy control.
+ *
+ * Both halves are charged to the staging clock (llama_stage_ms): the pool's
+ * quantising already is, and the packing is added here.
+ */
+static void r88_stage_all(struct llama_state *s)
+{
+	const struct llama_model *m = s->m;
+	double t0 = now_ms(), q0 = charsiu_pool_stage_ms, dq, dt;
+	unsigned seen = 0, on = 0;
+
+	if (!npu_mode())
+		return;
+	for (unsigned l = 0; l <= m->n_layer; l++) {
+		const struct gguf_tensor *list[9];
+		unsigned nl = 0;
+
+		if (l < m->n_layer) {
+			const struct llama_layer *L = &m->layers[l];
+
+			list[nl++] = L->wq;
+			list[nl++] = L->wk;
+			list[nl++] = L->wv;
+			list[nl++] = L->wo;
+			list[nl++] = L->gate;
+			list[nl++] = L->up;
+			list[nl++] = L->down;
+			list[nl++] = L->pl_inp_gate;
+			list[nl++] = L->pl_proj;
+		} else {
+			list[nl++] = m->output;
+			list[nl++] = m->pl_model_proj;
+		}
+		for (unsigned i = 0; i < nl; i++) {
+			const struct gguf_tensor *w = list[i];
+			const struct npu_tensor *nt;
+
+			if (!w || w->type == GGML_F32 || w->type == GGML_F16)
+				continue;
+			if ((uint64_t)w->ne[0] * (uint64_t)w->ne[1] < npu_min_mac())
+				continue;
+			nt = npu_get(s, w);
+			if (!nt)
+				continue;
+			seen++;
+			if (!npu3588_prepare(s->r88, nt))
+				on++;
+		}
+	}
+	dq = charsiu_pool_stage_ms - q0;
+	dt = now_ms() - t0;
+	charsiu_pool_stage_ms += dt - dq;
+	fprintf(stderr, "charsiu: rk3588 NPU staged at load: %u of %u tensors packed "
+		"in %.0f ms (quantise %.0f, pack %.0f); CHARSIU_NPU3588_EAGER=0 "
+		"packs on first use\n", on, seen, dt, dq, dt - dq);
+}
+
 static void matvec_pair(struct llama_state *s, const float *x,
 			const struct gguf_tensor *wa, float *ya,
 			const struct gguf_tensor *wb, float *yb,
@@ -4354,6 +4418,8 @@ static void llama_auto_kmax(const struct llama_model *m)
 	}
 }
 
+static void r88_stage_all(struct llama_state *s);
+
 struct llama_state *llama_state_new(const struct llama_model *m, int n_ctx)
 {
 	struct llama_state *s = calloc(1, sizeof(*s));
@@ -4497,8 +4563,9 @@ struct llama_state *llama_state_new(const struct llama_model *m, int n_ctx)
 		 * device is never opened here (its stream times out on this
 		 * chip), so pool.dev stays NULL and every RK3576 path -- int4,
 		 * the two-core deal, the fp16 attention mirror -- is off by
-		 * construction. The tensors are still built by the pool, on
-		 * first use, and npu3588 packs each one once from that copy.
+		 * construction. The tensors are built by the pool and npu3588
+		 * packs each one once from that copy -- here, at load (see
+		 * r88_stage_all), so the first prompt does not pay it.
 		 */
 		s->r88 = npu3588_open();
 	} else if (charsiu_env_flag("CHARSIU_NPU", 0)) {
@@ -4541,6 +4608,9 @@ struct llama_state *llama_state_new(const struct llama_model *m, int n_ctx)
 	}
 
 	pool_start(0);
+	/* after the pool has started: the quantising fans out over it */
+	if (s->r88 && charsiu_env_flag("CHARSIU_NPU3588_EAGER", 1))
+		r88_stage_all(s);
 	return s;
 }
 

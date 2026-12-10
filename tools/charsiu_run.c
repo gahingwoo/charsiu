@@ -488,7 +488,7 @@ int main(int argc, char **argv)
 	 */
 	int repeat = 1;
 	char cachepath[1024];
-	double t_load, t0, t_prompt;
+	double t_load, t0, t_prompt, stage0 = 0.0;
 	double temp_start = 0.0, t_half = 0.0;
 	int i;
 
@@ -918,6 +918,8 @@ int main(int argc, char **argv)
 	}
 
 	t0 = now_ms();
+	/* the staging the prompt itself pays; the RK3588 backend stages at load */
+	stage0 = llama_stage_ms();
 	const float *logits = NULL;
 
 	/*
@@ -1697,8 +1699,15 @@ next:
 		 * project has left to move and it cannot be read off a line
 		 * that has twenty seconds of quantising in it.
 		 */
+		/*
+		 * ONLY THE STAGING INSIDE THE PROMPT comes off it. The RK3588
+		 * backend stages at load, before t0, and subtracting that from
+		 * a prompt that never paid it under-reports the prompt. The
+		 * column still prints the whole of it.
+		 */
 		double t_stage = llama_stage_ms();
-		double t_pre = t_prompt > t_stage ? t_prompt - t_stage : t_prompt;
+		double t_in = t_stage - stage0;
+		double t_pre = t_prompt > t_in ? t_prompt - t_in : t_prompt;
 
 		printf("\n\n[load %.0f ms | ", t_load);
 		if (t_stage > 1.0)

@@ -143,8 +143,8 @@ struct npu3588 {
 	 * over those rounds (a two-chunk batched group counts its members twice).
 	 */
 	unsigned long calls, rows, ntasks, refused, packed;
-	unsigned long rounds, grouped, gcalls, tokens;
-	double dev_ms;
+	unsigned long rounds, grouped, gcalls, tokens, packed_open;
+	double dev_ms, pack_ms, pack_open_ms;
 	/*
 	 * CHARSIU_NPU3588_PROF=1: where a call's time goes, in ms summed over
 	 * calls: [0] the CPU-ownership preps of in and reg, [1] input packing
@@ -511,6 +511,10 @@ void npu3588_report(const struct npu3588 *r)
 		fprintf(stderr, "; per token over %lu tokens: %.1f tensor-calls, %.1f rounds",
 			r->tokens, (double)r->calls / r->tokens, (double)r->rounds / r->tokens);
 	fprintf(stderr, "\n");
+	fprintf(stderr, "charsiu: rk3588 NPU packing: %lu tensors in %.0f ms, %lu of them "
+		"at load (%.0f ms), %lu on first use (%.0f ms)\n", r->packed, r->pack_ms,
+		r->packed_open, r->pack_open_ms, r->packed - r->packed_open,
+		r->pack_ms > r->pack_open_ms ? r->pack_ms - r->pack_open_ms : 0.0);
 	if (r->prof && r->calls)
 		fprintf(stderr, "charsiu: rk3588 NPU per call, us: prep %.1f, input+streams %.1f, "
 			"copy+fini %.1f, submit %.1f, wait %.1f, sums+fini %.1f (%lu calls)\n",
@@ -746,8 +750,13 @@ static struct r88_ent *ent_get(struct npu3588 *r, const struct npu_tensor *t)
 		e->t = t;
 		r->last = r->ne++;
 		why = npu3588_refuses(t);
-		if (!why && ent_pack(r, e))
-			why = "its weights would not fit a buffer";
+		if (!why) {
+			double t0 = now_ms();
+
+			if (ent_pack(r, e))
+				why = "its weights would not fit a buffer";
+			r->pack_ms += now_ms() - t0;
+		}
 		e->state = why ? -1 : 1;
 		if (why) {
 			static int said;
@@ -1387,6 +1396,24 @@ unsigned npu3588_matmul_group(struct npu3588 *r, const struct npu_tensor *const 
 		done |= 1u << idx[j];
 	r->calls += ne;
 	return done;
+}
+
+int npu3588_prepare(struct npu3588 *r, const struct npu_tensor *t)
+{
+	unsigned before;
+	double t0;
+
+	if (!r || r->dead || !t)
+		return -1;
+	before = (unsigned)r->packed;
+	t0 = now_ms();
+	if (!ent_get(r, t))
+		return -1;
+	if (r->packed != before) {
+		r->packed_open++;
+		r->pack_open_ms += now_ms() - t0;
+	}
+	return 0;
 }
 
 void npu3588_count_tokens(struct npu3588 *r, unsigned long n)

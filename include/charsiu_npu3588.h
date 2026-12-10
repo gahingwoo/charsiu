@@ -12,7 +12,8 @@
  * dot, which is exact in any order, so equality is the oracle and there is
  * no tolerance anywhere.
  *
- *   weights   packed ONCE, on the tensor's first use: N padded to a multiple
+ *   weights   packed ONCE, at load (llama.c's r88_stage_all) or else on the
+ *             tensor's first use: N padded to a multiple
  *             of 32 and cut by output channel into one share a core
  *             (CHARSIU_NPU3588_CORES, 1 to 3, default 1), each share one
  *             buffer on its core's fd; K cut into slices of 1024 on the host
@@ -106,6 +107,12 @@ unsigned npu3588_matvec_group(struct npu3588 *r, const struct npu_tensor *const 
 unsigned npu3588_matmul_group(struct npu3588 *r, const struct npu_tensor *const *ts,
 			      unsigned n, const float *X, unsigned m, float *const *Ys);
 
+/*
+ * Pack t now (at load) rather than on its first call. 0 if it is packed,
+ * -1 if this backend refuses it; either way a later call behaves as it would
+ * have. The time goes to the open column of the close() summary.
+ */
+int npu3588_prepare(struct npu3588 *r, const struct npu_tensor *t);
 /* the forward passes' tokens, for the per-token figures in the summary */
 void npu3588_count_tokens(struct npu3588 *r, unsigned long n);
 
