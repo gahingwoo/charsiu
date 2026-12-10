@@ -623,50 +623,52 @@ int main(void)
 			int regcache, flagwait, kdiag, hostpool, fuse;
 			unsigned stream_rows;
 		} knobs[] = {
-			{ "", 1, 1, 1, 1024, 1, 1, 0, 0, 0, 0 },
-			{ "CHARSIU_NPU3588_STREAM=0", 1, 0, 1, 1024, 1, 1, 0, 0, 0, 0 },
-			{ "CHARSIU_NPU3588_DECODE_H=0", 1, 1, 4, 1024, 1, 1, 0, 0, 0, 0 },
-			{ "CHARSIU_NPU3588_DECODE_H=4", 0, 1, 4, 1024, 1, 1, 0, 0, 0, 0 },
-			{ "CHARSIU_NPU3588_REGCACHE=0", 0, 1, 1, 1024, 0, 1, 0, 0, 0, 0 },
-			{ "CHARSIU_NPU3588_FLAG_WAIT=0", 0, 1, 1, 1024, 1, 0, 0, 0, 0, 0 },
+			{ "", 1, 1, 1, 1024, 1, 1, 0, 1, 0, 8 },
+			{ "CHARSIU_NPU3588_STREAM=0", 1, 0, 1, 1024, 1, 1, 0, 1, 0, 8 },
+			{ "CHARSIU_NPU3588_DECODE_H=0", 1, 1, 4, 1024, 1, 1, 0, 1, 0, 8 },
+			{ "CHARSIU_NPU3588_DECODE_H=4", 0, 1, 4, 1024, 1, 1, 0, 1, 0, 8 },
+			{ "CHARSIU_NPU3588_REGCACHE=0", 0, 1, 1, 1024, 0, 1, 0, 1, 0, 8 },
+			{ "CHARSIU_NPU3588_FLAG_WAIT=0", 0, 1, 1, 1024, 1, 0, 0, 1, 0, 8 },
 			{ "CHARSIU_NPU3588_STREAM=0 CHARSIU_NPU3588_DECODE_H=0 "
-			  "CHARSIU_NPU3588_REGCACHE=0 CHARSIU_NPU3588_FLAG_WAIT=0", 1, 0, 4, 1024, 0, 0, 0, 0, 0, 0 },
-			{ "CHARSIU_NPU3588_STREAM=2", 0, 2, 1, 1024, 1, 1, 0, 0, 0, 0 },
-			{ "CHARSIU_NPU3588_STREAM=2 CHARSIU_NPU3588_STREAM_NT=320", 0, 2, 1, 1024, 1, 1, 0, 0, 0, 0 },
-			{ "CHARSIU_NPU3588_KSLICE=3072", 0, 1, 1, 3072, 1, 1, 0, 0, 0, 0 },
-			{ "CHARSIU_NPU3588_KSLICE=3072 CHARSIU_NPU3588_STREAM=0", 0, 0, 1, 3072, 1, 1, 0, 0, 0, 0 },
-			{ "CHARSIU_NPU3588_KSLICE=8192 CHARSIU_NPU3588_STREAM=2", 0, 2, 1, 8192, 1, 1, 0, 0, 0, 0 },
-			{ "CHARSIU_NPU3588_LEAN_SYNC=0 CHARSIU_NPU3588_LAYOUT=h", 0, 1, 1, 1024, 1, 1, 0, 0, 0, 0 },
+			  "CHARSIU_NPU3588_REGCACHE=0 CHARSIU_NPU3588_FLAG_WAIT=0", 1, 0, 4, 1024, 0, 0, 0, 1, 0, 8 },
+			{ "CHARSIU_NPU3588_STREAM=2", 0, 2, 1, 1024, 1, 1, 0, 1, 0, 8 },
+			{ "CHARSIU_NPU3588_STREAM=2 CHARSIU_NPU3588_STREAM_NT=320", 0, 2, 1, 1024, 1, 1, 0, 1, 0, 8 },
+			{ "CHARSIU_NPU3588_KSLICE=3072", 0, 1, 1, 3072, 1, 1, 0, 1, 0, 8 },
+			{ "CHARSIU_NPU3588_KSLICE=3072 CHARSIU_NPU3588_STREAM=0", 0, 0, 1, 3072, 1, 1, 0, 1, 0, 8 },
+			{ "CHARSIU_NPU3588_KSLICE=8192 CHARSIU_NPU3588_STREAM=2", 0, 2, 1, 8192, 1, 1, 0, 1, 0, 8 },
+			{ "CHARSIU_NPU3588_LEAN_SYNC=0 CHARSIU_NPU3588_LAYOUT=h", 0, 1, 1, 1024, 1, 1, 0, 1, 0, 8 },
 			{ "CHARSIU_NPU3588_STREAM=0 CHARSIU_NPU3588_DECODE_H=0 "
 			  "CHARSIU_NPU3588_REGCACHE=0 CHARSIU_NPU3588_FLAG_WAIT=0 "
-			  "CHARSIU_NPU3588_LEAN_SYNC=0 CHARSIU_NPU3588_LAYOUT=h", 0, 0, 4, 1024, 0, 0, 0, 0, 0, 0 },
+			  "CHARSIU_NPU3588_LEAN_SYNC=0 CHARSIU_NPU3588_LAYOUT=h", 0, 0, 4, 1024, 0, 0, 0, 1, 0, 8 },
 			/* the K diagonal and the host pool, and their off values */
-			{ "CHARSIU_NPU3588_KDIAG=1", 1, 1, 1, 1024, 1, 1, 1, 0, 0, 0 },
-			{ "CHARSIU_NPU3588_KDIAG=0", 0, 1, 1, 1024, 1, 1, 0, 0, 0, 0 },
+			{ "CHARSIU_NPU3588_KDIAG=1", 1, 1, 1, 1024, 1, 1, 1, 1, 0, 8 },
+			{ "CHARSIU_NPU3588_KDIAG=0", 0, 1, 1, 1024, 1, 1, 0, 1, 0, 8 },
 			{ "CHARSIU_NPU3588_KDIAG=1 CHARSIU_NPU3588_DECODE_H=0 "
-			  "CHARSIU_NPU3588_REGCACHE=0", 0, 1, 4, 1024, 0, 1, 1, 0, 0, 0 },
-			{ "CHARSIU_NPU3588_KDIAG=1 CHARSIU_NPU3588_STREAM=0", 0, 0, 1, 1024, 1, 1, 1, 0, 0, 0 },
-			{ "CHARSIU_NPU3588_KDIAG=1 CHARSIU_NPU3588_STREAM_NT=320", 0, 1, 1, 1024, 1, 1, 1, 0, 0, 0 },
-			{ "CHARSIU_NPU3588_KDIAG=1 CHARSIU_NPU3588_KSLICE=512", 0, 1, 1, 512, 1, 1, 1, 0, 0, 0 },
-			{ "CHARSIU_NPU3588_HOST_POOL=1", 1, 1, 1, 1024, 1, 1, 0, 1, 0, 0 },
-			{ "CHARSIU_NPU3588_HOST_POOL=0", 0, 1, 1, 1024, 1, 1, 0, 0, 0, 0 },
-			{ "CHARSIU_NPU3588_KDIAG=1 CHARSIU_NPU3588_HOST_POOL=1", 1, 1, 1, 1024, 1, 1, 1, 1, 0, 0 },
+			  "CHARSIU_NPU3588_REGCACHE=0", 0, 1, 4, 1024, 0, 1, 1, 1, 0, 8 },
+			{ "CHARSIU_NPU3588_KDIAG=1 CHARSIU_NPU3588_STREAM=0", 0, 0, 1, 1024, 1, 1, 1, 1, 0, 8 },
+			{ "CHARSIU_NPU3588_KDIAG=1 CHARSIU_NPU3588_STREAM_NT=320", 0, 1, 1, 1024, 1, 1, 1, 1, 0, 8 },
+			{ "CHARSIU_NPU3588_KDIAG=1 CHARSIU_NPU3588_KSLICE=512", 0, 1, 1, 512, 1, 1, 1, 1, 0, 8 },
+			{ "CHARSIU_NPU3588_HOST_POOL=1", 1, 1, 1, 1024, 1, 1, 0, 1, 0, 8 },
+			{ "CHARSIU_NPU3588_HOST_POOL=0", 0, 1, 1, 1024, 1, 1, 0, 0, 0, 8 },
+			{ "CHARSIU_NPU3588_KDIAG=1 CHARSIU_NPU3588_HOST_POOL=1", 1, 1, 1, 1024, 1, 1, 1, 1, 0, 8 },
 			/* the fused group, and its off value */
-			{ "CHARSIU_NPU3588_FUSE=1", 1, 1, 1, 1024, 1, 1, 0, 0, 1, 0 },
-			{ "CHARSIU_NPU3588_FUSE=0", 0, 1, 1, 1024, 1, 1, 0, 0, 0, 0 },
-			{ "CHARSIU_NPU3588_FUSE=1 CHARSIU_NPU3588_STREAM=0", 0, 0, 1, 1024, 1, 1, 0, 0, 1, 0 },
+			{ "CHARSIU_NPU3588_FUSE=1", 1, 1, 1, 1024, 1, 1, 0, 1, 1, 8 },
+			{ "CHARSIU_NPU3588_FUSE=0", 0, 1, 1, 1024, 1, 1, 0, 1, 0, 8 },
+			{ "CHARSIU_NPU3588_FUSE=1 CHARSIU_NPU3588_STREAM=0", 0, 0, 1, 1024, 1, 1, 0, 1, 1, 8 },
 			{ "CHARSIU_NPU3588_FUSE=1 CHARSIU_NPU3588_DECODE_H=0 "
-			  "CHARSIU_NPU3588_REGCACHE=0", 0, 1, 4, 1024, 0, 1, 0, 0, 1, 0 },
+			  "CHARSIU_NPU3588_REGCACHE=0", 0, 1, 4, 1024, 0, 1, 0, 1, 1, 8 },
 			{ "CHARSIU_NPU3588_FUSE=1 CHARSIU_NPU3588_KDIAG=1 CHARSIU_NPU3588_HOST_POOL=1",
-			  1, 1, 1, 1024, 1, 1, 1, 1, 1, 0 },
+			  1, 1, 1, 1024, 1, 1, 1, 1, 1, 8 },
 			{ "CHARSIU_NPU3588_FUSE=1 CHARSIU_NPU3588_KDIAG=1 CHARSIU_NPU3588_STREAM=2 "
-			  "CHARSIU_NPU3588_LEAN_SYNC=0 CHARSIU_NPU3588_LAYOUT=h", 0, 2, 1, 1024, 1, 1, 1, 0, 1, 0 },
+			  "CHARSIU_NPU3588_LEAN_SYNC=0 CHARSIU_NPU3588_LAYOUT=h", 0, 2, 1, 1024, 1, 1, 1, 1, 1, 8 },
+			/* both of r447's defaults off: the knobs as they were before it */
+			{ "CHARSIU_NPU3588_HOST_POOL=0 CHARSIU_NPU3588_STREAM_ROWS=0", 0, 1, 1, 1024, 1, 1, 0, 0, 0, 0 },
 			/* short batched calls streamed (a verify pass), and its off value */
-			{ "CHARSIU_NPU3588_STREAM_ROWS=8", 1, 1, 1, 1024, 1, 1, 0, 0, 0, 8 },
-			{ "CHARSIU_NPU3588_STREAM_ROWS=0", 0, 1, 1, 1024, 1, 1, 0, 0, 0, 0 },
-			{ "CHARSIU_NPU3588_STREAM_ROWS=16 CHARSIU_NPU3588_LAYOUT=h", 0, 1, 1, 1024, 1, 1, 0, 0, 0, 16 },
-			{ "CHARSIU_NPU3588_STREAM_ROWS=8 CHARSIU_NPU3588_STREAM=0", 0, 0, 1, 1024, 1, 1, 0, 0, 0, 8 },
-			{ "CHARSIU_NPU3588_STREAM_ROWS=8 CHARSIU_NPU3588_KSLICE=3072", 0, 1, 1, 3072, 1, 1, 0, 0, 0, 8 },
+			{ "CHARSIU_NPU3588_STREAM_ROWS=8", 1, 1, 1, 1024, 1, 1, 0, 1, 0, 8 },
+			{ "CHARSIU_NPU3588_STREAM_ROWS=0", 0, 1, 1, 1024, 1, 1, 0, 1, 0, 0 },
+			{ "CHARSIU_NPU3588_STREAM_ROWS=16 CHARSIU_NPU3588_LAYOUT=h", 0, 1, 1, 1024, 1, 1, 0, 1, 0, 16 },
+			{ "CHARSIU_NPU3588_STREAM_ROWS=8 CHARSIU_NPU3588_STREAM=0", 0, 0, 1, 1024, 1, 1, 0, 1, 0, 8 },
+			{ "CHARSIU_NPU3588_STREAM_ROWS=8 CHARSIU_NPU3588_KSLICE=3072", 0, 1, 1, 3072, 1, 1, 0, 1, 0, 8 },
 			{ "CHARSIU_NPU3588_STREAM_ROWS=8 CHARSIU_NPU3588_FUSE=1 CHARSIU_NPU3588_KDIAG=1 "
 			  "CHARSIU_NPU3588_HOST_POOL=1", 1, 1, 1, 1024, 1, 1, 1, 1, 1, 8 },
 		};
@@ -775,9 +777,12 @@ int main(void)
 				 * batched, is one streamed task a K slice on core 0 when
 				 * 4 rows stream, and more without (tiles of at most 128
 				 * channels a slice). Both are exact; the count tells them
-				 * apart.
+				 * apart. A narrower STREAM_NT splits the streamed call into
+				 * more tasks a slice, so the count only holds at the
+				 * default width.
 				 */
-				if (knobs[q].stream == 1 && knobs[q].kslice == 1024) {
+				if (knobs[q].stream == 1 && knobs[q].kslice == 1024 &&
+				    !strstr(knobs[q].env, "STREAM_NT")) {
 					unsigned ks = 3072 / knobs[q].kslice;
 					unsigned long t0 = 0, t1 = 0;
 					int on = knobs[q].stream_rows >= 4;

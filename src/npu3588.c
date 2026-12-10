@@ -722,10 +722,25 @@ struct npu3588 *npu3588_open(void)
 	r->kslice = env_uint("CHARSIU_NPU3588_KSLICE", NPU3588_KSLICE, 32, 8192, 32);
 	r->regcache = charsiu_env_flag("CHARSIU_NPU3588_REGCACHE", 1);
 	r->flagwait = charsiu_env_flag("CHARSIU_NPU3588_FLAG_WAIT", 1);
+	/*
+	 * r447 (TSPI 4M, performance governor, NPU IRQs on cpu7, three reps
+	 * interleaved in one boot, every arm the same text): the K diagonal
+	 * cost Qwen3-1.7B 5.7% of its decode (12.3 -> 11.6 tok/s) and moved
+	 * 0.6B by nothing; fuse moved neither; the host pool took 0.6B
+	 * 26.9 -> 27.4 and 1.7B 12.3 -> 12.4 with the prompt unchanged. So the
+	 * pool is on and the other two stay opt-in.
+	 */
 	r->kdiag = charsiu_env_flag("CHARSIU_NPU3588_KDIAG", 0);
-	r->hostpool = charsiu_env_flag("CHARSIU_NPU3588_HOST_POOL", 0);
+	r->hostpool = charsiu_env_flag("CHARSIU_NPU3588_HOST_POOL", 1);
 	r->fuse = charsiu_env_flag("CHARSIU_NPU3588_FUSE", 0);
-	r->stream_rows = env_uint("CHARSIU_NPU3588_STREAM_ROWS", 0, 0, 16, 1);
+	/*
+	 * Batched calls of up to 8 rows (speculation's passes, a prompt's
+	 * last chunk) stream like decode. r447: speculation's passes on 0.6B
+	 * went 67.2 -> 73.2 tok/s (k=5, "explain") and 51.4 -> 55.2 (k=5,
+	 * "copy"); exact on three models with token and --batch, and with
+	 * --verify at chunk widths 2, 4 and 6. 0 turns it off.
+	 */
+	r->stream_rows = env_uint("CHARSIU_NPU3588_STREAM_ROWS", 8, 0, 16, 1);
 	{
 		const char *e = getenv("CHARSIU_NPU_SPIN_US");
 
