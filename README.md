@@ -84,20 +84,22 @@ runs under Windows on Arm through
 ## RK3588
 
 RK3588 is supported on the `dev` channel, w8a8 only, on mainline `rocket`.
-On a TaishanPi 4M
-(Armbian edge 7.3.8, 2026-12-10) the NPU gives the CPU's exact logits on one,
-two and three cores (`CHARSIU_NPU3588_CORES`, default 1). It is not fast yet:
+On a TaishanPi 4M (Armbian edge 7.3.8, 2026-12-10) the NPU gives the CPU's
+exact logits on one, two and three cores (`CHARSIU_NPU3588_CORES`; the front
+door uses three):
 
 ```
-  Qwen3-0.6B-Q4_0, w8a8, -n 64      decode tok/s   164-token prompt
-  CPU, 4 x A76                         9.4             6.8 s
-  NPU, 1 core                          2.8             5.9 s
-  NPU, 3 cores                         7.1             5.3 s
+  Qwen3-0.6B-Q4_0, w8a8, -n 64              decode tok/s   164-token prompt
+  CPU, 4 x A76                                 10.4            6.8 s
+  NPU, 3 cores, 200 MHz (mainline's clock)      9.3            1.7 s
+  NPU, 3 cores, DVFS up to 1 GHz               17.8            1.7 s
 ```
 
-Prefill wins at three cores; decode still loses to the CPU (about 1.5 ms an NPU
-call, the next thing to take apart). int4, AWQ and speculation stay on the CPU.
-Checks and numbers: [docs/rk3588-day-one.md](https://github.com/gahingwoo/charsiu/blob/dev/docs/rk3588-day-one.md).
+Mainline pins the NPU clock at 200 MHz. The last row needs Igor Paunovic's
+rocket DVFS series, which is posted but not merged. Weights are packed for the
+NPU at load, so loading takes about 4 s longer. int4, AWQ and speculation stay
+on the CPU there. Checks and numbers:
+[docs/rk3588-day-one.md](https://github.com/gahingwoo/charsiu/blob/dev/docs/rk3588-day-one.md).
 
 ## Evidence
 
