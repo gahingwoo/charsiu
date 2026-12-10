@@ -50,7 +50,14 @@ struct npu3588;
 struct npu_tensor;
 struct charsiu_act;
 
-/* the K slice and the row ceiling of one job; M above it is chunked */
+/*
+ * The K slice and the row ceiling of one job; M above it is chunked. 128 is
+ * a silicon limit, not a tuning choice: r448 (TaishanPi 4M) ran 160, 192 and
+ * 256 rows a job and a 157-token prompt (one 160-row chunk) came out as
+ * garbage text on Qwen3-0.6B, Llama-3.2-1B and Qwen3-1.7B, while 128 matched
+ * the CPU w8a8 path exactly. The simulator was exact at every ceiling, and
+ * charsiu_ppl --batch never makes a chunk over 128 rows, so neither sees it.
+ */
 #define NPU3588_KSLICE 1024u
 #define NPU3588_MMAX   128u
 /* the most tensors one grouped call carries (q, k, v; gate, up) */
