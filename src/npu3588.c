@@ -306,7 +306,7 @@ struct npu3588 {
 	 */
 	int fuse;
 	/*
-	 * CHARSIU_NPU3588_STREAM_ROWS=N (default 0, off): a batched call of at
+	 * CHARSIU_NPU3588_STREAM_ROWS=N (default 8 since r447, 0 off): a batched call of at
 	 * most N rows streams its weights as a decode call does (STREAM=1 is
 	 * enough). A speculative verify pass is 2 to 6 rows and reads every
 	 * weight once, as a token does; r442's case against batched streaming
@@ -314,6 +314,12 @@ struct npu3588 {
 	 * sums).
 	 */
 	unsigned stream_rows;
+	/*
+	 * The NPU devfreq min_freq as found at open, restored at close; empty
+	 * when charsiu did not raise it. See clock_hold.
+	 */
+	char clk_path[160];
+	char clk_min[32];
 	long spin_us;
 	unsigned long rc_hits, rc_miss;
 	/* CHARSIU_NPU3588_FUSE: slabs given to the device by npu3588_flush and at a submit */
@@ -324,6 +330,95 @@ struct npu3588 {
 	unsigned long fail_job;
 #endif
 };
+
+/*
+ * The NPU clock while charsiu holds it. With Igor Paunovic's rocket DVFS
+ * (devfreq, simple_ondemand) the NPU idles at 200 MHz, and a prompt follows
+ * the CPU-only staging, so most of it ran at 200 MHz before the governor's
+ * next poll: r447 measured 0.6B's 157-token prompt at 538-545 ms under the
+ * governor and 358-368 ms with min_freq at max_freq (Llama-3.2-1B 583-593
+ * -> 516-518, Qwen3-1.7B 844-852 -> 733-745; decode the same, text
+ * identical). The driver keeps the cores powered while the clock is above
+ * 200 MHz (it never switches a domain at a high rate), so a pin held for
+ * good would keep the NPU on at idle: it is held while charsiu has the
+ * device and given back at close. etc/udev/61-charsiu-npu-devfreq.rules
+ * lets the render group write min_freq; without it this says so once and
+ * runs under the governor. CHARSIU_NPU3588_CLOCK=0 leaves the clock alone.
+ * A second charsiu that finds the pin already up does not take it, so the
+ * first to close gives it back and the other runs on under the governor.
+ */
+#ifndef CHARSIU_RK3588_SIM
+static int sysfs_read(const char *path, char *buf, size_t n)
+{
+	FILE *f = fopen(path, "r");
+	size_t len;
+
+	if (!f)
+		return -1;
+	len = fread(buf, 1, n - 1, f);
+	fclose(f);
+	buf[len] = 0;
+	while (len && (buf[len - 1] == '\n' || buf[len - 1] == ' '))
+		buf[--len] = 0;
+	return len ? 0 : -1;
+}
+
+static int sysfs_write(const char *path, const char *val)
+{
+	FILE *f = fopen(path, "w");
+	int ok;
+
+	if (!f)
+		return -errno;
+	ok = fputs(val, f) >= 0;
+	ok = (fclose(f) == 0) && ok;
+	return ok ? 0 : -EIO;
+}
+
+static void clock_hold(struct npu3588 *r)
+{
+	static const char *const nodes[] = {
+		"/sys/class/devfreq/fdab0000.npu",
+	};
+	char p[160], maxf[32], minf[32];
+	int err;
+
+	if (!charsiu_env_flag("CHARSIU_NPU3588_CLOCK", 1))
+		return;
+	for (unsigned i = 0; i < sizeof(nodes) / sizeof(nodes[0]); i++) {
+		snprintf(p, sizeof(p), "%s/max_freq", nodes[i]);
+		if (sysfs_read(p, maxf, sizeof(maxf)))
+			continue;
+		snprintf(p, sizeof(p), "%s/min_freq", nodes[i]);
+		if (sysfs_read(p, minf, sizeof(minf)))
+			continue;
+		if (!strcmp(minf, maxf))
+			return;         /* already pinned, by us elsewhere or by root */
+		err = sysfs_write(p, maxf);
+		if (err) {
+			fprintf(stderr, "charsiu: rk3588 NPU clock left to the governor: %s "
+				"(%s); etc/udev/61-charsiu-npu-devfreq.rules lets the render "
+				"group raise it, which takes a prompt about a third faster\n",
+				p, strerror(-err));
+			return;
+		}
+		snprintf(r->clk_path, sizeof(r->clk_path), "%s", p);
+		snprintf(r->clk_min, sizeof(r->clk_min), "%s", minf);
+		fprintf(stderr, "charsiu: rk3588 NPU clock held at %s Hz while charsiu has "
+			"the NPU (was %s; CHARSIU_NPU3588_CLOCK=0 leaves it alone)\n",
+			maxf, minf);
+		return;
+	}
+}
+
+static void clock_release(struct npu3588 *r)
+{
+	if (!r->clk_path[0])
+		return;
+	sysfs_write(r->clk_path, r->clk_min);
+	r->clk_path[0] = 0;
+}
+#endif
 
 static double now_ms(void)
 {
@@ -792,6 +887,7 @@ struct npu3588 *npu3588_open(void)
 		"take one copy in all, not one a core); int4 and the fp16 attention "
 		"mirror stay on the CPU, speculation only with CHARSIU_NPU3588_SPEC=1\n",
 		r->kslice, r->ncores, r->ncores == 1 ? "" : "s");
+	clock_hold(r);
 #endif
 	if (r->lay != LAY_H || r->lean) {
 		char lb[64];
@@ -815,6 +911,9 @@ void npu3588_close(struct npu3588 *r)
 {
 	if (!r)
 		return;
+#ifndef CHARSIU_RK3588_SIM
+	clock_release(r);
+#endif
 	for (unsigned i = 0; i < r->ne; i++)
 		for (unsigned c = 0; c < r->ncores; c++)
 			if (!r->e[i].sub[c])

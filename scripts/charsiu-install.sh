@@ -1358,9 +1358,14 @@ fi
 UDEV="$PREFIX/usr/lib/udev/rules.d"
 as_root mkdir -p "$UDEV"
 as_root cp "$SRC/etc/udev/60-charsiu-cpu-dma-latency.rules" "$UDEV/"
+# THE RK3588 NPU CLOCK, SAME STORY: charsiu raises the NPU's devfreq min_freq
+# while it holds the NPU (a prompt about a third faster on Qwen3-0.6B, r447)
+# and min_freq is root's. The rule matches nothing on an RK3576.
+as_root cp "$SRC/etc/udev/61-charsiu-npu-devfreq.rules" "$UDEV/"
 if [ -z "$PREFIX" ] && command -v udevadm >/dev/null 2>&1; then
 	as_root udevadm control --reload 2>/dev/null || true
 	as_root udevadm trigger --sysname-match=cpu_dma_latency 2>/dev/null || true
+	as_root udevadm trigger --subsystem-match=devfreq 2>/dev/null || true
 fi
 # THE CONFIG A USER OWNS HAS TO BE WRITABLE BY THAT USER. /etc/charsiu is
 # root's, so charsiu-get could not record the model it had just downloaded and
