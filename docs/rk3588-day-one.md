@@ -11,18 +11,18 @@ On silicon, 2026-12-10, LCKFB TaishanPi 4M (RK3588, 8 GB), Armbian edge
 7.3.8, mainline rocket: steps 0 to 4 below pass. charsiu_ppl gives
 f0073e7c9771faf8 on the CPU and on the NPU at one, two and three cores, token
 loop and --batch, with no call refused, and a three-core run raises all three
-NPU interrupt lines. Speed (step 5) is where it stands today: same boot,
-interleaved, three reps, Qwen3-0.6B-Q4_0, -n 64, --spec 0, taskset -c 4-7,
-w8a8 on every arm:
+NPU interrupt lines. Speed (step 5), same boot, interleaved, Qwen3-0.6B-Q4_0,
+-n 64, --spec 0, taskset -c 4-7, w8a8 on every arm, three cores:
 
-    decode tok/s        CPU 9.38-9.42   NPU 1 core 2.75-2.86   3 cores 6.99-7.13
-    164-token prompt    CPU 6.8 s       NPU 1 core 5.7-6.0 s   3 cores 5.2-5.3 s
+    decode tok/s        CPU 10.4    NPU 200 MHz 9.3    NPU with DVFS 17.7-18.0
+    164-token prompt    CPU 6.8 s   NPU 1.7 s at either clock
 
-So on the RK3588 the NPU is exact and wins prefill at three cores (1.28x), but
-decode loses to the CPU. A one-core call costs about 1.5 ms for about 11
-tasks; where that goes (the submit and wait floor, the per-task cost or
-bandwidth) is the next measurement. The 5-token prompt takes about 3.4 s on
-the NPU arms because weights are packed on first use.
+Mainline pins the NPU at 200 MHz; the DVFS row is Igor Paunovic's posted,
+unmerged rocket DVFS series (simple_ondemand, up to 1 GHz). The board logs are
+r435-r439 in linux-rk3576-npu. What got it there: a second out/reg scratch for
+the output projection (every prep synced the whole BO), q/k/v and gate/up as
+one job a core, and packing at load (staging about 4.3 s; later prompts no
+longer pay it). At 600 MHz and above a call is bytes, not tasks.
 
 The order below stops at the first step that fails, because every
 later step reads the earlier one's result.
