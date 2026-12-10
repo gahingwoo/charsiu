@@ -174,7 +174,14 @@ case "$NPU" in
 yes|1|true|on)
 	env_default CHARSIU_NPU 1
 	env_default CHARSIU_NPU_QUANT 1
-	env_default CHARSIU_NPU_W4V 1
+	if [ "$(charsiu_soc)" = rk3588 ]; then
+		# The RK3588 backend is w8a8 and refuses int4; three cores were
+		# exact on a TaishanPi 4M and faster than one (docs/rk3588-day-one.md).
+		env_default CHARSIU_NPU_W4V 0
+		env_default CHARSIU_NPU3588_CORES 3
+	else
+		env_default CHARSIU_NPU_W4V 1
+	fi
 	# kslice writes BOTH, and they must match. See the note above.
 	env_default CHARSIU_NPU_KMAX "$KSLICE"
 	env_default CHARSIU_NPU_W4_GROUP "$KSLICE"

@@ -115,7 +115,7 @@ fi
 [ -n "${CHARSIU_SOC:-}" ] && SOC=$CHARSIU_SOC
 case "${SOC:-}" in
 rk3576) ok "the SoC is an RK3576, the chip charsiu's NPU path is written for" ;;
-rk3588) warn "the SoC is an RK3588: the front door ([npu] enable, int4) runs on the CPU here; charsiu's w8a8 RK3588 backend runs only with CHARSIU_NPU=1 CHARSIU_NPU_QUANT=1 CHARSIU_NPU_W4V=0 and is not yet proven on a board" ;;
+rk3588) ok "the SoC is an RK3588: charsiu runs its w8a8 backend there on three cores (int4, AWQ and speculation stay on the CPU)" ;;
 "")     warn "could not tell which SoC this is (no rocket core and no /proc/device-tree); charsiu will not use the NPU" ;;
 *)      bad "the SoC is ${SOC}, not an RK3576: charsiu's NPU register stream does not run on it, so charsiu runs on the CPU here whatever [npu] enable says" ;;
 esac
