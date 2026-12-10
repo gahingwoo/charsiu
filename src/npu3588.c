@@ -20,21 +20,26 @@
  * so rocket runs them in order, and one wait on that core's output covers
  * them. A call submits every core's job before it waits on any.
  *
- * THE SPLIT IS BY OUTPUT CHANNEL, FIXED PER TENSOR. A tensor's padded N is cut
- * into the cores' shares in groups of 32 channels, as evenly as the groups
- * allow (a share can be empty: N = 32 on three cores is one core's), and
- * core c packs ONLY ITS OWN CHANNELS, every K slice of them, into a weight
- * buffer on its own fd. The tiles are independent (disjoint output ranges,
- * the same input), so each core tiles its share by itself, writes its own
- * output buffer, and the host reads each output channel from the one core
- * that owns it; nothing in the arithmetic moves. The input is copied to
- * every core, since each fd needs it at its own IOVA.
+ * THE SPLIT IS BY OUTPUT CHANNEL, IN WHOLE TILES. A call cuts the tensor's
+ * padded N into the tiles one core would run (the widest tile that fits a
+ * task at this M) and gives each core a run of them, as even as whole tiles
+ * allow (ent_plan; a share can be empty: N = 32 on three cores is one
+ * core's). So the cores run as many tasks between them as one core does.
+ * The tiles are independent (disjoint output ranges, the same input), so
+ * each core runs its share as one job, writes its own output buffer, and the
+ * host reads each output channel from the one core that owns it; nothing in
+ * the arithmetic moves. The input is copied to every core, since each fd
+ * needs it at its own IOVA.
  *
- * MEMORY. The weights are NOT copied to every core: across the cores they
- * take what one core's packing takes (each core's buffer carries its own
- * IN_MARGIN), and each fd's 32-bit IOVA space holds only its share. What is
- * per core is the scratch: the input (the same bytes on every core), the
- * output share and the register streams. A design that packed the whole
+ * MEMORY. Core c packs ONLY THE CHANNELS IT CAN BE GIVEN, every K slice of
+ * them, into a weight buffer on its own fd: the union of its shares over
+ * every M (ent_split). The tile width moves with M, so a boundary between
+ * two cores moves by up to a tile and both hold the channels it moves over.
+ * So the weights take one copy plus that overlap (each core's buffer also
+ * carries its own IN_MARGIN), not one copy a core; close() prints each
+ * core's packed bytes. Each fd's 32-bit IOVA space holds only its part. What
+ * is per core besides is the scratch: the input (the same bytes on every
+ * core), the output share and the register streams. Packing the whole
  * tensor on every fd would cost the weights once a core, three times on
  * three cores, and on a large model would not fit three 4 GiB IOVA spaces.
  *
@@ -76,8 +81,12 @@ struct r88_ent {
 	const struct npu_tensor *t;
 	int state;               /* 1 packed, -1 refused */
 	unsigned n, np, k, ks;   /* np: n to 32; ks: K slices */
-	/* core c's share: output channels c0 .. c0 + cn, multiples of 32, cn may be 0 */
-	unsigned c0[NPU3588_CORES_MAX], cn[NPU3588_CORES_MAX];
+	/*
+	 * the channels core c holds: wlo .. wlo + wn, multiples of 32, wn may
+	 * be 0. Every share a call can give core c (ent_plan, at any M) is
+	 * inside it.
+	 */
+	unsigned wlo[NPU3588_CORES_MAX], wn[NPU3588_CORES_MAX];
 	/* core c's channels, every slice, slice s at slice_woff(e, c, s), on core c's fd */
 	struct charsiu_bo w[NPU3588_CORES_MAX];
 };
@@ -99,6 +108,7 @@ struct r88_core {
 	uint32_t ins[2], outs[1];
 	struct charsiu_joblist job;
 	unsigned long jobs, tasks_run;       /* for the close() summary */
+	size_t wbytes;                       /* packed weights on this fd */
 #ifdef CHARSIU_RK3588_SIM
 	/* this fd's buffers and its own IOVA and handle spaces */
 	struct simbo *sb;
@@ -400,8 +410,10 @@ struct npu3588 *npu3588_open(void)
 		r->core[i].next_iova = 0x00100000;
 	fprintf(stderr, "charsiu: rk3588 NPU SIMULATED on the host (a CHARSIU_RK3588_SIM "
 		"build): w8a8, int32 out, K sliced at %u on the host, %u core%s "
-		"(CHARSIU_NPU3588_CORES), one job a core a call, each core packing only "
-		"its own output channels (weights take one copy in all, not one a core); "
+		"(CHARSIU_NPU3588_CORES), one job a core a call, the split in whole "
+		"tiles, each core packing only the output channels it can be given "
+		"(weights take one copy plus a tile's overlap at each boundary, not one "
+		"a core); "
 		"int4, the fp16 attention mirror and speculation stay on the CPU\n",
 		NPU3588_KSLICE, r->ncores, r->ncores == 1 ? "" : "s");
 #else
@@ -416,8 +428,9 @@ struct npu3588 *npu3588_open(void)
 	}
 	fprintf(stderr, "charsiu: rk3588 NPU open: w8a8, int32 out, K sliced at %u "
 		"on the host, %u core%s (CHARSIU_NPU3588_CORES), one fd and one job a "
-		"core a call, each core packing only its own output channels (weights "
-		"take one copy in all, not one a core); int4, the fp16 attention "
+		"core a call, the split in whole tiles, each core packing only the "
+		"output channels it can be given (weights take one copy plus a tile's "
+		"overlap at each boundary, not one a core); int4, the fp16 attention "
 		"mirror and speculation stay on the CPU\n", NPU3588_KSLICE, r->ncores,
 		r->ncores == 1 ? "" : "s");
 #endif
@@ -456,7 +469,7 @@ void npu3588_close(struct npu3588 *r)
 
 void npu3588_report(const struct npu3588 *r)
 {
-	char line[256];
+	char line[384];
 	size_t at = 0;
 
 	if (!r)
@@ -467,8 +480,10 @@ void npu3588_report(const struct npu3588 *r)
 		r->packed, r->refused, r->dev_ms, r->dead ? ", OFF after a failure" : "");
 	line[0] = 0;
 	for (unsigned c = 0; c < r->ncores && at < sizeof(line); c++) {
-		int n = snprintf(line + at, sizeof(line) - at, "%score %u %lu jobs %lu tasks",
-				 c ? ", " : "", c, r->core[c].jobs, r->core[c].tasks_run);
+		int n = snprintf(line + at, sizeof(line) - at,
+				 "%score %u %lu jobs %lu tasks %.1f MiB weights",
+				 c ? ", " : "", c, r->core[c].jobs, r->core[c].tasks_run,
+				 r->core[c].wbytes / 1048576.0);
 
 		if (n < 0)
 			break;
@@ -521,26 +536,92 @@ static unsigned slice_kp(const struct r88_ent *e, unsigned s)
 	return ALIGN_UP(slice_kw(e, s), RK3588_I32_KALIGN);
 }
 
-/* where slice s starts in core c's weight buffer, which holds cn[c] channels */
+/* the slice-s problem of an mp row call over n channels, addresses not yet set */
+static struct rk3588_mm slice_mm(const struct r88_ent *e, unsigned s, unsigned mp,
+				 unsigned n)
+{
+	struct rk3588_mm mm = {
+		.w = 1, .h = mp, .k = slice_kp(e, s), .n = n,
+		.out_i32 = 1, .in_slack = 1,
+	};
+
+	return mm;
+}
+
+/* where slice s starts in core c's weight buffer, which holds wn[c] channels */
 static size_t slice_woff(const struct r88_ent *e, unsigned c, unsigned s)
 {
 	size_t off = 0;
 
 	for (unsigned i = 0; i < s; i++)
-		off += (size_t)e->cn[c] * slice_kp(e, i);
+		off += (size_t)e->wn[c] * slice_kp(e, i);
 	return off;
 }
 
-/* the cores' shares of np, in groups of 32, as even as the groups allow */
+/* the widest tile of slice 0 at mp rows, the one a call's split is cut in */
+static unsigned plan_nt(const struct r88_ent *e, unsigned mp)
+{
+	struct rk3588_mm mm = slice_mm(e, 0, mp, e->np);
+
+	return rk3588_max_tile_n(&mm);
+}
+
+/*
+ * A call's split, in WHOLE TILES. One core cuts np into T = ceil(np / nt)
+ * tiles; the cores take runs of those same tiles, core c from tile
+ * round(T * c / ncores), so the shares differ by at most one tile, every
+ * boundary is a multiple of nt, the partial tile is the last core's, and the
+ * cores run T tasks a full slice between them, as one core does. A split in
+ * groups of 32 would make every share round up to a tile of its own (22%
+ * more tasks on three cores). b[c] .. b[c + 1] is core c's share.
+ */
+static void ent_plan(const struct npu3588 *r, const struct r88_ent *e,
+		     unsigned nt, unsigned *b)
+{
+	unsigned tiles = (e->np + nt - 1) / nt;
+
+	b[0] = 0;
+	for (unsigned c = 1; c < r->ncores; c++) {
+		uint64_t t = ((uint64_t)2 * tiles * c + r->ncores) / (2 * r->ncores);
+		uint64_t at = t * nt;
+
+		b[c] = at < e->np ? (unsigned)at : e->np;
+	}
+	b[r->ncores] = e->np;
+}
+
+/*
+ * What each core holds: the union of its shares over every M a call can
+ * have (mp = 4 .. NPU3588_MMAX). The tile width moves with M (288 channels
+ * at K = 1024 for mp up to 32, down to 192 at 128), so the boundaries move
+ * by up to a tile, and the cores either side of one both hold the channels
+ * it moves over. That overlap is the memory the whole-tile split costs over
+ * one copy; one core holds np, exactly one copy.
+ */
 static void ent_split(const struct npu3588 *r, struct r88_ent *e)
 {
-	unsigned g = e->np / 32;
+	unsigned lo[NPU3588_CORES_MAX], hi[NPU3588_CORES_MAX], last = 0;
 
 	for (unsigned c = 0; c < r->ncores; c++) {
-		unsigned a = g * c / r->ncores, b = g * (c + 1) / r->ncores;
+		lo[c] = e->np;
+		hi[c] = 0;
+	}
+	for (unsigned mp = 4; mp <= NPU3588_MMAX; mp += 4) {
+		unsigned nt = plan_nt(e, mp), b[NPU3588_CORES_MAX + 1];
 
-		e->c0[c] = a * 32;
-		e->cn[c] = (b - a) * 32;
+		if (!nt || nt == last)
+			continue;
+		last = nt;
+		ent_plan(r, e, nt, b);
+		for (unsigned c = 0; c < r->ncores; c++)
+			if (b[c + 1] > b[c]) {
+				lo[c] = b[c] < lo[c] ? b[c] : lo[c];
+				hi[c] = b[c + 1] > hi[c] ? b[c + 1] : hi[c];
+			}
+	}
+	for (unsigned c = 0; c < r->ncores; c++) {
+		e->wlo[c] = hi[c] > lo[c] ? lo[c] : 0;
+		e->wn[c] = hi[c] > lo[c] ? hi[c] - lo[c] : 0;
 	}
 }
 
@@ -571,10 +652,10 @@ static int ent_pack(struct npu3588 *r, struct r88_ent *e)
 		struct r88_core *core = &r->core[c];
 		size_t total = 0;
 
-		if (!e->cn[c])
+		if (!e->wn[c])
 			continue;
 		for (unsigned s = 0; s < e->ks; s++)
-			total += (size_t)e->cn[c] * slice_kp(e, s);
+			total += (size_t)e->wn[c] * slice_kp(e, s);
 		if (hw_alloc(r, core, total + IN_MARGIN, &e->w[c]))
 			goto fail;
 		if (hw_prep(r, core, &e->w[c], WAIT_NS))
@@ -585,10 +666,10 @@ static int ent_pack(struct npu3588 *r, struct r88_ent *e)
 			uint8_t *dst = (uint8_t *)e->w[c].map + slice_woff(e, c, s);
 			struct rk3588_mm mm = { .w = 1, .h = 4, .k = kp, .n = 32, .out_i32 = 1 };
 
-			for (unsigned g = 0; g < e->cn[c]; g += 32) {
+			for (unsigned g = 0; g < e->wn[c]; g += 32) {
 				for (unsigned o = 0; o < 32; o++) {
 					uint8_t *b = B + (size_t)o * kp;
-					unsigned row = e->c0[c] + g + o;
+					unsigned row = e->wlo[c] + g + o;
 
 					if (row < e->n) {
 						const int8_t *q = t->q + (size_t)row * e->k + k0;
@@ -604,6 +685,7 @@ static int ent_pack(struct npu3588 *r, struct r88_ent *e)
 			}
 		}
 		hw_fini(r, core, &e->w[c]);
+		r->core[c].wbytes += total;
 	}
 	free(B);
 	r->packed++;
@@ -670,23 +752,11 @@ static int grow(struct npu3588 *r, struct r88_core *c, struct charsiu_bo *bo, si
 	return hw_alloc(r, c, need + need / 4, bo);
 }
 
-/* the slice-s problem of an mp row call over n channels, addresses not yet set */
-static struct rk3588_mm slice_mm(const struct r88_ent *e, unsigned s, unsigned mp,
-				 unsigned n)
-{
-	struct rk3588_mm mm = {
-		.w = 1, .h = mp, .k = slice_kp(e, s), .n = n,
-		.out_i32 = 1, .in_slack = 1,
-	};
-
-	return mm;
-}
-
 /* give back CPU ownership of the inputs and streams of cores 0 .. upto - 1 */
-static void fini_inputs(struct npu3588 *r, const struct r88_ent *e, unsigned upto)
+static void fini_inputs(struct npu3588 *r, const unsigned *cn, unsigned upto)
 {
 	for (unsigned c = 0; c < upto; c++)
-		if (e->cn[c]) {
+		if (cn[c]) {
 			hw_fini(r, &r->core[c], &r->core[c].reg);
 			hw_fini(r, &r->core[c], &r->core[c].in);
 		}
@@ -705,11 +775,22 @@ static int run_job(struct npu3588 *r, struct r88_ent *e, const int8_t *q1,
 	unsigned nsub = 0, nwaited = 0, failcore = 0;
 	size_t in_need = 0, inoff[64];
 	const char *why = NULL;
+	unsigned bnd[NPU3588_CORES_MAX + 1], cn[NPU3588_CORES_MAX], nt0;
 	int failed = 0;
 	double t0;
 
 	if (e->ks > 64)
 		return -1;
+	/* this call's split, in whole tiles of slice 0, inside what each core holds */
+	nt0 = plan_nt(e, mp);
+	if (!nt0)
+		return -1;
+	ent_plan(r, e, nt0, bnd);
+	for (unsigned c = 0; c < r->ncores; c++) {
+		cn[c] = bnd[c + 1] - bnd[c];
+		if (cn[c] && (bnd[c] < e->wlo[c] || bnd[c + 1] > e->wlo[c] + e->wn[c]))
+			return -1;
+	}
 	for (unsigned s = 0; s < e->ks; s++) {
 		struct rk3588_mm mm = slice_mm(e, s, mp, e->np);
 
@@ -719,21 +800,21 @@ static int run_job(struct npu3588 *r, struct r88_ent *e, const int8_t *q1,
 	/* each core's task count, and its scratch grown to fit */
 	for (unsigned c = 0; c < r->ncores; c++) {
 		struct r88_core *k = &r->core[c];
-		size_t out_slice = (size_t)mp * e->cn[c] * 4;
+		size_t out_slice = (size_t)mp * cn[c] * 4;
 		unsigned nk = 0;
 
 		k->ntask = 0;
-		if (!e->cn[c])
+		if (!cn[c])
 			continue;
 		if (first == r->ncores)
 			first = c;
 		for (unsigned s = 0; s < e->ks; s++) {
-			struct rk3588_mm mm = slice_mm(e, s, mp, e->cn[c]);
+			struct rk3588_mm mm = slice_mm(e, s, mp, cn[c]);
 			unsigned nt = rk3588_max_tile_n(&mm);
 
 			if (!nt)
 				return -1;
-			nk += (e->cn[c] + nt - 1) / nt;
+			nk += (cn[c] + nt - 1) / nt;
 		}
 		if (nk > k->taskcap) {
 			struct charsiu_task *nt = realloc(k->tasks, nk * sizeof(*nt));
@@ -753,15 +834,15 @@ static int run_job(struct npu3588 *r, struct r88_ent *e, const int8_t *q1,
 	for (unsigned c = 0; c < r->ncores; c++) {
 		struct r88_core *k = &r->core[c];
 
-		if (!e->cn[c])
+		if (!cn[c])
 			continue;
 		if (hw_prep(r, k, &k->in, WAIT_NS)) {
-			fini_inputs(r, e, c);
+			fini_inputs(r, cn, c);
 			return -1;
 		}
 		if (hw_prep(r, k, &k->reg, WAIT_NS)) {
 			hw_fini(r, k, &k->in);
-			fini_inputs(r, e, c);
+			fini_inputs(r, cn, c);
 			return -1;
 		}
 	}
@@ -790,19 +871,20 @@ static int run_job(struct npu3588 *r, struct r88_ent *e, const int8_t *q1,
 		/* each core's tiles of slice s, over its own share */
 		for (unsigned c = 0; c < r->ncores; c++) {
 			struct r88_core *k = &r->core[c];
-			struct rk3588_mm mm = slice_mm(e, s, mp, e->cn[c]);
-			size_t out_slice = (size_t)mp * e->cn[c] * 4;
+			struct rk3588_mm mm = slice_mm(e, s, mp, cn[c]);
+			size_t out_slice = (size_t)mp * cn[c] * 4;
 			unsigned nt;
 
-			if (!e->cn[c])
+			if (!cn[c])
 				continue;
 			nt = rk3588_max_tile_n(&mm);
 			mm.input_addr = (uint32_t)(k->in.dma_address + inoff[s]);
-			mm.weight_addr = (uint32_t)(e->w[c].dma_address + slice_woff(e, c, s));
+			mm.weight_addr = (uint32_t)(e->w[c].dma_address + slice_woff(e, c, s) +
+						    (size_t)(bnd[c] - e->wlo[c]) * kp);
 			mm.output_addr = (uint32_t)(k->out.dma_address + out_slice * s);
-			for (unsigned n0 = 0; n0 < e->cn[c]; n0 += nt) {
+			for (unsigned n0 = 0; n0 < cn[c]; n0 += nt) {
 				struct rk3588_tile tile = {
-					.n0 = n0, .n = e->cn[c] - n0 < nt ? e->cn[c] - n0 : nt,
+					.n0 = n0, .n = cn[c] - n0 < nt ? cn[c] - n0 : nt,
 					.woff = (size_t)n0 * kp,
 				};
 				struct rk3588_mm sub;
@@ -813,7 +895,7 @@ static int run_job(struct npu3588 *r, struct r88_ent *e, const int8_t *q1,
 									  (size_t)k->ntask * TASK_BYTES),
 							TASK_WORDS);
 				if (!nw) {
-					fini_inputs(r, e, r->ncores);
+					fini_inputs(r, cn, r->ncores);
 					return -1;
 				}
 				k->tasks[k->ntask].regcmd = (uint32_t)(k->reg.dma_address +
@@ -825,16 +907,16 @@ static int run_job(struct npu3588 *r, struct r88_ent *e, const int8_t *q1,
 	}
 	/* the same input bytes on every other core, at that core's own IOVA */
 	for (unsigned c = first + 1; c < r->ncores; c++)
-		if (e->cn[c])
+		if (cn[c])
 			memcpy(r->core[c].in.map, r->core[first].in.map, in_need);
-	fini_inputs(r, e, r->ncores);
+	fini_inputs(r, cn, r->ncores);
 
 	/* every job submitted, then every job waited on */
 	t0 = now_ms();
 	for (unsigned c = 0; c < r->ncores && !failed; c++) {
 		struct r88_core *k = &r->core[c];
 
-		if (!e->cn[c])
+		if (!cn[c])
 			continue;
 		k->ins[0] = k->in.handle;
 		k->ins[1] = e->w[c].handle;
@@ -861,7 +943,7 @@ static int run_job(struct npu3588 *r, struct r88_ent *e, const int8_t *q1,
 	for (unsigned c = 0; c < nsub; c++) {
 		const char *w = NULL;
 
-		if (!e->cn[c])
+		if (!cn[c])
 			continue;
 		if (hw_wait(r, &r->core[c], &w)) {
 			if (!failed) {
@@ -893,7 +975,7 @@ static int run_job(struct npu3588 *r, struct r88_ent *e, const int8_t *q1,
 	}
 	r->dev_ms += now_ms() - t0;
 	for (unsigned c = 0; c < r->ncores; c++)
-		if (e->cn[c]) {
+		if (cn[c]) {
 			r->core[c].jobs++;
 			r->core[c].tasks_run += r->core[c].ntask;
 			ntask += r->core[c].ntask;
@@ -912,7 +994,7 @@ static int run_job(struct npu3588 *r, struct r88_ent *e, const int8_t *q1,
 
 			if (!na) {
 				for (unsigned c = 0; c < r->ncores; c++)
-					if (e->cn[c])
+					if (cn[c])
 						hw_fini(r, &r->core[c], &r->core[c].out);
 				return -1;
 			}
@@ -921,14 +1003,14 @@ static int run_job(struct npu3588 *r, struct r88_ent *e, const int8_t *q1,
 		}
 		for (unsigned c = 0; c < r->ncores; c++) {
 			const int32_t *raw = r->core[c].out.map;
-			size_t out_slice = (size_t)mp * e->cn[c] * 4;
-			unsigned end = e->c0[c] + e->cn[c] < e->n ? e->c0[c] + e->cn[c] : e->n;
+			size_t out_slice = (size_t)mp * cn[c] * 4;
+			unsigned end = bnd[c + 1] < e->n ? bnd[c + 1] : e->n;
 
-			if (!e->cn[c])
+			if (!cn[c])
 				continue;
 			for (unsigned y = 0; y < m; y++)
-				for (unsigned o = e->c0[c]; o < end; o++) {
-					unsigned ol = o - e->c0[c];
+				for (unsigned o = bnd[c]; o < end; o++) {
+					unsigned ol = o - bnd[c];
 					size_t at = ((size_t)(ol / 4) * mp + y) * 4 + ol % 4;
 					int64_t sum = 0;
 
