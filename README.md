@@ -90,19 +90,21 @@ door uses three):
 
 | Model (Q4_0 file, w8a8) | Arm | Decode tok/s | Prompt |
 |---|---|---:|---:|
-| Qwen3-0.6B | CPU, 4 x A76 | 11.0 | 6.8 s |
-| | NPU, 200 MHz (mainline's clock) | 9.6 | 1.0 s |
-| | NPU, DVFS up to 1 GHz | 18.6 | 0.8 s |
+| Qwen3-0.6B | CPU, 4 x A76 | 8.9 | 6.8 s |
+| | NPU, 200 MHz (mainline's clock) | 10.4 | 0.84 s |
+| | NPU, DVFS up to 1 GHz | 22.7 | 0.83 s |
 | Llama-3.2-1B | CPU, 4 x A76 | 4.9 | 22.6 s |
-| | NPU, DVFS up to 1 GHz | 12.0 | 0.96 s |
-| Qwen3-1.7B | CPU, 4 x A76 | 3.5 | 30.4 s |
-| | NPU, DVFS up to 1 GHz | 8.4 | 1.26 s |
+| | NPU, DVFS up to 1 GHz | 15.8 | 0.98 s |
+| Qwen3-1.7B | CPU, 4 x A76 | 3.4 | 30.4 s |
+| | NPU, DVFS up to 1 GHz | 10.9 | 1.28 s |
 
-Three cores, a 164-token prompt (165 for Llama), decode over 64 tokens for
-Qwen3-0.6B and 32 for the others, `--spec 0`, medians of three from one boot.
+Three cores, a 164-token prompt (165 for Llama) then 64 decoded tokens (32
+for the two CPU rows of the larger models), `--spec 0`, medians of three, all
+from one boot. The CPU arm is charsiu's own w8a8 CPU path, not llama.cpp.
 
 Every model in the table gives the CPU's exact logits on the NPU. The bigger the
-model, the bigger the NPU's lead: decode 2.4x and the prompt 23-24x at 1-1.7B.
+model, the bigger the NPU's lead over that CPU path: decode 3.2x and the
+prompt 23-24x at 1-1.7B.
 
 Mainline pins the NPU clock at 200 MHz. The DVFS rows need Igor Paunovic's
 rocket DVFS series, which is posted but not merged. Weights are packed for the
