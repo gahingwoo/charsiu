@@ -5,7 +5,8 @@
 # tools/rk3588_gemm_bench under the desk simulator (build/rk3588_gemm_bench_sim):
 # every layout the board sweep runs must PASS its exactness check here, where
 # the NPU is src/npu3588_sim.c, at one core and three, with K = 3072 (three
-# slices) and a ragged N and K. The times printed mean nothing.
+# slices) and a ragged N and K, and the decode shapes: streamed weights
+# (--stream), the 1 x 1 cube, a whole-K slice. The times printed mean nothing.
 #
 # AND THE TWO WAYS IT MUST SAY NO: a width past CNA_DATA_SIZE0's eleven bits
 # is REFUSED by the emitter (exit 1), and a layout the bench cannot read is a
@@ -39,9 +40,17 @@ for c in 1 3; do
 	run 0 --k 1024 --n 3072 --m 128 --layout w --cores "$c"
 	run 0 --k 1000 --n 100 --m 7 --layout wh --cores "$c"
 	run 0 --k 1000 --n 100 --m 7 --layout w --cores "$c"
+	# decode: streamed weights, the 1 x 1 cube, a whole-K slice
+	run 0 --k 3072 --n 3072 --m 1 --layout 1x1 --stream 4096 --cores "$c"
+	run 0 --k 3072 --n 1024 --m 4 --kslice 3072 --stream 4096 --cores "$c"
+	run 0 --k 1024 --n 9000 --m 1 --layout 1x1 --stream 1024 --cores "$c"
+	run 0 --k 1000 --n 100 --m 7 --layout wh --stream 4096 --cores "$c"
+	run 0 --k 2048 --n 1024 --m 1 --layout 1x1 --kslice 2048 --cores "$c"
 done
 run 1 --k 64 --n 32 --m 2048 --layout w
 run 2 --k 64 --n 32 --m 8 --layout bogus
+# a 12288-channel kernel neither fits whole nor streams (12 banks an atom)
+run 1 --k 12288 --n 64 --m 4 --kslice 12288 --stream 4096
 if [ "$fails" -ne 0 ]; then
 	echo "rk3588_gemm_bench_sim: $fails FAILED"
 	exit 1

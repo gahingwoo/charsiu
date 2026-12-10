@@ -4,12 +4,17 @@
  * How long does one RK3588 int32 matmul job take, by layout?
  *
  *   rk3588_gemm_bench [--k K] [--n N] [--m M] [--layout L] [--cores C]
- *                     [--reps R] [--slack S]
+ *                     [--reps R] [--slack S] [--kslice KS] [--stream NT]
  *
  *   L   h      M on the height, w = 1 (what the backend runs today)
  *       w      M on the width, h = 1
  *       wh     h = 4, the rest of M on the width; whN: h = N
- *       WxH    exactly w = W, h = H (W * H >= M)
+ *       WxH    exactly w = W, h = H (W * H >= M); 1x1 is decode's
+ *              CHARSIU_NPU3588_DECODE_H=1 cube at M = 1
+ *
+ *   KS  the K slice (default 1024, a multiple of 32), CHARSIU_NPU3588_KSLICE
+ *   NT  stream the weights through the CBUF, tasks up to NT channels wide
+ *       (rk3588_mm.stream, CHARSIU_NPU3588_STREAM / _STREAM_NT); 0 is off
  *
  * The job is the backend's (src/npu3588.c), built from the same pieces: N
  * padded to 32 and cut into C shares in groups of 32 channels, each share on
@@ -52,7 +57,6 @@
 #include "charsiu_npu3588.h"
 
 #define CORES_MAX   3
-#define KSLICE      1024u
 #define SLICES_MAX  64u
 #define TASK_WORDS  128
 #define TASK_BYTES  (TASK_WORDS * 8)
@@ -279,9 +283,27 @@ static struct stat2 stats(double *t, unsigned n)
 	return s;
 }
 
+static unsigned kslice_g = 1024;
+
 static unsigned slice_kw(unsigned k, unsigned s)
 {
-	return k - s * KSLICE < KSLICE ? k - s * KSLICE : KSLICE;
+	return k - s * kslice_g < kslice_g ? k - s * kslice_g : kslice_g;
+}
+
+/* the backend's tile_n: the widest task, a streamed one no wider than nt_cap */
+static unsigned tile_width(const struct rk3588_mm *mm, unsigned nt_cap)
+{
+	unsigned nt = rk3588_max_tile_n(mm);
+
+	if (mm->stream && nt > nt_cap) {
+		struct rk3588_mm whole = *mm;
+		unsigned nw;
+
+		whole.stream = 0;
+		nw = rk3588_max_tile_n(&whole);
+		nt = nt_cap > nw ? nt_cap : nw;
+	}
+	return nt;
 }
 
 /* the layout: 0 on success, w and h set, w * h >= m */
@@ -313,12 +335,13 @@ static int parse_layout(const char *l, unsigned m, unsigned *w, unsigned *h)
 static void usage(void)
 {
 	fprintf(stderr, "usage: rk3588_gemm_bench [--k K] [--n N] [--m M] [--layout h|w|wh|whN|WxH]\n"
-		"                         [--cores 1-3] [--reps R] [--slack S]\n");
+		"                         [--cores 1-3] [--reps R] [--slack S] [--kslice KS]\n"
+		"                         [--stream NT]\n");
 }
 
 int main(int argc, char **argv)
 {
-	unsigned k = 1024, n = 1024, m = 64, ncores = 1, reps = 50, slack = 1;
+	unsigned k = 1024, n = 1024, m = 64, ncores = 1, reps = 50, slack = 1, snt = 0;
 	const char *lay = "h";
 	unsigned w, h, mp, np, ks, kp[SLICES_MAX];
 	struct core cores[CORES_MAX];
@@ -348,20 +371,23 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "--reps")) reps = (unsigned)atoi(v);
 		else if (!strcmp(argv[i], "--slack")) slack = (unsigned)atoi(v);
 		else if (!strcmp(argv[i], "--layout")) lay = v;
+		else if (!strcmp(argv[i], "--kslice")) kslice_g = (unsigned)atoi(v);
+		else if (!strcmp(argv[i], "--stream")) snt = (unsigned)atoi(v);
 		else {
 			usage();
 			return 2;
 		}
 		i++;
 	}
-	if (!k || !n || !m || ncores < 1 || ncores > CORES_MAX || !reps ||
+	if (!k || !n || !m || ncores < 1 || ncores > CORES_MAX || !reps || !kslice_g ||
+	    kslice_g % 32 || kslice_g > 16384 || snt % 32 || snt > RK3588_STREAM_NMAX ||
 	    parse_layout(lay, m, &w, &h)) {
 		usage();
 		return 2;
 	}
 	mp = w * h;
 	np = ALIGN_UP(n, 32u);
-	ks = (k + KSLICE - 1) / KSLICE;
+	ks = (k + kslice_g - 1) / kslice_g;
 	if (ks > SLICES_MAX) {
 		fprintf(stderr, "K %u is more than %u slices\n", k, SLICES_MAX);
 		return 2;
@@ -390,9 +416,9 @@ int main(int argc, char **argv)
 	for (size_t i = 0; i < (size_t)m * k; i++) A[i] = rnd8();
 	for (size_t i = 0; i < (size_t)n * k; i++) B[i] = rnd8();
 
-	printf("K=%u N=%u M=%u layout %s: w=%u h=%u (M padded to %u), %u core%s, %u slice%s, "
-	       "in slack %u\n", k, n, m, lay, w, h, mp, ncores, ncores > 1 ? "s" : "",
-	       ks, ks > 1 ? "s" : "", slack);
+	printf("K=%u N=%u M=%u layout %s: w=%u h=%u (M padded to %u), %u core%s, %u slice%s "
+	       "of %u, in slack %u, stream %u\n", k, n, m, lay, w, h, mp, ncores,
+	       ncores > 1 ? "s" : "", ks, ks > 1 ? "s" : "", kslice_g, slack, snt);
 
 	/* ---- each core: its share, its buffers, its packed weights, its job ---- */
 	memset(cores, 0, sizeof(cores));
@@ -412,8 +438,9 @@ int main(int argc, char **argv)
 			continue;
 		for (unsigned s = 0; s < ks; s++) {
 			struct rk3588_mm mm = { .w = w, .h = h, .k = kp[s], .n = co->cn,
-						.out_i32 = 1, .in_slack = slack };
-			unsigned nt = rk3588_max_tile_n(&mm);
+						.out_i32 = 1, .in_slack = slack,
+						.stream = snt != 0 };
+			unsigned nt = tile_width(&mm, snt);
 
 			if (!nt) {
 				printf("bench K=%u N=%u M=%u layout=%s w=%u h=%u cores=%u REFUSED: "
@@ -436,7 +463,7 @@ int main(int argc, char **argv)
 
 		/* the weights, a group of 32 channels at a time, as ent_pack */
 		{
-			uint8_t *G = malloc((size_t)32 * KSLICE);
+			uint8_t *G = malloc((size_t)32 * kslice_g);
 			size_t woff = 0;
 
 			if (!G || dev_prep(co, &co->wt))
@@ -452,7 +479,7 @@ int main(int argc, char **argv)
 						unsigned row = co->c0 + gg + o;
 
 						if (row < n) {
-							const int8_t *q = B + (size_t)row * k + s * KSLICE;
+							const int8_t *q = B + (size_t)row * k + s * kslice_g;
 
 							for (unsigned i = 0; i < kw; i++)
 								bb[i] = (uint8_t)(q[i] + 0x80);
@@ -472,7 +499,7 @@ int main(int argc, char **argv)
 
 		/* the input, every slice, M padded with zero rows */
 		{
-			uint8_t *Ab = malloc((size_t)mp * KSLICE);
+			uint8_t *Ab = malloc((size_t)mp * kslice_g);
 
 			if (!Ab || dev_prep(co, &co->in))
 				return 1;
@@ -486,7 +513,7 @@ int main(int argc, char **argv)
 					uint8_t *a8 = Ab + (size_t)y * kp[s];
 
 					if (y < m) {
-						const int8_t *q = A + (size_t)y * k + s * KSLICE;
+						const int8_t *q = A + (size_t)y * k + s * kslice_g;
 
 						for (unsigned i = 0; i < kw; i++)
 							a8[i] = (uint8_t)(q[i] + 0x80);
@@ -510,8 +537,9 @@ int main(int argc, char **argv)
 
 			for (unsigned s = 0; s < ks; s++) {
 				struct rk3588_mm mm = { .w = w, .h = h, .k = kp[s], .n = co->cn,
-							.out_i32 = 1, .in_slack = slack };
-				unsigned nt = rk3588_max_tile_n(&mm);
+							.out_i32 = 1, .in_slack = slack,
+							.stream = snt != 0 };
+				unsigned nt = tile_width(&mm, snt);
 
 				mm.input_addr = (uint32_t)(co->in.dma_address + inoff[s]);
 				mm.weight_addr = (uint32_t)(co->wt.dma_address + woff);
@@ -682,11 +710,14 @@ int main(int argc, char **argv)
 		struct stat2 sw = stats(t_sw, reps), fo = stats(t_fo, reps);
 		struct stat2 pi = stats(t_pi, reps), fi = stats(t_fi, reps);
 		double gmac = (double)m * n * k / sw.med / 1e3;
+		/* the packed weight bytes every run reads, over the median */
+		double gbs = (double)ALIGN_UP(n, 32u) * ALIGN_UP(k, 32u) / sw.med / 1e3;
 
-		printf("bench K=%u N=%u M=%u layout=%s w=%u h=%u cores=%u tasks=%s PASS "
-		       "submit+wait med %.0f min %.0f us, %.1f GMAC/s, %.1f us a task; "
+		printf("bench K=%u N=%u M=%u layout=%s w=%u h=%u cores=%u kslice=%u stream=%u "
+		       "tasks=%s PASS submit+wait med %.0f min %.0f us, %.1f GMAC/s, weights "
+		       "%.2f GB/s, %.1f us a task; "
 		       "fini out %.0f; prep in+reg %.0f; fini in+reg %.0f us (med of %u)%s\n",
-		       k, n, m, lay, w, h, ncores, tl, sw.med, sw.min, gmac,
+		       k, n, m, lay, w, h, ncores, kslice_g, snt, tl, sw.med, sw.min, gmac, gbs,
 		       sw.med * ncores / (double)tasks_all, fo.med, pi.med, fi.med, reps,
 #ifdef CHARSIU_RK3588_SIM
 		       " SIMULATED, times mean nothing"

@@ -157,6 +157,41 @@ and FINI_BO take only a handle and sync the whole BO (rocket_accel.h), so
 their cost is the buffer's size; a batched call now has scratch of its own,
 so decode's buffers stay decode-sized.
 
+### 5b. Decode: tasks, the cube, the K slice, the host floor
+
+Decode at 600 MHz and above is bytes plus a floor: one core streams a
+whole-tile 3072x1024 at about 6.5 GB/s and the 151936x1024 head on three
+cores reaches about 18.5 GB/s, but every task costs about 13 us of idle NPU
+(rocket submits the next task of a job from its irq thread,
+drivers/accel/rocket/rocket_job.c, rocket_job_handle_irq) and a small call
+sits on about 100 us a round. The desk counts 876 tasks a token a core at
+three cores, 176 of them the head (tiles of 288 at K = 1024). Five knobs, each
+off by default and exact on the desk (f0073e7c9771faf8, 0 refused, 1/2/3
+cores, token and --batch, each alone and all together):
+
+    CHARSIU_NPU3588_STREAM=1|2       one task per K slice covers up to 4096 channels:
+                                     the weights stream through the CBUF; 2 = batched too
+    CHARSIU_NPU3588_STREAM_NT=N      the widest streamed task (32..4096, default 4096)
+    CHARSIU_NPU3588_DECODE_H=1       decode's row is a 1 x 1 cube, not padded to 4 rows
+    CHARSIU_NPU3588_KSLICE=K         K slice at pack time (default 1024; 3072 = whole K
+                                     for Qwen3-0.6B); batched rows a job shrink to fit
+    CHARSIU_NPU3588_REGCACHE=1       decode streams emitted once a key, then reused
+    CHARSIU_NPU3588_FLAG_WAIT=1      poll a one-page output, not the whole out BO
+
+Streaming is rocket-userspace's int8 default (mm_cbuf, stream_on_geom; their
+gemv_bw_probe measures decode-shape streaming), and the stream is
+register-identical to their gen_gemm_int8 at 48 streamed shapes
+(tools/rk3588_rku_diff.sh DIR --stream). With STREAM=1 the desk token loop
+runs 209 tasks a token a core at three cores instead of 876. The decode
+bench (run-decode-bench.sh) times every knob the bench can express at the
+decode shapes; run-decode-ab.sh runs charsiu_run arms interleaved.
+
+rocket-userspace's README also says the NPU reads DDR at half rate behind a
+boot loader that does not program SPLL (center interconnect clock): one core
+streams int8 4096x4096 at about 10.4 GB/s with it, 5.4 without. The decode
+bench's 4096x4096 row at one core with --stream 4096 answers that for this
+board's U-Boot.
+
 ## What is not supported on this backend yet
 
 int4, AWQ, grouped int8, A16, the fp16 attention mirror and speculation. Each
