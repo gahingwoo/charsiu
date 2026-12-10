@@ -187,6 +187,17 @@ struct npu3588 {
 	 * every sync.
 	 */
 	int lean;
+	/*
+	 * CHARSIU_NPU3588_WSTREAM=1: a BATCHED call's slices stream their
+	 * weights (rk3588_mm.wstream, rocket-userspace's default int8 plan): one
+	 * task per (core, member, K slice) up to 4096 channels, where the
+	 * whole-tile rule cuts a share into tasks of what fits beside the input
+	 * (192 channels at M = 128, K = 1024). The program is the same; the
+	 * weight cube is larger than its banks and the CNA cycles it through
+	 * them. Decode (M = 1) never streams. Off by default until the board
+	 * has run it.
+	 */
+	int wstream;
 #ifdef CHARSIU_RK3588_SIM
 	/* CHARSIU_NPU3588_SIM_FAIL=core,job: that core's job-th job fails at its wait */
 	int fail_core;
@@ -488,6 +499,7 @@ struct npu3588 *npu3588_open(void)
 	r->ncores = cores_from_env();
 	r->prof = charsiu_env_flag("CHARSIU_NPU3588_PROF", 0);
 	r->lean = charsiu_env_flag("CHARSIU_NPU3588_LEAN_SYNC", 1);
+	r->wstream = charsiu_env_flag("CHARSIU_NPU3588_WSTREAM", 0);
 	layout_from_env(r);
 #ifdef CHARSIU_RK3588_SIM
 	r->sim = 1;
@@ -528,12 +540,14 @@ struct npu3588 *npu3588_open(void)
 		"mirror and speculation stay on the CPU\n", NPU3588_KSLICE, r->ncores,
 		r->ncores == 1 ? "" : "s");
 #endif
-	if (r->lay != LAY_H || r->lean) {
+	if (r->lay != LAY_H || r->lean || r->wstream) {
 		char lb[64];
 
 		fprintf(stderr, "charsiu: rk3588 NPU batched layout %s (CHARSIU_NPU3588_LAYOUT), "
-			"lean sync %s (CHARSIU_NPU3588_LEAN_SYNC); decode stays w = 1, h = 4\n",
-			layout_name(r, lb, sizeof(lb)), r->lean ? "on" : "off");
+			"lean sync %s (CHARSIU_NPU3588_LEAN_SYNC), weight streaming %s "
+			"(CHARSIU_NPU3588_WSTREAM); decode stays w = 1, h = 4, whole tiles\n",
+			layout_name(r, lb, sizeof(lb)), r->lean ? "on" : "off",
+			r->wstream ? "on" : "off");
 	}
 	return r;
 }
@@ -639,8 +653,9 @@ void npu3588_report(const struct npu3588 *r)
 	if (r->prof) {
 		char lb[64];
 
-		fprintf(stderr, "charsiu: rk3588 NPU batched layout %s, lean sync %s\n",
-			layout_name(r, lb, sizeof(lb)), r->lean ? "on" : "off");
+		fprintf(stderr, "charsiu: rk3588 NPU batched layout %s, lean sync %s, "
+			"weight streaming %s\n", layout_name(r, lb, sizeof(lb)),
+			r->lean ? "on" : "off", r->wstream ? "on" : "off");
 		for (unsigned c = 0; c < r->ncores; c++) {
 			const struct r88_core *k = &r->core[c];
 
@@ -900,14 +915,17 @@ static void lay_dims(const struct npu3588 *r, int batched, unsigned m,
 /*
  * The slice-s problem of a w x h call over n channels, addresses not yet set.
  * The CBUF split (rk3588_max_tile_n) reads the input's bytes, w * h * K, and
- * not how they lie, so the tile width is the same in every layout.
+ * not how they lie, so the tile width is the same in every layout. stream:
+ * the batched call under CHARSIU_NPU3588_WSTREAM, whose tiles are then the
+ * widest streamed tasks. The weights do not move: a tile at local channel n0
+ * is the range at n0 * kp of the slice whatever its width (ent_pack).
  */
 static struct rk3588_mm slice_mm(const struct r88_ent *e, unsigned s, unsigned w,
-				 unsigned h, unsigned n)
+				 unsigned h, unsigned n, int stream)
 {
 	struct rk3588_mm mm = {
 		.w = w, .h = h, .k = slice_kp(e, s), .n = n,
-		.out_i32 = 1, .in_slack = 1,
+		.out_i32 = 1, .in_slack = 1, .wstream = !!stream,
 	};
 
 	return mm;
@@ -1096,6 +1114,7 @@ static int run_job_on(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 	const struct r88_ent *e0;
 	unsigned w, h, mp, first = r->ncores, ntask = 0, busy = 0;
 	unsigned nsub = 0, nwaited = 0, failcore = 0;
+	int ws = batched && r->wstream;
 	unsigned mtask[NPU3588_GROUP_MAX];
 	size_t in_need = 0, inoff[64];
 	/* member i's output on core c starts at ooff[c][i] in that core's out */
@@ -1118,7 +1137,7 @@ static int run_job_on(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 	for (unsigned i = 0; i < ne; i++)
 		mtask[i] = 0;
 	for (unsigned s = 0; s < e0->ks; s++) {
-		struct rk3588_mm mm = slice_mm(e0, s, w, h, e0->np);
+		struct rk3588_mm mm = slice_mm(e0, s, w, h, e0->np, ws);
 
 		inoff[s] = in_need;
 		in_need += ALIGN_UP(rk3588_input_bytes(&mm), 256);
@@ -1138,7 +1157,7 @@ static int run_job_on(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 				continue;
 			out_need += (size_t)mp * e->cn[c] * 4 * e->ks;
 			for (unsigned s = 0; s < e->ks; s++) {
-				struct rk3588_mm mm = slice_mm(e, s, w, h, e->cn[c]);
+				struct rk3588_mm mm = slice_mm(e, s, w, h, e->cn[c], ws);
 				unsigned nt = rk3588_max_tile_n(&mm);
 
 				if (!nt)
@@ -1228,7 +1247,7 @@ static int run_job_on(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 				continue;
 			for (unsigned s = 0; s < e->ks; s++) {
 				unsigned kp = slice_kp(e, s);
-				struct rk3588_mm mm = slice_mm(e, s, w, h, e->cn[c]);
+				struct rk3588_mm mm = slice_mm(e, s, w, h, e->cn[c], ws);
 				unsigned nt = rk3588_max_tile_n(&mm);
 
 				mm.input_addr = (uint32_t)(k->in.dma_address + inoff[s]);

@@ -157,6 +157,27 @@ and FINI_BO take only a handle and sync the whole BO (rocket_accel.h), so
 their cost is the buffer's size; a batched call now has scratch of its own,
 so decode's buffers stay decode-sized.
 
+### 5b. Batched prefill: weight streaming
+
+A whole-tile task holds the input slice and a weight tile that fits beside it
+(192 channels at M = 128, K = 1024), so a share of 3072 is 16 tasks a slice.
+rocket-userspace's default int8 plan streams the weights instead: the same
+program, with CNA_WEIGHT_SIZE0 larger than the weight banks, so the input
+stays resident and the CNA cycles the kernel groups through the banks, and
+one task covers up to 4096 channels. job_rk3588.c's stream_fits says which
+shapes may stream and where each rule comes from; tools/rk3588_rku_diff.sh
+--stream holds the words to gen_gemm_int8's at the full width (needs a
+rocket-userspace checkout from 12254e4 on). Batched calls only:
+
+    CHARSIU_NPU3588_WSTREAM=1            default 0; decode never streams
+    ./run-bench-sweep.sh 50 stream > sweep-stream.txt
+    ./rk3588_gemm_bench --k 1024 --n 3072 --m 128 --cores 3 --stream
+
+The bench line says `wstream=1` and must PASS (exact against the CPU) before
+its time counts; then step 3's hash with 0 refused at one and three cores.
+rocket-userspace ran it only with M on the height (layout h); w and wh with
+streaming are the board's question.
+
 ## What is not supported on this backend yet
 
 int4, AWQ, grouped int8, A16, the fp16 attention mirror and speculation. Each

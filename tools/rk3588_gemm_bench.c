@@ -4,7 +4,7 @@
  * How long does one RK3588 int32 matmul job take, by layout?
  *
  *   rk3588_gemm_bench [--k K] [--n N] [--m M] [--layout L] [--cores C]
- *                     [--reps R] [--slack S]
+ *                     [--reps R] [--slack S] [--stream]
  *
  *   L   h      M on the height, w = 1 (what the backend runs today)
  *       w      M on the width, h = 1
@@ -19,6 +19,13 @@
  * rk3588_pack_input, the weights by rk3588_pack_weights a group of 32 at a
  * time, the streams by rk3588_tile_mm and rk3588_emit_matmul. M is padded to
  * a multiple of 4 (and of the height), as the backend pads it.
+ *
+ * --stream is the backend's CHARSIU_NPU3588_WSTREAM=1: rk3588_mm.wstream on
+ * every slice, so a share is tiled at the widest STREAMED task (the weights
+ * cycle through the CBUF, rocket-userspace's int8 plan) rather than at what
+ * fits beside the input; at K = 1024 and up to 4096 channels a share is one
+ * task a slice. The weights are packed the same either way. Its result lines
+ * say "wstream=1" after the layout.
  *
  * WHAT IS TIMED. Everything is packed once. Then, R times, the SAME jobs:
  *   submit+wait  every core's job submitted, then every core's output waited
@@ -313,13 +320,15 @@ static int parse_layout(const char *l, unsigned m, unsigned *w, unsigned *h)
 static void usage(void)
 {
 	fprintf(stderr, "usage: rk3588_gemm_bench [--k K] [--n N] [--m M] [--layout h|w|wh|whN|WxH]\n"
-		"                         [--cores 1-3] [--reps R] [--slack S]\n");
+		"                         [--cores 1-3] [--reps R] [--slack S] [--stream]\n");
 }
 
 int main(int argc, char **argv)
 {
 	unsigned k = 1024, n = 1024, m = 64, ncores = 1, reps = 50, slack = 1;
 	const char *lay = "h";
+	char layl[48];
+	unsigned wstream = 0;
 	unsigned w, h, mp, np, ks, kp[SLICES_MAX];
 	struct core cores[CORES_MAX];
 	size_t inoff[SLICES_MAX], in_need = 0;
@@ -336,6 +345,10 @@ int main(int argc, char **argv)
 		if (!strcmp(argv[i], "--version")) {
 			printf("%s\n", CHARSIU_BUILD);
 			return 0;
+		}
+		if (!strcmp(argv[i], "--stream")) {
+			wstream = 1;
+			continue;
 		}
 		if (!v) {
 			usage();
@@ -359,6 +372,7 @@ int main(int argc, char **argv)
 		usage();
 		return 2;
 	}
+	snprintf(layl, sizeof(layl), "%s%s", lay, wstream ? " wstream=1" : "");
 	mp = w * h;
 	np = ALIGN_UP(n, 32u);
 	ks = (k + KSLICE - 1) / KSLICE;
@@ -367,7 +381,8 @@ int main(int argc, char **argv)
 		return 2;
 	}
 	for (unsigned s = 0; s < ks; s++) {
-		struct rk3588_mm mm = { .w = w, .h = h, .n = np, .out_i32 = 1, .in_slack = slack };
+		struct rk3588_mm mm = { .w = w, .h = h, .n = np, .out_i32 = 1, .in_slack = slack,
+					.wstream = wstream };
 
 		kp[s] = ALIGN_UP(slice_kw(k, s), 32u);
 		mm.k = kp[s];
@@ -391,7 +406,7 @@ int main(int argc, char **argv)
 	for (size_t i = 0; i < (size_t)n * k; i++) B[i] = rnd8();
 
 	printf("K=%u N=%u M=%u layout %s: w=%u h=%u (M padded to %u), %u core%s, %u slice%s, "
-	       "in slack %u\n", k, n, m, lay, w, h, mp, ncores, ncores > 1 ? "s" : "",
+	       "in slack %u\n", k, n, m, layl, w, h, mp, ncores, ncores > 1 ? "s" : "",
 	       ks, ks > 1 ? "s" : "", slack);
 
 	/* ---- each core: its share, its buffers, its packed weights, its job ---- */
@@ -412,12 +427,13 @@ int main(int argc, char **argv)
 			continue;
 		for (unsigned s = 0; s < ks; s++) {
 			struct rk3588_mm mm = { .w = w, .h = h, .k = kp[s], .n = co->cn,
-						.out_i32 = 1, .in_slack = slack };
+						.out_i32 = 1, .in_slack = slack,
+						.wstream = wstream };
 			unsigned nt = rk3588_max_tile_n(&mm);
 
 			if (!nt) {
 				printf("bench K=%u N=%u M=%u layout=%s w=%u h=%u cores=%u REFUSED: "
-				       "no tile fits the CBUF\n", k, n, m, lay, w, h, ncores);
+				       "no tile fits the CBUF\n", k, n, m, layl, w, h, ncores);
 				return 1;
 			}
 			nk += (co->cn + nt - 1) / nt;
@@ -480,7 +496,8 @@ int main(int argc, char **argv)
 			for (unsigned s = 0; s < ks; s++) {
 				unsigned kw = slice_kw(k, s);
 				struct rk3588_mm im = { .w = w, .h = h, .k = kp[s], .n = np,
-							.out_i32 = 1, .in_slack = slack };
+							.out_i32 = 1, .in_slack = slack,
+							.wstream = wstream };
 
 				for (unsigned y = 0; y < mp; y++) {
 					uint8_t *a8 = Ab + (size_t)y * kp[s];
@@ -510,7 +527,8 @@ int main(int argc, char **argv)
 
 			for (unsigned s = 0; s < ks; s++) {
 				struct rk3588_mm mm = { .w = w, .h = h, .k = kp[s], .n = co->cn,
-							.out_i32 = 1, .in_slack = slack };
+							.out_i32 = 1, .in_slack = slack,
+							.wstream = wstream };
 				unsigned nt = rk3588_max_tile_n(&mm);
 
 				mm.input_addr = (uint32_t)(co->in.dma_address + inoff[s]);
@@ -531,7 +549,7 @@ int main(int argc, char **argv)
 					if (!nw) {
 						printf("bench K=%u N=%u M=%u layout=%s w=%u h=%u cores=%u "
 						       "REFUSED: the emitter refuses this tile (a field "
-						       "would overflow)\n", k, n, m, lay, w, h, ncores);
+						       "would overflow)\n", k, n, m, layl, w, h, ncores);
 						return 1;
 					}
 					co->tasks[co->ntask].regcmd = (uint32_t)(co->reg.dma_address +
@@ -567,7 +585,7 @@ int main(int argc, char **argv)
 	for (unsigned c = 0; c < ncores; c++)
 		if (cores[c].cn && dev_submit(&cores[c])) {
 			printf("bench K=%u N=%u M=%u layout=%s cores=%u FAIL: the submit failed\n",
-			       k, n, m, lay, ncores);
+			       k, n, m, layl, ncores);
 			return 1;
 		}
 	for (unsigned c = 0; c < ncores; c++) {
@@ -579,7 +597,7 @@ int main(int argc, char **argv)
 			continue;
 		if (dev_wait(co, &why)) {
 			printf("bench K=%u N=%u M=%u layout=%s cores=%u FAIL: core %u: %s\n",
-			       k, n, m, lay, ncores, c, why ? why : "?");
+			       k, n, m, layl, ncores, c, why ? why : "?");
 			return 1;
 		}
 		T = malloc((size_t)mp * co->cn * sizeof(*T));
@@ -627,7 +645,7 @@ int main(int argc, char **argv)
 		       wrong, cells, distinct, rwrong);
 		if (wrong || distinct < floor || rwrong * 2 <= cells) {
 			printf("bench K=%u N=%u M=%u layout=%s w=%u h=%u cores=%u tasks=%s FAIL: %s\n",
-			       k, n, m, lay, w, h, ncores, tl,
+			       k, n, m, layl, w, h, ncores, tl,
 			       wrong ? "the output is not the CPU's" :
 			       distinct < floor ? "too few distinct values to tell" :
 			       "the rotated reference does not fail, the check is void");
@@ -686,7 +704,7 @@ int main(int argc, char **argv)
 		printf("bench K=%u N=%u M=%u layout=%s w=%u h=%u cores=%u tasks=%s PASS "
 		       "submit+wait med %.0f min %.0f us, %.1f GMAC/s, %.1f us a task; "
 		       "fini out %.0f; prep in+reg %.0f; fini in+reg %.0f us (med of %u)%s\n",
-		       k, n, m, lay, w, h, ncores, tl, sw.med, sw.min, gmac,
+		       k, n, m, layl, w, h, ncores, tl, sw.med, sw.min, gmac,
 		       sw.med * ncores / (double)tasks_all, fo.med, pi.med, fi.med, reps,
 #ifdef CHARSIU_RK3588_SIM
 		       " SIMULATED, times mean nothing"

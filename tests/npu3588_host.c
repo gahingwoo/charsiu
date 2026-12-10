@@ -52,6 +52,13 @@
  * gets which layout, fails here. A K of 3072 (three slices), a ragged K, odd
  * M and a two-chunk M = 130 run in every layout, and a gate+up+head-slab
  * group.
+ *
+ * WEIGHT STREAMING (CHARSIU_NPU3588_WSTREAM=1) at 1 and 3 cores, layouts h
+ * and w: the same calls, every one bit-identical, and the task counts are
+ * held to what streaming means -- a batched call of a share up to 4096
+ * channels is ONE task a K slice on each core (the whole head at M = 4 is
+ * ceil(share / 4096) a core), while decode (npu3588_matvec, M = 1) runs
+ * exactly the whole-tile count, because it never streams.
  */
 #define _POSIX_C_SOURCE 200809L
 #include <math.h>
@@ -62,6 +69,7 @@
 #include "charsiu.h"
 #include "charsiu_llm.h"
 #include "charsiu_npu3588.h"
+#include "charsiu_rk3588.h"
 
 static uint32_t xs = 0x6a09e667u;
 
@@ -355,6 +363,7 @@ int main(void)
 	unsetenv("CHARSIU_NPU3588_CORES");
 	unsetenv("CHARSIU_NPU3588_SIM_FAIL");
 	unsetenv("CHARSIU_NPU3588_LAYOUT");
+	unsetenv("CHARSIU_NPU3588_WSTREAM");
 	printf("npu3588_host: the RK3588 w8a8 backend, NPU simulated, against npu_matvec\n");
 	r = npu3588_open();
 	if (!r) {
@@ -581,6 +590,73 @@ int main(void)
 				npu3588_report(r);
 				npu3588_close(r);
 			}
+		unsetenv("CHARSIU_NPU3588_LAYOUT");
+		unsetenv("CHARSIU_NPU3588_CORES");
+	}
+	/* weight streaming: the same answers in fewer, wider tasks */
+	{
+		static const char *lays[] = { "h", "w" };
+		const struct npu_tensor *g3[3] = { &ts[4], &ts[6], &ts[8] };
+		const struct npu_tensor *head = &ts[sizeof(shapes) / sizeof(shapes[0])];
+
+		setenv("CHARSIU_NPU3588_WSTREAM", "1", 1);
+		for (unsigned l = 0; l < sizeof(lays) / sizeof(lays[0]); l++)
+			for (unsigned nc = 1; nc <= 3; nc += 2) {
+				char v[4];
+
+				snprintf(v, sizeof(v), "%u", nc);
+				setenv("CHARSIU_NPU3588_CORES", v, 1);
+				setenv("CHARSIU_NPU3588_LAYOUT", lays[l], 1);
+				printf("npu3588_host: weight streaming, layout %s on %u core%s, pool of 4\n",
+				       lays[l], nc, nc > 1 ? "s" : "");
+				r = npu3588_open();
+				if (!r) {
+					printf("npu3588_host: the backend would not open\n");
+					fails++;
+					continue;
+				}
+				/* tensor, M (1 = decode through matvec), the tasks core 0 must run */
+				{
+					/* core 0's share at nc cores, in channels */
+					unsigned sh_2048 = 2048 / 32 / nc * 32;
+					unsigned sh_head = (151936 / 32) / nc * 32;
+					/* decode's whole tiles: w = 1, h = 4, K 1024 */
+					struct rk3588_mm dm = { .w = 1, .h = 4, .k = 1024, .n = sh_2048,
+								.out_i32 = 1, .in_slack = 1 };
+					unsigned dnt = rk3588_max_tile_n(&dm);
+					const struct { const struct npu_tensor *t; unsigned m; unsigned long want; } c[] = {
+						{ &ts[4], 1, (sh_2048 + dnt - 1) / dnt },  /* decode: whole tiles */
+						{ &ts[4], 64, 1 },
+						{ &ts[6], 124, 1 },         /* gate/up 3072 x 1024 */
+						{ &ts[6], 4, 1 },
+						{ &ts[7], 64, 3 },          /* down: three slices */
+						{ &ts[7], 130, 6 },         /* two chunks of three */
+						{ &ts[8], 16, 1 },          /* the 4096 slab */
+						{ &ts[9], 7, 1 },           /* ragged */
+						{ &ts[2], 124, 2 * ((8192 / 32 / nc * 32 + 4095) / 4096) },
+						{ head, 4, (sh_head + 4095) / 4096 },
+					};
+
+					for (unsigned i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+						unsigned long t0 = 0, t1 = 0;
+
+						npu3588_core_stats(r, 0, NULL, &t0);
+						one(r, c[i].t, c[i].m, c[i].m == 1);
+						npu3588_core_stats(r, 0, NULL, &t1);
+						t1 -= t0;
+						printf("    core 0 ran %lu tasks for N=%u K=%u M=%u, want %lu  %s\n",
+						       t1, (unsigned)c[i].t->n, (unsigned)c[i].t->k, c[i].m,
+						       c[i].want, t1 == c[i].want ? "ok" : "FAIL");
+						if (t1 != c[i].want)
+							fails++;
+					}
+				}
+				grp(r, g3, 3, 64, 0, 0x7, "q,gate,slab");
+				grp(r, g3, 3, 1, 1, 0x7, "q,gate,slab");
+				npu3588_report(r);
+				npu3588_close(r);
+			}
+		unsetenv("CHARSIU_NPU3588_WSTREAM");
 		unsetenv("CHARSIU_NPU3588_LAYOUT");
 		unsetenv("CHARSIU_NPU3588_CORES");
 	}

@@ -23,7 +23,9 @@
  *             weights take one copy in all, however many cores
  *   a call    M rows (decode M = 1) padded to a multiple of 4, every slice and
  *             every tile of a core's share one task of ONE job on that core's
- *             fd, every job submitted before any wait, the int32 slices
+ *             fd (a batched call under CHARSIU_NPU3588_WSTREAM=1 streams the
+ *             weights, so its tiles are up to 4096 channels; decode never
+ *             does), every job submitted before any wait, the int32 slices
  *             summed in slice order, dequantised as above
  *   a group   tensors that read the same input (q, k, v; gate, up): one
  *             round, every member's tasks in the one job a core, the input
