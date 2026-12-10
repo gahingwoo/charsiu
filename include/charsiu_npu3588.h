@@ -113,6 +113,12 @@ unsigned npu3588_matmul_group(struct npu3588 *r, const struct npu_tensor *const 
  * have. The time goes to the open column of the close() summary.
  */
 int npu3588_prepare(struct npu3588 *r, const struct npu_tensor *t);
+/*
+ * The rows one batched job carries: NPU3588_MMAX, or fewer when
+ * CHARSIU_NPU3588_KSLICE leaves a 128-row input no room. A batched call of m
+ * rows is ceil(m / this) rounds.
+ */
+unsigned npu3588_rows_a_job(const struct npu3588 *r);
 /* the forward passes' tokens, for the per-token figures in the summary */
 void npu3588_count_tokens(struct npu3588 *r, unsigned long n);
 

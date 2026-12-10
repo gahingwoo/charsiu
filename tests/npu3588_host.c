@@ -35,6 +35,10 @@
  * core's job is made to fail (CHARSIU_NPU3588_SIM_FAIL): the call must be
  * refused, and so must the next one, because the backend is off.
  *
+ * THE DECODE KNOBS (streamed weights, the 1 x 1 decode cube, the K slice,
+ * the register cache, the flag wait) are run last, each alone and together;
+ * see the block in main.
+ *
  * GROUPS (npu3588_matvec_group, npu3588_matmul_group) at 1, 2 and 3 cores:
  * Qwen3-0.6B's q, k, v and gate, up as one round, every member held to its own
  * reference, the same bits as alone; one job a core per round (counted); a
@@ -276,7 +280,7 @@ static void grp(struct npu3588 *r, const struct npu_tensor *const *g, unsigned n
 	if (!via_matvec)
 		got = npu3588_matmul_group(r, g, ng, X, m, Y);
 	npu3588_core_stats(r, 0, &j1, NULL);
-	rounds = via_matvec ? m : (m + NPU3588_MMAX - 1) / NPU3588_MMAX;
+	rounds = via_matvec ? m : (m + npu3588_rows_a_job(r) - 1) / npu3588_rows_a_job(r);
 	printf("  group %-14s M=%-3u %-7s mask %#x (want %#x), core 0 ran %lu jobs for %u rounds  %s\n",
 	       label, m, via_matvec ? "matvec" : "matmul", got, want, j1 - j0, rounds,
 	       got == want && j1 - j0 == rounds ? "ok" : "FAIL");
@@ -582,6 +586,89 @@ int main(void)
 				npu3588_close(r);
 			}
 		unsetenv("CHARSIU_NPU3588_LAYOUT");
+		unsetenv("CHARSIU_NPU3588_CORES");
+	}
+	/*
+	 * THE DECODE KNOBS (CHARSIU_NPU3588_STREAM, _STREAM_NT, _DECODE_H,
+	 * _KSLICE, _REGCACHE, _FLAG_WAIT), each alone and all together, at one
+	 * core and three, on a fresh backend each: every shape at M = 1 through
+	 * the decode entry TWICE (the second from the register cache when it is
+	 * on), batched M = 4, 64 and 130 through the shapes a K slice changes
+	 * most, the q,gate,slab group at M = 1 twice and at 64, and for some the
+	 * whole head. The simulator holds each task to the CBUF rules
+	 * (src/npu3588_sim.c, cbuf_refuses), so a streamed task wider than the
+	 * rules allow fails here as well as a wrong answer does.
+	 */
+	{
+		static const struct { const char *env; int head; } knobs[] = {
+			{ "CHARSIU_NPU3588_STREAM=1", 1 },
+			{ "CHARSIU_NPU3588_STREAM=2", 0 },
+			{ "CHARSIU_NPU3588_STREAM=2 CHARSIU_NPU3588_STREAM_NT=320", 0 },
+			{ "CHARSIU_NPU3588_DECODE_H=1", 1 },
+			{ "CHARSIU_NPU3588_KSLICE=3072", 0 },
+			{ "CHARSIU_NPU3588_KSLICE=8192 CHARSIU_NPU3588_STREAM=2", 0 },
+			{ "CHARSIU_NPU3588_REGCACHE=1", 0 },
+			{ "CHARSIU_NPU3588_FLAG_WAIT=1", 0 },
+			{ "CHARSIU_NPU3588_STREAM=2 CHARSIU_NPU3588_DECODE_H=1 "
+			  "CHARSIU_NPU3588_KSLICE=3072 CHARSIU_NPU3588_REGCACHE=1 "
+			  "CHARSIU_NPU3588_FLAG_WAIT=1", 1 },
+			{ "CHARSIU_NPU3588_STREAM=1 CHARSIU_NPU3588_DECODE_H=1 "
+			  "CHARSIU_NPU3588_REGCACHE=1 CHARSIU_NPU3588_LEAN_SYNC=0 "
+			  "CHARSIU_NPU3588_LAYOUT=w", 0 },
+		};
+		static const char *names[] = {
+			"CHARSIU_NPU3588_STREAM", "CHARSIU_NPU3588_STREAM_NT",
+			"CHARSIU_NPU3588_DECODE_H", "CHARSIU_NPU3588_KSLICE",
+			"CHARSIU_NPU3588_REGCACHE", "CHARSIU_NPU3588_FLAG_WAIT",
+			"CHARSIU_NPU3588_LEAN_SYNC", "CHARSIU_NPU3588_LAYOUT",
+		};
+		const struct npu_tensor *g3[3] = { &ts[4], &ts[6], &ts[8] };
+		const unsigned nshape = sizeof(shapes) / sizeof(shapes[0]);
+
+		for (unsigned q = 0; q < sizeof(knobs) / sizeof(knobs[0]); q++)
+			for (unsigned nc = 1; nc <= 3; nc += 2) {
+				char buf[256], v[4], *tok, *save = NULL;
+
+				for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+					unsetenv(names[i]);
+				snprintf(buf, sizeof(buf), "%s", knobs[q].env);
+				for (tok = strtok_r(buf, " ", &save); tok;
+				     tok = strtok_r(NULL, " ", &save)) {
+					char *eq = strchr(tok, '=');
+
+					*eq = 0;
+					setenv(tok, eq + 1, 1);
+				}
+				snprintf(v, sizeof(v), "%u", nc);
+				setenv("CHARSIU_NPU3588_CORES", v, 1);
+				printf("npu3588_host: %s on %u core%s\n", knobs[q].env, nc,
+				       nc > 1 ? "s" : "");
+				r = npu3588_open();
+				if (!r) {
+					printf("npu3588_host: the backend would not open\n");
+					fails++;
+					continue;
+				}
+				for (unsigned s = 0; s < nshape; s++) {
+					one(r, &ts[s], 1, 1);
+					one(r, &ts[s], 1, 1);
+				}
+				one(r, &ts[3], 4, 0);       /* K = 8192 */
+				one(r, &ts[7], 64, 0);      /* K = 3072 */
+				one(r, &ts[7], 130, 0);
+				one(r, &ts[9], 7, 0);       /* ragged N and K */
+				grp(r, g3, 3, 1, 1, 0x7, "q,gate,slab");
+				grp(r, g3, 3, 1, 1, 0x7, "q,gate,slab");
+				grp(r, g3, 3, 64, 0, 0x7, "q,gate,slab");
+				if (knobs[q].head && ts[nshape].q) {
+					one(r, &ts[nshape], 1, 1);
+					one(r, &ts[nshape], 1, 1);
+				}
+				npu3588_report(r);
+				npu3588_close(r);
+			}
+		for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+			unsetenv(names[i]);
 		unsetenv("CHARSIU_NPU3588_CORES");
 	}
 	for (unsigned i = 0; i < sizeof(ts) / sizeof(ts[0]); i++)
