@@ -16,14 +16,22 @@
  * job_rk3588.c is register-identical to, and whether the silicon agrees is
  * the board's question.
  *
- *   input   byte (c / 16) * surface + y * line + c % 16, int8, at
- *           CNA_FEATURE_DATA_ADDR; line = CNA_DMA_CON1 * 4, surface = h lines
+ *   input   byte (c / 16) * surface + y * line + x * 16 + c % 16, int8, at
+ *           CNA_FEATURE_DATA_ADDR; line = CNA_DMA_CON1 * 4 bytes, which must
+ *           be the w atoms of one row, and surface = h lines
  *   weights tile_pos(K, 32, 32, o, c) at CNA_DCOMP_ADDR0, int8
- *   output  int32 at DPU_DST_BASE_ADDR + (o / 4) * surface + y * 16 + o % 4,
- *           surface = DPU_DST_SURF_STRIDE atoms of 16 bytes
+ *   output  int32 at DPU_DST_BASE_ADDR + (o / 4) * surface + (y * w + x) * 16
+ *           + o % 4, surface = DPU_DST_SURF_STRIDE atoms of 16 bytes
  *
- * Only w = 1, the layout rocket-userspace runs and the backend emits, and only
- * the int32 arm: anything else is refused with a reason, not approximated.
+ * WIDTH. Pixel (y, x) is row y * w + x of A, rocket-userspace's and Mesa's
+ * NC1HWC2 cube: at any w * h = M the bytes are where w = 1, h = M puts them,
+ * and only the register program differs. So the simulator holds a w > 1
+ * program to its own CNA_DATA_SIZE0, CNA_DMA_CON1, CORE_DATAOUT_SIZE_0 and
+ * DPU_DST_SURF_STRIDE agreeing with that cube; whether the CNA reads a wide
+ * cube that way at every M is the board's question (rk3588_gemm_bench).
+ *
+ * Only the int32 arm: anything else is refused with a reason, not
+ * approximated.
  */
 #include <stdlib.h>
 #include <string.h>
@@ -78,7 +86,7 @@ int rk3588_sim_task(const uint64_t *words, size_t n, rk3588_sim_resolve res,
 	uint32_t cvt_off = 0, cvt_scale = 0, cvt_shift = 0, line = 0, dsurf = 0, dout0 = 0;
 	uint32_t in_addr = 0, w_addr = 0, out_addr = 0, opn = 0;
 	unsigned w, h, k, ic, nch, oc;
-	size_t in_surf, in_len, w_len, out_surf, out_len;
+	size_t in_surf, in_len, w_len, out_surf, out_len, px;
 	const int8_t *in, *wt;
 	uint8_t *out;
 	int8_t *X = NULL, *row = NULL;
@@ -113,31 +121,32 @@ int rk3588_sim_task(const uint64_t *words, size_t n, rk3588_sim_resolve res,
 	ic = size1 & 0xffff;
 	nch = (chan >> 16) + 1;
 	oc = (chan & 0xffff) + 1;
-	if (w != 1 || !h) {
-		*why = "only w = 1 is modelled";
+	if (!w || !h) {
+		*why = "an input of no width or no height";
 		return -1;
 	}
 	if (k != ic || k % 32 || nch % 32 || oc != nch) {
 		*why = "K or N is not a multiple of 32";
 		return -1;
 	}
-	if (dout0 != ((h - 1) << 16)) {
-		*why = "CORE_DATAOUT_SIZE_0 disagrees with the input height";
+	if (dout0 != (((h - 1) << 16) | (w - 1))) {
+		*why = "CORE_DATAOUT_SIZE_0 disagrees with the input width and height";
 		return -1;
 	}
 	if ((size_t)wsize0 != (size_t)k * nch) {
 		*why = "CNA_WEIGHT_SIZE0 is not K * N";
 		return -1;
 	}
+	px = (size_t)w * h;
 	in_surf = (size_t)line * 4 * h;
 	out_surf = (size_t)(dsurf >> 4) * 16;
-	if (line * 4 != 16 || out_surf < (size_t)h * 16) {
-		*why = "a surface stride is not the one-pixel-wide cube";
+	if ((size_t)line * 4 != (size_t)w * 16 || out_surf < px * 16) {
+		*why = "a stride is not the packed w x h cube";
 		return -1;
 	}
-	in_len = (size_t)(k / 16 - 1) * in_surf + (size_t)h * 16;
+	in_len = (size_t)(k / 16 - 1) * in_surf + px * 16;
 	w_len = (size_t)k * nch;
-	out_len = (size_t)(nch / 4 - 1) * out_surf + (size_t)h * 16;
+	out_len = (size_t)(nch / 4 - 1) * out_surf + px * 16;
 	in = res(ctx, in_addr, in_len, 0);
 	wt = res(ctx, w_addr, w_len, 0);
 	out = res(ctx, out_addr, out_len, 1);
@@ -148,24 +157,28 @@ int rk3588_sim_task(const uint64_t *words, size_t n, rk3588_sim_resolve res,
 		return -1;
 	}
 
-	X = malloc((size_t)h * k);
+	X = malloc(px * k);
 	row = malloc(k);
 	if (!X || !row) {
 		free(X); free(row);
 		*why = "out of memory";
 		return -1;
 	}
+	/* pixel p = y * w + x, which is row p of A */
 	for (unsigned y = 0; y < h; y++)
-		for (unsigned c = 0; c < k; c++)
-			X[(size_t)y * k + c] = in[(c / 16) * in_surf + (size_t)y * 16 + c % 16];
+		for (unsigned x = 0; x < w; x++)
+			for (unsigned c = 0; c < k; c++)
+				X[((size_t)y * w + x) * k + c] =
+					in[(c / 16) * in_surf + (size_t)y * line * 4 +
+					   (size_t)x * 16 + c % 16];
 	for (unsigned o = 0; o < nch; o++) {
 		for (unsigned c = 0; c < k; c++)
 			row[c] = wt[((size_t)(o / 32) * k + (c / 32) * 32) * 32 +
 				    (o % 32) * 32 + c % 32];
-		for (unsigned y = 0; y < h; y++) {
-			int32_t acc = dot8(X + (size_t)y * k, row, k);
+		for (size_t p = 0; p < px; p++) {
+			int32_t acc = dot8(X + p * k, row, k);
 
-			memcpy(out + (o / 4) * out_surf + (size_t)y * 16 + (o % 4) * 4,
+			memcpy(out + (o / 4) * out_surf + p * 16 + (o % 4) * 4,
 			       &acc, sizeof(acc));
 		}
 	}
