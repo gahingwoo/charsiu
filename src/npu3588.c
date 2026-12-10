@@ -181,8 +181,10 @@ struct npu3588 {
 	 * writes them, and no FINI_BO on out after the CPU has read it. The NPU
 	 * never writes in or reg and the CPU never writes out, so on a
 	 * non-coherent arm64 those syncs move no data; the job that used them
-	 * is known finished, because its out was waited on. Default off until
-	 * the board says the hashes hold.
+	 * is known finished, because its out was waited on. On by default: on a
+	 * TaishanPi 4M the hashes held at 1 and 3 cores in every layout (r440),
+	 * and a 164-token prompt went from about 0.95 to 0.8 s. =0 restores
+	 * every sync.
 	 */
 	int lean;
 #ifdef CHARSIU_RK3588_SIM
@@ -485,7 +487,7 @@ struct npu3588 *npu3588_open(void)
 		return NULL;
 	r->ncores = cores_from_env();
 	r->prof = charsiu_env_flag("CHARSIU_NPU3588_PROF", 0);
-	r->lean = charsiu_env_flag("CHARSIU_NPU3588_LEAN_SYNC", 0);
+	r->lean = charsiu_env_flag("CHARSIU_NPU3588_LEAN_SYNC", 1);
 	layout_from_env(r);
 #ifdef CHARSIU_RK3588_SIM
 	r->sim = 1;
