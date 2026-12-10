@@ -62,7 +62,8 @@ CROSS  ?= $(if $(wildcard $(BRCROSS)gcc),$(BRCROSS),)
 
 SRC    := src/regcmd.c src/device.c src/job.c
 LLM    := src/gguf.c src/tokenizer.c src/llama.c src/npuquant.c \
-          src/npudev.c src/npupool.c src/npufp16.c src/device.c src/job.c src/regcmd.c
+          src/npudev.c src/npupool.c src/npufp16.c src/device.c src/job.c src/regcmd.c \
+          src/npu3588.c src/job_rk3588.c
 # THE SAME LIST WITHOUT llama.c, for one test that IS a llama.c translation
 # unit. tests/attn_two_thresholds.c includes src/llama.c so it can reach the
 # two static threshold functions and the gate that composes them, so llama.c
@@ -70,7 +71,8 @@ LLM    := src/gguf.c src/tokenizer.c src/llama.c src/npuquant.c \
 # Its RULE still depends on $(LLM), llama.c included, or an edit to the file
 # it tests would not rebuild it.
 LLMNOLL := src/gguf.c src/tokenizer.c src/npuquant.c \
-          src/npudev.c src/npupool.c src/npufp16.c src/device.c src/job.c src/regcmd.c
+          src/npudev.c src/npupool.c src/npufp16.c src/device.c src/job.c src/regcmd.c \
+          src/npu3588.c src/job_rk3588.c
 
 all: $(BUILD)/emit_dump $(BUILD)/emit_job $(BUILD)/charsiu_run \
      $(BUILD)/charsiu_check $(BUILD)/charsiu_serve $(BUILD)/bench_batch \
@@ -85,7 +87,8 @@ all: $(BUILD)/emit_dump $(BUILD)/emit_job $(BUILD)/charsiu_run \
      $(BUILD)/fp16_plan \
      $(BUILD)/fp16_regrow \
      $(BUILD)/charsiu_ppl \
-     $(BUILD)/charsiu_membw
+     $(BUILD)/charsiu_membw \
+     $(BUILD)/rk3588_gemm_test $(BUILD)/rk3588_emit_dump
 
 #
 # AND THE STAMP HAS TO GO STALE NEVER. Nothing in a link line depends on the
@@ -320,6 +323,57 @@ $(BUILD)/bench_batch: tools/bench_batch.c $(LLM) | $(BUILD)
 $(BUILD)/npu_gemm_test: tools/npu_gemm_test.c $(LLM) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ -lm -lpthread
 
+# The RK3588 emitter and its exactness test. Only the device shim is shared
+# with the RK3576 path; job.c's register stream is not RK3588's.
+$(BUILD)/rk3588_gemm_test: tools/rk3588_gemm_test.c src/job_rk3588.c src/device.c | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ -lm
+
+# The same, static, for the board (docs/rk3588-day-one.md, step 1 and 2).
+$(BUILD)/rk3588_gemm_test.aarch64: tools/rk3588_gemm_test.c src/job_rk3588.c src/device.c | $(BUILD)
+	$(CROSS)gcc $(CFLAGS) -static -o $@ $^ -lm
+
+# THE RK3588 BOARD KIT: what tools/rk3588_day_one.sh runs, in one directory.
+# KIT is outside the tree; the model is not copied (it is large).
+KIT ?= $(HOME)/Desktop/charsiu-rk3588-kit
+rk3588-kit: $(BUILD)/rk3588_gemm_test.aarch64 $(BUILD)/charsiu_ppl.aarch64 $(BUILD)/charsiu_run.aarch64
+	rm -rf $(KIT) && mkdir -p $(KIT)
+	cp $(BUILD)/rk3588_gemm_test.aarch64 $(KIT)/rk3588_gemm_test
+	cp $(BUILD)/charsiu_ppl.aarch64 $(KIT)/charsiu_ppl
+	cp $(BUILD)/charsiu_run.aarch64 $(KIT)/charsiu_run
+	cp scripts/charsiu-doctor scripts/charsiu-lib.sh tests/corpus/long.txt docs/rk3588-day-one.md $(KIT)/
+	cp tools/rk3588_day_one.sh $(KIT)/run-day-one.sh
+	chmod 755 $(KIT)/run-day-one.sh $(KIT)/charsiu-doctor
+	cd $(KIT) && sha256sum rk3588_gemm_test charsiu_ppl charsiu_run charsiu-doctor \
+		charsiu-lib.sh long.txt rk3588-day-one.md run-day-one.sh > SHA256SUMS
+
+# The RK3588 stream as text, one write a line, for diffing against another
+# encoder (tools/rk3588_rku_diff.sh). Links no device.
+$(BUILD)/rk3588_emit_dump: tools/rk3588_emit_dump.c src/job_rk3588.c | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ -lm
+
+# The SoC guard on fake sysfs trees: charsiu_open only on an rk3576,
+# charsiu_open_rk3588 only on an rk3588.
+$(BUILD)/soc_guard: tests/soc_guard.c src/device.c | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^
+
+# The int32 arm's host half: its layouts against rocket-userspace's, and a
+# simulated NPU through the tiles, exact against the CPU.
+$(BUILD)/rk3588_i32_host: tests/rk3588_i32_host.c src/job_rk3588.c | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ -lm
+
+# THE RK3588 BACKEND ON THE DESK. Both are built with CHARSIU_RK3588_SIM, which
+# puts src/npu3588_sim.c behind the backend in place of the device: the emitted
+# register stream is executed against the buffer contents. The production
+# binaries have no simulator in them. npu3588_host is the per-projection proof
+# (in `make test`); charsiu_ppl_r88sim is the end to end one, run by hand:
+#   CHARSIU_SOC=rk3588 CHARSIU_NPU=1 CHARSIU_NPU_QUANT=1 build/charsiu_ppl_r88sim M T -n 64
+# against the same binary with CHARSIU_NPU=0 CHARSIU_NPU_QUANT=1.
+$(BUILD)/npu3588_host: tests/npu3588_host.c src/npu3588_sim.c $(LLM) | $(BUILD)
+	$(CC) $(CFLAGS) -DCHARSIU_RK3588_SIM -o $@ $^ -lm -lpthread
+
+$(BUILD)/charsiu_ppl_r88sim: tools/charsiu_ppl.c src/npu3588_sim.c $(LLM) | $(BUILD)
+	$(CC) $(CFLAGS) -DCHARSIU_RK3588_SIM -o $@ $^ -lm -lpthread
+
 # NO $(LLM). This one links nothing: it is the two arms of one loop lifted
 # out of npudev.c so a rewrite of them can be proved identical without a
 # model, a device, or a board that has to boot first.
@@ -373,7 +427,7 @@ $(BUILD)/tokenizer_roundtrip: tools/tokenizer_roundtrip.c $(LLM) | $(BUILD)
 $(BUILD)/charsiu_serve.aarch64: tools/charsiu_serve.c $(LLM) | $(BUILD)
 	$(CROSS)gcc $(CFLAGS) -static -o $@ $^ -lm -lpthread
 
-test: $(BUILD)/pack_int4 $(BUILD)/reuse_key $(BUILD)/argmax_fused $(BUILD)/overlap_guard $(BUILD)/pack_stride $(BUILD)/even_ks $(BUILD)/pack_f16w $(BUILD)/pack_w8 $(BUILD)/patch_waddr $(BUILD)/softmax_half $(BUILD)/pack_f16run $(BUILD)/sentinel $(BUILD)/coef_scales $(BUILD)/fp16_plan $(BUILD)/fp16_regrow $(BUILD)/fp16_regrow_fuzz $(BUILD)/pack_groups $(BUILD)/pack2 $(BUILD)/axpy8 $(BUILD)/attn_two_thresholds $(BUILD)/dattn_exact $(BUILD)/attn_tile $(BUILD)/acc_index_check $(BUILD)/vattn_bench $(BUILD)/charsiu_run_scalar
+test: $(BUILD)/pack_int4 $(BUILD)/reuse_key $(BUILD)/argmax_fused $(BUILD)/overlap_guard $(BUILD)/pack_stride $(BUILD)/even_ks $(BUILD)/pack_f16w $(BUILD)/pack_w8 $(BUILD)/patch_waddr $(BUILD)/softmax_half $(BUILD)/pack_f16run $(BUILD)/sentinel $(BUILD)/coef_scales $(BUILD)/fp16_plan $(BUILD)/fp16_regrow $(BUILD)/fp16_regrow_fuzz $(BUILD)/pack_groups $(BUILD)/pack2 $(BUILD)/axpy8 $(BUILD)/attn_two_thresholds $(BUILD)/dattn_exact $(BUILD)/attn_tile $(BUILD)/acc_index_check $(BUILD)/vattn_bench $(BUILD)/charsiu_run_scalar $(BUILD)/soc_guard $(BUILD)/rk3588_i32_host $(BUILD)/npu3588_host
 #
 # THE WIDTH LAW, WHICH NOTHING RAN. tools/acc_index_check.c says of itself
 # that it ASSERTS the law rather than only printing it, and that it is the
@@ -405,6 +459,9 @@ test: $(BUILD)/pack_int4 $(BUILD)/reuse_key $(BUILD)/argmax_fused $(BUILD)/overl
 	./$(BUILD)/attn_two_thresholds
 	./$(BUILD)/dattn_exact
 	./$(BUILD)/attn_tile
+	./$(BUILD)/soc_guard
+	./$(BUILD)/rk3588_i32_host
+	./$(BUILD)/npu3588_host
 	./tests/corpus_fixed.sh
 	./tests/probe_list.sh
 	./tests/arch_list.sh
@@ -571,7 +628,7 @@ $(BUILD)/even_ks: tests/even_ks.c src/kslice.h | $(BUILD)
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all board test clean
+.PHONY: all board test clean rk3588-kit
 
 # THE POOL'S OWN PRICE, a dispatch with nothing in it. Named charsiu_run_pool*
 # on the board so the shared board's lock check sees it.

@@ -30,6 +30,7 @@
 
 #include "charsiu.h"
 #include "charsiu_llm.h"
+#include "charsiu_npu3588.h"
 #include "fp16plan.h"
 
 #if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
@@ -2934,6 +2935,23 @@ static void matvec_again(struct llama_state *s, const struct gguf_tensor *w,
 	}
 
 	/*
+	 * THE RK3588 BACKEND, after the RK3576 one has declined (pool.dev is
+	 * NULL on that SoC, so it always has). Same gate, same q1, and the
+	 * same output step as the hardware path above; a refusal falls
+	 * through to npu_matvec below, which is the answer it must equal.
+	 */
+	if (nt && s->r88 && npu_call_worth((uint64_t)w->ne[0] * (uint64_t)w->ne[1],
+					   w->name)) {
+		act_q1_timed(a);
+		if (!npu3588_matvec(s->r88, nt, a, y)) {
+			npu_quantise_output((struct npu_tensor *)nt, y, nt->n,
+					    npu_out8_mode(),
+					    a->q1_valid ? a->d1 : 0.0f);
+			return;
+		}
+	}
+
+	/*
 	 * REALISE BEFORE THE FAN OUT, not inside the kernels: gguf_matvec and
 	 * npu_matvec both run on the pool, and filling a shared buffer from
 	 * four threads would be a race. Everything below this line is a
@@ -4425,7 +4443,18 @@ struct llama_state *llama_state_new(const struct llama_model *m, int n_ctx)
 				"CHARSIU_NPU_W4_GROUP=1024 to measure what the "
 				"board runs.\n");
 	}
-	if (charsiu_env_flag("CHARSIU_NPU", 0)) {
+	if (charsiu_env_flag("CHARSIU_NPU", 0) &&
+	    charsiu_soc(NULL, 0) == CHARSIU_SOC_RK3588) {
+		/*
+		 * THE RK3588 TAKES ITS OWN BACKEND AND NOTHING ELSE. The RK3576
+		 * device is never opened here (its stream times out on this
+		 * chip), so pool.dev stays NULL and every RK3576 path -- int4,
+		 * the two-core deal, the fp16 attention mirror -- is off by
+		 * construction. The tensors are still built by the pool, on
+		 * first use, and npu3588 packs each one once from that copy.
+		 */
+		s->r88 = npu3588_open();
+	} else if (charsiu_env_flag("CHARSIU_NPU", 0)) {
 		/* 262144, not 8192: see pool_maxn() in npupool.c. The two
 		 * defaults have to agree or the gate and the open disagree
 		 * about which tensors are allowed. Clamped to n_vocab below,
@@ -4439,7 +4468,9 @@ struct llama_state *llama_state_new(const struct llama_model *m, int n_ctx)
 		llama_auto_kmax(m);
 		s->pool.dev = charsiu_npu_open(widest, maxn, s->pool.cap);
 		if (!s->pool.dev) {
-			fprintf(stderr, "charsiu: no NPU; staying on the CPU\n");
+			/* on another SoC the open has already said why, once */
+			if (charsiu_soc(NULL, 0) == CHARSIU_SOC_RK3576)
+				fprintf(stderr, "charsiu: no NPU; staying on the CPU\n");
 		} else {
 			/*
 			 * SAY HOW MANY ARE COMING. Staging is about twenty
@@ -4575,6 +4606,11 @@ void llama_state_free(struct llama_state *s)
 		charsiu_pool_report_batch(&s->pool, stderr);
 	}
 	charsiu_npu_close(s->pool.dev);
+	if (s->r88) {
+		npu3588_report(s->r88);
+		npu3588_close(s->r88);
+		s->r88 = NULL;
+	}
 	if (s->pool.t) {
 		for (unsigned i = 0; i < s->pool.n; i++)
 			npu_tensor_free(&s->pool.t[i]);
@@ -9757,6 +9793,31 @@ static int npu_id_for(struct llama_state *s, const struct gguf_tensor *w)
 	return -1;
 }
 
+/*
+ * n rows on the RK3588 backend, 1 if it took them. Each row is quantised on
+ * its own, as the token loop's matvec would, so a refusal and the per-row
+ * fallback after it compute the same bits.
+ */
+static int r88_rows(struct llama_state *s, const struct gguf_tensor *w,
+		    const float *X, int n, float *Y, uint32_t k, uint32_t nout)
+{
+	const struct npu_tensor *nt;
+
+	if (!s->r88 || !npu_mode() || !s->act.q1 || n < 1 ||
+	    w->type == GGML_F32 || w->type == GGML_F16)
+		return 0;
+	nt = npu_get(s, w);
+	/* the rows are k apart and the answers nout apart: both the tensor's */
+	if (!nt || nt->k != k || nt->n != nout)
+		return 0;
+	return !npu3588_matmul(s->r88, nt, X, (unsigned)n, Y);
+}
+
+int llama_npu_is_rk3588(const struct llama_state *s)
+{
+	return s && s->r88;
+}
+
 /* n rows through one set of weights, or the same thing a row at a time */
 /* whether the hardware would take a batch of this tensor, without trying one */
 static int will_batch(struct llama_state *s, const struct gguf_tensor *w)
@@ -9821,6 +9882,8 @@ static int matmul_rows_x(struct llama_state *s, const struct gguf_tensor *w,
 			return 1;
 		}
 	}
+	if (r88_rows(s, w, X, n, Y, k, nout))
+		return 1;
 	if (stage_on > 0)
 		bmm_fell_rows += (unsigned long)n;
 	/*
@@ -9979,6 +10042,8 @@ static int matmul_rows_same_x(struct llama_state *s,
 			return 1;
 		}
 	}
+	if (r88_rows(s, w, X, n, Y, k, nout))
+		return 1;
 	if (stage_on > 0)
 		bmm_fell_rows += (unsigned long)n;
 	for (int r = 0; r < n; r++)

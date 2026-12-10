@@ -1,0 +1,371 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Jiaxing Hu <gahing@gahingwoo.com>
+/*
+ * The RK3588 w8a8 backend, whole, with the NPU replaced by the simulator.
+ *
+ * WHAT IS UNDER TEST is everything src/npu3588.c does between a float
+ * activation and a float answer: the packing of npu_tensor_build's int8
+ * weights into K slices of 1024 and tiles of 32, the activation quantised by
+ * charsiu_act_q1 and padded to M % 4 == 0, the job of chained tasks with
+ * every address taken from the emitted stream (src/npu3588_sim.c executes
+ * that stream against the buffer contents, and refuses a range outside the
+ * job's buffers), the int32 slices summed, and the dequant.
+ *
+ * THE ORACLE IS npu_matvec, the CPU w8a8 reference the board's output has to
+ * equal, and the rule is EQUALITY OF THE FLOAT BITS, every output of every
+ * row. No tolerance: the only difference between the two paths is where the
+ * int32 dot product is computed, and an int32 dot is exact.
+ *
+ * AND IT MUST BE ABLE TO FAIL. Every shape also scores the backend against
+ * the reference with its outputs shifted by one channel, which has to come
+ * out mostly different, and the outputs must carry many distinct values, so
+ * a row of zeros or a constant cannot pass.
+ *
+ * Shapes are Llama-3.2-1B's and Qwen3-0.6B's projections (N x K), a 4096-row
+ * slab of Qwen3's 151936 x 1024 head at every M and the whole head at M = 1
+ * and 4, plus a ragged one (N and K not multiples of 32) and M = 130, which
+ * is two jobs. Decode, M = 1, goes through npu3588_matvec, the decode entry;
+ * every M, 1 included, through npu3588_matmul, the batched one.
+ *
+ * THE CORE SPLIT (CHARSIU_NPU3588_CORES 2 and 3) runs again on a fresh
+ * backend each, every shape at M = 1, 4 and 124 plus N = 30, whose one group
+ * of 32 leaves all but one core with nothing. Each core has its own buffers
+ * and IOVA space in the simulator, and every core that should have a job must
+ * have run one, so a split that put everything on one core fails. Then a
+ * core's job is made to fail (CHARSIU_NPU3588_SIM_FAIL): the call must be
+ * refused, and so must the next one, because the backend is off.
+ */
+#define _POSIX_C_SOURCE 200809L
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "charsiu.h"
+#include "charsiu_llm.h"
+#include "charsiu_npu3588.h"
+
+static uint32_t xs = 0x6a09e667u;
+
+static float frand(void)
+{
+	xs ^= xs << 13;
+	xs ^= xs >> 17;
+	xs ^= xs << 5;
+	return (float)(xs >> 8) / 16777216.0f * 2.0f - 1.0f;
+}
+
+/* roughly bell shaped, with an outlier now and then, like a real activation */
+static float act_value(void)
+{
+	float v = frand() + frand() + frand();
+
+	if ((xs & 255) == 7)
+		v *= 12.0f;
+	return v;
+}
+
+static int cmp_f(const void *a, const void *b)
+{
+	float x = *(const float *)a, y = *(const float *)b;
+
+	return x < y ? -1 : x > y;
+}
+
+static size_t distinct(const float *y, size_t n)
+{
+	float *t = malloc(n * sizeof(*t));
+	size_t d = 0;
+
+	if (!t)
+		return 0;
+	memcpy(t, y, n * sizeof(*t));
+	qsort(t, n, sizeof(*t), cmp_f);
+	for (size_t i = 0; i < n; i++)
+		d += !i || t[i] != t[i - 1];
+	free(t);
+	return d;
+}
+
+/* the tensor through the real quantiser, from float weights */
+static int build(struct npu_tensor *t, unsigned n, unsigned k)
+{
+	struct gguf_tensor w;
+	float *f = malloc((size_t)n * k * sizeof(*f));
+	int rc;
+
+	if (!f)
+		return -1;
+	for (size_t i = 0; i < (size_t)n * k; i++)
+		f[i] = frand() * 0.05f;
+	memset(&w, 0, sizeof(w));
+	snprintf(w.name, sizeof(w.name), "test.%ux%u", n, k);
+	w.n_dims = 2;
+	w.ne[0] = k;
+	w.ne[1] = n;
+	w.type = GGML_F32;
+	w.data = f;
+	w.nbytes = (uint64_t)n * k * sizeof(*f);
+	memset(t, 0, sizeof(*t));
+	rc = npu_tensor_build(t, &w);
+	free(f);
+	return rc;
+}
+
+/*
+ * The same structure npu_tensor_build leaves for int8 -- one scale a row,
+ * kgroup = k, unpacked -- written directly, for the whole head, whose float
+ * copy would be 622 MB.
+ */
+static int build_direct(struct npu_tensor *t, unsigned n, unsigned k)
+{
+	memset(t, 0, sizeof(*t));
+	snprintf(t->name, sizeof(t->name), "test.head.%ux%u", n, k);
+	t->n = n;
+	t->k = k;
+	t->kgroup = k;
+	t->q = malloc((size_t)n * k);
+	t->scale = malloc((size_t)n * sizeof(float));
+	t->wsum = calloc(n, sizeof(int32_t));
+	if (!t->q || !t->scale || !t->wsum)
+		return -1;
+	for (size_t i = 0; i < (size_t)n * k; i++) {
+		int v = (int)(frand() * 128.0f);
+
+		t->q[i] = (int8_t)(v > 127 ? 127 : v < -127 ? -127 : v);
+	}
+	for (unsigned o = 0; o < n; o++)
+		t->scale[o] = 0.0005f + 0.0004f * frand();
+	return 0;
+}
+
+static int fails;
+
+/* the reference rows, then the backend through both entries */
+static void one(struct npu3588 *r, const struct npu_tensor *t, unsigned m, int via_matvec)
+{
+	unsigned n = (unsigned)t->n, k = (unsigned)t->k, nb = (k + 31) / 32;
+	size_t cells = (size_t)m * n, diff = 0, rot = 0, d;
+	float *X = malloc((size_t)m * k * sizeof(*X));
+	float *R = malloc(cells * sizeof(*R)), *Y = malloc(cells * sizeof(*Y));
+	int8_t *q1 = malloc((size_t)m * nb * 32);
+	struct charsiu_act a;
+	int rc = 0;
+
+	if (!X || !R || !Y || !q1) {
+		printf("  out of memory\n");
+		fails++;
+		goto out;
+	}
+	for (size_t i = 0; i < (size_t)m * k; i++)
+		X[i] = act_value();
+	/* the reference, a row at a time, exactly as llama.c's CPU path runs it */
+	for (unsigned y = 0; y < m; y++) {
+		memset(&a, 0, sizeof(a));
+		a.f = X + (size_t)y * k;
+		a.n = (int)k;
+		a.nb = (int)nb;
+		a.q1 = q1 + (size_t)y * nb * 32;
+		a.npu_ok = 1;
+		charsiu_act_q1(&a);
+		npu_matvec(t, &a, R + (size_t)y * n, 0, n);
+		if (via_matvec) {
+			/* poison first, so an untouched y cannot pass */
+			memset(Y + (size_t)y * n, 0x5a, (size_t)n * sizeof(*Y));
+			rc |= npu3588_matvec(r, t, &a, Y + (size_t)y * n);
+		}
+	}
+	if (!via_matvec) {
+		memset(Y, 0x5a, cells * sizeof(*Y));
+		rc = npu3588_matmul(r, t, X, m, Y);
+	}
+	if (rc) {
+		printf("  N=%-6u K=%-5u M=%-3u %-7s REFUSED\n", n, k, m,
+		       via_matvec ? "matvec" : "matmul");
+		fails++;
+		goto out;
+	}
+	for (size_t i = 0; i < cells; i++) {
+		diff += memcmp(&Y[i], &R[i], sizeof(float)) != 0;
+		rot += memcmp(&Y[i], &R[i - i % n + (i % n + 1) % n], sizeof(float)) != 0;
+	}
+	d = distinct(Y, cells);
+	printf("  N=%-6u K=%-5u M=%-3u %-7s %zu of %zu differ from the CPU w8a8 reference, "
+	       "%zu distinct, shifted reference %zu differ  %s\n",
+	       n, k, m, via_matvec ? "matvec" : "matmul", diff, cells, d, rot,
+	       !diff && rot * 2 > cells && d * 2 > cells ? "BIT-IDENTICAL" : "FAIL");
+	if (diff || rot * 2 <= cells || d * 2 <= cells)
+		fails++;
+out:
+	free(X); free(R); free(Y); free(q1);
+}
+
+int main(void)
+{
+	/* N x K, then the M to run */
+	static const struct { unsigned n, k; } shapes[] = {
+		{ 2048, 2048 },    /* Llama-3.2-1B q, o */
+		{ 512, 2048 },     /* Llama-3.2-1B k, v */
+		{ 8192, 2048 },    /* Llama-3.2-1B gate, up */
+		{ 2048, 8192 },    /* Llama-3.2-1B down */
+		{ 2048, 1024 },    /* Qwen3-0.6B q */
+		{ 1024, 2048 },    /* Qwen3-0.6B o */
+		{ 3072, 1024 },    /* Qwen3-0.6B gate, up */
+		{ 1024, 3072 },    /* Qwen3-0.6B down */
+		{ 4096, 1024 },    /* a slab of Qwen3-0.6B's 151936 x 1024 head */
+		{ 100, 1000 },     /* ragged: N and K padded on the host */
+	};
+	static const unsigned ms[] = { 1, 4, 16, 124 };
+	struct npu3588 *r;
+	/*
+	 * ONE npu_tensor EACH, ALL ALIVE TO THE END. The backend knows a tensor
+	 * by its address, as the pool's are (stable for the life of the state);
+	 * one struct reused for every shape would hand it the same address with
+	 * new weights behind it, and it would answer from the old ones.
+	 */
+	static struct npu_tensor ts[sizeof(shapes) / sizeof(shapes[0]) + 1];
+
+	setvbuf(stdout, NULL, _IOLBF, 0);
+	setenv("CHARSIU_NPU_QUANT", "1", 1);
+	unsetenv("CHARSIU_NPU_W4");
+	unsetenv("CHARSIU_NPU_W4V");
+	unsetenv("CHARSIU_NPU_A16");
+	unsetenv("CHARSIU_NPU_W4_MIDRISE");
+	unsetenv("CHARSIU_NPU_AWQ");
+	unsetenv("CHARSIU_CALIB");
+	unsetenv("CHARSIU_NPU3588_CORES");
+	unsetenv("CHARSIU_NPU3588_SIM_FAIL");
+	printf("npu3588_host: the RK3588 w8a8 backend, NPU simulated, against npu_matvec\n");
+	r = npu3588_open();
+	if (!r) {
+		printf("npu3588_host: the backend would not open\n");
+		return 1;
+	}
+	for (unsigned s = 0; s < sizeof(shapes) / sizeof(shapes[0]); s++) {
+		struct npu_tensor *t = &ts[s];
+
+		if (build(t, shapes[s].n, shapes[s].k)) {
+			printf("  N=%u K=%u would not build\n", shapes[s].n, shapes[s].k);
+			fails++;
+			continue;
+		}
+		if (npu3588_refuses(t)) {
+			printf("  N=%u K=%u refused: %s\n", shapes[s].n, shapes[s].k,
+			       npu3588_refuses(t));
+			fails++;
+		}
+		one(r, t, 1, 1);
+		for (unsigned i = 0; i < sizeof(ms) / sizeof(ms[0]); i++)
+			one(r, t, ms[i], 0);
+		if (s == 0 || s == 9) {
+			one(r, t, 7, 0);       /* a pad of one row */
+			one(r, t, 130, 0);     /* two jobs */
+		}
+	}
+	/* the whole head, decode and its padded height */
+	{
+		struct npu_tensor *t = &ts[sizeof(shapes) / sizeof(shapes[0])];
+
+		if (build_direct(t, 151936, 1024)) {
+			printf("  the head would not build\n");
+			fails++;
+		} else {
+			one(r, t, 1, 1);
+			one(r, t, 4, 0);
+		}
+	}
+	npu3588_report(r);
+	npu3588_close(r);
+
+	/* the same tensors, split over two and three cores */
+	{
+		static struct npu_tensor small;
+		static const unsigned mms[] = { 4, 124 };
+		const unsigned nts = sizeof(ts) / sizeof(ts[0]);
+
+		if (build(&small, 30, 1000)) {
+			printf("  N=30 K=1000 would not build\n");
+			fails++;
+		}
+		for (unsigned nc = 2; nc <= 3; nc++) {
+			char v[4];
+
+			snprintf(v, sizeof(v), "%u", nc);
+			setenv("CHARSIU_NPU3588_CORES", v, 1);
+			printf("npu3588_host: %u cores\n", nc);
+			r = npu3588_open();
+			if (!r) {
+				printf("npu3588_host: the backend would not open on %u cores\n", nc);
+				fails++;
+				continue;
+			}
+			for (unsigned s = 0; s < nts; s++) {
+				if (!ts[s].q)
+					continue;
+				one(r, &ts[s], 1, 1);
+				if (s == nts - 1) {
+					one(r, &ts[s], 4, 0);    /* the head: 4 only */
+					continue;
+				}
+				for (unsigned i = 0; i < sizeof(mms) / sizeof(mms[0]); i++)
+					one(r, &ts[s], mms[i], 0);
+			}
+			if (small.q) {
+				one(r, &small, 1, 1);
+				one(r, &small, 7, 0);
+			}
+			for (unsigned c = 0; c < nc; c++) {
+				unsigned long jobs = 0, tasks = 0;
+
+				npu3588_core_stats(r, c, &jobs, &tasks);
+				printf("  core %u of %u: %lu jobs, %lu tasks\n", c, nc, jobs, tasks);
+				/* N = 30 is the last core's alone; every other shape is split */
+				if (!jobs || !tasks) {
+					printf("  core %u ran nothing: the split is not a split  FAIL\n", c);
+					fails++;
+				}
+			}
+			npu3588_report(r);
+			npu3588_close(r);
+		}
+
+		/* a core that fails: this call and every later one go to the CPU */
+		setenv("CHARSIU_NPU3588_CORES", "3", 1);
+		setenv("CHARSIU_NPU3588_SIM_FAIL", "1,2", 1);
+		r = npu3588_open();
+		if (!r) {
+			printf("npu3588_host: the backend would not open for the failure case\n");
+			fails++;
+		} else {
+			unsigned n = (unsigned)ts[4].n, k = (unsigned)ts[4].k;
+			float *X = malloc((size_t)4 * k * sizeof(*X));
+			float *Y = malloc((size_t)4 * n * sizeof(*Y));
+			int r1 = 0, r2 = 0, r3 = 0;
+
+			if (!X || !Y) {
+				fails++;
+			} else {
+				for (size_t i = 0; i < (size_t)4 * k; i++)
+					X[i] = act_value();
+				r1 = npu3588_matmul(r, &ts[4], X, 4, Y);   /* core 1's job 1 */
+				r2 = npu3588_matmul(r, &ts[4], X, 4, Y);   /* core 1's job 2: fails */
+				r3 = npu3588_matmul(r, &ts[4], X, 4, Y);   /* the backend is off */
+				printf("  core 1 fails its second job: calls return %d, %d, %d  %s\n",
+				       r1, r2, r3, !r1 && r2 && r3 ? "REFUSED AS IT MUST BE" : "FAIL");
+				if (r1 || !r2 || !r3)
+					fails++;
+			}
+			free(X);
+			free(Y);
+			npu3588_report(r);
+			npu3588_close(r);
+		}
+		unsetenv("CHARSIU_NPU3588_SIM_FAIL");
+		unsetenv("CHARSIU_NPU3588_CORES");
+		npu_tensor_free(&small);
+	}
+	for (unsigned i = 0; i < sizeof(ts) / sizeof(ts[0]); i++)
+		npu_tensor_free(&ts[i]);
+	printf("npu3588_host: %s\n", fails ? "FAILED" : "every projection bit-identical to the CPU w8a8 reference");
+	return fails ? 1 : 0;
+}

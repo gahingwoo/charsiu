@@ -499,7 +499,7 @@ run_one() { # arm-letter prompt-index model outfile-stem ngen
 		R_WHY="exit $rc: $(grep -v '^ *$' "$F.err" | tail -1 | cut -c1-100)"; return
 	fi
 	# THE RUN DID NOT RUN THE CONFIGURATION, and still printed a summary.
-	if grep -q "no NPU; staying on the CPU" "$F.err"; then
+	if grep -q -e "no NPU; staying on the CPU" -e "the NPU is not opened" "$F.err"; then
 		R_WHY="the runtime found no NPU and ran on the CPU"; return; fi
 	if grep -q "CHARSIU_CPUS=.* did not apply" "$F.err"; then
 		R_WHY="CHARSIU_CPUS did not apply (the scheduling lottery)"; return; fi
