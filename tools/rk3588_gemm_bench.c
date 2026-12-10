@@ -15,6 +15,14 @@
  *   KS  the K slice (default 1024, a multiple of 32), CHARSIU_NPU3588_KSLICE
  *   NT  stream the weights through the CBUF, tasks up to NT channels wide
  *       (rk3588_mm.stream, CHARSIU_NPU3588_STREAM / _STREAM_NT); 0 is off
+ *   --kdiag   the K diagonal (CHARSIU_NPU3588_KDIAG): M = 1, --stream on,
+ *       K a multiple of the slice; ONE task a core over every slice, the
+ *       input ks pixels (pixel s = slice s), the diagonal summed. The pack is
+ *       the same per-slice pack as without it.
+ *   --queue Q every timed run submits the same job Q times on every core
+ *       before it waits (the last one's output): one job's cost when the
+ *       next is already queued, against submit+wait's one at a time. A tiny
+ *       shape (--k 32 --n 32 --m 1 --layout 1x1) is the per-round floor.
  *
  * The job is the backend's (src/npu3588.c), built from the same pieces: N
  * padded to 32 and cut into C shares in groups of 32 channels, each share on
@@ -336,12 +344,13 @@ static void usage(void)
 {
 	fprintf(stderr, "usage: rk3588_gemm_bench [--k K] [--n N] [--m M] [--layout h|w|wh|whN|WxH]\n"
 		"                         [--cores 1-3] [--reps R] [--slack S] [--kslice KS]\n"
-		"                         [--stream NT]\n");
+		"                         [--stream NT] [--kdiag 0|1] [--queue Q]\n");
 }
 
 int main(int argc, char **argv)
 {
 	unsigned k = 1024, n = 1024, m = 64, ncores = 1, reps = 50, slack = 1, snt = 0;
+	unsigned kdiag = 0, queue = 1;
 	const char *lay = "h";
 	unsigned w, h, mp, np, ks, kp[SLICES_MAX];
 	struct core cores[CORES_MAX];
@@ -373,6 +382,8 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "--layout")) lay = v;
 		else if (!strcmp(argv[i], "--kslice")) kslice_g = (unsigned)atoi(v);
 		else if (!strcmp(argv[i], "--stream")) snt = (unsigned)atoi(v);
+		else if (!strcmp(argv[i], "--kdiag")) kdiag = (unsigned)atoi(v);
+		else if (!strcmp(argv[i], "--queue")) queue = (unsigned)atoi(v);
 		else {
 			usage();
 			return 2;
@@ -381,6 +392,7 @@ int main(int argc, char **argv)
 	}
 	if (!k || !n || !m || ncores < 1 || ncores > CORES_MAX || !reps || !kslice_g ||
 	    kslice_g % 32 || kslice_g > 16384 || snt % 32 || snt > RK3588_STREAM_NMAX ||
+	    !queue || queue > 64 ||
 	    parse_layout(lay, m, &w, &h)) {
 		usage();
 		return 2;
@@ -388,6 +400,11 @@ int main(int argc, char **argv)
 	mp = w * h;
 	np = ALIGN_UP(n, 32u);
 	ks = (k + kslice_g - 1) / kslice_g;
+	if (kdiag && (m != 1 || !snt || k % kslice_g || ks < 2)) {
+		fprintf(stderr, "--kdiag needs --m 1, --stream, and K a multiple of the slice "
+			"of at least two slices\n");
+		return 2;
+	}
 	if (ks > SLICES_MAX) {
 		fprintf(stderr, "K %u is more than %u slices\n", k, SLICES_MAX);
 		return 2;
@@ -440,8 +457,20 @@ int main(int argc, char **argv)
 			struct rk3588_mm mm = { .w = w, .h = h, .k = kp[s], .n = co->cn,
 						.out_i32 = 1, .in_slack = slack,
 						.stream = snt != 0 };
-			unsigned nt = tile_width(&mm, snt);
+			unsigned nt;
 
+			if (kdiag) {
+				mm.w = 1;
+				mm.h = ks;
+				mm.n = ks * co->cn;
+			}
+			nt = tile_width(&mm, snt);
+			if (kdiag) {
+				if (!s)
+					nk += (mm.n + nt - 1) / nt;
+				wbytes += (size_t)co->cn * kp[s];
+				continue;
+			}
 			if (!nt) {
 				printf("bench K=%u N=%u M=%u layout=%s w=%u h=%u cores=%u REFUSED: "
 				       "no tile fits the CBUF\n", k, n, m, lay, w, h, ncores);
@@ -450,7 +479,9 @@ int main(int argc, char **argv)
 			nk += (co->cn + nt - 1) / nt;
 			wbytes += (size_t)co->cn * kp[s];
 		}
-		out_need = (size_t)mp * co->cn * 4 * ks;
+		out_need = kdiag ? (size_t)ks * ks * co->cn * 4 : (size_t)mp * co->cn * 4 * ks;
+		if (kdiag && in_need < (size_t)2 * ks * kslice_g)
+			in_need = (size_t)2 * ks * kslice_g;
 		co->tasks = calloc(nk, sizeof(*co->tasks));
 		if (!co->tasks ||
 		    dev_alloc(co, in_need + IN_MARGIN, &co->in) ||
@@ -504,7 +535,20 @@ int main(int argc, char **argv)
 			if (!Ab || dev_prep(co, &co->in))
 				return 1;
 			memset(co->in.map, 0, co->in.size);
-			for (unsigned s = 0; s < ks; s++) {
+			if (kdiag) {
+				/* pixel s of the diagonal cube is slice s of the one row */
+				uint8_t *D = malloc((size_t)ks * kslice_g);
+				struct rk3588_mm im = { .w = 1, .h = ks, .k = kslice_g, .n = np,
+							.out_i32 = 1, .in_slack = slack };
+
+				if (!D)
+					return 1;
+				for (size_t i = 0; i < (size_t)ks * kslice_g; i++)
+					D[i] = (uint8_t)(A[i] + 0x80);
+				rk3588_pack_input(&im, D, co->in.map);
+				free(D);
+			}
+			for (unsigned s = 0; s < ks && !kdiag; s++) {
 				unsigned kw = slice_kw(k, s);
 				struct rk3588_mm im = { .w = w, .h = h, .k = kp[s], .n = np,
 							.out_i32 = 1, .in_slack = slack };
@@ -535,19 +579,25 @@ int main(int argc, char **argv)
 		{
 			size_t woff = 0, out_slice = (size_t)mp * co->cn * 4;
 
-			for (unsigned s = 0; s < ks; s++) {
+			for (unsigned s = 0; s < (kdiag ? 1 : ks); s++) {
 				struct rk3588_mm mm = { .w = w, .h = h, .k = kp[s], .n = co->cn,
 							.out_i32 = 1, .in_slack = slack,
 							.stream = snt != 0 };
-				unsigned nt = tile_width(&mm, snt);
+				unsigned nt;
 
-				mm.input_addr = (uint32_t)(co->in.dma_address + inoff[s]);
+				if (kdiag) {
+					mm.w = 1;
+					mm.h = ks;
+					mm.n = ks * co->cn;
+				}
+				nt = tile_width(&mm, snt);
+				mm.input_addr = (uint32_t)(co->in.dma_address + (kdiag ? 0 : inoff[s]));
 				mm.weight_addr = (uint32_t)(co->wt.dma_address + woff);
 				mm.output_addr = (uint32_t)(co->out.dma_address + out_slice * s);
-				for (unsigned n0 = 0; n0 < co->cn; n0 += nt) {
+				for (unsigned n0 = 0; n0 < mm.n; n0 += nt) {
 					struct rk3588_tile tile = {
 						.n0 = n0,
-						.n = co->cn - n0 < nt ? co->cn - n0 : nt,
+						.n = mm.n - n0 < nt ? mm.n - n0 : nt,
 						.woff = (size_t)n0 * kp[s],
 					};
 					struct rk3588_mm sub;
@@ -610,10 +660,20 @@ int main(int argc, char **argv)
 			       k, n, m, lay, ncores, c, why ? why : "?");
 			return 1;
 		}
-		T = malloc((size_t)mp * co->cn * sizeof(*T));
+		T = malloc((size_t)(kdiag ? ks * ks : mp) * co->cn * sizeof(*T));
 		if (!T)
 			return 1;
-		for (unsigned s = 0; s < ks; s++) {
+		if (kdiag) {
+			/* the diagonal: pixel s against slice s's kernels */
+			struct rk3588_mm um = { .w = 1, .h = ks, .k = kslice_g, .n = ks * co->cn,
+						.out_i32 = 1 };
+
+			rk3588_unpack_output_i32(&um, (const int32_t *)co->out.map, T);
+			for (unsigned s = 0; s < ks; s++)
+				for (unsigned o = 0; o < co->cn && co->c0 + o < n; o++)
+					C[co->c0 + o] += T[(size_t)s * ks * co->cn + (size_t)s * co->cn + o];
+		}
+		for (unsigned s = 0; s < ks && !kdiag; s++) {
 			struct rk3588_mm um = { .w = w, .h = h, .k = kp[s], .n = co->cn, .out_i32 = 1 };
 
 			rk3588_unpack_output_i32(&um, (const int32_t *)((const uint8_t *)co->out.map +
@@ -684,11 +744,12 @@ int main(int argc, char **argv)
 		t_fi[r] = t2 - t1;
 
 		t0 = now_us();
-		for (unsigned c = 0; c < ncores; c++)
-			if (cores[c].cn && dev_submit(&cores[c])) {
-				printf("bench FAIL: a timed submit failed\n");
-				return 1;
-			}
+		for (unsigned qq = 0; qq < queue; qq++)
+			for (unsigned c = 0; c < ncores; c++)
+				if (cores[c].cn && dev_submit(&cores[c])) {
+					printf("bench FAIL: a timed submit failed\n");
+					return 1;
+				}
 		for (unsigned c = 0; c < ncores; c++) {
 			const char *why = NULL;
 
@@ -713,12 +774,19 @@ int main(int argc, char **argv)
 		/* the packed weight bytes every run reads, over the median */
 		double gbs = (double)ALIGN_UP(n, 32u) * ALIGN_UP(k, 32u) / sw.med / 1e3;
 
+		if (queue > 1) {
+			/* Q jobs a core a run: a job's share of the run */
+			gmac *= queue;
+			gbs *= queue;
+		}
 		printf("bench K=%u N=%u M=%u layout=%s w=%u h=%u cores=%u kslice=%u stream=%u "
-		       "tasks=%s PASS submit+wait med %.0f min %.0f us, %.1f GMAC/s, weights "
+		       "kdiag=%u queue=%u tasks=%s PASS submit+wait med %.0f min %.0f us "
+		       "(%.1f us a job), %.1f GMAC/s, weights "
 		       "%.2f GB/s, %.1f us a task; "
 		       "fini out %.0f; prep in+reg %.0f; fini in+reg %.0f us (med of %u)%s\n",
-		       k, n, m, lay, w, h, ncores, kslice_g, snt, tl, sw.med, sw.min, gmac, gbs,
-		       sw.med * ncores / (double)tasks_all, fo.med, pi.med, fi.med, reps,
+		       k, n, m, lay, w, h, ncores, kslice_g, snt, kdiag, queue, tl, sw.med, sw.min,
+		       sw.med / queue, gmac, gbs,
+		       sw.med * ncores / (double)tasks_all / queue, fo.med, pi.med, fi.med, reps,
 #ifdef CHARSIU_RK3588_SIM
 		       " SIMULATED, times mean nothing"
 #else
