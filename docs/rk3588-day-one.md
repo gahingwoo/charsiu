@@ -14,15 +14,16 @@ loop and --batch, with no call refused, and a three-core run raises all three
 NPU interrupt lines. Speed (step 5), same boot, interleaved, Qwen3-0.6B-Q4_0,
 -n 64, --spec 0, taskset -c 4-7, w8a8 on every arm, three cores:
 
-    decode tok/s        CPU 10.4    NPU 200 MHz 9.3    NPU with DVFS 17.7-18.0
-    164-token prompt    CPU 6.8 s   NPU 1.7 s at either clock
+    decode tok/s        CPU 9.4-11.3   NPU 200 MHz 9.4-9.7   NPU with DVFS 18.5-19.0
+    164-token prompt    CPU 6.8 s      NPU 200 MHz 0.9-1.0 s  NPU with DVFS 0.74-0.82 s
 
 Mainline pins the NPU at 200 MHz; the DVFS row is Igor Paunovic's posted,
 unmerged rocket DVFS series (simple_ondemand, up to 1 GHz). The board logs are
-r435-r439 in linux-rk3576-npu. What got it there: a second out/reg scratch for
+r435-r440 in linux-rk3576-npu. What got it there: a second out/reg scratch for
 the output projection (every prep synced the whole BO), q/k/v and gate/up as
 one job a core, and packing at load (staging about 4.3 s; later prompts no
-longer pay it). At 600 MHz and above a call is bytes, not tasks.
+longer pay it), and for prompts the host side on the thread pool and lean
+sync. At 600 MHz and above a decode call is bytes, not tasks.
 
 The order below stops at the first step that fails, because every
 later step reads the earlier one's result.
