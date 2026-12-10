@@ -84,15 +84,15 @@ runs under Windows on Arm through
 ## RK3588
 
 RK3588 is supported on the `dev` channel, w8a8 only, on mainline `rocket`.
-On a TaishanPi 4M (Armbian edge 7.3.8, 2026-12-10) the NPU gives the CPU's
+On a TaishanPi 4M (Armbian edge 7.3.8, 2026-12-10, medians of three) the NPU gives the CPU's
 exact logits on one, two and three cores (`CHARSIU_NPU3588_CORES`; the front
 door uses three):
 
 ```
   Qwen3-0.6B-Q4_0, w8a8, -n 64              decode tok/s   164-token prompt
-  CPU, 4 x A76                                 10.4            6.8 s
-  NPU, 3 cores, 200 MHz (mainline's clock)      9.3            1.7 s
-  NPU, 3 cores, DVFS up to 1 GHz               17.8            1.7 s
+  CPU, 4 x A76                                 11.0            6.8 s
+  NPU, 3 cores, 200 MHz (mainline's clock)      9.6            1.0 s
+  NPU, 3 cores, DVFS up to 1 GHz               18.6            0.8 s
 ```
 
 Mainline pins the NPU clock at 200 MHz. The last row needs Igor Paunovic's
