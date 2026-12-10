@@ -271,13 +271,42 @@ static unsigned data_banks(const struct rk3588_mm *mm)
 	return input_banks(mm) + mm->in_slack;
 }
 
-/* rkt_split_tasks' one-task case */
-static int fits_one_task(const struct rk3588_mm *mm, unsigned n)
+/* rkt_split_tasks' one-task case: the whole weight tile beside the input */
+static int fits_whole(const struct rk3588_mm *mm, unsigned n)
 {
 	unsigned wb = weight_banks(mm, n);
 
 	return wb + 1 < RK3588_CBUF_BANKS &&
 	       data_banks(mm) <= RK3588_CBUF_BANKS - wb;
+}
+
+/*
+ * A streamed weight cube (mm->stream), rocket-userspace's mm_cbuf for int8
+ * with stream_extra 1: the input's banks plus the slack at most BANKS - 1,
+ * a kernel of at most one bank, and the banks left to the weights at least
+ * one 32-kernel atom (two at the least) plus one.
+ */
+unsigned rk3588_stream_weight_banks(unsigned k)
+{
+	unsigned atom = DIV_ROUND_UP(ALIGN_UP(MAX(k, RK3588_FEATURE_ATOM), RK3588_FEATURE_ATOM) * 32,
+				     RK3588_CBUF_BANK_SIZE);
+
+	return atom < 2 ? 2 : atom;
+}
+
+static int fits_stream(const struct rk3588_mm *mm, unsigned n)
+{
+	unsigned db = data_banks(mm);
+
+	if (!mm->stream || !mm->out_i32 || n > RK3588_STREAM_NMAX ||
+	    in_channels(mm) > RK3588_CBUF_BANK_SIZE || db > RK3588_CBUF_BANKS - 1)
+		return 0;
+	return RK3588_CBUF_BANKS - db >= rk3588_stream_weight_banks(mm->k) + 1;
+}
+
+static int fits_one_task(const struct rk3588_mm *mm, unsigned n)
+{
+	return fits_whole(mm, n) || fits_stream(mm, n);
 }
 
 unsigned rk3588_max_tile_n(const struct rk3588_mm *mm)

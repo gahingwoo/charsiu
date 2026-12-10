@@ -353,14 +353,17 @@ rk3588-kit: $(BUILD)/rk3588_gemm_test.aarch64 $(BUILD)/rk3588_gemm_bench.aarch64
 	cp $(BUILD)/rk3588_gemm_test.aarch64 $(KIT)/rk3588_gemm_test
 	cp $(BUILD)/rk3588_gemm_bench.aarch64 $(KIT)/rk3588_gemm_bench
 	cp tools/rk3588_bench_sweep.sh $(KIT)/run-bench-sweep.sh
+	cp tools/rk3588_decode_ab.sh $(KIT)/run-decode-ab.sh
+	cp tools/rk3588_decode_bench.sh $(KIT)/run-decode-bench.sh
 	cp $(BUILD)/charsiu_ppl.aarch64 $(KIT)/charsiu_ppl
 	cp $(BUILD)/charsiu_run.aarch64 $(KIT)/charsiu_run
 	cp scripts/charsiu-doctor scripts/charsiu-lib.sh tests/corpus/long.txt docs/rk3588-day-one.md $(KIT)/
 	cp tools/rk3588_day_one.sh $(KIT)/run-day-one.sh
-	chmod 755 $(KIT)/run-day-one.sh $(KIT)/run-bench-sweep.sh $(KIT)/charsiu-doctor
+	chmod 755 $(KIT)/run-day-one.sh $(KIT)/run-bench-sweep.sh $(KIT)/run-decode-ab.sh \
+		$(KIT)/run-decode-bench.sh $(KIT)/charsiu-doctor
 	cd $(KIT) && sha256sum rk3588_gemm_test rk3588_gemm_bench charsiu_ppl charsiu_run \
 		charsiu-doctor charsiu-lib.sh long.txt rk3588-day-one.md run-day-one.sh \
-		run-bench-sweep.sh > SHA256SUMS
+		run-bench-sweep.sh run-decode-ab.sh run-decode-bench.sh > SHA256SUMS
 
 # The RK3588 stream as text, one write a line, for diffing against another
 # encoder (tools/rk3588_rku_diff.sh). Links no device.

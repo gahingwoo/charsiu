@@ -113,6 +113,22 @@ unsigned npu3588_matmul_group(struct npu3588 *r, const struct npu_tensor *const 
  * have. The time goes to the open column of the close() summary.
  */
 int npu3588_prepare(struct npu3588 *r, const struct npu_tensor *t);
+/*
+ * The rows one batched job carries: NPU3588_MMAX, or fewer when
+ * CHARSIU_NPU3588_KSLICE leaves a 128-row input no room. A batched call of m
+ * rows is ceil(m / this) rounds.
+ */
+unsigned npu3588_rows_a_job(const struct npu3588 *r);
+/*
+ * The decode knobs as the backend read them at open, so a test can hold each
+ * value it sets (and each default) to what the backend runs.
+ */
+struct npu3588_knobs {
+	int stream;              /* 0 off, 1 decode, 2 decode and batched */
+	unsigned stream_nt, dec_h, kslice, rows;
+	int regcache, flagwait;
+};
+void npu3588_get_knobs(const struct npu3588 *r, struct npu3588_knobs *k);
 /* the forward passes' tokens, for the per-token figures in the summary */
 void npu3588_count_tokens(struct npu3588 *r, unsigned long n);
 

@@ -5,7 +5,7 @@
 # charsiu's RK3588 int32 program against rocket-userspace's gen_gemm_int8,
 # word for word, with no board.
 #
-#   tools/rk3588_rku_diff.sh ROCKET_USERSPACE_DIR [--control]
+#   tools/rk3588_rku_diff.sh ROCKET_USERSPACE_DIR [--control | --stream]
 #
 # rocket-userspace (MIT) reports its int8 -> int32 matmul bit-exact on RK3588
 # boards, and its encoder runs on any host. So before a board sees the i32
@@ -19,8 +19,13 @@
 #
 # N wider than one task: charsiu tiles N, so both sides are asked for the
 # first tile's width.
+#
+# --stream diffs the streamed-weight task (rk3588_mm.stream: one task wider
+# than its weight banks), at decode's rows and the K slices it may take, up
+# to 4096 channels. rocket-userspace's gen_gemm_int8 streams any weight cube
+# past its banks by itself (mm_cbuf), so both sides get the same N.
 set -u
-RKU=${1:?usage: rk3588_rku_diff.sh ROCKET_USERSPACE_DIR [--control]}
+RKU=${1:?usage: rk3588_rku_diff.sh ROCKET_USERSPACE_DIR [--control | --stream]}
 MODE=${2:-}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${TMPDIR:-/tmp}/rk3588_rku_diff.$$
@@ -35,8 +40,12 @@ gcc -O1 -std=gnu11 -I"$RKU/include" -I"$RKU/src" -o "$OUT/rku_gemm_dump" \
 echo "rocket-userspace $(git -C "$RKU" log -1 --format='%h %cs' 2>/dev/null || echo '(not a git checkout)')"
 
 if [ "$MODE" = --control ]; then ARM=""; else ARM="--i32 --slack 1"; fi
+MS="1 4 16"; KS="64 1024 2048"; NS="32 512 2048"
+if [ "$MODE" = --stream ]; then
+	ARM="--i32 --slack 1 --stream"; KS="1024 2048 3072 4096"; NS="512 1376 2048 4096"
+fi
 same=0; differ=0; refused=0
-for m in 1 4 16; do for k in 64 1024 2048; do for n in 32 512 2048; do
+for m in $MS; do for k in $KS; do for n in $NS; do
 	tag="M=$m K=$k N=$n"
 	# shellcheck disable=SC2086
 	if ! "$ROOT/build/rk3588_emit_dump" $ARM "$m" "$k" "$n" > "$OUT/ours" 2> "$OUT/err"; then

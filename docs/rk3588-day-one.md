@@ -116,9 +116,9 @@ that core, so the weights take one copy in all), and submits one job a core
 a call before waiting on any. All four runs must print f0073e7c9771faf8 with
 0 refused to the CPU and no "OFF after a failure". Also read the
 "rk3588 NPU per core" line: every core must show jobs and tasks. On the desk
-the token loop gives 12411 jobs on every core (55188 tasks each on three
-cores, 69552 on two) and --batch 197 jobs on every core (898 tasks each on
-three, 1137 on two). A matching hash with one core doing everything is not
+the token loop gives 7119 jobs on every core (18459 tasks each on three
+cores, 18837 on two; with the decode defaults of 5b off, 55188 and 69552)
+and --batch 113 jobs on every core (898 tasks each on three, 1137 on two). A matching hash with one core doing everything is not
 a pass. If two passes and three does not, keep the failing log and dmesg:
 the three fds share the rocket scheduler, and which core runs a job is
 rocket's choice, not the fd's.
@@ -131,8 +131,9 @@ rocket's choice, not the fd's.
   the RK3576 that floor decided decode.
 - Then the same on two and three cores (CHARSIU_NPU3588_CORES), each only
   after step 4 passed at that count. Splitting a share into tiles costs
-  tasks: on the desk the token loop runs 135576 tasks on one core, 139104 on
-  two and 165564 on three, because each share is tiled on its own.
+  tasks: on the desk the token loop runs 20034 tasks on one core, 37674 on
+  two and 55377 on three, because each share is cut on its own (with the
+  decode defaults of 5b off: 135576, 139104 and 165564).
 
 ### 5a. Batched prefill: the layout of M
 
@@ -146,7 +147,7 @@ the CPU first, so a fast wrong layout prints FAIL and no time:
 
 --layout is h (w = 1), w (M on the width, h = 1), wh (h = 4), whN (h = N) or
 WxH. The backend takes the same choice for batched calls only, decode stays
-w = 1, h = 4:
+w = 1 (h = 1 by default since r443, 5b):
 
     CHARSIU_NPU3588_LAYOUT=h|w|wh|whN    default w (r442); anything else refused, read as w
     CHARSIU_NPU3588_LEAN_SYNC=1          skip PREP_BO on in/reg and FINI_BO on out
@@ -156,6 +157,67 @@ time means anything; on the desk every value gives f0073e7c9771faf8. PREP_BO
 and FINI_BO take only a handle and sync the whole BO (rocket_accel.h), so
 their cost is the buffer's size; a batched call now has scratch of its own,
 so decode's buffers stay decode-sized.
+
+### 5b. Decode: tasks, the cube, the K slice, the host floor
+
+Decode at 600 MHz and above is bytes plus a floor: one core streams a
+whole-tile 3072x1024 at about 6.5 GB/s and the 151936x1024 head on three
+cores reaches about 18.5 GB/s, but every task costs about 13 us of idle NPU
+(rocket submits the next task of a job from its irq thread,
+drivers/accel/rocket/rocket_job.c, rocket_job_handle_irq) and a small call
+sits on about 100 us a round. With whole tiles the desk counts 876 tasks a
+token a core at three cores, 176 of them the head (tiles of 288 at
+K = 1024). Six knobs, each exact on the desk on and off (f0073e7c9771faf8, 0
+refused, 1/2/3 cores, token and --batch, each alone and all together):
+
+    CHARSIU_NPU3588_STREAM=0|1|2     default 1: one decode task per K slice covers up
+                                     to 4096 channels, the weights streaming through
+                                     the CBUF; 2 = batched too; 0 = whole tiles
+    CHARSIU_NPU3588_STREAM_NT=N      the widest streamed task (32..4096, default 4096)
+    CHARSIU_NPU3588_DECODE_H=1|0     default 1: decode's row is a 1 x 1 cube; 0 (or 4)
+                                     pads it to 4 rows, as before r443
+    CHARSIU_NPU3588_KSLICE=K         K slice at pack time (default 1024; 3072 = whole K
+                                     for Qwen3-0.6B); batched rows a job shrink to fit
+    CHARSIU_NPU3588_REGCACHE=1|0     default 1: decode streams emitted once a key, reused
+    CHARSIU_NPU3588_FLAG_WAIT=1|0    default 1: poll a one-page output, not the whole out
+
+STREAM=1, DECODE_H=1, REGCACHE=1 and FLAG_WAIT=1 are the defaults since r443
+(TaishanPi 4M, same boot, interleaved, three cores, text identical in every
+arm; all four together exact at one and three cores, token and --batch).
+run-decode-ab.sh, Qwen3-0.6B, -n 64 --spec 0, three reps, tok/s:
+
+    all off 18.63-18.67   STREAM=1 21.29-22.26   DECODE_H=1 18.83-19.07
+    STREAM+DECODE_H 21.43-22.36   the four + KSLICE=3072 22.65-23.33
+
+A 164-token prompt then decode, two reps, with DECODE_H=1 REGCACHE=1
+FLAG_WAIT=1 on every arm:
+
+                          0.6B prompt / decode      1.7B prompt / decode
+    STREAM off            835, 879 ms / 18.3        1279, 1250 ms / 8.28, 8.23
+    STREAM=1              847, 877 ms / 22.5, 21.3  1209, 1318 ms / 11.03, 11.00
+    STREAM=1 KSLICE=3072  766, 750 ms / 23.2, 22.7  1446, 1462 ms / 11.3, 11.2
+    STREAM=2              848, 849 ms / 21.0, 21.8  1528, 1488 ms / 10.9
+
+So KSLICE stays 1024 (it costs Qwen3-1.7B's prompt) and STREAM=2 stays
+opt-in; STREAM=2 with KSLICE was worse still. In the decode bench streaming
+was faster at M = 1 in every shape, the three-core head streamed 22-27 GB/s,
+and one core streamed 4096x4096 at 9.5-10.1 GB/s.
+
+Streaming is rocket-userspace's int8 default (mm_cbuf, stream_on_geom; their
+gemv_bw_probe measures decode-shape streaming), and the stream is
+register-identical to their gen_gemm_int8 at 48 streamed shapes
+(tools/rk3588_rku_diff.sh DIR --stream). With STREAM=1 the desk token loop
+runs 293 tasks a token a core at three cores instead of 876 (209 with
+KSLICE=3072 as well). The decode
+bench (run-decode-bench.sh) times every knob the bench can express at the
+decode shapes; run-decode-ab.sh runs charsiu_run arms interleaved.
+
+rocket-userspace's README also says the NPU reads DDR at half rate behind a
+boot loader that does not program SPLL (center interconnect clock): one core
+streams int8 4096x4096 at about 10.4 GB/s with it, 5.4 without. The decode
+bench's 4096x4096 row at one core with --stream 4096 answers that for a
+board's U-Boot: 9.5-10.1 GB/s on the TaishanPi 4M (r443), so SPLL looks
+programmed there.
 
 ## What is not supported on this backend yet
 
