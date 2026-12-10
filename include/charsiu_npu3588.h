@@ -137,6 +137,7 @@ struct npu3588_knobs {
 	int stream;              /* 0 off, 1 decode, 2 decode and batched */
 	unsigned stream_nt, dec_h, kslice, rows;
 	int regcache, flagwait, kdiag, hostpool, fuse;
+	unsigned stream_rows;    /* batched calls of up to this many rows stream */
 };
 void npu3588_get_knobs(const struct npu3588 *r, struct npu3588_knobs *k);
 /* the forward passes' tokens, for the per-token figures in the summary */

@@ -305,6 +305,15 @@ struct npu3588 {
 	 * tasks over all their channels. See fuse_ok.
 	 */
 	int fuse;
+	/*
+	 * CHARSIU_NPU3588_STREAM_ROWS=N (default 0, off): a batched call of at
+	 * most N rows streams its weights as a decode call does (STREAM=1 is
+	 * enough). A speculative verify pass is 2 to 6 rows and reads every
+	 * weight once, as a token does; r442's case against batched streaming
+	 * was 80-row prompt chunks. The bits are the same either way (int32
+	 * sums).
+	 */
+	unsigned stream_rows;
 	long spin_us;
 	unsigned long rc_hits, rc_miss;
 	/* CHARSIU_NPU3588_FUSE: slabs given to the device by npu3588_flush and at a submit */
@@ -640,6 +649,14 @@ static unsigned streams(const struct npu3588 *r, int batched)
 	return (unsigned)(r->stream >= (batched ? 2 : 1));
 }
 
+/* the same for a call of m rows: a short batched call too (STREAM_ROWS) */
+static unsigned streams_m(const struct npu3588 *r, int batched, unsigned m)
+{
+	if (batched && r->stream >= 1 && m <= r->stream_rows)
+		return 1;
+	return streams(r, batched);
+}
+
 /*
  * The rows of a batched job: NPU3588_MMAX, or fewer when a K slice wider than
  * 1024 leaves a 128-row input no room beside one tile (or one streamed atom),
@@ -708,6 +725,7 @@ struct npu3588 *npu3588_open(void)
 	r->kdiag = charsiu_env_flag("CHARSIU_NPU3588_KDIAG", 0);
 	r->hostpool = charsiu_env_flag("CHARSIU_NPU3588_HOST_POOL", 0);
 	r->fuse = charsiu_env_flag("CHARSIU_NPU3588_FUSE", 0);
+	r->stream_rows = env_uint("CHARSIU_NPU3588_STREAM_ROWS", 0, 0, 16, 1);
 	{
 		const char *e = getenv("CHARSIU_NPU_SPIN_US");
 
@@ -740,7 +758,8 @@ struct npu3588 *npu3588_open(void)
 		"build): w8a8, int32 out, K sliced at %u on the host, %u core%s "
 		"(CHARSIU_NPU3588_CORES), one job a core a call, each core packing only "
 		"its own output channels (weights take one copy in all, not one a core); "
-		"int4, the fp16 attention mirror and speculation stay on the CPU\n",
+		"int4 and the fp16 attention mirror stay on the CPU, speculation only with "
+		"CHARSIU_NPU3588_SPEC=1\n",
 		r->kslice, r->ncores, r->ncores == 1 ? "" : "s");
 #else
 	for (unsigned i = 0; i < r->ncores; i++) {
@@ -755,9 +774,9 @@ struct npu3588 *npu3588_open(void)
 	fprintf(stderr, "charsiu: rk3588 NPU open: w8a8, int32 out, K sliced at %u "
 		"on the host, %u core%s (CHARSIU_NPU3588_CORES), one fd and one job a "
 		"core a call, each core packing only its own output channels (weights "
-		"take one copy in all, not one a core); int4, the fp16 attention "
-		"mirror and speculation stay on the CPU\n", r->kslice, r->ncores,
-		r->ncores == 1 ? "" : "s");
+		"take one copy in all, not one a core); int4 and the fp16 attention "
+		"mirror stay on the CPU, speculation only with CHARSIU_NPU3588_SPEC=1\n",
+		r->kslice, r->ncores, r->ncores == 1 ? "" : "s");
 #endif
 	if (r->lay != LAY_H || r->lean) {
 		char lb[64];
@@ -768,11 +787,12 @@ struct npu3588 *npu3588_open(void)
 	}
 	fprintf(stderr, "charsiu: rk3588 NPU decode knobs: stream %s (task width up to %u), "
 		"decode h = %u, K slice %u (batched rows a job %u), register cache %s, "
-		"flag wait %s, K diagonal %s, host pool %s, fuse %s\n",
+		"flag wait %s, K diagonal %s, host pool %s, fuse %s, batched calls of up to %u "
+		"rows stream\n",
 		r->stream == 2 ? "decode and batched" : r->stream ? "decode" : "off",
 		r->stream_nt, r->dec_h, r->kslice, r->mmax, r->regcache ? "on" : "off",
 		r->flagwait ? "on" : "off", r->kdiag ? "on" : "off", r->hostpool ? "on" : "off",
-		r->fuse ? "on" : "off");
+		r->fuse ? "on" : "off", r->stream ? r->stream_rows : 0);
 	return r;
 }
 
@@ -1626,7 +1646,7 @@ static int run_job_on(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 	unsigned w, h, mp, first = r->ncores, ntask = 0, busy = 0;
 	unsigned nsub = 0, nwaited = 0, failcore = 0;
 	unsigned mtask[NPU3588_GROUP_MAX];
-	unsigned stream = streams(r, batched);
+	unsigned stream = streams_m(r, batched, m);
 	int diag = diag_ok(r, es, ne, batched);
 	int fused = fuse_ok(r, es, ne, batched);
 	/* the register cache tells a diagonal or fused round from a sliced one */
@@ -2453,6 +2473,7 @@ void npu3588_get_knobs(const struct npu3588 *r, struct npu3588_knobs *k)
 	k->kdiag = r->kdiag;
 	k->hostpool = r->hostpool;
 	k->fuse = r->fuse;
+	k->stream_rows = r->stream_rows;
 }
 
 void npu3588_count_tokens(struct npu3588 *r, unsigned long n)
