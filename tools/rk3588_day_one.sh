@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (c) 2026 Jiaxing Hu <gahing@gahingwoo.com>
 #
-# docs/rk3588-day-one.md, steps 0 to 3, on the board, in order, stopping at
-# the first failure. Installed into the kit as run-day-one.sh (make
+# The RK3588 first-day checks, steps 0 to 3, on the board, in order, stopping
+# at the first failure. Installed into the kit as run-day-one.sh (make
 # rk3588-kit), next to the static binaries it runs.
 #
 #   ./run-day-one.sh MODEL [CORPUS]
@@ -167,6 +167,6 @@ npu_counts npu $DESK_CALLS
 arm npu-batch 1 --batch
 npu_counts npu-batch $DESK_BATCH_CALLS
 
-say "== steps 0 to 3 PASS. Steps 4 (two and three cores) and 5 (speed) are by hand: docs/rk3588-day-one.md"
+say "== steps 0 to 3 PASS. Next by hand: step 3 again with CHARSIU_NPU3588_CORES=2 and 3, then speed"
 say "logs: $LOG"
 exit 0
