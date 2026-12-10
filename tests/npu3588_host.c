@@ -26,6 +26,14 @@
  * and 4, plus a ragged one (N and K not multiples of 32) and M = 130, which
  * is two jobs. Decode, M = 1, goes through npu3588_matvec, the decode entry;
  * every M, 1 included, through npu3588_matmul, the batched one.
+ *
+ * THE CORE SPLIT (CHARSIU_NPU3588_CORES 2 and 3) runs again on a fresh
+ * backend each, every shape at M = 1, 4 and 124 plus N = 30, whose one group
+ * of 32 leaves all but one core with nothing. Each core has its own buffers
+ * and IOVA space in the simulator, and every core that should have a job must
+ * have run one, so a split that put everything on one core fails. Then a
+ * core's job is made to fail (CHARSIU_NPU3588_SIM_FAIL): the call must be
+ * refused, and so must the next one, because the backend is off.
  */
 #define _POSIX_C_SOURCE 200809L
 #include <math.h>
@@ -225,6 +233,8 @@ int main(void)
 	unsetenv("CHARSIU_NPU_W4_MIDRISE");
 	unsetenv("CHARSIU_NPU_AWQ");
 	unsetenv("CHARSIU_CALIB");
+	unsetenv("CHARSIU_NPU3588_CORES");
+	unsetenv("CHARSIU_NPU3588_SIM_FAIL");
 	printf("npu3588_host: the RK3588 w8a8 backend, NPU simulated, against npu_matvec\n");
 	r = npu3588_open();
 	if (!r) {
@@ -266,6 +276,94 @@ int main(void)
 	}
 	npu3588_report(r);
 	npu3588_close(r);
+
+	/* the same tensors, split over two and three cores */
+	{
+		static struct npu_tensor small;
+		static const unsigned mms[] = { 4, 124 };
+		const unsigned nts = sizeof(ts) / sizeof(ts[0]);
+
+		if (build(&small, 30, 1000)) {
+			printf("  N=30 K=1000 would not build\n");
+			fails++;
+		}
+		for (unsigned nc = 2; nc <= 3; nc++) {
+			char v[4];
+
+			snprintf(v, sizeof(v), "%u", nc);
+			setenv("CHARSIU_NPU3588_CORES", v, 1);
+			printf("npu3588_host: %u cores\n", nc);
+			r = npu3588_open();
+			if (!r) {
+				printf("npu3588_host: the backend would not open on %u cores\n", nc);
+				fails++;
+				continue;
+			}
+			for (unsigned s = 0; s < nts; s++) {
+				if (!ts[s].q)
+					continue;
+				one(r, &ts[s], 1, 1);
+				if (s == nts - 1) {
+					one(r, &ts[s], 4, 0);    /* the head: 4 only */
+					continue;
+				}
+				for (unsigned i = 0; i < sizeof(mms) / sizeof(mms[0]); i++)
+					one(r, &ts[s], mms[i], 0);
+			}
+			if (small.q) {
+				one(r, &small, 1, 1);
+				one(r, &small, 7, 0);
+			}
+			for (unsigned c = 0; c < nc; c++) {
+				unsigned long jobs = 0, tasks = 0;
+
+				npu3588_core_stats(r, c, &jobs, &tasks);
+				printf("  core %u of %u: %lu jobs, %lu tasks\n", c, nc, jobs, tasks);
+				/* N = 30 is the last core's alone; every other shape is split */
+				if (!jobs || !tasks) {
+					printf("  core %u ran nothing: the split is not a split  FAIL\n", c);
+					fails++;
+				}
+			}
+			npu3588_report(r);
+			npu3588_close(r);
+		}
+
+		/* a core that fails: this call and every later one go to the CPU */
+		setenv("CHARSIU_NPU3588_CORES", "3", 1);
+		setenv("CHARSIU_NPU3588_SIM_FAIL", "1,2", 1);
+		r = npu3588_open();
+		if (!r) {
+			printf("npu3588_host: the backend would not open for the failure case\n");
+			fails++;
+		} else {
+			unsigned n = (unsigned)ts[4].n, k = (unsigned)ts[4].k;
+			float *X = malloc((size_t)4 * k * sizeof(*X));
+			float *Y = malloc((size_t)4 * n * sizeof(*Y));
+			int r1 = 0, r2 = 0, r3 = 0;
+
+			if (!X || !Y) {
+				fails++;
+			} else {
+				for (size_t i = 0; i < (size_t)4 * k; i++)
+					X[i] = act_value();
+				r1 = npu3588_matmul(r, &ts[4], X, 4, Y);   /* core 1's job 1 */
+				r2 = npu3588_matmul(r, &ts[4], X, 4, Y);   /* core 1's job 2: fails */
+				r3 = npu3588_matmul(r, &ts[4], X, 4, Y);   /* the backend is off */
+				printf("  core 1 fails its second job: calls return %d, %d, %d  %s\n",
+				       r1, r2, r3, !r1 && r2 && r3 ? "REFUSED AS IT MUST BE" : "FAIL");
+				if (r1 || !r2 || !r3)
+					fails++;
+			}
+			free(X);
+			free(Y);
+			npu3588_report(r);
+			npu3588_close(r);
+		}
+		unsetenv("CHARSIU_NPU3588_SIM_FAIL");
+		unsetenv("CHARSIU_NPU3588_CORES");
+		npu_tensor_free(&small);
+	}
 	for (unsigned i = 0; i < sizeof(ts) / sizeof(ts[0]); i++)
 		npu_tensor_free(&ts[i]);
 	printf("npu3588_host: %s\n", fails ? "FAILED" : "every projection bit-identical to the CPU w8a8 reference");

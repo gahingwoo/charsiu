@@ -11,19 +11,39 @@
  * npu_matvec's dequant -- because that is what makes the CPU reference an
  * oracle for it.
  *
- * ONE CORE, ONE FD. Every task of a call is in one job, so rocket runs them in
- * order on whichever core takes the job, and one wait on the output covers
- * them all.
+ * ONE FD A CORE, ONE JOB A CORE A CALL. RK3588 has three cores with an IOMMU
+ * each and rocket gives every fd its own domain, so an IOVA means something
+ * only on the fd that allocated it. CHARSIU_NPU3588_CORES (1, 2 or 3; default
+ * 1, and anything else is refused on stderr and read as 1) is how many fds
+ * the backend opens; everything that belongs to one fd is in struct r88_core.
+ * Every task of a call that goes to one core is in one job on that core's fd,
+ * so rocket runs them in order, and one wait on that core's output covers
+ * them. A call submits every core's job before it waits on any.
  *
- * THE THREE-CORE SWITCH, LATER. RK3588 has three cores with an IOMMU each and
- * rocket gives every fd its own domain. The step after a board pass is
- * NPU3588_CORES = 3: open three fds, pack each tensor's weights into a buffer
- * on each fd (an IOVA is per fd), split the task list of a call by tile into
- * three jobs, one per fd, submit all three, then wait on all three outputs.
- * The tile list is already independent per tile (disjoint output ranges, the
- * same input), so nothing in the arithmetic moves. Everything that would be
- * per core is in struct r88_core for that reason. Until one core is exact on
- * the board, the count stays 1.
+ * THE SPLIT IS BY OUTPUT CHANNEL, FIXED PER TENSOR. A tensor's padded N is cut
+ * into the cores' shares in groups of 32 channels, as evenly as the groups
+ * allow (a share can be empty: N = 32 on three cores is one core's), and
+ * core c packs ONLY ITS OWN CHANNELS, every K slice of them, into a weight
+ * buffer on its own fd. The tiles are independent (disjoint output ranges,
+ * the same input), so each core tiles its share by itself, writes its own
+ * output buffer, and the host reads each output channel from the one core
+ * that owns it; nothing in the arithmetic moves. The input is copied to
+ * every core, since each fd needs it at its own IOVA.
+ *
+ * MEMORY. The weights are NOT copied to every core: across the cores they
+ * take what one core's packing takes (each core's buffer carries its own
+ * IN_MARGIN), and each fd's 32-bit IOVA space holds only its share. What is
+ * per core is the scratch: the input (the same bytes on every core), the
+ * output share and the register streams. A design that packed the whole
+ * tensor on every fd would cost the weights once a core, three times on
+ * three cores, and on a large model would not fit three 4 GiB IOVA spaces.
+ *
+ * A FAILED CORE TURNS THE BACKEND OFF. A submit that fails or a wait that
+ * times out on ANY core makes the call fail as a whole: the cores already
+ * submitted are still waited on (so no buffer is reused under a running job),
+ * nothing of any core's output is read, r->dead is set, and that call and
+ * every later one take the CPU. Until one core is exact on the board, the
+ * default stays 1.
  */
 #define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
@@ -36,7 +56,8 @@
 #include "charsiu_rk3588.h"
 #include "charsiu_npu3588.h"
 
-#define NPU3588_CORES 1
+/* the most fds the backend opens; CHARSIU_NPU3588_CORES picks 1 .. this */
+#define NPU3588_CORES_MAX 3
 
 #define ALIGN_UP(v, a) (((v) + (a) - 1) / (a) * (a))
 
@@ -55,7 +76,10 @@ struct r88_ent {
 	const struct npu_tensor *t;
 	int state;               /* 1 packed, -1 refused */
 	unsigned n, np, k, ks;   /* np: n to 32; ks: K slices */
-	struct charsiu_bo w;     /* every slice, slice s at woff(s) */
+	/* core c's share: output channels c0 .. c0 + cn, multiples of 32, cn may be 0 */
+	unsigned c0[NPU3588_CORES_MAX], cn[NPU3588_CORES_MAX];
+	/* core c's channels, every slice, slice s at slice_woff(e, c, s), on core c's fd */
+	struct charsiu_bo w[NPU3588_CORES_MAX];
 };
 
 #ifdef CHARSIU_RK3588_SIM
@@ -70,15 +94,27 @@ struct simbo {
 struct r88_core {
 	struct charsiu_device *dev;          /* NULL in the simulator */
 	struct charsiu_bo in, out, reg;      /* scratch, grown, never shrunk */
+	struct charsiu_task *tasks;          /* this core's job of this call */
+	unsigned taskcap, ntask;
+	uint32_t ins[2], outs[1];
+	struct charsiu_joblist job;
+	unsigned long jobs, tasks_run;       /* for the close() summary */
+#ifdef CHARSIU_RK3588_SIM
+	/* this fd's buffers and its own IOVA and handle spaces */
+	struct simbo *sb;
+	unsigned nsb, capsb;
+	uint64_t next_iova;
+	uint32_t next_handle;
+	const struct charsiu_joblist *pending; /* submitted, run at the wait */
+#endif
 };
 
 struct npu3588 {
 	int sim, dead;
-	struct r88_core core[NPU3588_CORES];
+	unsigned ncores;
+	struct r88_core core[NPU3588_CORES_MAX];
 	struct r88_ent *e;
 	unsigned ne, cape, last;
-	struct charsiu_task *tasks;
-	unsigned taskcap;
 	uint8_t *abuf;                       /* NPU3588_MMAX x KSLICE, biased */
 	int8_t *q1;                          /* matmul: rows of q1 */
 	size_t q1cap;
@@ -88,10 +124,9 @@ struct npu3588 {
 	unsigned long calls, rows, ntasks, refused, packed;
 	double dev_ms;
 #ifdef CHARSIU_RK3588_SIM
-	struct simbo *sb;
-	unsigned nsb, capsb;
-	uint64_t next_iova;
-	uint32_t next_handle;
+	/* CHARSIU_NPU3588_SIM_FAIL=core,job: that core's job-th job fails at its wait */
+	int fail_core;
+	unsigned long fail_job;
 #endif
 };
 
@@ -106,16 +141,17 @@ static double now_ms(void)
 /* ---- the device, or the simulator ---------------------------------------- */
 
 #ifdef CHARSIU_RK3588_SIM
-static struct simbo *sim_find(struct npu3588 *r, uint64_t iova, size_t len)
+/* a range of ONE core's IOVA space: another core's buffers are not in it */
+static struct simbo *sim_find(struct r88_core *c, uint64_t iova, size_t len)
 {
-	for (unsigned i = 0; i < r->nsb; i++)
-		if (iova >= r->sb[i].iova && iova + len <= r->sb[i].iova + r->sb[i].size)
-			return &r->sb[i];
+	for (unsigned i = 0; i < c->nsb; i++)
+		if (iova >= c->sb[i].iova && iova + len <= c->sb[i].iova + c->sb[i].size)
+			return &c->sb[i];
 	return NULL;
 }
 
 struct sim_job {
-	struct npu3588 *r;
+	struct r88_core *c;
 	const struct charsiu_joblist *job;
 };
 
@@ -131,7 +167,7 @@ static int in_list(const uint32_t *h, unsigned n, uint32_t want)
 static void *sim_resolve(void *ctx, uint32_t iova, size_t len, int write)
 {
 	struct sim_job *sj = ctx;
-	struct simbo *b = sim_find(sj->r, iova, len);
+	struct simbo *b = sim_find(sj->c, iova, len);
 
 	if (!b)
 		return NULL;
@@ -153,27 +189,26 @@ static int hw_alloc(struct npu3588 *r, struct r88_core *c, size_t size,
 		size_t span = ALIGN_UP(size, 65536) + 65536;
 		struct simbo *sb;
 
-		(void)c;
-		if (r->next_iova + span > (1ull << 32))
+		if (c->next_iova + span > (1ull << 32))
 			return -1;
-		if (r->nsb == r->capsb) {
-			unsigned cap = r->capsb ? r->capsb * 2 : 64;
-			struct simbo *nb = realloc(r->sb, cap * sizeof(*nb));
+		if (c->nsb == c->capsb) {
+			unsigned cap = c->capsb ? c->capsb * 2 : 64;
+			struct simbo *nb = realloc(c->sb, cap * sizeof(*nb));
 
 			if (!nb)
 				return -1;
-			r->sb = nb;
-			r->capsb = cap;
+			c->sb = nb;
+			c->capsb = cap;
 		}
-		sb = &r->sb[r->nsb];
+		sb = &c->sb[c->nsb];
 		sb->map = calloc(1, ALIGN_UP(size, 4096));
 		if (!sb->map)
 			return -1;
-		sb->handle = ++r->next_handle;
-		sb->iova = r->next_iova;
+		sb->handle = ++c->next_handle;
+		sb->iova = c->next_iova;
 		sb->size = size;
-		r->next_iova += span;
-		r->nsb++;
+		c->next_iova += span;
+		c->nsb++;
 		bo->handle = sb->handle;
 		bo->dma_address = sb->iova;
 		bo->size = size;
@@ -199,10 +234,10 @@ static void hw_free(struct npu3588 *r, struct r88_core *c, struct charsiu_bo *bo
 		return;
 #ifdef CHARSIU_RK3588_SIM
 	if (r->sim) {
-		for (unsigned i = 0; i < r->nsb; i++)
-			if (r->sb[i].handle == bo->handle) {
-				free(r->sb[i].map);
-				r->sb[i] = r->sb[--r->nsb];
+		for (unsigned i = 0; i < c->nsb; i++)
+			if (c->sb[i].handle == bo->handle) {
+				free(c->sb[i].map);
+				c->sb[i] = c->sb[--c->nsb];
 				break;
 			}
 		memset(bo, 0, sizeof(*bo));
@@ -229,17 +264,37 @@ static void hw_fini(struct npu3588 *r, struct r88_core *c, struct charsiu_bo *bo
 		charsiu_bo_fini(c->dev, bo);
 }
 
+/* queue the job on core c's fd; the simulator runs it at the wait */
 static int hw_submit(struct npu3588 *r, struct r88_core *c,
 		     const struct charsiu_joblist *job, const char **why)
 {
 #ifdef CHARSIU_RK3588_SIM
 	if (r->sim) {
-		struct sim_job sj = { r, job };
+		c->pending = job;
+		return 0;
+	}
+#endif
+	(void)r;
+	*why = "the submit failed";
+	return charsiu_submit_jobs(c->dev, job, 1);
+}
 
-		(void)c;
+/* the wait for core c's job, and CPU ownership of its output */
+static int hw_wait(struct npu3588 *r, struct r88_core *c, const char **why)
+{
+#ifdef CHARSIU_RK3588_SIM
+	if (r->sim) {
+		const struct charsiu_joblist *job = c->pending;
+		struct sim_job sj = { c, job };
+
+		c->pending = NULL;
+		if (!job) {
+			*why = "a wait with no job submitted";
+			return -1;
+		}
 		for (unsigned i = 0; i < job->task_count; i++) {
 			const struct charsiu_task *t = &job->tasks[i];
-			struct simbo *b = sim_find(r, t->regcmd, (size_t)t->regcmd_count * 8);
+			struct simbo *b = sim_find(c, t->regcmd, (size_t)t->regcmd_count * 8);
 
 			if (!b) {
 				*why = "a task's register stream is outside every buffer";
@@ -250,12 +305,17 @@ static int hw_submit(struct npu3588 *r, struct r88_core *c,
 					    t->regcmd_count, sim_resolve, &sj, why))
 				return -1;
 		}
+		/* the output is written, and the job still reports a failure */
+		if (r->fail_core == (int)(c - r->core) && c->jobs + 1 == r->fail_job) {
+			*why = "a failure injected by CHARSIU_NPU3588_SIM_FAIL";
+			return -1;
+		}
 		return 0;
 	}
 #endif
 	(void)r;
-	*why = "the submit failed";
-	return charsiu_submit_jobs(c->dev, job, 1);
+	*why = "the wait for the output timed out";
+	return charsiu_bo_prep(c->dev, &c->out, WAIT_NS);
 }
 
 /* ---- open, close --------------------------------------------------------- */
@@ -286,6 +346,24 @@ static const char *env_refuses(void)
 	return NULL;
 }
 
+/* CHARSIU_NPU3588_CORES: unset or empty is 1, 1 .. NPU3588_CORES_MAX is itself */
+static unsigned cores_from_env(void)
+{
+	const char *e = getenv("CHARSIU_NPU3588_CORES");
+	char *end;
+	unsigned long v;
+
+	if (!e || !*e)
+		return 1;
+	v = strtoul(e, &end, 10);
+	if (*end || e[0] < '0' || e[0] > '9' || v < 1 || v > NPU3588_CORES_MAX) {
+		fprintf(stderr, "charsiu: CHARSIU_NPU3588_CORES=%s refused: it must be "
+			"1 to %u; using 1 core\n", e, NPU3588_CORES_MAX);
+		return 1;
+	}
+	return (unsigned)v;
+}
+
 struct npu3588 *npu3588_open(void)
 {
 	const char *why = env_refuses();
@@ -298,6 +376,7 @@ struct npu3588 *npu3588_open(void)
 	r = calloc(1, sizeof(*r));
 	if (!r)
 		return NULL;
+	r->ncores = cores_from_env();
 	r->abuf = malloc((size_t)NPU3588_MMAX * NPU3588_KSLICE);
 	if (!r->abuf) {
 		free(r);
@@ -305,24 +384,42 @@ struct npu3588 *npu3588_open(void)
 	}
 #ifdef CHARSIU_RK3588_SIM
 	r->sim = 1;
-	r->next_iova = 0x00100000;
+	r->fail_core = -1;
+	{
+		const char *f = getenv("CHARSIU_NPU3588_SIM_FAIL");
+		int fc;
+		unsigned long fj;
+
+		if (f && sscanf(f, "%d,%lu", &fc, &fj) == 2) {
+			r->fail_core = fc;
+			r->fail_job = fj;
+		}
+	}
+	/* every core's IOVA space starts where the others' do, as rocket's do */
+	for (unsigned i = 0; i < r->ncores; i++)
+		r->core[i].next_iova = 0x00100000;
 	fprintf(stderr, "charsiu: rk3588 NPU SIMULATED on the host (a CHARSIU_RK3588_SIM "
-		"build): w8a8, int32 out, K sliced at %u on the host, one job a call; "
+		"build): w8a8, int32 out, K sliced at %u on the host, %u core%s "
+		"(CHARSIU_NPU3588_CORES), one job a core a call, each core packing only "
+		"its own output channels (weights take one copy in all, not one a core); "
 		"int4, the fp16 attention mirror and speculation stay on the CPU\n",
-		NPU3588_KSLICE);
+		NPU3588_KSLICE, r->ncores, r->ncores == 1 ? "" : "s");
 #else
-	for (unsigned i = 0; i < NPU3588_CORES; i++) {
+	for (unsigned i = 0; i < r->ncores; i++) {
 		r->core[i].dev = charsiu_open_rk3588(NULL);
 		if (!r->core[i].dev) {
-			fprintf(stderr, "charsiu: rk3588 NPU could not be opened; "
-				"staying on the CPU\n");
+			fprintf(stderr, "charsiu: rk3588 NPU could not be opened (fd %u of %u); "
+				"staying on the CPU\n", i + 1, r->ncores);
 			npu3588_close(r);
 			return NULL;
 		}
 	}
 	fprintf(stderr, "charsiu: rk3588 NPU open: w8a8, int32 out, K sliced at %u "
-		"on the host, one job a call on %u core; int4, the fp16 attention "
-		"mirror and speculation stay on the CPU\n", NPU3588_KSLICE, NPU3588_CORES);
+		"on the host, %u core%s (CHARSIU_NPU3588_CORES), one fd and one job a "
+		"core a call, each core packing only its own output channels (weights "
+		"take one copy in all, not one a core); int4, the fp16 attention "
+		"mirror and speculation stay on the CPU\n", NPU3588_KSLICE, r->ncores,
+		r->ncores == 1 ? "" : "s");
 #endif
 	return r;
 }
@@ -332,21 +429,24 @@ void npu3588_close(struct npu3588 *r)
 	if (!r)
 		return;
 	for (unsigned i = 0; i < r->ne; i++)
-		hw_free(r, &r->core[0], &r->e[i].w);
-	for (unsigned c = 0; c < NPU3588_CORES; c++) {
-		hw_free(r, &r->core[c], &r->core[c].in);
-		hw_free(r, &r->core[c], &r->core[c].out);
-		hw_free(r, &r->core[c], &r->core[c].reg);
-		if (r->core[c].dev)
-			charsiu_close(r->core[c].dev);
-	}
+		for (unsigned c = 0; c < r->ncores; c++)
+			hw_free(r, &r->core[c], &r->e[i].w[c]);
+	for (unsigned c = 0; c < r->ncores; c++) {
+		struct r88_core *k = &r->core[c];
+
+		hw_free(r, k, &k->in);
+		hw_free(r, k, &k->out);
+		hw_free(r, k, &k->reg);
+		free(k->tasks);
 #ifdef CHARSIU_RK3588_SIM
-	for (unsigned i = 0; i < r->nsb; i++)
-		free(r->sb[i].map);
-	free(r->sb);
+		for (unsigned i = 0; i < k->nsb; i++)
+			free(k->sb[i].map);
+		free(k->sb);
 #endif
+		if (k->dev)
+			charsiu_close(k->dev);
+	}
 	free(r->e);
-	free(r->tasks);
 	free(r->abuf);
 	free(r->q1);
 	free(r->d1);
@@ -356,12 +456,38 @@ void npu3588_close(struct npu3588 *r)
 
 void npu3588_report(const struct npu3588 *r)
 {
+	char line[256];
+	size_t at = 0;
+
 	if (!r)
 		return;
 	fprintf(stderr, "charsiu: rk3588 NPU%s: %lu calls, %lu rows, %lu tasks, "
 		"%lu tensors packed, %lu refused to the CPU, %.1f ms on the device%s\n",
 		r->sim ? " (simulated)" : "", r->calls, r->rows, r->ntasks,
 		r->packed, r->refused, r->dev_ms, r->dead ? ", OFF after a failure" : "");
+	line[0] = 0;
+	for (unsigned c = 0; c < r->ncores && at < sizeof(line); c++) {
+		int n = snprintf(line + at, sizeof(line) - at, "%score %u %lu jobs %lu tasks",
+				 c ? ", " : "", c, r->core[c].jobs, r->core[c].tasks_run);
+
+		if (n < 0)
+			break;
+		at += (size_t)n;
+	}
+	fprintf(stderr, "charsiu: rk3588 NPU per core (%u of %u): %s\n",
+		r->ncores, NPU3588_CORES_MAX, line);
+}
+
+int npu3588_core_stats(const struct npu3588 *r, unsigned core,
+		       unsigned long *jobs, unsigned long *tasks)
+{
+	if (!r || core >= r->ncores)
+		return -1;
+	if (jobs)
+		*jobs = r->core[core].jobs;
+	if (tasks)
+		*tasks = r->core[core].tasks_run;
+	return 0;
 }
 
 /* ---- the weights --------------------------------------------------------- */
@@ -395,74 +521,98 @@ static unsigned slice_kp(const struct r88_ent *e, unsigned s)
 	return ALIGN_UP(slice_kw(e, s), RK3588_I32_KALIGN);
 }
 
-static size_t slice_woff(const struct r88_ent *e, unsigned s)
+/* where slice s starts in core c's weight buffer, which holds cn[c] channels */
+static size_t slice_woff(const struct r88_ent *e, unsigned c, unsigned s)
 {
 	size_t off = 0;
 
 	for (unsigned i = 0; i < s; i++)
-		off += (size_t)e->np * slice_kp(e, i);
+		off += (size_t)e->cn[c] * slice_kp(e, i);
 	return off;
 }
 
+/* the cores' shares of np, in groups of 32, as even as the groups allow */
+static void ent_split(const struct npu3588 *r, struct r88_ent *e)
+{
+	unsigned g = e->np / 32;
+
+	for (unsigned c = 0; c < r->ncores; c++) {
+		unsigned a = g * c / r->ncores, b = g * (c + 1) / r->ncores;
+
+		e->c0[c] = a * 32;
+		e->cn[c] = (b - a) * 32;
+	}
+}
+
 /*
- * Pack once. Slice s holds columns k0 .. k0 + kw of every row, zero padded to
- * kp and N padded to np with zero rows, in rocket-userspace's tile layout. A
- * group of 32 output channels is 32 * kp contiguous bytes there, so a tile of
- * any multiple of 32 channels at n0 is the range starting n0 * kp: which tile
- * width a call picks does not move a byte. rk3588_pack_weights is the packer
- * the layout test holds to rocket-userspace's positions, run a group of 32 at
- * a time so the staging copy is 32 rows and not the tensor.
+ * Pack once, a core's share on that core's fd. Slice s holds columns
+ * k0 .. k0 + kw of the core's rows, zero padded to kp and N padded to np with
+ * zero rows, in rocket-userspace's tile layout. A group of 32 output channels
+ * is 32 * kp contiguous bytes there, so a tile of any multiple of 32 channels
+ * at local channel n0 is the range starting n0 * kp: which tile width a call
+ * picks does not move a byte. rk3588_pack_weights is the packer the layout
+ * test holds to rocket-userspace's positions, run a group of 32 at a time so
+ * the staging copy is 32 rows and not the tensor.
  */
 static int ent_pack(struct npu3588 *r, struct r88_ent *e)
 {
 	const struct npu_tensor *t = e->t;
-	size_t total = 0;
 	uint8_t *B;
 
 	e->n = (unsigned)t->n;
 	e->k = (unsigned)t->k;
 	e->np = ALIGN_UP(e->n, 32u);
 	e->ks = (e->k + NPU3588_KSLICE - 1) / NPU3588_KSLICE;
-	for (unsigned s = 0; s < e->ks; s++)
-		total += (size_t)e->np * slice_kp(e, s);
+	ent_split(r, e);
 	B = malloc((size_t)32 * NPU3588_KSLICE);
-	if (!B || hw_alloc(r, &r->core[0], total + IN_MARGIN, &e->w)) {
-		free(B);
+	if (!B)
 		return -1;
-	}
-	if (hw_prep(r, &r->core[0], &e->w, WAIT_NS)) {
-		free(B);
-		hw_free(r, &r->core[0], &e->w);
-		return -1;
-	}
-	memset(e->w.map, 0, e->w.size);
-	for (unsigned s = 0; s < e->ks; s++) {
-		unsigned k0 = slice_k0(s), kw = slice_kw(e, s), kp = slice_kp(e, s);
-		uint8_t *dst = (uint8_t *)e->w.map + slice_woff(e, s);
-		struct rk3588_mm mm = { .w = 1, .h = 4, .k = kp, .n = 32, .out_i32 = 1 };
+	for (unsigned c = 0; c < r->ncores; c++) {
+		struct r88_core *core = &r->core[c];
+		size_t total = 0;
 
-		for (unsigned g = 0; g < e->np; g += 32) {
-			for (unsigned o = 0; o < 32; o++) {
-				uint8_t *b = B + (size_t)o * kp;
-				unsigned row = g + o;
+		if (!e->cn[c])
+			continue;
+		for (unsigned s = 0; s < e->ks; s++)
+			total += (size_t)e->cn[c] * slice_kp(e, s);
+		if (hw_alloc(r, core, total + IN_MARGIN, &e->w[c]))
+			goto fail;
+		if (hw_prep(r, core, &e->w[c], WAIT_NS))
+			goto fail;
+		memset(e->w[c].map, 0, e->w[c].size);
+		for (unsigned s = 0; s < e->ks; s++) {
+			unsigned k0 = slice_k0(s), kw = slice_kw(e, s), kp = slice_kp(e, s);
+			uint8_t *dst = (uint8_t *)e->w[c].map + slice_woff(e, c, s);
+			struct rk3588_mm mm = { .w = 1, .h = 4, .k = kp, .n = 32, .out_i32 = 1 };
 
-				if (row < e->n) {
-					const int8_t *q = t->q + (size_t)row * e->k + k0;
+			for (unsigned g = 0; g < e->cn[c]; g += 32) {
+				for (unsigned o = 0; o < 32; o++) {
+					uint8_t *b = B + (size_t)o * kp;
+					unsigned row = e->c0[c] + g + o;
 
-					for (unsigned c = 0; c < kw; c++)
-						b[c] = (uint8_t)(q[c] + 0x80);
-					memset(b + kw, 0x80, kp - kw);
-				} else {
-					memset(b, 0x80, kp);
+					if (row < e->n) {
+						const int8_t *q = t->q + (size_t)row * e->k + k0;
+
+						for (unsigned i = 0; i < kw; i++)
+							b[i] = (uint8_t)(q[i] + 0x80);
+						memset(b + kw, 0x80, kp - kw);
+					} else {
+						memset(b, 0x80, kp);
+					}
 				}
+				rk3588_pack_weights(&mm, B, dst + (size_t)g * kp);
 			}
-			rk3588_pack_weights(&mm, B, dst + (size_t)g * kp);
 		}
+		hw_fini(r, core, &e->w[c]);
 	}
-	hw_fini(r, &r->core[0], &e->w);
 	free(B);
 	r->packed++;
 	return 0;
+fail:
+	free(B);
+	for (unsigned c = 0; c < r->ncores; c++)
+		hw_free(r, &r->core[c], &e->w[c]);
+	return -1;
 }
 
 static struct r88_ent *ent_get(struct npu3588 *r, const struct npu_tensor *t)
@@ -520,66 +670,106 @@ static int grow(struct npu3588 *r, struct r88_core *c, struct charsiu_bo *bo, si
 	return hw_alloc(r, c, need + need / 4, bo);
 }
 
-/* the slice-s problem of an mp row call, addresses not yet set */
-static struct rk3588_mm slice_mm(const struct r88_ent *e, unsigned s, unsigned mp)
+/* the slice-s problem of an mp row call over n channels, addresses not yet set */
+static struct rk3588_mm slice_mm(const struct r88_ent *e, unsigned s, unsigned mp,
+				 unsigned n)
 {
 	struct rk3588_mm mm = {
-		.w = 1, .h = mp, .k = slice_kp(e, s), .n = e->np,
+		.w = 1, .h = mp, .k = slice_kp(e, s), .n = n,
 		.out_i32 = 1, .in_slack = 1,
 	};
 
 	return mm;
 }
 
+/* give back CPU ownership of the inputs and streams of cores 0 .. upto - 1 */
+static void fini_inputs(struct npu3588 *r, const struct r88_ent *e, unsigned upto)
+{
+	for (unsigned c = 0; c < upto; c++)
+		if (e->cn[c]) {
+			hw_fini(r, &r->core[c], &r->core[c].reg);
+			hw_fini(r, &r->core[c], &r->core[c].in);
+		}
+}
+
 /*
  * m rows of q1 (stride bytes apart, m <= NPU3588_MMAX) through one tensor: one
- * job, every slice and every tile a task, the int32 sum of the slices in
+ * job a core with a share, every slice and every tile of that share a task,
+ * every job submitted before any is waited on, the int32 sum of the slices in
  * r->acc as m x np. 0 on success.
  */
 static int run_job(struct npu3588 *r, struct r88_ent *e, const int8_t *q1,
 		   size_t stride, unsigned m)
 {
-	struct r88_core *c = &r->core[0];
-	unsigned mp = ALIGN_UP(m, 4u), ntask = 0;
-	size_t in_need = 0, out_slice = (size_t)mp * e->np * 4, inoff[64];
-	uint32_t ins[2], outs[1];
-	struct charsiu_joblist job;
+	unsigned mp = ALIGN_UP(m, 4u), first = r->ncores, ntask = 0;
+	unsigned nsub = 0, nwaited = 0, failcore = 0;
+	size_t in_need = 0, inoff[64];
 	const char *why = NULL;
+	int failed = 0;
 	double t0;
 
 	if (e->ks > 64)
 		return -1;
 	for (unsigned s = 0; s < e->ks; s++) {
-		struct rk3588_mm mm = slice_mm(e, s, mp);
-		unsigned nt = rk3588_max_tile_n(&mm);
+		struct rk3588_mm mm = slice_mm(e, s, mp, e->np);
 
-		if (!nt)
-			return -1;
 		inoff[s] = in_need;
 		in_need += ALIGN_UP(rk3588_input_bytes(&mm), 256);
-		ntask += (e->np + nt - 1) / nt;
 	}
-	if (ntask > r->taskcap) {
-		struct charsiu_task *nt = realloc(r->tasks, ntask * sizeof(*nt));
+	/* each core's task count, and its scratch grown to fit */
+	for (unsigned c = 0; c < r->ncores; c++) {
+		struct r88_core *k = &r->core[c];
+		size_t out_slice = (size_t)mp * e->cn[c] * 4;
+		unsigned nk = 0;
 
-		if (!nt)
+		k->ntask = 0;
+		if (!e->cn[c])
+			continue;
+		if (first == r->ncores)
+			first = c;
+		for (unsigned s = 0; s < e->ks; s++) {
+			struct rk3588_mm mm = slice_mm(e, s, mp, e->cn[c]);
+			unsigned nt = rk3588_max_tile_n(&mm);
+
+			if (!nt)
+				return -1;
+			nk += (e->cn[c] + nt - 1) / nt;
+		}
+		if (nk > k->taskcap) {
+			struct charsiu_task *nt = realloc(k->tasks, nk * sizeof(*nt));
+
+			if (!nt)
+				return -1;
+			k->tasks = nt;
+			k->taskcap = nk;
+		}
+		if (grow(r, k, &k->in, in_need + IN_MARGIN) ||
+		    grow(r, k, &k->out, out_slice * e->ks + OUT_MARGIN) ||
+		    grow(r, k, &k->reg, (size_t)nk * TASK_BYTES))
 			return -1;
-		r->tasks = nt;
-		r->taskcap = ntask;
 	}
-	if (grow(r, c, &c->in, in_need + IN_MARGIN) ||
-	    grow(r, c, &c->out, out_slice * e->ks + OUT_MARGIN) ||
-	    grow(r, c, &c->reg, (size_t)ntask * TASK_BYTES))
+	if (first == r->ncores)
 		return -1;
+	for (unsigned c = 0; c < r->ncores; c++) {
+		struct r88_core *k = &r->core[c];
 
-	/* the input: each slice's columns, biased, M padded with zero rows */
-	if (hw_prep(r, c, &c->in, WAIT_NS) || hw_prep(r, c, &c->reg, WAIT_NS))
-		return -1;
-	ntask = 0;
+		if (!e->cn[c])
+			continue;
+		if (hw_prep(r, k, &k->in, WAIT_NS)) {
+			fini_inputs(r, e, c);
+			return -1;
+		}
+		if (hw_prep(r, k, &k->reg, WAIT_NS)) {
+			hw_fini(r, k, &k->in);
+			fini_inputs(r, e, c);
+			return -1;
+		}
+	}
+
+	/* the input, each slice's columns, biased, M padded with zero rows */
 	for (unsigned s = 0; s < e->ks; s++) {
-		struct rk3588_mm mm = slice_mm(e, s, mp);
-		unsigned k0 = slice_k0(s), kw = slice_kw(e, s), kp = mm.k;
-		unsigned nt = rk3588_max_tile_n(&mm);
+		unsigned k0 = slice_k0(s), kw = slice_kw(e, s), kp = slice_kp(e, s);
+		struct rk3588_mm in_mm = slice_mm(e, s, mp, e->np);
 
 		for (unsigned y = 0; y < mp; y++) {
 			uint8_t *a = r->abuf + (size_t)y * kp;
@@ -594,90 +784,161 @@ static int run_job(struct npu3588 *r, struct r88_ent *e, const int8_t *q1,
 				memset(a, 0x80, kp);
 			}
 		}
-		mm.input_addr = (uint32_t)(c->in.dma_address + inoff[s]);
-		mm.weight_addr = (uint32_t)(e->w.dma_address + slice_woff(e, s));
-		mm.output_addr = (uint32_t)(c->out.dma_address + out_slice * s);
-		rk3588_pack_input(&mm, r->abuf, (uint8_t *)c->in.map + inoff[s]);
+		rk3588_pack_input(&in_mm, r->abuf,
+				  (uint8_t *)r->core[first].in.map + inoff[s]);
 
-		for (unsigned n0 = 0; n0 < e->np; n0 += nt) {
-			struct rk3588_tile tile = {
-				.n0 = n0, .n = e->np - n0 < nt ? e->np - n0 : nt,
-				.woff = (size_t)n0 * kp,
-			};
-			struct rk3588_mm sub;
-			size_t nw;
+		/* each core's tiles of slice s, over its own share */
+		for (unsigned c = 0; c < r->ncores; c++) {
+			struct r88_core *k = &r->core[c];
+			struct rk3588_mm mm = slice_mm(e, s, mp, e->cn[c]);
+			size_t out_slice = (size_t)mp * e->cn[c] * 4;
+			unsigned nt;
 
-			rk3588_tile_mm(&mm, &tile, &sub);
-			nw = rk3588_emit_matmul(&sub, (uint64_t *)((uint8_t *)c->reg.map +
-								  (size_t)ntask * TASK_BYTES),
-						TASK_WORDS);
-			if (!nw) {
-				hw_fini(r, c, &c->reg);
-				hw_fini(r, c, &c->in);
-				return -1;
+			if (!e->cn[c])
+				continue;
+			nt = rk3588_max_tile_n(&mm);
+			mm.input_addr = (uint32_t)(k->in.dma_address + inoff[s]);
+			mm.weight_addr = (uint32_t)(e->w[c].dma_address + slice_woff(e, c, s));
+			mm.output_addr = (uint32_t)(k->out.dma_address + out_slice * s);
+			for (unsigned n0 = 0; n0 < e->cn[c]; n0 += nt) {
+				struct rk3588_tile tile = {
+					.n0 = n0, .n = e->cn[c] - n0 < nt ? e->cn[c] - n0 : nt,
+					.woff = (size_t)n0 * kp,
+				};
+				struct rk3588_mm sub;
+				size_t nw;
+
+				rk3588_tile_mm(&mm, &tile, &sub);
+				nw = rk3588_emit_matmul(&sub, (uint64_t *)((uint8_t *)k->reg.map +
+									  (size_t)k->ntask * TASK_BYTES),
+							TASK_WORDS);
+				if (!nw) {
+					fini_inputs(r, e, r->ncores);
+					return -1;
+				}
+				k->tasks[k->ntask].regcmd = (uint32_t)(k->reg.dma_address +
+								      (size_t)k->ntask * TASK_BYTES);
+				k->tasks[k->ntask].regcmd_count = (uint32_t)nw;
+				k->ntask++;
 			}
-			r->tasks[ntask].regcmd = (uint32_t)(c->reg.dma_address +
-							    (size_t)ntask * TASK_BYTES);
-			r->tasks[ntask].regcmd_count = (uint32_t)nw;
-			ntask++;
 		}
 	}
-	hw_fini(r, c, &c->reg);
-	hw_fini(r, c, &c->in);
+	/* the same input bytes on every other core, at that core's own IOVA */
+	for (unsigned c = first + 1; c < r->ncores; c++)
+		if (e->cn[c])
+			memcpy(r->core[c].in.map, r->core[first].in.map, in_need);
+	fini_inputs(r, e, r->ncores);
 
-	ins[0] = c->in.handle;
-	ins[1] = e->w.handle;
-	outs[0] = c->out.handle;
-	job.tasks = r->tasks;
-	job.task_count = ntask;
-	job.in_handles = ins;
-	job.in_count = 2;
-	job.out_handles = outs;
-	job.out_count = 1;
-
+	/* every job submitted, then every job waited on */
 	t0 = now_ms();
-	if (hw_submit(r, c, &job, &why) || hw_prep(r, c, &c->out, WAIT_NS)) {
+	for (unsigned c = 0; c < r->ncores && !failed; c++) {
+		struct r88_core *k = &r->core[c];
+
+		if (!e->cn[c])
+			continue;
+		k->ins[0] = k->in.handle;
+		k->ins[1] = e->w[c].handle;
+		k->outs[0] = k->out.handle;
+		k->job.tasks = k->tasks;
+		k->job.task_count = k->ntask;
+		k->job.in_handles = k->ins;
+		k->job.in_count = 2;
+		k->job.out_handles = k->outs;
+		k->job.out_count = 1;
+		if (hw_submit(r, k, &k->job, &why)) {
+			failed = 1;
+			failcore = c;
+			break;
+		}
+		nsub = c + 1;
+	}
+	/*
+	 * Every core that took a job is waited on, even after another failed,
+	 * so no buffer of a running job is handed back. nsub is one past the
+	 * last core submitted; nwaited is the mask of cores whose output the
+	 * CPU now owns.
+	 */
+	for (unsigned c = 0; c < nsub; c++) {
+		const char *w = NULL;
+
+		if (!e->cn[c])
+			continue;
+		if (hw_wait(r, &r->core[c], &w)) {
+			if (!failed) {
+				failed = 1;
+				failcore = c;
+				why = w;
+			}
+			continue;
+		}
+		nwaited |= 1u << c;
+	}
+	if (failed) {
 		/*
 		 * A WAIT THAT TIMES OUT DOES NOT FALL THROUGH, and it does not
 		 * retry either: the backend is off from here and every
-		 * projection takes the CPU. On the RK3576 a resubmit loop after
-		 * a timeout wedged the board until it was power cycled.
+		 * projection takes the CPU, this one included, and no core's
+		 * output of this call is read. On the RK3576 a resubmit loop
+		 * after a timeout wedged the board until it was power cycled.
 		 */
+		for (unsigned c = 0; c < nsub; c++)
+			if (nwaited & (1u << c))
+				hw_fini(r, &r->core[c], &r->core[c].out);
 		r->dead = 1;
-		fprintf(stderr, "charsiu: rk3588 NPU job of %u tasks on %s failed (%s); "
-			"the NPU is off for the rest of this run, everything is on the CPU\n",
-			ntask, e->t->name, why ? why : "the wait for the output timed out");
+		fprintf(stderr, "charsiu: rk3588 NPU job of %u tasks on %s failed on core %u "
+			"of %u (%s); the NPU is off for the rest of this run, everything is "
+			"on the CPU\n", r->core[failcore].ntask, e->t->name, failcore,
+			r->ncores, why ? why : "the wait for the output timed out");
 		return -1;
 	}
 	r->dev_ms += now_ms() - t0;
+	for (unsigned c = 0; c < r->ncores; c++)
+		if (e->cn[c]) {
+			r->core[c].jobs++;
+			r->core[c].tasks_run += r->core[c].ntask;
+			ntask += r->core[c].ntask;
+		}
 	r->ntasks += ntask;
 
-	/* the slices summed in slice order; an int32 sum is exact in any order */
+	/*
+	 * Each channel from the one core that owns it, the slices summed in
+	 * slice order; an int32 sum is exact in any order.
+	 */
 	{
-		const int32_t *raw = c->out.map;
 		size_t need = (size_t)m * e->np;
 
 		if (need > r->acccap) {
 			int32_t *na = realloc(r->acc, need * sizeof(*na));
 
 			if (!na) {
-				hw_fini(r, c, &c->out);
+				for (unsigned c = 0; c < r->ncores; c++)
+					if (e->cn[c])
+						hw_fini(r, &r->core[c], &r->core[c].out);
 				return -1;
 			}
 			r->acc = na;
 			r->acccap = need;
 		}
-		for (unsigned y = 0; y < m; y++)
-			for (unsigned o = 0; o < e->n; o++) {
-				size_t at = ((size_t)(o / 4) * mp + y) * 4 + o % 4;
-				int64_t sum = 0;
+		for (unsigned c = 0; c < r->ncores; c++) {
+			const int32_t *raw = r->core[c].out.map;
+			size_t out_slice = (size_t)mp * e->cn[c] * 4;
+			unsigned end = e->c0[c] + e->cn[c] < e->n ? e->c0[c] + e->cn[c] : e->n;
 
-				for (unsigned s = 0; s < e->ks; s++)
-					sum += raw[out_slice / 4 * s + at];
-				r->acc[(size_t)y * e->np + o] = (int32_t)sum;
-			}
+			if (!e->cn[c])
+				continue;
+			for (unsigned y = 0; y < m; y++)
+				for (unsigned o = e->c0[c]; o < end; o++) {
+					unsigned ol = o - e->c0[c];
+					size_t at = ((size_t)(ol / 4) * mp + y) * 4 + ol % 4;
+					int64_t sum = 0;
+
+					for (unsigned s = 0; s < e->ks; s++)
+						sum += raw[out_slice / 4 * s + at];
+					r->acc[(size_t)y * e->np + o] = (int32_t)sum;
+				}
+			hw_fini(r, &r->core[c], &r->core[c].out);
+		}
 	}
-	hw_fini(r, c, &c->out);
 	return 0;
 }
 

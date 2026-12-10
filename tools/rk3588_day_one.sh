@@ -134,7 +134,8 @@ say "  --i32 --tiled 2048 2048: $line"
 say "== 3. charsiu_ppl, CPU and NPU, logits fnv64 against $WANT"
 arm() {   # tag, CHARSIU_NPU value, extra args
 	out="$LOG/3-$1.txt"
-	env CHARSIU_NPU_QUANT=1 CHARSIU_NPU_W4V=0 CHARSIU_NPU="$2" \
+	# one core: CHARSIU_NPU3588_CORES 2 and 3 are the doc's step 4, by hand
+	env CHARSIU_NPU_QUANT=1 CHARSIU_NPU_W4V=0 CHARSIU_NPU="$2" CHARSIU_NPU3588_CORES=1 \
 		"$KIT/charsiu_ppl" "$MODEL" "$CORPUS" -n 64 $3 > "$out" 2>&1
 	rc=$?
 	[ $rc -eq 0 ] || stop 3 "$1 exited $rc ($out)"

@@ -12,14 +12,18 @@
  * dot, which is exact in any order, so equality is the oracle and there is
  * no tolerance anywhere.
  *
- *   weights   packed ONCE, on the tensor's first use, into one buffer per
- *             tensor: K cut into slices of 1024 on the host (each padded to a
- *             multiple of 32), N padded to a multiple of 32, each slice in
+ *   weights   packed ONCE, on the tensor's first use: N padded to a multiple
+ *             of 32 and cut by output channel into one share a core
+ *             (CHARSIU_NPU3588_CORES, 1 to 3, default 1), each share one
+ *             buffer on its core's fd; K cut into slices of 1024 on the host
+ *             (each padded to a multiple of 32), each slice in
  *             rocket-userspace's tile layout so a tile of output channels is
- *             a contiguous range of it
+ *             a contiguous range of it. The shares are disjoint, so the
+ *             weights take one copy in all, however many cores
  *   a call    M rows (decode M = 1) padded to a multiple of 4, every slice and
- *             every tile one task of ONE job on ONE fd, one wait, the int32
- *             slices summed in slice order, dequantised as above
+ *             every tile of a core's share one task of ONE job on that core's
+ *             fd, every job submitted before any wait, the int32 slices
+ *             summed in slice order, dequantised as above
  *
  * WHAT IT REFUSES, and the caller then takes the CPU path, which is the
  * reference itself: int4 (packed or CHARSIU_NPU_W4/W4V), a k factor (AWQ), a
@@ -52,8 +56,14 @@ struct charsiu_act;
  */
 struct npu3588 *npu3588_open(void);
 void npu3588_close(struct npu3588 *r);
-/* one line on stderr: calls, rows, tasks, refusals, time on the device */
+/*
+ * Two lines on stderr: calls, rows, tasks, refusals, time on the device; then
+ * the jobs and tasks each core ran.
+ */
 void npu3588_report(const struct npu3588 *r);
+/* core's job and task counts so far; -1 for a core the backend did not open */
+int npu3588_core_stats(const struct npu3588 *r, unsigned core,
+		       unsigned long *jobs, unsigned long *tasks);
 
 /* the reason t stays on the CPU, or NULL if this backend takes it */
 const char *npu3588_refuses(const struct npu_tensor *t);
