@@ -126,7 +126,7 @@ unsigned npu3588_rows_a_job(const struct npu3588 *r);
 struct npu3588_knobs {
 	int stream;              /* 0 off, 1 decode, 2 decode and batched */
 	unsigned stream_nt, dec_h, kslice, rows;
-	int regcache, flagwait;
+	int regcache, flagwait, kdiag, hostpool, fuse;
 };
 void npu3588_get_knobs(const struct npu3588 *r, struct npu3588_knobs *k);
 /* the forward passes' tokens, for the per-token figures in the summary */

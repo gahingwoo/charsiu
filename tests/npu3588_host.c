@@ -367,6 +367,8 @@ int main(void)
 	unsetenv("CHARSIU_NPU3588_KSLICE");
 	unsetenv("CHARSIU_NPU3588_REGCACHE");
 	unsetenv("CHARSIU_NPU3588_FLAG_WAIT");
+	unsetenv("CHARSIU_NPU3588_KDIAG");
+	unsetenv("CHARSIU_NPU3588_HOST_POOL");
 	printf("npu3588_host: the RK3588 w8a8 backend, NPU simulated, against npu_matvec\n");
 	r = npu3588_open();
 	if (!r) {
@@ -618,31 +620,53 @@ int main(void)
 			const char *env;
 			int head, stream;
 			unsigned dec_h, kslice;
-			int regcache, flagwait;
+			int regcache, flagwait, kdiag, hostpool, fuse;
 		} knobs[] = {
-			{ "", 1, 1, 1, 1024, 1, 1 },
-			{ "CHARSIU_NPU3588_STREAM=0", 1, 0, 1, 1024, 1, 1 },
-			{ "CHARSIU_NPU3588_DECODE_H=0", 1, 1, 4, 1024, 1, 1 },
-			{ "CHARSIU_NPU3588_DECODE_H=4", 0, 1, 4, 1024, 1, 1 },
-			{ "CHARSIU_NPU3588_REGCACHE=0", 0, 1, 1, 1024, 0, 1 },
-			{ "CHARSIU_NPU3588_FLAG_WAIT=0", 0, 1, 1, 1024, 1, 0 },
+			{ "", 1, 1, 1, 1024, 1, 1, 0, 0, 0 },
+			{ "CHARSIU_NPU3588_STREAM=0", 1, 0, 1, 1024, 1, 1, 0, 0, 0 },
+			{ "CHARSIU_NPU3588_DECODE_H=0", 1, 1, 4, 1024, 1, 1, 0, 0, 0 },
+			{ "CHARSIU_NPU3588_DECODE_H=4", 0, 1, 4, 1024, 1, 1, 0, 0, 0 },
+			{ "CHARSIU_NPU3588_REGCACHE=0", 0, 1, 1, 1024, 0, 1, 0, 0, 0 },
+			{ "CHARSIU_NPU3588_FLAG_WAIT=0", 0, 1, 1, 1024, 1, 0, 0, 0, 0 },
 			{ "CHARSIU_NPU3588_STREAM=0 CHARSIU_NPU3588_DECODE_H=0 "
-			  "CHARSIU_NPU3588_REGCACHE=0 CHARSIU_NPU3588_FLAG_WAIT=0", 1, 0, 4, 1024, 0, 0 },
-			{ "CHARSIU_NPU3588_STREAM=2", 0, 2, 1, 1024, 1, 1 },
-			{ "CHARSIU_NPU3588_STREAM=2 CHARSIU_NPU3588_STREAM_NT=320", 0, 2, 1, 1024, 1, 1 },
-			{ "CHARSIU_NPU3588_KSLICE=3072", 0, 1, 1, 3072, 1, 1 },
-			{ "CHARSIU_NPU3588_KSLICE=3072 CHARSIU_NPU3588_STREAM=0", 0, 0, 1, 3072, 1, 1 },
-			{ "CHARSIU_NPU3588_KSLICE=8192 CHARSIU_NPU3588_STREAM=2", 0, 2, 1, 8192, 1, 1 },
-			{ "CHARSIU_NPU3588_LEAN_SYNC=0 CHARSIU_NPU3588_LAYOUT=h", 0, 1, 1, 1024, 1, 1 },
+			  "CHARSIU_NPU3588_REGCACHE=0 CHARSIU_NPU3588_FLAG_WAIT=0", 1, 0, 4, 1024, 0, 0, 0, 0, 0 },
+			{ "CHARSIU_NPU3588_STREAM=2", 0, 2, 1, 1024, 1, 1, 0, 0, 0 },
+			{ "CHARSIU_NPU3588_STREAM=2 CHARSIU_NPU3588_STREAM_NT=320", 0, 2, 1, 1024, 1, 1, 0, 0, 0 },
+			{ "CHARSIU_NPU3588_KSLICE=3072", 0, 1, 1, 3072, 1, 1, 0, 0, 0 },
+			{ "CHARSIU_NPU3588_KSLICE=3072 CHARSIU_NPU3588_STREAM=0", 0, 0, 1, 3072, 1, 1, 0, 0, 0 },
+			{ "CHARSIU_NPU3588_KSLICE=8192 CHARSIU_NPU3588_STREAM=2", 0, 2, 1, 8192, 1, 1, 0, 0, 0 },
+			{ "CHARSIU_NPU3588_LEAN_SYNC=0 CHARSIU_NPU3588_LAYOUT=h", 0, 1, 1, 1024, 1, 1, 0, 0, 0 },
 			{ "CHARSIU_NPU3588_STREAM=0 CHARSIU_NPU3588_DECODE_H=0 "
 			  "CHARSIU_NPU3588_REGCACHE=0 CHARSIU_NPU3588_FLAG_WAIT=0 "
-			  "CHARSIU_NPU3588_LEAN_SYNC=0 CHARSIU_NPU3588_LAYOUT=h", 0, 0, 4, 1024, 0, 0 },
+			  "CHARSIU_NPU3588_LEAN_SYNC=0 CHARSIU_NPU3588_LAYOUT=h", 0, 0, 4, 1024, 0, 0, 0, 0, 0 },
+			/* the K diagonal and the host pool, and their off values */
+			{ "CHARSIU_NPU3588_KDIAG=1", 1, 1, 1, 1024, 1, 1, 1, 0, 0 },
+			{ "CHARSIU_NPU3588_KDIAG=0", 0, 1, 1, 1024, 1, 1, 0, 0, 0 },
+			{ "CHARSIU_NPU3588_KDIAG=1 CHARSIU_NPU3588_DECODE_H=0 "
+			  "CHARSIU_NPU3588_REGCACHE=0", 0, 1, 4, 1024, 0, 1, 1, 0, 0 },
+			{ "CHARSIU_NPU3588_KDIAG=1 CHARSIU_NPU3588_STREAM=0", 0, 0, 1, 1024, 1, 1, 1, 0, 0 },
+			{ "CHARSIU_NPU3588_KDIAG=1 CHARSIU_NPU3588_STREAM_NT=320", 0, 1, 1, 1024, 1, 1, 1, 0, 0 },
+			{ "CHARSIU_NPU3588_KDIAG=1 CHARSIU_NPU3588_KSLICE=512", 0, 1, 1, 512, 1, 1, 1, 0, 0 },
+			{ "CHARSIU_NPU3588_HOST_POOL=1", 1, 1, 1, 1024, 1, 1, 0, 1, 0 },
+			{ "CHARSIU_NPU3588_HOST_POOL=0", 0, 1, 1, 1024, 1, 1, 0, 0, 0 },
+			{ "CHARSIU_NPU3588_KDIAG=1 CHARSIU_NPU3588_HOST_POOL=1", 1, 1, 1, 1024, 1, 1, 1, 1, 0 },
+			/* the fused group, and its off value */
+			{ "CHARSIU_NPU3588_FUSE=1", 1, 1, 1, 1024, 1, 1, 0, 0, 1 },
+			{ "CHARSIU_NPU3588_FUSE=0", 0, 1, 1, 1024, 1, 1, 0, 0, 0 },
+			{ "CHARSIU_NPU3588_FUSE=1 CHARSIU_NPU3588_STREAM=0", 0, 0, 1, 1024, 1, 1, 0, 0, 1 },
+			{ "CHARSIU_NPU3588_FUSE=1 CHARSIU_NPU3588_DECODE_H=0 "
+			  "CHARSIU_NPU3588_REGCACHE=0", 0, 1, 4, 1024, 0, 1, 0, 0, 1 },
+			{ "CHARSIU_NPU3588_FUSE=1 CHARSIU_NPU3588_KDIAG=1 CHARSIU_NPU3588_HOST_POOL=1",
+			  1, 1, 1, 1024, 1, 1, 1, 1, 1 },
+			{ "CHARSIU_NPU3588_FUSE=1 CHARSIU_NPU3588_KDIAG=1 CHARSIU_NPU3588_STREAM=2 "
+			  "CHARSIU_NPU3588_LEAN_SYNC=0 CHARSIU_NPU3588_LAYOUT=h", 0, 2, 1, 1024, 1, 1, 1, 0, 1 },
 		};
 		static const char *names[] = {
 			"CHARSIU_NPU3588_STREAM", "CHARSIU_NPU3588_STREAM_NT",
 			"CHARSIU_NPU3588_DECODE_H", "CHARSIU_NPU3588_KSLICE",
 			"CHARSIU_NPU3588_REGCACHE", "CHARSIU_NPU3588_FLAG_WAIT",
 			"CHARSIU_NPU3588_LEAN_SYNC", "CHARSIU_NPU3588_LAYOUT",
+			"CHARSIU_NPU3588_KDIAG", "CHARSIU_NPU3588_HOST_POOL", "CHARSIU_NPU3588_FUSE",
 		};
 		const struct npu_tensor *g3[3] = { &ts[4], &ts[6], &ts[8] };
 		const unsigned nshape = sizeof(shapes) / sizeof(shapes[0]);
@@ -682,11 +706,56 @@ int main(void)
 					ok = kn.stream == knobs[q].stream && kn.dec_h == knobs[q].dec_h &&
 					     kn.kslice == knobs[q].kslice &&
 					     kn.regcache == knobs[q].regcache &&
-					     kn.flagwait == knobs[q].flagwait;
+					     kn.flagwait == knobs[q].flagwait &&
+					     kn.kdiag == knobs[q].kdiag && kn.hostpool == knobs[q].hostpool &&
+					     kn.fuse == knobs[q].fuse;
 					printf("  knobs read: stream %d, decode h %u, K slice %u, register "
-					       "cache %d, flag wait %d  %s\n", kn.stream, kn.dec_h, kn.kslice,
-					       kn.regcache, kn.flagwait, ok ? "as set" : "FAIL");
+					       "cache %d, flag wait %d, K diagonal %d, host pool %d, fuse %d  %s\n",
+					       kn.stream, kn.dec_h, kn.kslice, kn.regcache, kn.flagwait,
+					       kn.kdiag, kn.hostpool, kn.fuse, ok ? "as set" : "FAIL");
 					if (!ok)
+						fails++;
+				}
+				/*
+				 * The K diagonal must be what ran, not only an exact answer:
+				 * Qwen3-0.6B's down (K 3072) at M = 1 is ceil(ks * cn / 4096)
+				 * tasks on core 0 with it and ks without (streamed, width
+				 * 4096; core 0's share is 32 / nc groups of 32).
+				 */
+				/*
+				 * Pack q, gate and the slab first and in that order, so
+				 * under FUSE their shares lie back to back; on three
+				 * cores, streamed, the group at M = 1 is then one task on
+				 * core 0 (672 + 1024 + 1344 channels) and three without.
+				 */
+				for (unsigned i = 0; i < 3; i++)
+					if (npu3588_prepare(r, g3[i])) {
+						printf("  the group would not pack\n");
+						fails++;
+					}
+				if (nc == 3 && knobs[q].stream >= 1 && !strstr(knobs[q].env, "STREAM_NT")) {
+					unsigned want = knobs[q].fuse ? 1 : 3;
+					unsigned long t0 = 0, t1 = 0;
+
+					npu3588_core_stats(r, 0, NULL, &t0);
+					grp(r, g3, 3, 1, 1, 0x7, "q,gate,slab");
+					npu3588_core_stats(r, 0, NULL, &t1);
+					printf("  q,gate,slab at M = 1: core 0 ran %lu tasks, want %u  %s\n",
+					       t1 - t0, want, t1 - t0 == want ? "ok" : "FAIL");
+					if (t1 - t0 != want)
+						fails++;
+				}
+				if (knobs[q].stream == 1 && !strstr(knobs[q].env, "STREAM_NT")) {
+					unsigned ks = 3072 / knobs[q].kslice, cn0 = (32 / nc) * 32;
+					unsigned want = knobs[q].kdiag ? (ks * cn0 + 4095) / 4096 : ks;
+					unsigned long t0 = 0, t1 = 0;
+
+					npu3588_core_stats(r, 0, NULL, &t0);
+					one(r, &ts[7], 1, 1);
+					npu3588_core_stats(r, 0, NULL, &t1);
+					printf("  down at M = 1: core 0 ran %lu tasks, want %u  %s\n",
+					       t1 - t0, want, t1 - t0 == want ? "ok" : "FAIL");
+					if (t1 - t0 != want)
 						fails++;
 				}
 				for (unsigned s = 0; s < nshape; s++) {
@@ -700,6 +769,12 @@ int main(void)
 				grp(r, g3, 3, 1, 1, 0x7, "q,gate,slab");
 				grp(r, g3, 3, 1, 1, 0x7, "q,gate,slab");
 				grp(r, g3, 3, 64, 0, 0x7, "q,gate,slab");
+				/* q and the slab, with gate packed between: not back to back */
+				{
+					const struct npu_tensor *g2[2] = { &ts[4], &ts[8] };
+
+					grp(r, g2, 2, 1, 1, 0x3, "q,slab apart");
+				}
 				if (knobs[q].head && ts[nshape].q) {
 					one(r, &ts[nshape], 1, 1);
 					one(r, &ts[nshape], 1, 1);
