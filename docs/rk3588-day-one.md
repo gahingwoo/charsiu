@@ -133,6 +133,29 @@ rocket's choice, not the fd's.
   tasks: on the desk the token loop runs 135576 tasks on one core, 139104 on
   two and 165564 on three, because each share is tiled on its own.
 
+### 5a. Batched prefill: the layout of M
+
+A batched call has always put its M rows on the input HEIGHT (w = 1, h = M),
+the layout rocket-userspace runs. rk3588_gemm_bench times one job of the
+backend's shape in any layout and checks its int32 output exactly against
+the CPU first, so a fast wrong layout prints FAIL and no time:
+
+    ./run-bench-sweep.sh 50 > sweep.txt
+    ./rk3588_gemm_bench --k 1024 --n 3072 --m 128 --layout w --cores 3 --reps 50
+
+--layout is h (w = 1), w (M on the width, h = 1), wh (h = 4), whN (h = N) or
+WxH. The backend takes the same choice for batched calls only, decode stays
+w = 1, h = 4:
+
+    CHARSIU_NPU3588_LAYOUT=h|w|wh|whN    default h; anything else refused, read as h
+    CHARSIU_NPU3588_LEAN_SYNC=1          skip PREP_BO on in/reg and FINI_BO on out
+
+Both must pass step 3's hash (and 0 refused) at one and three cores before a
+time means anything; on the desk every value gives f0073e7c9771faf8. PREP_BO
+and FINI_BO take only a handle and sync the whole BO (rocket_accel.h), so
+their cost is the buffer's size; a batched call now has scratch of its own,
+so decode's buffers stay decode-sized.
+
 ## What is not supported on this backend yet
 
 int4, AWQ, grouped int8, A16, the fp16 attention mirror and speculation. Each

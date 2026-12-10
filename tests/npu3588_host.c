@@ -42,6 +42,16 @@
  * member alone does not, followed by single calls that must still be right;
  * and a group with one member refused (a k factor) and one of another k, both
  * left out with their outputs untouched while the rest still go as a group.
+ *
+ * LAYOUTS (CHARSIU_NPU3588_LAYOUT w, wh, wh8, wh1) at 1 and 3 cores, with the
+ * worker pool started so the host side fans out (the input packing, the
+ * slice sums, the quantisation and the dequant): the batched calls lay M on
+ * the width, decode stays w = 1. The simulator places pixel (y, x) of a w x h
+ * cube at row y * w + x from the program's own width and strides, so a
+ * backend that disagreed about the order of the pixels, or about which call
+ * gets which layout, fails here. A K of 3072 (three slices), a ragged K, odd
+ * M and a two-chunk M = 130 run in every layout, and a gate+up+head-slab
+ * group.
  */
 #define _POSIX_C_SOURCE 200809L
 #include <math.h>
@@ -344,6 +354,7 @@ int main(void)
 	unsetenv("CHARSIU_CALIB");
 	unsetenv("CHARSIU_NPU3588_CORES");
 	unsetenv("CHARSIU_NPU3588_SIM_FAIL");
+	unsetenv("CHARSIU_NPU3588_LAYOUT");
 	printf("npu3588_host: the RK3588 w8a8 backend, NPU simulated, against npu_matvec\n");
 	r = npu3588_open();
 	if (!r) {
@@ -535,6 +546,43 @@ int main(void)
 		npu_tensor_free(&sv);
 		npu_tensor_free(&sg);
 		npu_tensor_free(&su);
+	}
+	/* the batched layouts, with the pool running */
+	{
+		static const char *lays[] = { "w", "wh", "wh8", "wh1" };
+		static const unsigned lms[] = { 4, 7, 64, 124, 130 };
+		const struct npu_tensor *g3[3] = { &ts[4], &ts[6], &ts[8] };
+
+		charsiu_threads_start(4);
+		for (unsigned l = 0; l < sizeof(lays) / sizeof(lays[0]); l++)
+			for (unsigned nc = 1; nc <= 3; nc += 2) {
+				char v[4];
+
+				snprintf(v, sizeof(v), "%u", nc);
+				setenv("CHARSIU_NPU3588_CORES", v, 1);
+				setenv("CHARSIU_NPU3588_LAYOUT", lays[l], 1);
+				printf("npu3588_host: layout %s on %u core%s, pool of 4\n", lays[l],
+				       nc, nc > 1 ? "s" : "");
+				r = npu3588_open();
+				if (!r) {
+					printf("npu3588_host: the backend would not open\n");
+					fails++;
+					continue;
+				}
+				one(r, &ts[4], 1, 1);
+				for (unsigned i = 0; i < sizeof(lms) / sizeof(lms[0]); i++)
+					one(r, &ts[4], lms[i], 0);
+				one(r, &ts[7], 64, 0);      /* K = 3072: three slices */
+				one(r, &ts[7], 1, 1);
+				one(r, &ts[9], 7, 0);       /* ragged N and K */
+				one(r, &ts[9], 130, 0);
+				grp(r, g3, 3, 64, 0, 0x7, "q,gate,slab");
+				grp(r, g3, 3, 1, 1, 0x7, "q,gate,slab");
+				npu3588_report(r);
+				npu3588_close(r);
+			}
+		unsetenv("CHARSIU_NPU3588_LAYOUT");
+		unsetenv("CHARSIU_NPU3588_CORES");
 	}
 	for (unsigned i = 0; i < sizeof(ts) / sizeof(ts[0]); i++)
 		npu_tensor_free(&ts[i]);
