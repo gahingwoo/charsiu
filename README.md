@@ -88,25 +88,33 @@ On a TaishanPi 4M (Armbian edge 7.3.8, 2026-12-10) the NPU gives the CPU's
 exact logits on one, two and three cores (`CHARSIU_NPU3588_CORES`; the front
 door uses three):
 
-| Model (Q4_0 file, w8a8) | Arm | Decode tok/s | Prompt |
+| Model (Q4_0 file) | Arm | Decode tok/s | 164-token prompt |
 |---|---|---:|---:|
-| Qwen3-0.6B | CPU, 4 x A76 | 8.9 | 6.8 s |
-| | NPU, 200 MHz (mainline's clock) | 10.4 | 0.84 s |
-| | NPU, DVFS up to 1 GHz | 22.7 | 0.83 s |
-| Llama-3.2-1B | CPU, 4 x A76 | 4.9 | 22.6 s |
-| | NPU, DVFS up to 1 GHz | 15.8 | 0.98 s |
-| Qwen3-1.7B | CPU, 4 x A76 | 3.4 | 30.4 s |
-| | NPU, DVFS up to 1 GHz | 10.9 | 1.28 s |
+| Qwen3-0.6B | llama.cpp, CPU, Q4_0 | **56.1** | **0.56 s** |
+| | charsiu, CPU, w8a8 | 20.6 | 3.3 s |
+| | charsiu, NPU, w8a8 | 22.7 | 0.62 s |
+| Llama-3.2-1B | llama.cpp, CPU, Q4_0 | **30.0** | 1.02 s |
+| | charsiu, CPU, w8a8 | 15.4 | 7.5 s |
+| | charsiu, NPU, w8a8 | 16.2 | **0.81 s** |
+| Qwen3-1.7B | llama.cpp, CPU, Q4_0 | **19.3** | 1.69 s |
+| | charsiu, CPU, w8a8 | 10.8 | 10.2 s |
+| | charsiu, NPU, w8a8 | 11.3 | **1.09 s** |
 
-Three cores, a 164-token prompt (165 for Llama) then 64 decoded tokens (32
-for the two CPU rows of the larger models), `--spec 0`, medians of three, all
-from one boot. The CPU arm is charsiu's own w8a8 CPU path, not llama.cpp.
+One boot, CPU governor `performance`, every CPU arm 4 threads on the four
+A76 (`taskset -c 4-7`), the NPU on three cores with DVFS up to 1 GHz.
+charsiu: a 164-token prompt then 64 decoded tokens, `--spec 0`, NPU medians
+of three. llama.cpp 648018d: `llama-bench -p 164 -n 64 -t 4 -r 3` (its decode
+starts from an empty context).
 
-Every model in the table gives the CPU's exact logits on the NPU. The bigger the
-model, the bigger the NPU's lead over that CPU path: decode 3.2x and the
-prompt 23-24x at 1-1.7B.
+On this board llama.cpp's CPU Q4_0 path decodes faster than charsiu's NPU
+(1.7x to 2.5x): the RK3588 NPU has no int4, so charsiu streams int8 weights,
+twice Q4_0's bytes. The NPU wins the prompt from 1B up (1.3x at 1B, 1.55x at
+1.7B against llama.cpp) and gives exactly the logits of charsiu's own CPU
+w8a8 path. An earlier
+version of this table ran the CPU under the `ondemand` governor, which
+throttled the CPU arm by 2-3x and overstated the NPU's lead.
 
-Mainline pins the NPU clock at 200 MHz. The DVFS rows need Igor Paunovic's
+Mainline pins the NPU clock at 200 MHz. The NPU rows need Igor Paunovic's
 rocket DVFS series, which is posted but not merged. Weights are packed for the
 NPU at load, so loading takes longer (about 4 s for 0.6B, 9 s for 1B, 13 s for
 1.7B). int4, AWQ and speculation stay on the CPU there. Checks and numbers:
