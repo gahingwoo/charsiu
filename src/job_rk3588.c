@@ -22,6 +22,13 @@
  * not fit the CBUF beside the weights. That path is not ported, and
  * rk3588_emit_matmul refuses a shape that would need it.
  *
+ * WEIGHT STREAMING (rk3588_mm.wstream, the i32 arm only) is rocket-userspace's
+ * default int8 plan: the same program, with a weight cube larger than the
+ * banks the input leaves, so one task covers up to RK3588_STREAM_NMAX
+ * channels (stream_fits below says exactly what is allowed and where each
+ * condition comes from). tools/rk3588_rku_diff.sh --stream holds those
+ * programs equal to gen_gemm_int8's at the full width.
+ *
  * THE int32 ARM (mm->out_i32) is a second program, and it is not Mesa's. It is
  * rocket-userspace's gen_gemm_int8 with emit_conv_task (src/npu_regcmd.c,
  * Copyright (C) 2026 The rocket-userspace authors, MIT; read at 3f20be2,
@@ -280,12 +287,55 @@ static int fits_one_task(const struct rk3588_mm *mm, unsigned n)
 	       data_banks(mm) <= RK3588_CBUF_BANKS - wb;
 }
 
+unsigned rk3588_stream_weight_banks(unsigned k)
+{
+	unsigned atom = DIV_ROUND_UP(k * 32, RK3588_CBUF_BANK_SIZE);
+
+	return atom < 2 ? 2 : atom;
+}
+
+/*
+ * WEIGHT STREAMING (mm->wstream), rocket-userspace's mm_cbuf as gen_gemm_int8
+ * calls it (src/npu_regcmd.c at 12254e4: mm_cbuf(&t, M * K, slack 1,
+ * stream_extra 1, weight_reuse 0)). The banks are split exactly as the
+ * whole-tile i32 program splits them (data_banks(): ceil(M * K / bank) plus
+ * the slack, the weights the rest), and the stream that results is the same
+ * stream; only the test of whether n channels fit is theirs:
+ *   - the input and its slack leave at least one bank     (their -1)
+ *   - one kernel, K bytes, fits one bank                  (their -2)
+ *   - weights that fit their banks: one ordinary task
+ *   - weights that do not: the CNA streams them, which needs
+ *     rk3588_stream_weight_banks(K) + 1 banks              (their -3)
+ *   - at most RK3588_STREAM_NMAX channels either way: their planner's cap
+ *     (MM_STREAM_NT_MAX, the widest measured), which their generator does not
+ *     check, so a wider whole-weight task would be emitted there and not here
+ * No slack is refused: every int8 stream they measured had it.
+ */
+static int stream_fits(const struct rk3588_mm *mm, unsigned n)
+{
+	unsigned db = data_banks(mm), wb;
+
+	if (!mm->out_i32 || !mm->in_slack || n > RK3588_STREAM_NMAX)
+		return 0;
+	if (db > RK3588_CBUF_BANKS - 1 || mm->k > RK3588_CBUF_BANK_SIZE)
+		return 0;
+	wb = RK3588_CBUF_BANKS - db;
+	if ((size_t)mm->k * n <= (size_t)wb * RK3588_CBUF_BANK_SIZE)
+		return 1;
+	return wb >= rk3588_stream_weight_banks(mm->k) + 1;
+}
+
+static int task_fits(const struct rk3588_mm *mm, unsigned n)
+{
+	return mm->wstream ? stream_fits(mm, n) : fits_one_task(mm, n);
+}
+
 unsigned rk3588_max_tile_n(const struct rk3588_mm *mm)
 {
 	unsigned nt = 0;
 
 	for (unsigned n = 32; n <= ALIGN_UP(mm->n, 32); n += 32) {
-		if (!fits_one_task(mm, n))
+		if (!task_fits(mm, n))
 			break;
 		nt = n;
 	}
@@ -303,7 +353,7 @@ unsigned rk3588_plan_tiles(const struct rk3588_mm *mm, unsigned nt,
 
 	if (!nt)
 		nt = rk3588_max_tile_n(mm);
-	if (!nt || nt % 32 || !fits_one_task(mm, MIN(nt, mm->n)))
+	if (!nt || nt % 32 || !task_fits(mm, MIN(nt, mm->n)))
 		return 0;
 	if (mm->out_i32 && (mm->n % 32 || mm->k % RK3588_I32_KALIGN))
 		return 0;
@@ -382,8 +432,14 @@ size_t rk3588_emit_matmul(const struct rk3588_mm *mm, uint64_t *out, size_t max)
 		return 0;
 	if (i32 && (mm->k % RK3588_I32_KALIGN || mm->n % 32))
 		return 0;
-	/* rkt_split_tasks: one task when the whole input fits beside the weights */
-	if (!fits_one_task(mm, mm->n))
+	/*
+	 * rkt_split_tasks: one task when the whole input fits beside the
+	 * weights; or, streaming, rocket-userspace's rule (stream_fits). The
+	 * Mesa control never streams.
+	 */
+	if (mm->wstream && !i32)
+		return 0;
+	if (!task_fits(mm, mm->n))
 		return 0;
 	con0 = ((RK3588_CBUF_BANKS - in_banks) << 4) | in_banks;
 

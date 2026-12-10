@@ -4,10 +4,11 @@
  * The RK3588 stream as text, one 64-bit word a line, for diffing it against
  * another encoder's (tools/rk3588_rku_diff.sh does rocket-userspace's).
  *
- *   rk3588_emit_dump [--i32] [--slack S] [--w W] M K N
+ *   rk3588_emit_dump [--i32] [--slack S] [--w W] [--stream] M K N
  *
  * M = w * h rows (w = 1 unless --w), and the stream is the one task for the
- * first N tile when N does not fit one (the tile width goes to stderr). Every
+ * first N tile when N does not fit one (the tile width goes to stderr).
+ * --stream sets rk3588_mm.wstream (weight streaming, the i32 arm only). Every
  * line is `target register value` in hex; the addresses are fixed, input
  * 0x10000000, weights 0x20000000, output 0x30000000, bias 0x40000000, so two
  * encoders given the same ones can be compared byte for byte.
@@ -42,13 +43,16 @@ int main(int argc, char **argv)
 			mm.out_i32 = 1;
 		else if (!strcmp(argv[a], "--slack") && a + 1 < argc)
 			mm.in_slack = (unsigned)atoi(argv[++a]);
+		else if (!strcmp(argv[a], "--stream"))
+			mm.wstream = 1;
 		else if (!strcmp(argv[a], "--w") && a + 1 < argc)
 			w = (unsigned)atoi(argv[++a]);
 		else
 			break;
 	}
 	if (argc - a != 3 || !w) {
-		fprintf(stderr, "usage: rk3588_emit_dump [--i32] [--slack S] [--w W] M K N\n");
+		fprintf(stderr, "usage: rk3588_emit_dump [--i32] [--slack S] [--w W] [--stream] "
+			"M K N\n");
 		return 2;
 	}
 	m = (unsigned)atoi(argv[a]);

@@ -5,7 +5,7 @@
 # charsiu's RK3588 int32 program against rocket-userspace's gen_gemm_int8,
 # word for word, with no board.
 #
-#   tools/rk3588_rku_diff.sh ROCKET_USERSPACE_DIR [--control]
+#   tools/rk3588_rku_diff.sh ROCKET_USERSPACE_DIR [--control | --stream]
 #
 # rocket-userspace (MIT) reports its int8 -> int32 matmul bit-exact on RK3588
 # boards, and its encoder runs on any host. So before a board sees the i32
@@ -17,10 +17,17 @@
 # (it requantises), so the differences are the list of what the two
 # encoders disagree on rather than a failure.
 #
+# --stream diffs charsiu's weight-streaming i32 program (rk3588_mm.wstream)
+# over the batched shapes: rocket-userspace's gen_gemm_int8 streams on its own
+# whenever the weights exceed their banks (mm_cbuf, from 12254e4 on; an older
+# checkout refuses those shapes, which fails here), so both sides are asked for
+# the full width up to 4096 channels. There a shape both sides refuse (the input
+# leaves too few banks to stream) agrees; one side alone refusing is a failure.
+#
 # N wider than one task: charsiu tiles N, so both sides are asked for the
 # first tile's width.
 set -u
-RKU=${1:?usage: rk3588_rku_diff.sh ROCKET_USERSPACE_DIR [--control]}
+RKU=${1:?usage: rk3588_rku_diff.sh ROCKET_USERSPACE_DIR [--control | --stream]}
 MODE=${2:-}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${TMPDIR:-/tmp}/rk3588_rku_diff.$$
@@ -34,12 +41,24 @@ gcc -O1 -std=gnu11 -I"$RKU/include" -I"$RKU/src" -o "$OUT/rku_gemm_dump" \
 	"$RKU/src/rocket_sysfs.c" -lpthread || exit 2
 echo "rocket-userspace $(git -C "$RKU" log -1 --format='%h %cs' 2>/dev/null || echo '(not a git checkout)')"
 
-if [ "$MODE" = --control ]; then ARM=""; else ARM="--i32 --slack 1"; fi
-same=0; differ=0; refused=0
-for m in 1 4 16; do for k in 64 1024 2048; do for n in 32 512 2048; do
+case "$MODE" in
+--control) ARM=""
+	MS="1 4 16"; KS="64 1024 2048"; NS="32 512 2048" ;;
+--stream) ARM="--i32 --slack 1 --stream"
+	MS="1 4 16 64 128"; KS="64 1024 2048 3072 8192"; NS="32 512 1024 2048 3072 4096 8192" ;;
+*) ARM="--i32 --slack 1"
+	MS="1 4 16"; KS="64 1024 2048"; NS="32 512 2048" ;;
+esac
+same=0; differ=0; refused=0; both=0
+for m in $MS; do for k in $KS; do for n in $NS; do
 	tag="M=$m K=$k N=$n"
 	# shellcheck disable=SC2086
 	if ! "$ROOT/build/rk3588_emit_dump" $ARM "$m" "$k" "$n" > "$OUT/ours" 2> "$OUT/err"; then
+		if [ "$MODE" = --stream ] &&
+		   ! ROCKET_CHIP=rk3588 ROCKET_LOG_LEVEL=error "$OUT/rku_gemm_dump" "$m" "$k" "$n" \
+				> /dev/null 2> "$OUT/err2"; then
+			echo "  $tag  both refuse: $(cat "$OUT/err2")"; both=$((both + 1)); continue
+		fi
 		echo "  $tag  charsiu refused: $(cat "$OUT/err")"; refused=$((refused + 1)); continue
 	fi
 	nt=$(sed -n 's/.*first tile of \([0-9]*\).*/\1/p' "$OUT/err")
@@ -67,6 +86,7 @@ for m in 1 4 16; do for k in 64 1024 2048; do for n in 32 512 2048; do
 	no=$(wc -l < "$OUT/ours"); nr=$(wc -l < "$OUT/rku")
 	[ "$no" != "$nr" ] && echo "      (and the write counts differ: repeated writes on one side)"
 done; done; done
-echo "rk3588_rku_diff: $same identical, $differ different, $refused refused"
+echo "rk3588_rku_diff${MODE:+ $MODE}: $same identical, $differ different, $refused refused" \
+	"${both:+($both refused by both)}"
 [ "$MODE" = --control ] && exit 0
 [ "$differ" = 0 ] && [ "$refused" = 0 ]

@@ -63,7 +63,38 @@ struct rk3588_mm {
 	 * rows". 0 is Mesa's split, which the int8 control runs.
 	 */
 	unsigned out_i32, in_slack;
+
+	/*
+	 * wstream (out_i32 only): WEIGHT STREAMING, rocket-userspace's int8
+	 * plan by default (src/npu_regcmd.c mm_cbuf and gen_gemm_int8 at
+	 * 12254e4). The program is word for word the whole-tile one; what
+	 * changes is the shape it is allowed to describe. CBUF_CON0 still
+	 * splits the banks input first (ceil(M * K / bank) + in_slack) and
+	 * weights the rest, but CNA_WEIGHT_SIZE0 may be LARGER than the weight
+	 * banks: the input stays resident and the CNA cycles the weight cube
+	 * through its banks, so one task covers N channels where the whole-tile
+	 * rule cuts them into tasks of what fits beside the input. Their rule,
+	 * and so this one: a kernel (K bytes) fits one bank, the input and its
+	 * slack leave at least one bank, and a streamed cube needs
+	 * rk3588_stream_weight_banks(K) + 1 weight banks (below it a task does
+	 * not complete; at exactly the floor int8 ran to the watchdog), and a
+	 * task is at most RK3588_STREAM_NMAX channels (their planner's cap, the
+	 * widest they measured). With
+	 * the weights fitting their banks it is rocket-userspace's whole-tile
+	 * split, which can take a few more channels than Mesa's (no extra weight
+	 * bank). WEIGHT_REUSE is never set.
+	 */
+	unsigned wstream;
 };
+
+/* the widest streamed task rocket-userspace measured (MM_STREAM_NT_MAX) */
+#define RK3588_STREAM_NMAX 4096u
+/*
+ * The weight banks a streamed cube of K-byte kernels must at least have: one
+ * whole 32-kernel atom resident, never fewer than two (npu_stream_weight_banks).
+ * A wstream task takes one more.
+ */
+unsigned rk3588_stream_weight_banks(unsigned k);
 
 size_t rk3588_input_bytes(const struct rk3588_mm *mm);
 size_t rk3588_weight_bytes(const struct rk3588_mm *mm);
@@ -108,7 +139,10 @@ struct rk3588_tile {
 	size_t woff;
 };
 
-/* the widest tile that fits one task, a multiple of 32; 0 if none does */
+/*
+ * the widest tile that fits one task, a multiple of 32; 0 if none does. With
+ * mm->wstream it is the widest streamed task, at most RK3588_STREAM_NMAX.
+ */
 unsigned rk3588_max_tile_n(const struct rk3588_mm *mm);
 
 /*

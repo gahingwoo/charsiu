@@ -373,8 +373,9 @@ $(BUILD)/soc_guard: tests/soc_guard.c src/device.c | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^
 
 # The int32 arm's host half: its layouts against rocket-userspace's, and a
-# simulated NPU through the tiles, exact against the CPU.
-$(BUILD)/rk3588_i32_host: tests/rk3588_i32_host.c src/job_rk3588.c | $(BUILD)
+# simulated NPU through the tiles, exact against the CPU; and the simulator's
+# CBUF rules, each made to refuse.
+$(BUILD)/rk3588_i32_host: tests/rk3588_i32_host.c src/job_rk3588.c src/npu3588_sim.c | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ -lm
 
 # THE RK3588 BACKEND ON THE DESK. Both are built with CHARSIU_RK3588_SIM, which

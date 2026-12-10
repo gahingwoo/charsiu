@@ -30,6 +30,31 @@
  * DPU_DST_SURF_STRIDE agreeing with that cube; whether the CNA reads a wide
  * cube that way at every M is the board's question (rk3588_gemm_bench).
  *
+ * THE CBUF. The arithmetic does not depend on how the CNA stages its
+ * operands, but whether a task completes does, so CNA_CBUF_CON0 is held to
+ * the rules the board and rocket-userspace established, and a task outside
+ * them is refused, not computed (on silicon it hangs to the watchdog or
+ * garbles rows, and nothing here can say which bytes it would write):
+ *   - the data and weight banks sum to at most 12;
+ *   - the input, M * K bytes, fits its data banks with ONE BANK TO SPARE
+ *     (the int8 feature DMA reads a bank past ceil(bytes / bank) and garbles
+ *     the tail rows without it, rocket-userspace's ROCKET_I8_FDBANK_EXTRA
+ *     sweep);
+ *   - one kernel (CNA_WEIGHT_SIZE1, K bytes) fits one bank;
+ *   - a weight cube larger than its banks is STREAMED: the input stays
+ *     resident and the CNA cycles the kernel groups through the weight banks
+ *     (rocket-userspace's default int8 plan, bit-exact on their RK3588 boards).
+ *     It reads the same bytes in the same layout as a cube that fits, so the
+ *     sum below is the same; what it needs is max(2, ceil(32 K / bank)) + 1
+ *     weight banks (one fewer did not complete, and int8 at exactly that ran to
+ *     the watchdog, tests/weight_stream_probe there), at most 4096 channels
+ *     (the widest they measured), and no WEIGHT_REUSE;
+ *   - DATA_REUSE and WEIGHT_REUSE read what an EARLIER task left in the CBUF,
+ *     which this model does not keep, so either bit is refused.
+ * What the model cannot see is the order the streamed CNA fetches in and its
+ * timing; a streamed task in a layout rocket-userspace never ran (w > 1) is
+ * held to the same rules and is the board's question.
+ *
  * Only the int32 arm: anything else is refused with a reason, not
  * approximated.
  */
@@ -75,6 +100,10 @@ static int32_t dot8(const int8_t *a, const int8_t *b, unsigned n)
 	return s;
 }
 
+#define CBUF_BANKS     12u
+#define CBUF_BANK_SIZE 32768u
+#define STREAM_NMAX    4096u
+
 #define NEED(reg, var) \
 	do { if (!reg_last(words, n, (reg), &(var))) { *why = "a register the program needs is not written"; return -1; } } while (0)
 
@@ -84,7 +113,8 @@ int rk3588_sim_task(const uint64_t *words, size_t n, rk3588_sim_resolve res,
 	uint32_t size0 = 0, size1 = 0, wsize0 = 0, chan = 0, fmt = 0, bs = 0, bn = 0;
 	uint32_t ew = 0, brdma = 0, cvt0 = 0;
 	uint32_t cvt_off = 0, cvt_scale = 0, cvt_shift = 0, line = 0, dsurf = 0, dout0 = 0;
-	uint32_t in_addr = 0, w_addr = 0, out_addr = 0, opn = 0;
+	uint32_t in_addr = 0, w_addr = 0, out_addr = 0, opn = 0, cbuf0 = 0, wsize1 = 0;
+	unsigned dbank, wbank;
 	unsigned w, h, k, ic, nch, oc;
 	size_t in_surf, in_len, w_len, out_surf, out_len, px;
 	const int8_t *in, *wt;
@@ -100,6 +130,7 @@ int rk3588_sim_task(const uint64_t *words, size_t n, rk3588_sim_resolve res,
 	NEED(0x104c, cvt0);    NEED(0x4080, cvt_off); NEED(0x4084, cvt_scale);
 	NEED(0x4088, cvt_shift); NEED(0x107c, line);  NEED(0x4024, dsurf);
 	NEED(0x3014, dout0);
+	NEED(0x1040, cbuf0);   NEED(0x1034, wsize1);
 	NEED(0x1070, in_addr); NEED(0x1110, w_addr);  NEED(0x4020, out_addr);
 	for (size_t i = 0; i < n; i++)
 		if ((words[i] >> 48) == 0x81 && (words[i] & 0xffff) == 0x0008)
@@ -138,6 +169,41 @@ int rk3588_sim_task(const uint64_t *words, size_t n, rk3588_sim_resolve res,
 		return -1;
 	}
 	px = (size_t)w * h;
+
+	/* the CBUF: see the head of this file */
+	dbank = cbuf0 & 0xf;
+	wbank = (cbuf0 >> 4) & 0xf;
+	if (cbuf0 & (3u << 12)) {
+		*why = "DATA_REUSE or WEIGHT_REUSE reads an earlier task's CBUF, which is not modelled";
+		return -1;
+	}
+	if (!dbank || !wbank || dbank + wbank > CBUF_BANKS) {
+		*why = "CNA_CBUF_CON0 splits more banks than the CBUF has, or gives a side none";
+		return -1;
+	}
+	if ((px * k + CBUF_BANK_SIZE - 1) / CBUF_BANK_SIZE + 1 > dbank) {
+		*why = "the input does not fit its data banks with the bank the int8 DMA reads past it";
+		return -1;
+	}
+	if (wsize1 != k || k > CBUF_BANK_SIZE) {
+		*why = "CNA_WEIGHT_SIZE1 is not one K-byte kernel that fits a bank";
+		return -1;
+	}
+	if ((size_t)wsize0 > (size_t)wbank * CBUF_BANK_SIZE) {
+		unsigned atom = (k * 32 + CBUF_BANK_SIZE - 1) / CBUF_BANK_SIZE;
+
+		if (atom < 2)
+			atom = 2;
+		if (wbank < atom + 1) {
+			*why = "a streamed weight cube below its bank floor: on the board it does not complete";
+			return -1;
+		}
+		if (nch > STREAM_NMAX) {
+			*why = "a streamed task wider than any measured (4096 channels)";
+			return -1;
+		}
+	}
+
 	in_surf = (size_t)line * 4 * h;
 	out_surf = (size_t)(dsurf >> 4) * 16;
 	if ((size_t)line * 4 != (size_t)w * 16 || out_surf < px * 16) {
