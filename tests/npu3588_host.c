@@ -34,6 +34,14 @@
  * have run one, so a split that put everything on one core fails. Then a
  * core's job is made to fail (CHARSIU_NPU3588_SIM_FAIL): the call must be
  * refused, and so must the next one, because the backend is off.
+ *
+ * GROUPS (npu3588_matvec_group, npu3588_matmul_group) at 1, 2 and 3 cores:
+ * Qwen3-0.6B's q, k, v and gate, up as one round, every member held to its own
+ * reference, the same bits as alone; one job a core per round (counted); a
+ * gate+up round at M = 16 whose output passes the big-scratch line while each
+ * member alone does not, followed by single calls that must still be right;
+ * and a group with one member refused (a k factor) and one of another k, both
+ * left out with their outputs untouched while the rest still go as a group.
  */
 #define _POSIX_C_SOURCE 200809L
 #include <math.h>
@@ -200,6 +208,107 @@ out:
 	free(X); free(R); free(Y); free(q1);
 }
 
+/*
+ * ng tensors as one group, m rows; want is the mask of members the backend
+ * must take. Each taken member against its own reference, the others
+ * untouched; core 0 must have run exactly one job a round.
+ */
+static void grp(struct npu3588 *r, const struct npu_tensor *const *g, unsigned ng,
+		unsigned m, int via_matvec, unsigned want, const char *label)
+{
+	unsigned k = (unsigned)g[0]->k, nb = (k + 31) / 32, got = 0, rounds;
+	float *X = malloc((size_t)m * k * sizeof(*X));
+	int8_t *q1 = malloc((size_t)m * nb * 32);
+	float *R[NPU3588_GROUP_MAX] = { 0 }, *Y[NPU3588_GROUP_MAX] = { 0 };
+	unsigned long j0 = 0, j1 = 0;
+	struct charsiu_act a;
+	int bad = 0;
+
+	for (unsigned i = 0; i < ng; i++) {
+		size_t cells = (size_t)m * g[i]->n;
+
+		R[i] = malloc(cells * sizeof(float));
+		Y[i] = malloc(cells * sizeof(float));
+		if (!R[i] || !Y[i])
+			bad = 1;
+		else
+			memset(Y[i], 0x5a, cells * sizeof(float));
+	}
+	if (!X || !q1 || bad) {
+		printf("  out of memory\n");
+		fails++;
+		goto out;
+	}
+	for (size_t i = 0; i < (size_t)m * k; i++)
+		X[i] = act_value();
+	npu3588_core_stats(r, 0, &j0, NULL);
+	for (unsigned y = 0; y < m; y++) {
+		float *ys[NPU3588_GROUP_MAX];
+
+		memset(&a, 0, sizeof(a));
+		a.f = X + (size_t)y * k;
+		a.n = (int)k;
+		a.nb = (int)nb;
+		a.q1 = q1 + (size_t)y * nb * 32;
+		a.npu_ok = 1;
+		charsiu_act_q1(&a);
+		for (unsigned i = 0; i < ng; i++) {
+			ys[i] = Y[i] + (size_t)y * g[i]->n;
+			if ((want >> i) & 1)
+				npu_matvec(g[i], &a, R[i] + (size_t)y * g[i]->n, 0, g[i]->n);
+		}
+		if (via_matvec) {
+			unsigned d = npu3588_matvec_group(r, g, ng, &a, ys);
+
+			got = y ? got & d : d;
+		}
+	}
+	if (!via_matvec)
+		got = npu3588_matmul_group(r, g, ng, X, m, Y);
+	npu3588_core_stats(r, 0, &j1, NULL);
+	rounds = via_matvec ? m : (m + NPU3588_MMAX - 1) / NPU3588_MMAX;
+	printf("  group %-14s M=%-3u %-7s mask %#x (want %#x), core 0 ran %lu jobs for %u rounds  %s\n",
+	       label, m, via_matvec ? "matvec" : "matmul", got, want, j1 - j0, rounds,
+	       got == want && j1 - j0 == rounds ? "ok" : "FAIL");
+	if (got != want || j1 - j0 != rounds)
+		fails++;
+	for (unsigned i = 0; i < ng; i++) {
+		unsigned n = (unsigned)g[i]->n;
+		size_t cells = (size_t)m * n, diff = 0, rot = 0, d;
+
+		if (!((want >> i) & 1)) {
+			uint32_t poison;
+
+			memset(&poison, 0x5a, sizeof(poison));
+			for (size_t c = 0; c < cells; c++)
+				diff += memcmp(&Y[i][c], &poison, sizeof(poison)) != 0;
+			printf("    member %u (N=%u K=%u) left out: %zu of %zu written  %s\n",
+			       i, n, (unsigned)g[i]->k, diff, cells, diff ? "FAIL" : "untouched");
+			if (diff)
+				fails++;
+			continue;
+		}
+		for (size_t c = 0; c < cells; c++) {
+			diff += memcmp(&Y[i][c], &R[i][c], sizeof(float)) != 0;
+			rot += memcmp(&Y[i][c], &R[i][c - c % n + (c % n + 1) % n],
+				      sizeof(float)) != 0;
+		}
+		d = distinct(Y[i], cells);
+		printf("    member %u (N=%u K=%u): %zu of %zu differ, %zu distinct, shifted %zu differ  %s\n",
+		       i, n, k, diff, cells, d, rot,
+		       !diff && rot * 2 > cells && d * 2 > cells ? "BIT-IDENTICAL" : "FAIL");
+		if (diff || rot * 2 <= cells || d * 2 <= cells)
+			fails++;
+	}
+out:
+	for (unsigned i = 0; i < ng; i++) {
+		free(R[i]);
+		free(Y[i]);
+	}
+	free(X);
+	free(q1);
+}
+
 int main(void)
 {
 	/* N x K, then the M to run */
@@ -363,6 +472,69 @@ int main(void)
 		unsetenv("CHARSIU_NPU3588_SIM_FAIL");
 		unsetenv("CHARSIU_NPU3588_CORES");
 		npu_tensor_free(&small);
+	}
+
+	/* groups: Qwen3-0.6B's q, k, v and gate, up as one round */
+	{
+		static struct npu_tensor kk, vv, up, sq, sk, sv, sg, su;
+		static float kdummy[1024];
+		struct npu_tensor refused;
+
+		/* and SmolVLM-256M's (llama): K = 576 is one slice of 18 atoms */
+		if (build(&kk, 1024, 1024) || build(&vv, 1024, 1024) || build(&up, 3072, 1024) ||
+		    build(&sq, 576, 576) || build(&sk, 192, 576) || build(&sv, 192, 576) ||
+		    build(&sg, 1536, 576) || build(&su, 1536, 576)) {
+			printf("  the group tensors would not build\n");
+			fails++;
+		} else {
+			const struct npu_tensor *qkv[3] = { &ts[4], &kk, &vv };
+			const struct npu_tensor *gu[2] = { &ts[6], &up };
+			/* q refused (a k factor), k of another k (o: 1024 x 2048), v in */
+			const struct npu_tensor *mixed[4] = { &refused, &ts[5], &kk, &vv };
+			const struct npu_tensor *sqkv[3] = { &sq, &sk, &sv };
+			const struct npu_tensor *sgu[2] = { &sg, &su };
+
+			refused = ts[4];
+			refused.kscale = kdummy;
+			for (unsigned nc = 1; nc <= 3; nc++) {
+				char v[4];
+
+				snprintf(v, sizeof(v), "%u", nc);
+				setenv("CHARSIU_NPU3588_CORES", v, 1);
+				printf("npu3588_host: groups on %u core%s\n", nc, nc > 1 ? "s" : "");
+				r = npu3588_open();
+				if (!r) {
+					printf("npu3588_host: the backend would not open\n");
+					fails++;
+					continue;
+				}
+				grp(r, qkv, 3, 1, 1, 0x7, "q,k,v");
+				grp(r, qkv, 3, 4, 0, 0x7, "q,k,v");
+				grp(r, qkv, 3, 130, 0, 0x7, "q,k,v");
+				grp(r, gu, 2, 1, 1, 0x3, "gate,up");
+				grp(r, gu, 2, 16, 0, 0x3, "gate,up big");
+				/* single calls after the big round: the small scratch is back */
+				one(r, &ts[4], 1, 1);
+				one(r, &kk, 4, 0);
+				grp(r, mixed, 4, 1, 1, 0xc, "refused+k");
+				grp(r, mixed, 4, 4, 0, 0xc, "refused+k");
+				grp(r, sqkv, 3, 1, 1, 0x7, "smol q,k,v");
+				grp(r, sqkv, 3, 7, 0, 0x7, "smol q,k,v");
+				grp(r, sgu, 2, 1, 1, 0x3, "smol gate,up");
+				grp(r, sgu, 2, 64, 0, 0x3, "smol gate,up");
+				npu3588_report(r);
+				npu3588_close(r);
+			}
+			unsetenv("CHARSIU_NPU3588_CORES");
+		}
+		npu_tensor_free(&kk);
+		npu_tensor_free(&vv);
+		npu_tensor_free(&up);
+		npu_tensor_free(&sq);
+		npu_tensor_free(&sk);
+		npu_tensor_free(&sv);
+		npu_tensor_free(&sg);
+		npu_tensor_free(&su);
 	}
 	for (unsigned i = 0; i < sizeof(ts) / sizeof(ts[0]); i++)
 		npu_tensor_free(&ts[i]);
