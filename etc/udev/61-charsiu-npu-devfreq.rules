@@ -1,0 +1,6 @@
+# charsiu raises the RK3588 NPU's devfreq min_freq to max_freq while it holds
+# the NPU and gives it back at close (src/npu3588.c, clock_hold): under the
+# simple_ondemand governor a prompt starts at 200 MHz and ran about a third
+# slower (r447). min_freq is root-only by default; give it to the group that
+# can open the NPU. Nothing changes until charsiu writes it.
+SUBSYSTEM=="devfreq", KERNEL=="fdab0000.npu", RUN+="/bin/chgrp render /sys/class/devfreq/%k/min_freq", RUN+="/bin/chmod g+w /sys/class/devfreq/%k/min_freq"

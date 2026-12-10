@@ -46,9 +46,16 @@ for c in 1 3; do
 	run 0 --k 1024 --n 9000 --m 1 --layout 1x1 --stream 1024 --cores "$c"
 	run 0 --k 1000 --n 100 --m 7 --layout wh --stream 4096 --cores "$c"
 	run 0 --k 2048 --n 1024 --m 1 --layout 1x1 --kslice 2048 --cores "$c"
+	# the K diagonal (one task a core over every slice), and a queue of jobs
+	run 0 --k 3072 --n 1024 --m 1 --layout 1x1 --stream 4096 --kdiag 1 --cores "$c"
+	run 0 --k 6144 --n 2048 --m 1 --layout 1x1 --stream 4096 --kdiag 1 --cores "$c"
+	run 0 --k 3072 --n 1000 --m 1 --layout 1x1 --stream 4096 --kdiag 1 --kslice 512 --cores "$c"
+	run 0 --k 32 --n 96 --m 1 --layout 1x1 --queue 8 --cores "$c"
 done
 run 1 --k 64 --n 32 --m 2048 --layout w
 run 2 --k 64 --n 32 --m 8 --layout bogus
+# the diagonal is decode's: M = 4 is a usage error
+run 2 --k 3072 --n 1024 --m 4 --stream 4096 --kdiag 1
 # a 12288-channel kernel neither fits whole nor streams (12 banks an atom)
 run 1 --k 12288 --n 64 --m 4 --kslice 12288 --stream 4096
 if [ "$fails" -ne 0 ]; then

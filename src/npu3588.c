@@ -85,6 +85,12 @@ struct r88_ent {
 	unsigned c0[NPU3588_CORES_MAX], cn[NPU3588_CORES_MAX];
 	/* core c's channels, every slice, slice s at slice_woff(e, c, s), on core c's fd */
 	struct charsiu_bo w[NPU3588_CORES_MAX];
+	/*
+	 * CHARSIU_NPU3588_FUSE: w[c] is a range of core c's slab slab[c], not a
+	 * buffer of its own (sub[c] set): close() frees the slab, not this.
+	 */
+	unsigned char sub[NPU3588_CORES_MAX];
+	short slab[NPU3588_CORES_MAX];
 	double pwait;            /* CHARSIU_NPU3588_PROF: ms waited, this tensor */
 	unsigned long pcalls, ptasks;
 };
@@ -118,6 +124,10 @@ struct r88_scr {
 #define RC_ARENA_BYTES  (1u << 20)
 #define RC_ARENAS_MAX   16u
 #define RC_ENTRIES_MAX  4096u
+
+/* CHARSIU_NPU3588_FUSE's slabs: their size, and how many a core may have */
+#define SLAB_BYTES (16u << 20)
+#define SLAB_MAX   1024u
 
 struct r88_rc {
 	const struct npu_tensor *t[NPU3588_GROUP_MAX];
@@ -156,6 +166,17 @@ struct r88_core {
 	struct charsiu_bo arena[RC_ARENAS_MAX];
 	unsigned narena;
 	size_t arena_used;                   /* in arena[narena - 1] */
+	/*
+	 * CHARSIU_NPU3588_FUSE: the slabs the weights are packed into, in pack
+	 * order and with no gap, so q, k and v (gate and up) lie one after
+	 * another; dirty until the CPU's writes are given to the device.
+	 */
+	struct r88_slab {
+		struct charsiu_bo bo;
+		size_t used;
+		int dirty;
+	} slab[SLAB_MAX];
+	unsigned nslab;
 	/* CHARSIU_NPU3588_FLAG_WAIT: a page the job also writes, polled instead of out */
 	struct charsiu_bo flag;
 	int use_reg;                         /* this call emitted into reg */
@@ -264,14 +285,140 @@ struct npu3588 {
 	int stream;
 	unsigned stream_nt, dec_h, kslice, mmax;
 	int regcache, flagwait;
+	/*
+	 * CHARSIU_NPU3588_KDIAG=1: a decode call whose K is more than one slice
+	 * runs as ONE streamed task a core over every slice of its pack, not one
+	 * task a slice. See diag_ok.
+	 */
+	int kdiag;
+	/*
+	 * CHARSIU_NPU3588_HOST_POOL=1: a decode call with at least
+	 * HOST_POOL_ITEMS groups of four channels (the head) sums its slices and
+	 * dequantises on the worker pool, as a batched call does. Each item
+	 * writes only its own outputs, so the bits do not move.
+	 */
+	int hostpool;
+	/*
+	 * CHARSIU_NPU3588_FUSE=1: weights packed into slabs in pack order, and a
+	 * decode group whose members' shares lie back to back on every core (q,
+	 * k, v; gate, up: llama.c packs them in that order) runs as ONE pass of
+	 * tasks over all their channels. See fuse_ok.
+	 */
+	int fuse;
+	/*
+	 * CHARSIU_NPU3588_STREAM_ROWS=N (default 8 since r447, 0 off): a batched call of at
+	 * most N rows streams its weights as a decode call does (STREAM=1 is
+	 * enough). A speculative verify pass is 2 to 6 rows and reads every
+	 * weight once, as a token does; r442's case against batched streaming
+	 * was 80-row prompt chunks. The bits are the same either way (int32
+	 * sums).
+	 */
+	unsigned stream_rows;
+	/*
+	 * The NPU devfreq min_freq as found at open, restored at close; empty
+	 * when charsiu did not raise it. See clock_hold.
+	 */
+	char clk_path[160];
+	char clk_min[32];
 	long spin_us;
 	unsigned long rc_hits, rc_miss;
+	/* CHARSIU_NPU3588_FUSE: slabs given to the device by npu3588_flush and at a submit */
+	unsigned long slab_fini_flush, slab_fini_submit;
 #ifdef CHARSIU_RK3588_SIM
 	/* CHARSIU_NPU3588_SIM_FAIL=core,job: that core's job-th job fails at its wait */
 	int fail_core;
 	unsigned long fail_job;
 #endif
 };
+
+/*
+ * The NPU clock while charsiu holds it. With Igor Paunovic's rocket DVFS
+ * (devfreq, simple_ondemand) the NPU idles at 200 MHz, and a prompt follows
+ * the CPU-only staging, so most of it ran at 200 MHz before the governor's
+ * next poll: r447 measured 0.6B's 157-token prompt at 538-545 ms under the
+ * governor and 358-368 ms with min_freq at max_freq (Llama-3.2-1B 583-593
+ * -> 516-518, Qwen3-1.7B 844-852 -> 733-745; decode the same, text
+ * identical). The driver keeps the cores powered while the clock is above
+ * 200 MHz (it never switches a domain at a high rate), so a pin held for
+ * good would keep the NPU on at idle: it is held while charsiu has the
+ * device and given back at close. etc/udev/61-charsiu-npu-devfreq.rules
+ * lets the render group write min_freq; without it this says so once and
+ * runs under the governor. CHARSIU_NPU3588_CLOCK=0 leaves the clock alone.
+ * A second charsiu that finds the pin already up does not take it, so the
+ * first to close gives it back and the other runs on under the governor.
+ */
+#ifndef CHARSIU_RK3588_SIM
+static int sysfs_read(const char *path, char *buf, size_t n)
+{
+	FILE *f = fopen(path, "r");
+	size_t len;
+
+	if (!f)
+		return -1;
+	len = fread(buf, 1, n - 1, f);
+	fclose(f);
+	buf[len] = 0;
+	while (len && (buf[len - 1] == '\n' || buf[len - 1] == ' '))
+		buf[--len] = 0;
+	return len ? 0 : -1;
+}
+
+static int sysfs_write(const char *path, const char *val)
+{
+	FILE *f = fopen(path, "w");
+	int ok;
+
+	if (!f)
+		return -errno;
+	ok = fputs(val, f) >= 0;
+	ok = (fclose(f) == 0) && ok;
+	return ok ? 0 : -EIO;
+}
+
+static void clock_hold(struct npu3588 *r)
+{
+	static const char *const nodes[] = {
+		"/sys/class/devfreq/fdab0000.npu",
+	};
+	char p[160], maxf[32], minf[32];
+	int err;
+
+	if (!charsiu_env_flag("CHARSIU_NPU3588_CLOCK", 1))
+		return;
+	for (unsigned i = 0; i < sizeof(nodes) / sizeof(nodes[0]); i++) {
+		snprintf(p, sizeof(p), "%s/max_freq", nodes[i]);
+		if (sysfs_read(p, maxf, sizeof(maxf)))
+			continue;
+		snprintf(p, sizeof(p), "%s/min_freq", nodes[i]);
+		if (sysfs_read(p, minf, sizeof(minf)))
+			continue;
+		if (!strcmp(minf, maxf))
+			return;         /* already pinned, by us elsewhere or by root */
+		err = sysfs_write(p, maxf);
+		if (err) {
+			fprintf(stderr, "charsiu: rk3588 NPU clock left to the governor: %s "
+				"(%s); etc/udev/61-charsiu-npu-devfreq.rules lets the render "
+				"group raise it, which takes a prompt about a third faster\n",
+				p, strerror(-err));
+			return;
+		}
+		snprintf(r->clk_path, sizeof(r->clk_path), "%s", p);
+		snprintf(r->clk_min, sizeof(r->clk_min), "%s", minf);
+		fprintf(stderr, "charsiu: rk3588 NPU clock held at %s Hz while charsiu has "
+			"the NPU (was %s; CHARSIU_NPU3588_CLOCK=0 leaves it alone)\n",
+			maxf, minf);
+		return;
+	}
+}
+
+static void clock_release(struct npu3588 *r)
+{
+	if (!r->clk_path[0])
+		return;
+	sysfs_write(r->clk_path, r->clk_min);
+	r->clk_path[0] = 0;
+}
+#endif
 
 static double now_ms(void)
 {
@@ -597,6 +744,14 @@ static unsigned streams(const struct npu3588 *r, int batched)
 	return (unsigned)(r->stream >= (batched ? 2 : 1));
 }
 
+/* the same for a call of m rows: a short batched call too (STREAM_ROWS) */
+static unsigned streams_m(const struct npu3588 *r, int batched, unsigned m)
+{
+	if (batched && r->stream >= 1 && m <= r->stream_rows)
+		return 1;
+	return streams(r, batched);
+}
+
 /*
  * The rows of a batched job: NPU3588_MMAX, or fewer when a K slice wider than
  * 1024 leaves a 128-row input no room beside one tile (or one streamed atom),
@@ -662,6 +817,25 @@ struct npu3588 *npu3588_open(void)
 	r->kslice = env_uint("CHARSIU_NPU3588_KSLICE", NPU3588_KSLICE, 32, 8192, 32);
 	r->regcache = charsiu_env_flag("CHARSIU_NPU3588_REGCACHE", 1);
 	r->flagwait = charsiu_env_flag("CHARSIU_NPU3588_FLAG_WAIT", 1);
+	/*
+	 * r447 (TSPI 4M, performance governor, NPU IRQs on cpu7, three reps
+	 * interleaved in one boot, every arm the same text): the K diagonal
+	 * cost Qwen3-1.7B 5.7% of its decode (12.3 -> 11.6 tok/s) and moved
+	 * 0.6B by nothing; fuse moved neither; the host pool took 0.6B
+	 * 26.9 -> 27.4 and 1.7B 12.3 -> 12.4 with the prompt unchanged. So the
+	 * pool is on and the other two stay opt-in.
+	 */
+	r->kdiag = charsiu_env_flag("CHARSIU_NPU3588_KDIAG", 0);
+	r->hostpool = charsiu_env_flag("CHARSIU_NPU3588_HOST_POOL", 1);
+	r->fuse = charsiu_env_flag("CHARSIU_NPU3588_FUSE", 0);
+	/*
+	 * Batched calls of up to 8 rows (speculation's passes, a prompt's
+	 * last chunk) stream like decode. r447: speculation's passes on 0.6B
+	 * went 67.2 -> 73.2 tok/s (k=5, "explain") and 51.4 -> 55.2 (k=5,
+	 * "copy"); exact on three models with token and --batch, and with
+	 * --verify at chunk widths 2, 4 and 6. 0 turns it off.
+	 */
+	r->stream_rows = env_uint("CHARSIU_NPU3588_STREAM_ROWS", 8, 0, 16, 1);
 	{
 		const char *e = getenv("CHARSIU_NPU_SPIN_US");
 
@@ -694,7 +868,8 @@ struct npu3588 *npu3588_open(void)
 		"build): w8a8, int32 out, K sliced at %u on the host, %u core%s "
 		"(CHARSIU_NPU3588_CORES), one job a core a call, each core packing only "
 		"its own output channels (weights take one copy in all, not one a core); "
-		"int4, the fp16 attention mirror and speculation stay on the CPU\n",
+		"int4 and the fp16 attention mirror stay on the CPU, speculation only with "
+		"CHARSIU_NPU3588_SPEC=1\n",
 		r->kslice, r->ncores, r->ncores == 1 ? "" : "s");
 #else
 	for (unsigned i = 0; i < r->ncores; i++) {
@@ -709,9 +884,10 @@ struct npu3588 *npu3588_open(void)
 	fprintf(stderr, "charsiu: rk3588 NPU open: w8a8, int32 out, K sliced at %u "
 		"on the host, %u core%s (CHARSIU_NPU3588_CORES), one fd and one job a "
 		"core a call, each core packing only its own output channels (weights "
-		"take one copy in all, not one a core); int4, the fp16 attention "
-		"mirror and speculation stay on the CPU\n", r->kslice, r->ncores,
-		r->ncores == 1 ? "" : "s");
+		"take one copy in all, not one a core); int4 and the fp16 attention "
+		"mirror stay on the CPU, speculation only with CHARSIU_NPU3588_SPEC=1\n",
+		r->kslice, r->ncores, r->ncores == 1 ? "" : "s");
+	clock_hold(r);
 #endif
 	if (r->lay != LAY_H || r->lean) {
 		char lb[64];
@@ -722,10 +898,12 @@ struct npu3588 *npu3588_open(void)
 	}
 	fprintf(stderr, "charsiu: rk3588 NPU decode knobs: stream %s (task width up to %u), "
 		"decode h = %u, K slice %u (batched rows a job %u), register cache %s, "
-		"flag wait %s\n",
+		"flag wait %s, K diagonal %s, host pool %s, fuse %s, batched calls of up to %u "
+		"rows stream\n",
 		r->stream == 2 ? "decode and batched" : r->stream ? "decode" : "off",
 		r->stream_nt, r->dec_h, r->kslice, r->mmax, r->regcache ? "on" : "off",
-		r->flagwait ? "on" : "off");
+		r->flagwait ? "on" : "off", r->kdiag ? "on" : "off", r->hostpool ? "on" : "off",
+		r->fuse ? "on" : "off", r->stream ? r->stream_rows : 0);
 	return r;
 }
 
@@ -733,9 +911,13 @@ void npu3588_close(struct npu3588 *r)
 {
 	if (!r)
 		return;
+#ifndef CHARSIU_RK3588_SIM
+	clock_release(r);
+#endif
 	for (unsigned i = 0; i < r->ne; i++)
 		for (unsigned c = 0; c < r->ncores; c++)
-			hw_free(r, &r->core[c], &r->e[i].w[c]);
+			if (!r->e[i].sub[c])
+				hw_free(r, &r->core[c], &r->e[i].w[c]);
 	for (unsigned c = 0; c < r->ncores; c++) {
 		struct r88_core *k = &r->core[c];
 
@@ -753,6 +935,8 @@ void npu3588_close(struct npu3588 *r)
 		free(k->rc);
 		for (unsigned i = 0; i < k->narena; i++)
 			hw_free(r, k, &k->arena[i]);
+		for (unsigned i = 0; i < k->nslab; i++)
+			hw_free(r, k, &k->slab[i].bo);
 		hw_free(r, k, &k->flag);
 #ifdef CHARSIU_RK3588_SIM
 		for (unsigned i = 0; i < k->nsb; i++)
@@ -836,6 +1020,22 @@ void npu3588_report(const struct npu3588 *r)
 	if (r->regcache)
 		fprintf(stderr, "charsiu: rk3588 NPU register cache: %lu rounds from the cache, "
 			"%lu emitted\n", r->rc_hits, r->rc_miss);
+	if (r->fuse) {
+		/* what the slabs hold against what they took: the cost of FUSE */
+		size_t got = 0, used = 0;
+		unsigned n = 0;
+
+		for (unsigned c = 0; c < r->ncores; c++)
+			for (unsigned i = 0; i < r->core[c].nslab; i++, n++) {
+				got += r->core[c].slab[i].bo.size;
+				used += r->core[c].slab[i].used;
+			}
+		fprintf(stderr, "charsiu: rk3588 NPU weight slabs (CHARSIU_NPU3588_FUSE): %u of %u MiB "
+			"(%.1f MiB), %.1f MiB packed in them; given to the device %lu times "
+			"at the end of staging, %lu at a submit\n", n, SLAB_BYTES >> 20,
+			(double)got / 1048576.0, (double)used / 1048576.0,
+			r->slab_fini_flush, r->slab_fini_submit);
+	}
 	if (r->prof) {
 		char lb[64];
 
@@ -975,10 +1175,43 @@ static int ent_pack(struct npu3588 *r, struct r88_ent *e)
 			continue;
 		for (unsigned s = 0; s < e->ks; s++)
 			total += (size_t)e->cn[c] * slice_kp(e, s);
-		if (hw_alloc(r, core, total + IN_MARGIN, &e->w[c]))
-			goto fail;
-		if (hw_prep(r, core, &e->w[c], WAIT_NS))
-			goto fail;
+		if (r->fuse && total + IN_MARGIN <= SLAB_BYTES / 3) {
+			/*
+			 * Only shares of at most a third of a slab: a larger one
+			 * (the head) is never a group member, has a buffer of its
+			 * own, and leaves no slab mostly empty behind it.
+			 *
+			 * The next range of the core's last slab, with no gap, or a
+			 * new slab; the slab keeps IN_MARGIN free at its end. The
+			 * device never writes a slab, so the CPU writes it without a
+			 * prep and it is given to the device (FINI) before the first
+			 * job that reads it (run_job_on, at the submit).
+			 */
+			struct r88_slab *sl = core->nslab ? &core->slab[core->nslab - 1] : NULL;
+
+			if (!sl || sl->used + total + IN_MARGIN > sl->bo.size) {
+				if (core->nslab == SLAB_MAX)
+					goto fail;
+				sl = &core->slab[core->nslab];
+				memset(sl, 0, sizeof(*sl));
+				if (hw_alloc(r, core, SLAB_BYTES, &sl->bo))
+					goto fail;
+				core->nslab++;
+			}
+			e->w[c].handle = sl->bo.handle;
+			e->w[c].dma_address = sl->bo.dma_address + sl->used;
+			e->w[c].size = total;
+			e->w[c].map = (uint8_t *)sl->bo.map + sl->used;
+			e->sub[c] = 1;
+			e->slab[c] = (short)(sl - core->slab);
+			sl->used += total;
+			sl->dirty = 1;
+		} else {
+			if (hw_alloc(r, core, total + IN_MARGIN, &e->w[c]))
+				goto fail;
+			if (hw_prep(r, core, &e->w[c], WAIT_NS))
+				goto fail;
+		}
 		memset(e->w[c].map, 0, e->w[c].size);
 		for (unsigned s = 0; s < e->ks; s++) {
 			unsigned k0 = slice_k0(e, s), kw = slice_kw(e, s), kp = slice_kp(e, s);
@@ -1003,15 +1236,21 @@ static int ent_pack(struct npu3588 *r, struct r88_ent *e)
 				rk3588_pack_weights(&mm, B, dst + (size_t)g * kp);
 			}
 		}
-		hw_fini(r, core, &e->w[c]);
+		if (!e->sub[c])
+			hw_fini(r, core, &e->w[c]);
 	}
 	free(B);
 	r->packed++;
 	return 0;
 fail:
 	free(B);
-	for (unsigned c = 0; c < r->ncores; c++)
-		hw_free(r, &r->core[c], &e->w[c]);
+	for (unsigned c = 0; c < r->ncores; c++) {
+		if (e->sub[c])
+			memset(&e->w[c], 0, sizeof(e->w[c]));
+		else
+			hw_free(r, &r->core[c], &e->w[c]);
+		e->sub[c] = 0;
+	}
 	return -1;
 }
 
@@ -1205,6 +1444,35 @@ static uint64_t pack_count(const struct r88_ent *e)
 }
 
 /*
+ * The diagonal cube's input (diag_ok): ks pixels on the height, pixel s being
+ * slice s of decode's one row, so byte ((ch / 16) * ks + s) * 16 + ch % 16 is
+ * q1[s * kslice + ch], rk3588_pack_input's place for row s of a ks-row A.
+ * Every slice is full, so there is no padded column.
+ */
+static void pack_diag(const struct pack_ctx *p)
+{
+	const struct r88_ent *e = p->e;
+	unsigned ks = e->ks, gps = e->kslice / 16;
+
+	for (unsigned g = 0; g < gps; g++)
+		for (unsigned sl = 0; sl < ks; sl++)
+			for (unsigned d = 0; d < p->ndst; d++)
+				memcpy(p->dst[d] + p->inoff[0] + ((size_t)g * ks + sl) * 16,
+				       p->q1 + (size_t)sl * e->kslice + (size_t)g * 16, 16);
+}
+
+/* the one-task problem of the diagonal: ks pixels, ks * cn kernels of K = kslice */
+static struct rk3588_mm diag_mm(const struct r88_ent *e, unsigned cn)
+{
+	struct rk3588_mm mm = {
+		.w = 1, .h = e->ks, .k = e->kslice, .n = e->ks * cn,
+		.out_i32 = 1, .in_slack = 1, .stream = 1,
+	};
+
+	return mm;
+}
+
+/*
  * THE SLICE SUMS, IN THE ORDER THE OUTPUT LIES. The int32 cube is channel group
  * (four channels) major: group g's rows are mp atoms of 16 bytes, one after
  * another, at ((g * mp) + y) * 4 int32 -- pixel (y, x) of a w x h cube is row
@@ -1273,6 +1541,9 @@ static void sum_items(void *v, uint64_t i0, uint64_t n)
 static int run_job_on(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 		      const int8_t *q1, size_t stride, unsigned m, int batched);
 
+/* a decode call this many items wide does its host side on the pool */
+#define HOST_POOL_ITEMS 4096u
+
 /* output bytes a decode call may write on one core before it gets the big scratch */
 #define BIG_OUT (256u << 10)
 /* and a batched call, whose own set is sized by batched calls (not the head) */
@@ -1291,9 +1562,86 @@ static void swap_set(struct npu3588 *r, unsigned a)
 	}
 }
 
+/*
+ * THE K DIAGONAL (CHARSIU_NPU3588_KDIAG). A core's pack of a tensor is its K
+ * slices one after another, each slice its cn channels in groups of 32, each
+ * group 32 x kp (slice_woff). When every slice is the same width kp, that is
+ * byte for byte the pack of ONE cube of ks * cn kernels of K = kp: kernel
+ * s * cn + j is channel j of slice s. So one task can stream every slice:
+ * give it an input of ks pixels, pixel s being slice s of x, and it computes
+ * every pixel against every kernel. The answer wanted is the diagonal, pixel
+ * s against the kernels of slice s, summed over s on the host in slice order
+ * as before; the other products are computed and never read. At M = 1 the
+ * extra MACs and the ks-fold output are small, and the weights are read once,
+ * by one task a core where there were ks. The pack is unchanged, so a batched
+ * call still takes its slices one at a time, at full width.
+ *
+ * Decode only, streamed only (a cube of ks * cn kernels is far past the
+ * weight banks), and only when every slice is full (k % kslice == 0); any
+ * other call runs as before.
+ */
+static int diag_ok(const struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
+		   int batched)
+{
+	if (!r->kdiag || batched || !streams(r, 0) || es[0]->ks < 2)
+		return 0;
+	for (unsigned i = 0; i < ne; i++)
+		if (es[i]->k % es[i]->kslice || es[i]->ks != es[0]->ks)
+			return 0;
+	return 1;
+}
+
+/*
+ * THE FUSED GROUP (CHARSIU_NPU3588_FUSE). A group's members each cut their own
+ * channels over the cores and pack them on their own; with the slabs, core
+ * c's share of member i + 1 begins where member i's ends, so on that core the
+ * members' packs are one pack of all their channels (a group of 32 is 32 x kp
+ * contiguous bytes, slice_woff), and their outputs, back to back by ooff, are
+ * where that pack's output lies. One pass of tasks over every channel then
+ * computes every member, and each member's answer is still its own channels,
+ * summed and dequantised as alone. Decode only; one K slice (ks = 1) only, so
+ * a member's output is one block; and only when every core's shares really
+ * are back to back, which a slab boundary between two members breaks.
+ */
+static int fuse_ok(const struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
+		   int batched)
+{
+	if (!r->fuse || batched || ne < 2)
+		return 0;
+	for (unsigned i = 0; i < ne; i++)
+		if (es[i]->ks != 1 || es[i]->k != es[0]->k)
+			return 0;
+	for (unsigned c = 0; c < r->ncores; c++) {
+		const struct r88_ent *prev = NULL;
+
+		for (unsigned i = 0; i < ne; i++) {
+			const struct r88_ent *e = es[i];
+
+			if (!e->cn[c])
+				continue;
+			if (!e->sub[c])
+				return 0;
+			if (prev && (prev->w[c].handle != e->w[c].handle ||
+				     prev->w[c].dma_address + (size_t)prev->cn[c] * slice_kp(prev, 0) !=
+				     e->w[c].dma_address))
+				return 0;
+			prev = e;
+		}
+	}
+	return 1;
+}
+
+/* member e's int32 output on core c: per slice, or the ks x ks diagonal cube */
+static size_t out_bytes(const struct r88_ent *e, unsigned c, unsigned mp, int diag)
+{
+	return diag ? (size_t)e->ks * e->ks * e->cn[c] * 4
+		    : (size_t)mp * e->cn[c] * 4 * e->ks;
+}
+
 static int run_job(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 		   const int8_t *q1, size_t stride, unsigned m, int batched)
 {
+	int diag = diag_ok(r, es, ne, batched);
 	size_t most = 0;
 	unsigned w, h;
 	int set = -1, ret;
@@ -1304,7 +1652,7 @@ static int run_job(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 		size_t o = 0;
 
 		for (unsigned i = 0; i < ne; i++)
-			o += (size_t)w * h * es[i]->cn[c] * 4 * es[i]->ks;
+			o += out_bytes(es[i], c, w * h, diag);
 		if (o > most)
 			most = o;
 	}
@@ -1412,7 +1760,11 @@ static int run_job_on(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 	unsigned w, h, mp, first = r->ncores, ntask = 0, busy = 0;
 	unsigned nsub = 0, nwaited = 0, failcore = 0;
 	unsigned mtask[NPU3588_GROUP_MAX];
-	unsigned stream = streams(r, batched);
+	unsigned stream = streams_m(r, batched, m);
+	int diag = diag_ok(r, es, ne, batched);
+	int fused = fuse_ok(r, es, ne, batched);
+	/* the register cache tells a diagonal or fused round from a sliced one */
+	unsigned rkey = stream | (unsigned)diag << 2 | (unsigned)fused << 3;
 	size_t in_need = 0, inoff[64];
 	/* member i's output on core c starts at ooff[c][i] in that core's out */
 	size_t ooff[NPU3588_CORES_MAX][NPU3588_GROUP_MAX];
@@ -1437,11 +1789,18 @@ static int run_job_on(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 	mp = w * h;
 	for (unsigned i = 0; i < ne; i++)
 		mtask[i] = 0;
-	for (unsigned s = 0; s < e0->ks; s++) {
-		struct rk3588_mm mm = slice_mm(e0, s, w, h, e0->np, stream);
+	if (diag) {
+		struct rk3588_mm mm = diag_mm(e0, 0);
 
-		inoff[s] = in_need;
-		in_need += ALIGN_UP(rk3588_input_bytes(&mm), 256);
+		inoff[0] = 0;
+		in_need = ALIGN_UP(rk3588_input_bytes(&mm), 256);
+	} else {
+		for (unsigned s = 0; s < e0->ks; s++) {
+			struct rk3588_mm mm = slice_mm(e0, s, w, h, e0->np, stream);
+
+			inoff[s] = in_need;
+			in_need += ALIGN_UP(rk3588_input_bytes(&mm), 256);
+		}
 	}
 	/* each core's task count, and its scratch grown to fit */
 	for (unsigned c = 0; c < r->ncores; c++) {
@@ -1460,7 +1819,32 @@ static int run_job_on(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 			ooff[c][i] = out_need;
 			if (!e->cn[c])
 				continue;
-			out_need += (size_t)mp * e->cn[c] * 4 * e->ks;
+			out_need += out_bytes(e, c, mp, diag);
+			if (fused) {
+				/* the pass is counted once, at the first member with channels */
+				unsigned all = 0, nt;
+				struct rk3588_mm mm;
+
+				for (unsigned j = 0; j < ne; j++)
+					all += es[j]->cn[c];
+				if (nk)
+					continue;
+				mm = slice_mm(e, 0, w, h, all, stream);
+				nt = tile_n(r, &mm);
+				if (!nt)
+					return -1;
+				nk += (all + nt - 1) / nt;
+				continue;
+			}
+			if (diag) {
+				struct rk3588_mm mm = diag_mm(e, e->cn[c]);
+				unsigned nt = tile_n(r, &mm);
+
+				if (!nt)
+					return -1;
+				nk += (mm.n + nt - 1) / nt;
+				continue;
+			}
 			for (unsigned s = 0; s < e->ks; s++) {
 				struct rk3588_mm mm = slice_mm(e, s, w, h, e->cn[c], stream);
 				unsigned nt = tile_n(r, &mm);
@@ -1483,7 +1867,7 @@ static int run_job_on(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 			return -1;
 		/* the key reads in and out's addresses, so only after they are grown */
 		if (r->regcache && !batched)
-			hit[c] = rc_find(k, es, ne, w, h, stream);
+			hit[c] = rc_find(k, es, ne, w, h, rkey);
 		if (hit[c]) {
 			jt[c] = hit[c]->tasks;
 			k->ntask = hit[c]->ntask;
@@ -1548,7 +1932,9 @@ static int run_job_on(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 		for (unsigned c = 0; c < r->ncores; c++)
 			if (busy & (1u << c))
 				pc.dst[pc.ndst++] = r->core[c].in.map;
-		if (batched)
+		if (diag)
+			pack_diag(&pc);
+		else if (batched)
 			charsiu_parallel_for(pack_items, &pc, items);
 		else
 			pack_items(&pc, 0, items);
@@ -1573,7 +1959,7 @@ static int run_job_on(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 			uint8_t *a = rc_room(r, k, nkc[c], &adma);
 
 			if (a && (r->lean || !hw_prep(r, k, &k->arena[k->narena - 1], WAIT_NS))) {
-				fresh[c] = rc_add(k, es, ne, w, h, stream, nkc[c]);
+				fresh[c] = rc_add(k, es, ne, w, h, rkey, nkc[c]);
 				if (fresh[c]) {
 					rbase = a;
 					rdma = adma;
@@ -1583,27 +1969,40 @@ static int run_job_on(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 				}
 			}
 		}
+		unsigned fall = 0;
+		int fdone = 0;
+
+		for (unsigned i = 0; i < ne; i++)
+			fall += es[i]->cn[c];
+		for (unsigned i = 0; i < ne; i++)
+			cm[i] = 0;
 		for (unsigned i = 0; i < ne; i++) {
 			const struct r88_ent *e = es[i];
 			size_t out_slice = (size_t)mp * e->cn[c] * 4;
 
-			cm[i] = 0;
-			if (!e->cn[c])
+			if (!e->cn[c] || fdone)
 				continue;
-			for (unsigned s = 0; s < e->ks; s++) {
-				unsigned kp = slice_kp(e, s);
-				struct rk3588_mm mm = slice_mm(e, s, w, h, e->cn[c], stream);
-				unsigned nt = tile_n(r, &mm);
+			/*
+			 * A diagonal round is one pass over every slice's kernels;
+			 * a fused one, one pass over every member's channels from
+			 * the first member's place (fuse_ok).
+			 */
+			fdone = fused;
+			for (unsigned s = 0; s < (diag ? 1 : e->ks); s++) {
+				unsigned kp = diag ? e->kslice : slice_kp(e, s);
+				struct rk3588_mm mm = diag ? diag_mm(e, e->cn[c])
+						    : slice_mm(e, s, w, h, fused ? fall : e->cn[c], stream);
+				unsigned nt = tile_n(r, &mm), nall = mm.n;
 
 				mm.input_addr = (uint32_t)(k->in.dma_address + inoff[s]);
 				mm.weight_addr = (uint32_t)(e->w[c].dma_address +
 							    slice_woff(e, c, s));
 				mm.output_addr = (uint32_t)(k->out.dma_address + ooff[c][i] +
 							    out_slice * s);
-				for (unsigned n0 = 0; n0 < e->cn[c]; n0 += nt) {
+				for (unsigned n0 = 0; n0 < nall; n0 += nt) {
 					struct rk3588_tile tile = {
 						.n0 = n0,
-						.n = e->cn[c] - n0 < nt ? e->cn[c] - n0 : nt,
+						.n = nall - n0 < nt ? nall - n0 : nt,
 						.woff = (size_t)n0 * kp,
 					};
 					struct rk3588_mm sub;
@@ -1664,9 +2063,24 @@ static int run_job_on(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 		if (!(busy & (1u << c)))
 			continue;
 		k->ins[0] = k->in.handle;
-		for (unsigned i = 0; i < ne; i++)
-			if (es[i]->cn[c])
-				k->ins[nin++] = es[i]->w[c].handle;
+		for (unsigned i = 0; i < ne; i++) {
+			const struct r88_ent *e = es[i];
+			int seen = 0;
+
+			if (!e->cn[c])
+				continue;
+			/* a slab the CPU wrote goes to the device before its first job */
+			if (e->sub[c] && k->slab[e->slab[c]].dirty) {
+				hw_fini(r, k, &k->slab[e->slab[c]].bo);
+				k->slab[e->slab[c]].dirty = 0;
+				r->slab_fini_submit++;
+			}
+			/* members in one slab share a handle, and a job lists it once */
+			for (unsigned j = 1; j < nin; j++)
+				seen |= k->ins[j] == e->w[c].handle;
+			if (!seen)
+				k->ins[nin++] = e->w[c].handle;
+		}
 		k->outs[0] = k->out.handle;
 		k->outs[1] = k->flag.handle;
 		k->job.tasks = jt[c];
@@ -1783,7 +2197,8 @@ static int run_job_on(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 		}
 		sc.nseg = 0;
 		sc.m = m;
-		sc.mp = mp;
+		/* the diagonal's pixel s of kernel s * cn + j: see diag_ok */
+		sc.mp = diag ? e0->ks : mp;
 		for (unsigned c = 0; c < r->ncores; c++) {
 			if (!(busy & (1u << c)))
 				continue;
@@ -1797,7 +2212,7 @@ static int run_job_on(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 				g->e = e;
 				g->raw = (const int32_t *)((const uint8_t *)r->core[c].out.map +
 							   ooff[c][i]);
-				g->slice_words = (size_t)mp * e->cn[c];
+				g->slice_words = diag ? (size_t)e->cn[c] * e->ks + 4 : (size_t)mp * e->cn[c];
 				g->acc = r->acc + r->accoff[i];
 				g->c0 = e->c0[c];
 				g->first = items;
@@ -1805,7 +2220,12 @@ static int run_job_on(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 				sc.nseg++;
 			}
 		}
-		if (batched)
+		/*
+		 * A batched call, or a decode call as wide as the head
+		 * (CHARSIU_NPU3588_HOST_POOL, see struct npu3588), fans the items
+		 * over the pool: each writes only its own channels of acc.
+		 */
+		if (batched || (r->hostpool && items >= HOST_POOL_ITEMS))
 			charsiu_parallel_for(sum_items, &sc, items);
 		else
 			sum_items(&sc, 0, items);
@@ -1836,6 +2256,36 @@ static void dequant_row(const struct r88_ent *e, const int32_t *dot, float ad, f
 	}
 }
 
+/*
+ * dequant_row over one chunk of a wide decode output (CHARSIU_NPU3588_HOST_POOL):
+ * output o is the same expression whichever thread computes it.
+ */
+#define DEQ1_CHUNK 2048u
+
+struct deq1_ctx {
+	const struct r88_ent *e;
+	const int32_t *dot;
+	float ad;
+	float *y;
+};
+
+static void deq1_items(void *v, uint64_t i0, uint64_t n)
+{
+	const struct deq1_ctx *c = v;
+	const struct npu_tensor *t = c->e->t;
+	uint64_t o0 = i0 * DEQ1_CHUNK, o1 = (i0 + n) * DEQ1_CHUNK;
+
+	if (o1 > c->e->n)
+		o1 = c->e->n;
+	for (uint64_t o = o0; o < o1; o++) {
+		double acc = 0.0;
+		double part = (double)c->dot[o];
+
+		acc += part * t->scale[o];
+		c->y[o] = (float)(acc * c->ad);
+	}
+}
+
 int npu3588_matvec(struct npu3588 *r, const struct npu_tensor *t,
 		   const struct charsiu_act *a, float *y)
 {
@@ -1852,7 +2302,13 @@ int npu3588_matvec(struct npu3588 *r, const struct npu_tensor *t,
 		r->refused++;
 		return -1;
 	}
-	dequant_row(e, r->acc, a->d1, y);
+	if (r->hostpool && e->n >= HOST_POOL_ITEMS * 4) {
+		struct deq1_ctx dc = { e, r->acc, a->d1, y };
+
+		charsiu_parallel_for(deq1_items, &dc, (e->n + DEQ1_CHUNK - 1) / DEQ1_CHUNK);
+	} else {
+		dequant_row(e, r->acc, a->d1, y);
+	}
 	r->calls++;
 	r->rows++;
 	return 0;
@@ -2093,6 +2549,24 @@ int npu3588_prepare(struct npu3588 *r, const struct npu_tensor *t)
 	return 0;
 }
 
+void npu3588_flush(struct npu3588 *r)
+{
+	/* CHARSIU_NPU3588_SLAB_FLUSH=0 is the control: slabs given at a submit, as before */
+	if (!r || r->dead || !charsiu_env_flag("CHARSIU_NPU3588_SLAB_FLUSH", 1))
+		return;
+	for (unsigned c = 0; c < r->ncores; c++) {
+		struct r88_core *k = &r->core[c];
+
+		for (unsigned i = 0; i < k->nslab; i++) {
+			if (!k->slab[i].dirty)
+				continue;
+			hw_fini(r, k, &k->slab[i].bo);
+			k->slab[i].dirty = 0;
+			r->slab_fini_flush++;
+		}
+	}
+}
+
 unsigned npu3588_rows_a_job(const struct npu3588 *r)
 {
 	return r ? r->mmax : NPU3588_MMAX;
@@ -2110,6 +2584,10 @@ void npu3588_get_knobs(const struct npu3588 *r, struct npu3588_knobs *k)
 	k->rows = r->mmax;
 	k->regcache = r->regcache;
 	k->flagwait = r->flagwait;
+	k->kdiag = r->kdiag;
+	k->hostpool = r->hostpool;
+	k->fuse = r->fuse;
+	k->stream_rows = r->stream_rows;
 }
 
 void npu3588_count_tokens(struct npu3588 *r, unsigned long n)
