@@ -165,6 +165,6 @@ npu_counts npu $DESK_CALLS
 arm npu-batch 1 --batch
 npu_counts npu-batch $DESK_BATCH_CALLS
 
-say "== steps 0 to 3 PASS. Step 4 (speed) is by hand: docs/rk3588-day-one.md"
+say "== steps 0 to 3 PASS. Steps 4 (two and three cores) and 5 (speed) are by hand: docs/rk3588-day-one.md"
 say "logs: $LOG"
 exit 0
