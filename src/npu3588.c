@@ -526,20 +526,22 @@ static unsigned cores_from_env(void)
 enum { LAY_H, LAY_W, LAY_WH };
 
 /*
- * CHARSIU_NPU3588_LAYOUT: unset, empty or "h" is LAY_H; "w" is LAY_W; "wh" is
+ * CHARSIU_NPU3588_LAYOUT: unset, empty or "w" is LAY_W; "h" is LAY_H; "wh" is
  * LAY_WH at height 4 and "whN" at height N (1 to 64). Anything else is refused
- * on stderr and read as "h".
+ * on stderr and read as "w". W is the default since r442: on a TaishanPi 4M a
+ * Qwen3-1.7B 164-token prompt took 1210-1244 ms against h's 1274-1494 (three
+ * reps, same boot), Qwen3-0.6B tied, and every layout gave the CPU's hashes.
  */
 static void layout_from_env(struct npu3588 *r)
 {
 	const char *e = getenv("CHARSIU_NPU3588_LAYOUT");
 
-	r->lay = LAY_H;
+	r->lay = LAY_W;
 	r->lay_hh = 0;
-	if (!e || !*e || !strcmp(e, "h"))
+	if (!e || !*e || !strcmp(e, "w"))
 		return;
-	if (!strcmp(e, "w")) {
-		r->lay = LAY_W;
+	if (!strcmp(e, "h")) {
+		r->lay = LAY_H;
 		return;
 	}
 	if (!strncmp(e, "wh", 2)) {
@@ -553,7 +555,7 @@ static void layout_from_env(struct npu3588 *r)
 		}
 	}
 	fprintf(stderr, "charsiu: CHARSIU_NPU3588_LAYOUT=%s refused: it must be h, w, wh "
-		"or whN (N 1 to 64); using h\n", e);
+		"or whN (N 1 to 64); using w\n", e);
 }
 
 /*
