@@ -2890,6 +2890,53 @@ static void matvec_pair(struct llama_state *s, const float *x,
 			return;
 	}
 
+	/*
+	 * THE RK3588 BACKEND, the same group as one round: one job a core for
+	 * all the members, one submit and one wait a core, where it was one
+	 * round a tensor. Each member is gated exactly as matvec_again gates
+	 * it, and whatever the round did not do -- a member refused, or the
+	 * whole round -- goes through matvec_again on its own, which is the
+	 * per tensor path this replaces. CHARSIU_NPU_NOGROUP is the control.
+	 */
+	if (s->r88 && !group_off() && npu_mode() && s->act.npu_ok) {
+		const struct npu_tensor *gt[3];
+		float *gy[3];
+		unsigned idx[3], ng = 0, done = 0;
+
+		for (i = 0; i < n; i++) {
+			const struct npu_tensor *t;
+
+			if (w[i]->type == GGML_F32 || w[i]->type == GGML_F16)
+				continue;
+			t = npu_get(s, w[i]);
+			if (!t || !npu_call_worth((uint64_t)w[i]->ne[0] *
+						  (uint64_t)w[i]->ne[1], w[i]->name))
+				continue;
+			gt[ng] = t;
+			gy[ng] = y[i];
+			idx[ng++] = i;
+		}
+		if (ng >= 2) {
+			unsigned got;
+
+			act_q1_timed(&s->act);
+			got = npu3588_matvec_group(s->r88, gt, ng, &s->act, gy);
+			for (unsigned j = 0; j < ng; j++)
+				if (got & (1u << j)) {
+					npu_quantise_output((struct npu_tensor *)gt[j],
+							    gy[j], gt[j]->n,
+							    npu_out8_mode(),
+							    s->act.q1_valid ?
+							    s->act.d1 : 0.0f);
+					done |= 1u << idx[j];
+				}
+			for (i = 0; i < n; i++)
+				if (!(done & (1u << i)))
+					matvec_again(s, w[i], y[i]);
+			return;
+		}
+	}
+
 	for (i = 0; i < n; i++)
 		matvec_again(s, w[i], y[i]);
 }
@@ -9813,6 +9860,59 @@ static int r88_rows(struct llama_state *s, const struct gguf_tensor *w,
 	return !npu3588_matmul(s->r88, nt, X, (unsigned)n, Y);
 }
 
+/*
+ * The members of a batched group on the RK3588 backend as one round a chunk
+ * (npu3588_matmul_group), each gated as r88_rows gates it; whatever the round
+ * did not do goes through matmul_rows on its own, which is the per tensor path
+ * this replaces. Returns 1 when some round ran, so the caller does not run the
+ * members again, and 0 -- nothing done, nothing written -- otherwise.
+ */
+static int matmul_rows(struct llama_state *s, const struct gguf_tensor *w,
+		       const float *X, int n, float *Y, uint32_t k,
+		       uint32_t nout);
+static int r88_rows_group(struct llama_state *s,
+			  const struct gguf_tensor *const *ws,
+			  float *const *Ys, unsigned nt, const float *X, int n,
+			  double t0)
+{
+	const struct npu_tensor *gt[NPU3588_GROUP_MAX];
+	float *gy[NPU3588_GROUP_MAX];
+	unsigned idx[NPU3588_GROUP_MAX], ng = 0, got, done = 0;
+
+	if (!npu_mode() || !s->act.q1 || nt > NPU3588_GROUP_MAX)
+		return 0;
+	for (unsigned i = 0; i < nt; i++) {
+		const struct gguf_tensor *w = ws[i];
+		const struct npu_tensor *t;
+
+		if (w->type == GGML_F32 || w->type == GGML_F16)
+			continue;
+		t = npu_get(s, w);
+		/* the rows are k apart and the answers nout apart: both the tensor's */
+		if (!t || t->k != w->ne[0] || t->n != w->ne[1])
+			continue;
+		gt[ng] = t;
+		gy[ng] = Ys[i];
+		idx[ng++] = i;
+	}
+	if (ng < 2)
+		return 0;
+	got = npu3588_matmul_group(s->r88, gt, ng, X, (unsigned)n, gy);
+	if (!got)
+		return 0;
+	bmm_calls++;
+	for (unsigned j = 0; j < ng; j++)
+		if (got & (1u << j))
+			done |= 1u << idx[j];
+	if (stage_on > 0)
+		bmm_wrap_ms += now_ms() - t0;
+	for (unsigned i = 0; i < nt; i++)
+		if (!(done & (1u << i)))
+			matmul_rows(s, ws[i], X, n, Ys[i], (uint32_t)ws[i]->ne[0],
+				    (uint32_t)ws[i]->ne[1]);
+	return 1;
+}
+
 int llama_npu_is_rk3588(const struct llama_state *s)
 {
 	return s && s->r88;
@@ -10211,6 +10311,8 @@ static int matmul_rows_group(struct llama_state *s,
 	if (!batch_group() || rowsplit_min() || nt < 2 || nt > 4 || n < 2)
 		return 0;
 	t0 = stage_on > 0 ? now_ms() : 0.0;
+	if (!s->pool.dev && s->r88)
+		return r88_rows_group(s, ws, Ys, nt, X, n, t0);
 	for (unsigned i = 0; i < nt; i++) {
 		ids[i] = npu_id_for(s, ws[i]);   /* stages on first use */
 		if (ids[i] < 0)
@@ -11157,6 +11259,7 @@ static int batch_layers(struct llama_state *s, const struct llama_model *m,
 		}
 	}
 
+	npu3588_count_tokens(s->r88, (unsigned long)n);
 	return 0;
 }
 
@@ -11468,6 +11571,8 @@ const float *llama_forward_embd(struct llama_state *s, const float *embd,
 const float *llama_forward(struct llama_state *s, int32_t token, int pos)
 {
 	const struct llama_model *m = s->m;
+
+	npu3588_count_tokens(s->r88, 1);
 	uint32_t hdmax = m->head_dim;
 	uint32_t gqa = m->n_head / m->n_head_kv;
 	float scale = m->attn_scale;
