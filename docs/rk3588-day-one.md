@@ -148,7 +148,7 @@ the CPU first, so a fast wrong layout prints FAIL and no time:
 WxH. The backend takes the same choice for batched calls only, decode stays
 w = 1, h = 4:
 
-    CHARSIU_NPU3588_LAYOUT=h|w|wh|whN    default h; anything else refused, read as h
+    CHARSIU_NPU3588_LAYOUT=h|w|wh|whN    default w (r442); anything else refused, read as w
     CHARSIU_NPU3588_LEAN_SYNC=1          skip PREP_BO on in/reg and FINI_BO on out
 
 Both must pass step 3's hash (and 0 refused) at one and three cores before a

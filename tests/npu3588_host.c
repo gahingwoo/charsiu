@@ -43,7 +43,7 @@
  * and a group with one member refused (a k factor) and one of another k, both
  * left out with their outputs untouched while the rest still go as a group.
  *
- * LAYOUTS (CHARSIU_NPU3588_LAYOUT w, wh, wh8, wh1) at 1 and 3 cores, with the
+ * LAYOUTS (CHARSIU_NPU3588_LAYOUT h, w, wh, wh8, wh1) at 1 and 3 cores, with the
  * worker pool started so the host side fans out (the input packing, the
  * slice sums, the quantisation and the dequant): the batched calls lay M on
  * the width, decode stays w = 1. The simulator places pixel (y, x) of a w x h
@@ -549,7 +549,7 @@ int main(void)
 	}
 	/* the batched layouts, with the pool running */
 	{
-		static const char *lays[] = { "w", "wh", "wh8", "wh1" };
+		static const char *lays[] = { "h", "w", "wh", "wh8", "wh1" };
 		static const unsigned lms[] = { 4, 7, 64, 124, 130 };
 		const struct npu_tensor *g3[3] = { &ts[4], &ts[6], &ts[8] };
 
