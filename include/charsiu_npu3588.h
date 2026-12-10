@@ -119,6 +119,16 @@ int npu3588_prepare(struct npu3588 *r, const struct npu_tensor *t);
  * rows is ceil(m / this) rounds.
  */
 unsigned npu3588_rows_a_job(const struct npu3588 *r);
+/*
+ * The decode knobs as the backend read them at open, so a test can hold each
+ * value it sets (and each default) to what the backend runs.
+ */
+struct npu3588_knobs {
+	int stream;              /* 0 off, 1 decode, 2 decode and batched */
+	unsigned stream_nt, dec_h, kslice, rows;
+	int regcache, flagwait;
+};
+void npu3588_get_knobs(const struct npu3588 *r, struct npu3588_knobs *k);
 /* the forward passes' tokens, for the per-token figures in the summary */
 void npu3588_count_tokens(struct npu3588 *r, unsigned long n);
 

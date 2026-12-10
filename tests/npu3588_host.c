@@ -36,8 +36,10 @@
  * refused, and so must the next one, because the backend is off.
  *
  * THE DECODE KNOBS (streamed weights, the 1 x 1 decode cube, the K slice,
- * the register cache, the flag wait) are run last, each alone and together;
- * see the block in main.
+ * the register cache, the flag wait) are run last, each off (=0) and on,
+ * alone and together, each set's knob state read back; see the block in
+ * main. Since r443 four of them are on by default, so everything above runs
+ * with them on and the old path is the =0 sets.
  *
  * GROUPS (npu3588_matvec_group, npu3588_matmul_group) at 1, 2 and 3 cores:
  * Qwen3-0.6B's q, k, v and gate, up as one round, every member held to its own
@@ -359,6 +361,12 @@ int main(void)
 	unsetenv("CHARSIU_NPU3588_CORES");
 	unsetenv("CHARSIU_NPU3588_SIM_FAIL");
 	unsetenv("CHARSIU_NPU3588_LAYOUT");
+	unsetenv("CHARSIU_NPU3588_STREAM");
+	unsetenv("CHARSIU_NPU3588_STREAM_NT");
+	unsetenv("CHARSIU_NPU3588_DECODE_H");
+	unsetenv("CHARSIU_NPU3588_KSLICE");
+	unsetenv("CHARSIU_NPU3588_REGCACHE");
+	unsetenv("CHARSIU_NPU3588_FLAG_WAIT");
 	printf("npu3588_host: the RK3588 w8a8 backend, NPU simulated, against npu_matvec\n");
 	r = npu3588_open();
 	if (!r) {
@@ -600,21 +608,35 @@ int main(void)
 	 * rules allow fails here as well as a wrong answer does.
 	 */
 	{
-		static const struct { const char *env; int head; } knobs[] = {
-			{ "CHARSIU_NPU3588_STREAM=1", 1 },
-			{ "CHARSIU_NPU3588_STREAM=2", 0 },
-			{ "CHARSIU_NPU3588_STREAM=2 CHARSIU_NPU3588_STREAM_NT=320", 0 },
-			{ "CHARSIU_NPU3588_DECODE_H=1", 1 },
-			{ "CHARSIU_NPU3588_KSLICE=3072", 0 },
-			{ "CHARSIU_NPU3588_KSLICE=8192 CHARSIU_NPU3588_STREAM=2", 0 },
-			{ "CHARSIU_NPU3588_REGCACHE=1", 0 },
-			{ "CHARSIU_NPU3588_FLAG_WAIT=1", 0 },
-			{ "CHARSIU_NPU3588_STREAM=2 CHARSIU_NPU3588_DECODE_H=1 "
-			  "CHARSIU_NPU3588_KSLICE=3072 CHARSIU_NPU3588_REGCACHE=1 "
-			  "CHARSIU_NPU3588_FLAG_WAIT=1", 1 },
-			{ "CHARSIU_NPU3588_STREAM=1 CHARSIU_NPU3588_DECODE_H=1 "
-			  "CHARSIU_NPU3588_REGCACHE=1 CHARSIU_NPU3588_LEAN_SYNC=0 "
-			  "CHARSIU_NPU3588_LAYOUT=w", 0 },
+		/*
+		 * Each set with the knob state it must produce: stream, decode h,
+		 * K slice, register cache, flag wait. The defaults moved in r443
+		 * (stream 1, h 1, cache and flag on), so every =0 is its own set
+		 * here: a default that moves stops testing the path it left.
+		 */
+		static const struct {
+			const char *env;
+			int head, stream;
+			unsigned dec_h, kslice;
+			int regcache, flagwait;
+		} knobs[] = {
+			{ "", 1, 1, 1, 1024, 1, 1 },
+			{ "CHARSIU_NPU3588_STREAM=0", 1, 0, 1, 1024, 1, 1 },
+			{ "CHARSIU_NPU3588_DECODE_H=0", 1, 1, 4, 1024, 1, 1 },
+			{ "CHARSIU_NPU3588_DECODE_H=4", 0, 1, 4, 1024, 1, 1 },
+			{ "CHARSIU_NPU3588_REGCACHE=0", 0, 1, 1, 1024, 0, 1 },
+			{ "CHARSIU_NPU3588_FLAG_WAIT=0", 0, 1, 1, 1024, 1, 0 },
+			{ "CHARSIU_NPU3588_STREAM=0 CHARSIU_NPU3588_DECODE_H=0 "
+			  "CHARSIU_NPU3588_REGCACHE=0 CHARSIU_NPU3588_FLAG_WAIT=0", 1, 0, 4, 1024, 0, 0 },
+			{ "CHARSIU_NPU3588_STREAM=2", 0, 2, 1, 1024, 1, 1 },
+			{ "CHARSIU_NPU3588_STREAM=2 CHARSIU_NPU3588_STREAM_NT=320", 0, 2, 1, 1024, 1, 1 },
+			{ "CHARSIU_NPU3588_KSLICE=3072", 0, 1, 1, 3072, 1, 1 },
+			{ "CHARSIU_NPU3588_KSLICE=3072 CHARSIU_NPU3588_STREAM=0", 0, 0, 1, 3072, 1, 1 },
+			{ "CHARSIU_NPU3588_KSLICE=8192 CHARSIU_NPU3588_STREAM=2", 0, 2, 1, 8192, 1, 1 },
+			{ "CHARSIU_NPU3588_LEAN_SYNC=0 CHARSIU_NPU3588_LAYOUT=h", 0, 1, 1, 1024, 1, 1 },
+			{ "CHARSIU_NPU3588_STREAM=0 CHARSIU_NPU3588_DECODE_H=0 "
+			  "CHARSIU_NPU3588_REGCACHE=0 CHARSIU_NPU3588_FLAG_WAIT=0 "
+			  "CHARSIU_NPU3588_LEAN_SYNC=0 CHARSIU_NPU3588_LAYOUT=h", 0, 0, 4, 1024, 0, 0 },
 		};
 		static const char *names[] = {
 			"CHARSIU_NPU3588_STREAM", "CHARSIU_NPU3588_STREAM_NT",
@@ -636,18 +658,36 @@ int main(void)
 				     tok = strtok_r(NULL, " ", &save)) {
 					char *eq = strchr(tok, '=');
 
+					if (!eq)
+						continue;
 					*eq = 0;
 					setenv(tok, eq + 1, 1);
 				}
 				snprintf(v, sizeof(v), "%u", nc);
 				setenv("CHARSIU_NPU3588_CORES", v, 1);
-				printf("npu3588_host: %s on %u core%s\n", knobs[q].env, nc,
+				printf("npu3588_host: %s on %u core%s\n",
+				       *knobs[q].env ? knobs[q].env : "the defaults", nc,
 				       nc > 1 ? "s" : "");
 				r = npu3588_open();
 				if (!r) {
 					printf("npu3588_host: the backend would not open\n");
 					fails++;
 					continue;
+				}
+				{
+					struct npu3588_knobs kn;
+					int ok;
+
+					npu3588_get_knobs(r, &kn);
+					ok = kn.stream == knobs[q].stream && kn.dec_h == knobs[q].dec_h &&
+					     kn.kslice == knobs[q].kslice &&
+					     kn.regcache == knobs[q].regcache &&
+					     kn.flagwait == knobs[q].flagwait;
+					printf("  knobs read: stream %d, decode h %u, K slice %u, register "
+					       "cache %d, flag wait %d  %s\n", kn.stream, kn.dec_h, kn.kslice,
+					       kn.regcache, kn.flagwait, ok ? "as set" : "FAIL");
+					if (!ok)
+						fails++;
 				}
 				for (unsigned s = 0; s < nshape; s++) {
 					one(r, &ts[s], 1, 1);

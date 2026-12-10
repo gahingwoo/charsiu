@@ -104,7 +104,8 @@ struct r88_scr {
 };
 
 /*
- * CHARSIU_NPU3588_REGCACHE=1: one round's register streams on one core, kept.
+ * CHARSIU_NPU3588_REGCACHE (default on, =0 off): one round's register streams
+ * on one core, kept.
  * A decode round's streams are a function of the tensors it carries, the
  * input and output buffers' addresses and the cube (w, h), and of nothing
  * the token changes: the weights never move after packing, and decode's
@@ -202,7 +203,7 @@ struct npu3588 {
 	double pt[6];
 	/*
 	 * CHARSIU_NPU3588_LAYOUT: how a BATCHED call's padded M lies on the
-	 * input cube (decode is always w = 1, h = 4). LAY_H is w = 1 and M on
+	 * input cube (decode is always w = 1, h = 1 or 4). LAY_H is w = 1 and M on
 	 * the height, the layout rocket-userspace runs; LAY_W is M on the
 	 * width, h = 1; LAY_WH is a fixed height lay_hh and the rest on the
 	 * width. The bytes of the input and of the int32 output are the same
@@ -223,11 +224,18 @@ struct npu3588 {
 	 */
 	int lean;
 	/*
-	 * THE DECODE KNOBS, each off by default, each exact on the desk
-	 * (tests/npu3588_host.c, charsiu_ppl_r88sim); whether each is faster is
-	 * the board's question.
+	 * THE DECODE KNOBS, each exact on the desk (tests/npu3588_host.c,
+	 * charsiu_ppl_r88sim) on and off. STREAM=1, DECODE_H=1, REGCACHE=1 and
+	 * FLAG_WAIT=1 are the defaults since r443 (TaishanPi 4M, Qwen3-0.6B, -n 64
+	 * --spec 0, three cores, three reps interleaved, text identical in every
+	 * arm): decode 18.63-18.67 tok/s with all four off, 22.65-23.33 with them
+	 * and KSLICE=3072, 21.29-22.26 with STREAM alone; after a 164-token prompt
+	 * Qwen3-1.7B decodes 11.00-11.03 against 8.23-8.28. Each =0 turns it off
+	 * (DECODE_H=0 or 4 is the four-row cube). KSLICE stays 1024 (3072 made
+	 * Qwen3-1.7B's prompt 1446-1462 ms against 1209-1318) and STREAM=2 stays
+	 * opt-in (1.7B prompt 1488-1528 ms).
 	 *
-	 * CHARSIU_NPU3588_STREAM=1: decode tasks stream their weights through
+	 * CHARSIU_NPU3588_STREAM=1 (default): decode tasks stream their weights through
 	 * the CBUF (rk3588_mm.stream), so one task covers up to stream_nt
 	 * channels of a K slice where it covered what fits beside the input
 	 * (288 at K = 1024). =2 does the same for batched calls. Each task the
@@ -236,7 +244,7 @@ struct npu3588 {
 	 * task on the TaishanPi 4M. CHARSIU_NPU3588_STREAM_NT caps the task
 	 * width (32 to 4096, a multiple of 32; default 4096).
 	 *
-	 * CHARSIU_NPU3588_DECODE_H=1: decode's one row is a 1 x 1 cube, not
+	 * CHARSIU_NPU3588_DECODE_H=1 (default): decode's one row is a 1 x 1 cube, not
 	 * padded to four rows. The weights are read once a task either way; the
 	 * output, its sync and the slice sums are a quarter.
 	 *
@@ -246,9 +254,9 @@ struct npu3588 {
 	 * its input still fits (rows_a_job), which costs prefill unless the
 	 * batched calls stream too (STREAM=2).
 	 *
-	 * CHARSIU_NPU3588_REGCACHE=1: see struct r88_rc.
+	 * CHARSIU_NPU3588_REGCACHE=1 (default): see struct r88_rc.
 	 *
-	 * CHARSIU_NPU3588_FLAG_WAIT=1: every job also writes-lists a one-page
+	 * CHARSIU_NPU3588_FLAG_WAIT=1 (default): every job also writes-lists a one-page
 	 * buffer, and the wait polls that page (PREP_BO syncs the whole BO on
 	 * every poll, rocket_gem.c, even one that says busy) for up to
 	 * CHARSIU_NPU_SPIN_US, then takes out once.
@@ -639,18 +647,21 @@ struct npu3588 *npu3588_open(void)
 	r->prof = charsiu_env_flag("CHARSIU_NPU3588_PROF", 0);
 	r->lean = charsiu_env_flag("CHARSIU_NPU3588_LEAN_SYNC", 1);
 	layout_from_env(r);
-	r->stream = (int)env_uint("CHARSIU_NPU3588_STREAM", 0, 0, 2, 1);
+	r->stream = (int)env_uint("CHARSIU_NPU3588_STREAM", 1, 0, 2, 1);
 	r->stream_nt = env_uint("CHARSIU_NPU3588_STREAM_NT", RK3588_STREAM_NMAX, 32,
 				RK3588_STREAM_NMAX, 32);
-	r->dec_h = env_uint("CHARSIU_NPU3588_DECODE_H", 4, 1, 4, 1);
-	if (r->dec_h != 1 && r->dec_h != 4) {
-		fprintf(stderr, "charsiu: CHARSIU_NPU3588_DECODE_H=%u refused: it must be 1 or 4; "
-			"using 4\n", r->dec_h);
+	/* 0 is off: the four-row cube decode ran before r443, the same as 4 */
+	r->dec_h = env_uint("CHARSIU_NPU3588_DECODE_H", 1, 0, 4, 1);
+	if (r->dec_h == 0)
 		r->dec_h = 4;
+	if (r->dec_h != 1 && r->dec_h != 4) {
+		fprintf(stderr, "charsiu: CHARSIU_NPU3588_DECODE_H=%u refused: it must be 1, or 4 "
+			"(0); using 1\n", r->dec_h);
+		r->dec_h = 1;
 	}
 	r->kslice = env_uint("CHARSIU_NPU3588_KSLICE", NPU3588_KSLICE, 32, 8192, 32);
-	r->regcache = charsiu_env_flag("CHARSIU_NPU3588_REGCACHE", 0);
-	r->flagwait = charsiu_env_flag("CHARSIU_NPU3588_FLAG_WAIT", 0);
+	r->regcache = charsiu_env_flag("CHARSIU_NPU3588_REGCACHE", 1);
+	r->flagwait = charsiu_env_flag("CHARSIU_NPU3588_FLAG_WAIT", 1);
 	{
 		const char *e = getenv("CHARSIU_NPU_SPIN_US");
 
@@ -709,14 +720,12 @@ struct npu3588 *npu3588_open(void)
 			"lean sync %s (CHARSIU_NPU3588_LEAN_SYNC); decode stays w = 1\n",
 			layout_name(r, lb, sizeof(lb)), r->lean ? "on" : "off");
 	}
-	if (r->stream || r->dec_h != 4 || r->kslice != NPU3588_KSLICE || r->regcache ||
-	    r->flagwait)
-		fprintf(stderr, "charsiu: rk3588 NPU decode knobs: stream %s (task width up to %u), "
-			"decode h = %u, K slice %u (batched rows a job %u), register cache %s, "
-			"flag wait %s\n",
-			r->stream == 2 ? "decode and batched" : r->stream ? "decode" : "off",
-			r->stream_nt, r->dec_h, r->kslice, r->mmax, r->regcache ? "on" : "off",
-			r->flagwait ? "on" : "off");
+	fprintf(stderr, "charsiu: rk3588 NPU decode knobs: stream %s (task width up to %u), "
+		"decode h = %u, K slice %u (batched rows a job %u), register cache %s, "
+		"flag wait %s\n",
+		r->stream == 2 ? "decode and batched" : r->stream ? "decode" : "off",
+		r->stream_nt, r->dec_h, r->kslice, r->mmax, r->regcache ? "on" : "off",
+		r->flagwait ? "on" : "off");
 	return r;
 }
 
@@ -1068,10 +1077,11 @@ static int grow(struct npu3588 *r, struct r88_core *c, struct charsiu_bo *bo, si
 
 /*
  * How m rows lie on the input cube: w x h = the padded M. Decode (batched = 0)
- * is always w = 1, h = m padded to four, the shape that has run since day one,
- * or under CHARSIU_NPU3588_DECODE_H=1 h = m itself (decode's m is 1: a 1 x 1
- * cube; rocket-userspace reports M 1 to 17 exact on the height, and the
- * stream is register-identical to theirs at M = 1, tools/rk3588_rku_diff.sh);
+ * is always w = 1: by default (CHARSIU_NPU3588_DECODE_H=1, r443) h = m itself
+ * (decode's m is 1: a 1 x 1 cube), or under DECODE_H=0 or 4 h = m padded to
+ * four, the shape that ran from day one to r443. For the 1 x 1 cube,
+ * rocket-userspace reports M 1 to 17 exact on the height, and the stream is
+ * register-identical to theirs at M = 1 (tools/rk3588_rku_diff.sh);
  * a batched call takes CHARSIU_NPU3588_LAYOUT. M is padded to a multiple of 4
  * in every batched layout (the board's w > 1 rows pass from M = 4), and for
  * LAY_WH to a multiple of the height as well.
@@ -2086,6 +2096,20 @@ int npu3588_prepare(struct npu3588 *r, const struct npu_tensor *t)
 unsigned npu3588_rows_a_job(const struct npu3588 *r)
 {
 	return r ? r->mmax : NPU3588_MMAX;
+}
+
+void npu3588_get_knobs(const struct npu3588 *r, struct npu3588_knobs *k)
+{
+	memset(k, 0, sizeof(*k));
+	if (!r)
+		return;
+	k->stream = r->stream;
+	k->stream_nt = r->stream_nt;
+	k->dec_h = r->dec_h;
+	k->kslice = r->kslice;
+	k->rows = r->mmax;
+	k->regcache = r->regcache;
+	k->flagwait = r->flagwait;
 }
 
 void npu3588_count_tokens(struct npu3588 *r, unsigned long n)
