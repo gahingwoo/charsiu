@@ -442,6 +442,14 @@ struct pool {
 	_Alignas(64) int fast;          /* fixed at pool_start */
 	int nw;                         /* worker threads: n, or n - 1 fast */
 	uint64_t spin_ticks;            /* how long a worker spins, in ticks */
+	/*
+	 * HOW OFTEN THE SPIN LOST. A park is a futex wait and the next
+	 * dispatch pays a wake (~75 us on a CM5 after 2 ms idle, pool_bench);
+	 * a spin that bridges the gap pays ~1.5 us. Counted always (the park
+	 * path is a syscall already), printed by CHARSIU_POOL_STATS=1.
+	 */
+	_Alignas(64) uint64_t wparks;   /* worker futex parks */
+	uint64_t cparks;                /* caller parks at the fan in */
 };
 
 static struct pool g_pool;
@@ -542,6 +550,17 @@ static struct {
 } g_pstat[POOL_NSTAT];
 static int g_pstat_on = -1, g_pstat_prompt;
 
+/*
+ * THE GAP BETWEEN TWO DISPATCHES, as the caller sees it: from the end of one
+ * pool_go to the start of the next, split by prompt / other. A worker spins
+ * for the spin bound and then parks, so the share of gaps past the bound is
+ * the share of dispatches that pay a wake. Bucket edges in us.
+ */
+#define POOL_NGAP 8
+static const unsigned g_gap_edge[POOL_NGAP - 1] = {
+	25, 50, 100, 200, 500, 2000, 20000 };
+static uint64_t g_gap[2][POOL_NGAP], g_gap_last;
+
 static void pool_stats_print(void)
 {
 	double tot = 0;
@@ -565,6 +584,21 @@ static void pool_stats_print(void)
 		(unsigned long long)cnt, tot / 1000.0, g_pool.fast,
 		pool_spin_us(), pool_spin_decode_us(), g_pool.nw,
 		g_pool.fast ? "the caller" : "a sleeping caller");
+	fprintf(stderr, "charsiu: pool parks: workers %llu, caller %llu\n",
+		(unsigned long long)g_pool.wparks,
+		(unsigned long long)g_pool.cparks);
+	for (int p = 0; p < 2; p++) {
+		fprintf(stderr, "charsiu: pool gaps %s us:", p ? "prompt" : "other ");
+		for (int b = 0; b < POOL_NGAP; b++)
+			if (b < POOL_NGAP - 1)
+				fprintf(stderr, " <%u %llu", g_gap_edge[b],
+					(unsigned long long)g_gap[p][b]);
+			else
+				fprintf(stderr, " >=%u %llu",
+					g_gap_edge[POOL_NGAP - 2],
+					(unsigned long long)g_gap[p][b]);
+		fprintf(stderr, "\n");
+	}
 }
 
 static int pool_stats_on(void)
@@ -712,6 +746,8 @@ static void *worker_fast(void *arg)
 				 */
 				__atomic_fetch_add(&g_pool.fsleepers, 1,
 						   __ATOMIC_SEQ_CST);
+				__atomic_fetch_add(&g_pool.wparks, 1,
+						   __ATOMIC_RELAXED);
 				while ((g = __atomic_load_n(&g_pool.fgen,
 						__ATOMIC_SEQ_CST)) == mygen)
 					futex_op(&g_pool.fgen,
@@ -763,6 +799,7 @@ static void pool_go_fast(void)
 		}
 	}
 	if (d != (unsigned)g_pool.nw) {
+		g_pool.cparks++;
 		__atomic_store_n(&g_pool.fcaller_sleep, 1, __ATOMIC_SEQ_CST);
 		while ((d = __atomic_load_n(&g_pool.fdone, __ATOMIC_SEQ_CST))
 		       != (unsigned)g_pool.nw)
@@ -781,8 +818,18 @@ static void pool_go(void)
 	double t0 = 0;
 	int st = pool_stats_on();
 
-	if (st)
+	if (st) {
 		t0 = (double)pool_ticks();
+		if (g_gap_last) {
+			double us = (t0 - (double)g_gap_last)
+				    / (double)pool_ticks_per_us();
+			int b = 0;
+
+			while (b < POOL_NGAP - 1 && us >= g_gap_edge[b])
+				b++;
+			g_gap[g_pstat_prompt][b]++;
+		}
+	}
 	if (g_pool.fast) {
 		pool_go_fast();
 	} else {
@@ -799,6 +846,8 @@ static void pool_go(void)
 			      : (void *)gguf_matvec, g_pool.nrows,
 			      ((double)pool_ticks() - t0)
 			      / (double)pool_ticks_per_us());
+	if (st)
+		g_gap_last = pool_ticks();
 }
 
 static void *worker(void *arg)
@@ -1207,9 +1256,18 @@ static void pool_start(int nthreads)
 		 * taskset -c 4-7, prompt 294-296 ms either way. There the
 		 * workers keep the caller's fast cluster and a prompt widens
 		 * them to the process mask (pool_prefill), as before.
-		 * CHARSIU_POOL_FAST=0 hands them the whole machine back.
+		 * CHARSIU_POOL_NARROW=0 hands them the whole machine back.
+		 *
+		 * IT WAS READ FROM CHARSIU_POOL_FAST, which is also the
+		 * dispatch switch (pool_fast_on), so r457's "=0" arm was two
+		 * changes: the workers on all eight CPUs AND the condition
+		 * variable pool. Its prompt column (405-461 ms against
+		 * 294-296) was read as an affinity lottery; the first look's
+		 * no-taskset arm (old affinity, fast dispatch) read 294-295.
+		 * And on the RK3576 setting CHARSIU_POOL_FAST=1 -- its
+		 * default value -- moved the workers. One knob, one name.
 		 */
-		int keep_fast = charsiu_env_flag("CHARSIU_POOL_FAST",
+		int keep_fast = charsiu_env_flag("CHARSIU_POOL_NARROW",
 				charsiu_soc(NULL, 0) == CHARSIU_SOC_RK3588);
 
 		if ((!pspec || !*pspec) && g_cpus_autopinned && !keep_fast &&
