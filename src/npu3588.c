@@ -1047,8 +1047,7 @@ struct npu3588 *npu3588_open(void)
 		"build): w8a8, int32 out, K sliced at %u on the host, %u core%s "
 		"(CHARSIU_NPU3588_CORES), one job a core a call, each core packing only "
 		"its own output channels (weights take one copy in all, not one a core); "
-		"int4 and the fp16 attention mirror stay on the CPU, speculation only with "
-		"CHARSIU_NPU3588_SPEC=1\n",
+		"int4 and the fp16 attention mirror stay on the CPU\n",
 		r->kslice, r->ncores, r->ncores == 1 ? "" : "s");
 #else
 	for (unsigned i = 0; i < r->ncores; i++) {
@@ -1064,7 +1063,7 @@ struct npu3588 *npu3588_open(void)
 		"on the host, %u core%s (CHARSIU_NPU3588_CORES), one fd and one job a "
 		"core a call, each core packing only its own output channels (weights "
 		"take one copy in all, not one a core); int4 and the fp16 attention "
-		"mirror stay on the CPU, speculation only with CHARSIU_NPU3588_SPEC=1\n",
+		"mirror stay on the CPU\n",
 		r->kslice, r->ncores, r->ncores == 1 ? "" : "s");
 	clock_hold(r);
 #endif
