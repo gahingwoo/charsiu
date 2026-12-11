@@ -1260,6 +1260,9 @@ struct llama_state {
 	 * nothing of the RK3576 path runs. NULL everywhere else.
 	 */
 	struct npu3588 *r88;
+	/* the next batched chunk's split for the prompt pipeline, 0 for none
+	 * (llama_prefill_pipe_at); read and cleared by that chunk */
+	int pipe_h;
 };
 
 /* whether this state's projections go to the RK3588 backend */
@@ -1310,6 +1313,18 @@ int llama_prefill_chunk_cap(const struct llama_model *m);
  * a few rows; 80 and greedy everywhere else, as measured on the RK3576.
  */
 int llama_prefill_chunk_default(const struct llama_state *s, int *even);
+
+/*
+ * THE PROMPT PIPELINE (CHARSIU_PREFILL_PIPE=1, RK3588 backend only): a chunk
+ * of two NPU jobs' rows runs as two halves, the device projecting one while
+ * the CPU does the other's attention and elementwise stages. Every row's
+ * arithmetic is the one it has without it. llama_prefill_pipe_on says whether
+ * it is on for this state; llama_prefill_pipe_at(s, h) asks the next batched
+ * chunk to split at row h (a caller pairing two of its even chunks). Without
+ * that, a chunk wider than one job and no wider than two splits even.
+ */
+int llama_prefill_pipe_on(const struct llama_state *s);
+void llama_prefill_pipe_at(struct llama_state *s, int h);
 
 /* `=0` and `=` are OFF, unset is `dflt`; see the note in gguf.c */
 /*

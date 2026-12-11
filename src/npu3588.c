@@ -220,6 +220,8 @@ struct r88_core {
 #endif
 };
 
+struct r88_pend;
+
 struct npu3588 {
 	int sim, dead;
 	unsigned ncores;
@@ -242,6 +244,20 @@ struct npu3588 {
 	unsigned long calls, rows, ntasks, refused, packed;
 	unsigned long rounds, grouped, gcalls, tokens, packed_open;
 	double dev_ms, pack_ms, pack_open_ms;
+	/*
+	 * THE ROUND IN FLIGHT between npu3588_group_begin and _end (the prompt
+	 * pipeline), NULL until the first. pend_on says one is in flight; any
+	 * other entry refuses while it is (pend_refused), so its caller computes
+	 * on the CPU and the in-flight job keeps its buffers. async_wait_ms is
+	 * the time _end spent in the wait, the device time the CPU work between
+	 * the two did not cover.
+	 */
+	struct r88_pend *pend;
+	int pend_on, pend_set, pend_fuse;
+	unsigned pend_mc, pend_done;
+	float *pend_ys[NPU3588_GROUP_MAX];
+	unsigned long async_jobs, pend_refused;
+	double async_wait_ms, async_ms, last_wait_ms;
 	/*
 	 * CHARSIU_NPU3588_PROF=1: where a call's time goes, in ms summed over
 	 * calls: [0] the CPU-ownership preps of in and reg, [1] input packing
@@ -1117,6 +1133,7 @@ void npu3588_close(struct npu3588 *r)
 	}
 	free(r->e);
 	free(r->q1);
+	free(r->pend);
 	free(r->d1);
 	free(r->acc);
 	free(r);
@@ -1148,6 +1165,18 @@ void npu3588_report(const struct npu3588 *r)
 		"at load (%.0f ms), %lu on first use (%.0f ms)\n", r->packed, r->pack_ms,
 		r->packed_open, r->pack_open_ms, r->packed - r->packed_open,
 		r->pack_ms > r->pack_open_ms ? r->pack_ms - r->pack_open_ms : 0.0);
+	/*
+	 * THE PROMPT PIPELINE (CHARSIU_PREFILL_PIPE): its rounds, the host time
+	 * in their begins and ends (quantise, pack, submit; wait, sums, dequant),
+	 * and of that the wait alone -- the device time the CPU work placed
+	 * between a begin and its end did not cover. dev_ms counts these rounds
+	 * from submit to the end of the wait, so it includes the covered part.
+	 */
+	if (r->async_jobs || r->pend_refused)
+		fprintf(stderr, "charsiu: rk3588 NPU prompt pipeline: %lu rounds, %.1f ms in "
+			"their begins and ends, %.1f ms of it waiting on the device; %lu calls "
+			"refused while one was in flight\n", r->async_jobs, r->async_ms,
+			r->async_wait_ms, r->pend_refused);
 	if (r->data_reuse)
 		fprintf(stderr, "charsiu: rk3588 NPU DATA_REUSE on %lu of %lu tasks emitted\n",
 			r->reuse_tasks, r->emitted_tasks);
@@ -1934,16 +1963,21 @@ static size_t out_bytes(const struct r88_ent *e, unsigned cn, unsigned mp, int d
 		    : (size_t)mp * cn * 4 * e->ks;
 }
 
-static int run_job(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
-		   const int8_t *q1, size_t stride, unsigned m, int batched)
+/*
+ * The scratch set a round of these members at m rows runs in, or -1 for the
+ * default one. run_job swaps it in and out around the round; the prompt
+ * pipeline (npu3588_group_begin / _end) swaps it in at the start and back at
+ * the finish, so between the two the in-flight job owns the set it was packed
+ * into.
+ */
+static int run_job_set(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
+		       unsigned m, int batched)
 {
 	int diag = diag_ok(r, es, ne, batched);
 	size_t most = 0;
 	unsigned w, h;
-	int set = -1, ret;
 
 	lay_dims(r, batched, m, &w, &h);
-	/* a core's output is every member's share of it, back to back */
 	for (unsigned c = 0; c < r->ncores; c++) {
 		size_t o = 0;
 
@@ -1952,11 +1986,16 @@ static int run_job(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 		if (o > most)
 			most = o;
 	}
-	/* decode's line scales with its rows: a 1 x 1 cube's head is a quarter */
 	if (most > (batched ? BIG_OUT_BATCH : (size_t)BIG_OUT * w * h / 4))
-		set = SCR_BIG;
-	else if (batched)
-		set = SCR_BATCH;
+		return SCR_BIG;
+	return batched ? SCR_BATCH : -1;
+}
+
+static int run_job(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
+		   const int8_t *q1, size_t stride, unsigned m, int batched)
+{
+	int set = run_job_set(r, es, ne, m, batched), ret;
+
 	if (set >= 0)
 		swap_set(r, (unsigned)set);
 	ret = run_job_on(r, es, ne, q1, stride, m, batched);
@@ -2223,12 +2262,34 @@ static int acc_room(struct npu3588 *r, struct r88_ent *const *es, unsigned ne, u
 /* a member's channels on core c this call: all of its share, or the NPU's part */
 #define CN(e, c) (hyb ? (e)->dn[c] : (e)->cn[c])
 
-static int run_job_on(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
-		      const int8_t *q1, size_t stride, unsigned m, int batched)
+/*
+ * ONE ROUND IN TWO HALVES: run_job_start packs the input, writes the streams
+ * and submits every busy core's job; run_job_finish waits for them and sums
+ * the slices. run_job_on is the two back to back, which is every call but the
+ * prompt pipeline's (npu3588_group_begin / _end), where the CPU does other
+ * work between them. What crosses from one half to the other is in r88_pend,
+ * and nothing else may touch this backend in between: the job owns every
+ * busy core's in, out and reg, and the round's fuse_now and fys.
+ */
+struct r88_pend {
+	struct r88_ent *es[NPU3588_GROUP_MAX];
+	const struct r88_ent *e0;
+	unsigned ne, m, mp, busy, nsub, failcore;
+	unsigned mtask[NPU3588_GROUP_MAX];
+	size_t ooff[NPU3588_CORES_MAX][NPU3588_GROUP_MAX];
+	int failed, diag, batched, hyb;
+	const int8_t *q1;
+	const char *why;
+	double t0, tq;
+};
+
+static int run_job_start(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
+			 const int8_t *q1, size_t stride, unsigned m, int batched,
+			 struct r88_pend *p)
 {
 	const struct r88_ent *e0;
-	unsigned w, h, mp, first = r->ncores, ntask = 0, busy = 0;
-	unsigned nsub = 0, nwaited = 0, failcore = 0;
+	unsigned w, h, mp, first = r->ncores, busy = 0;
+	unsigned nsub = 0, failcore = 0;
 	unsigned mtask[NPU3588_GROUP_MAX];
 	unsigned stream = streams_m(r, batched, m);
 	int diag = diag_ok(r, es, ne, batched);
@@ -2588,6 +2649,43 @@ static int run_job_on(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 		r->pt[3] += t - tq;
 		tq = t;
 	}
+	for (unsigned i = 0; i < ne; i++) {
+		p->es[i] = es[i];
+		p->mtask[i] = mtask[i];
+		for (unsigned c = 0; c < r->ncores; c++)
+			p->ooff[c][i] = ooff[c][i];
+	}
+	p->e0 = e0;
+	p->ne = ne;
+	p->m = m;
+	p->mp = mp;
+	p->busy = busy;
+	p->nsub = nsub;
+	p->failcore = failcore;
+	p->failed = failed;
+	p->diag = diag;
+	p->batched = batched;
+	p->hyb = hyb;
+	p->q1 = q1;
+	p->why = why;
+	p->t0 = t0;
+	p->tq = tq;
+	return 0;
+}
+
+static int run_job_finish(struct npu3588 *r, struct r88_pend *p)
+{
+	struct r88_ent *const *es = p->es;
+	const struct r88_ent *e0 = p->e0;
+	unsigned ne = p->ne, m = p->m, mp = p->mp, busy = p->busy, nsub = p->nsub;
+	unsigned failcore = p->failcore, nwaited = 0, ntask = 0;
+	unsigned *mtask = p->mtask;
+	size_t (*ooff)[NPU3588_GROUP_MAX] = p->ooff;
+	int failed = p->failed, diag = p->diag, batched = p->batched, hyb = p->hyb;
+	const int8_t *q1 = p->q1;
+	const char *why = p->why;
+	double t0 = p->t0, tq = p->tq, tw = now_ms();
+
 	/*
 	 * The CPU's channels while the cores run theirs. Not after a failed
 	 * submit: the call is about to fail as a whole and nothing of it is read.
@@ -2625,6 +2723,7 @@ static int run_job_on(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 		}
 		nwaited |= 1u << c;
 	}
+	r->last_wait_ms = now_ms() - tw;
 	if (failed) {
 		/*
 		 * A WAIT THAT TIMES OUT DOES NOT FALL THROUGH, and it does not
@@ -2745,6 +2844,16 @@ static int run_job_on(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 
 #undef CN
 
+static int run_job_on(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
+		      const int8_t *q1, size_t stride, unsigned m, int batched)
+{
+	struct r88_pend p;
+
+	if (run_job_start(r, es, ne, q1, stride, m, batched, &p))
+		return -1;
+	return run_job_finish(r, &p);
+}
+
 /*
  * npu_matvec's dequant for int8 with one scale a row, expression for
  * expression: acc starts at 0.0 and takes part * scale, y is acc * ad in
@@ -2815,12 +2924,27 @@ static void deq1_items(void *v, uint64_t i0, uint64_t n)
 	}
 }
 
+/*
+ * A ROUND IS IN FLIGHT (npu3588_group_begin without its _end): every other
+ * entry refuses, which sends its caller to the CPU -- the same bits, since a
+ * refused call is recomputed exactly as the CPU would -- and leaves the
+ * in-flight job its buffers. The prompt pipeline never calls one in between;
+ * pend_refused counts it if anything ever does.
+ */
+static int pend_busy(struct npu3588 *r)
+{
+	if (!r->pend_on)
+		return 0;
+	r->pend_refused++;
+	return 1;
+}
+
 int npu3588_matvec(struct npu3588 *r, const struct npu_tensor *t,
 		   const struct charsiu_act *a, float *y)
 {
 	struct r88_ent *e;
 
-	if (!r || r->dead || !a || !a->q1_valid)
+	if (!r || r->dead || !a || !a->q1_valid || pend_busy(r))
 		return -1;
 	e = ent_get(r, t);
 	if (!e || a->n != (int)e->k) {
@@ -2896,7 +3020,8 @@ unsigned npu3588_matvec_group(struct npu3588 *r, const struct npu_tensor *const 
 	struct r88_ent *es[NPU3588_GROUP_MAX];
 	unsigned idx[NPU3588_GROUP_MAX], ne, done = 0;
 
-	if (!r || r->dead || !a || !a->q1_valid || !n || n > NPU3588_GROUP_MAX)
+	if (!r || r->dead || !a || !a->q1_valid || !n || n > NPU3588_GROUP_MAX ||
+	    pend_busy(r))
 		return 0;
 	ne = group_take(r, ts, n, a->n, es, idx);
 	if (!ne)
@@ -3015,7 +3140,7 @@ int npu3588_matmul(struct npu3588 *r, const struct npu_tensor *t,
 	struct r88_ent *e;
 	size_t stride;
 
-	if (!r || r->dead || !m)
+	if (!r || r->dead || !m || pend_busy(r))
 		return -1;
 	e = ent_get(r, t);
 	if (!e) {
@@ -3061,7 +3186,8 @@ unsigned npu3588_matmul_group(struct npu3588 *r, const struct npu_tensor *const 
 	unsigned idx[NPU3588_GROUP_MAX], ne, done = 0;
 	size_t stride;
 
-	if (!r || r->dead || !m || !n || n > NPU3588_GROUP_MAX || !ts[0])
+	if (!r || r->dead || !m || !n || n > NPU3588_GROUP_MAX || !ts[0] ||
+	    pend_busy(r))
 		return 0;
 	/* X is m rows of ts[0]->k: a member of another k is left out */
 	ne = group_take(r, ts, n, (int)ts[0]->k, es, idx);
@@ -3095,12 +3221,102 @@ unsigned npu3588_matmul_group(struct npu3588 *r, const struct npu_tensor *const 
 	return done;
 }
 
+/*
+ * npu3588_matmul_group's round, split so the CPU can work while the device
+ * runs it: _begin quantises the m rows, packs them and submits; _end waits,
+ * sums and dequantises into the Ys _begin was given. m is one job's rows at
+ * most (npu3588_rows_a_job), so a begin is exactly one round of the call
+ * npu3588_matmul_group would make for these rows, and the outputs are its
+ * bits. One round in flight at a time; X may be overwritten after _begin,
+ * the Ys may not be read before _end.
+ *
+ * _begin returns the mask of members taken (as npu3588_matmul_group), 0 for
+ * none -- nothing in flight, nothing written, the caller computes them. _end
+ * returns 0 when every taken member's Y is written, and -1 when the round
+ * failed: the backend is then off (r->dead) and the caller recomputes every
+ * member it had handed over.
+ */
+unsigned npu3588_group_begin(struct npu3588 *r, const struct npu_tensor *const *ts,
+			     unsigned n, const float *X, unsigned m, float *const *Ys)
+{
+	struct r88_ent *es[NPU3588_GROUP_MAX];
+	unsigned idx[NPU3588_GROUP_MAX], ne, done = 0;
+	size_t stride;
+	double t0 = now_ms();
+	int set;
+
+	if (!r || r->dead || r->pend_on || !m || m > r->mmax || !n ||
+	    n > NPU3588_GROUP_MAX || !ts[0])
+		return 0;
+	if (!r->pend && !(r->pend = calloc(1, sizeof(*r->pend))))
+		return 0;
+	ne = group_take(r, ts, n, (int)ts[0]->k, es, idx);
+	if (!ne)
+		return 0;
+	stride = ALIGN_UP((size_t)es[0]->k, 32);
+	if (q1_room(r, stride))
+		return 0;
+	q1_rows(r, X, es[0]->k, stride, 0, m);
+	for (unsigned j = 0; j < ne; j++)
+		r->pend_ys[j] = r->fys[j] = Ys[idx[j]];
+	r->fuse_now = r->fuse_deq && npu_out8_mode() <= 0;
+	set = run_job_set(r, es, ne, m, 1);
+	if (set >= 0)
+		swap_set(r, (unsigned)set);
+	if (run_job_start(r, es, ne, r->q1, stride, m, 1, r->pend)) {
+		if (set >= 0)
+			swap_set(r, (unsigned)set);
+		r->fuse_now = 0;
+		r->refused += ne;
+		return 0;
+	}
+	for (unsigned j = 0; j < ne; j++)
+		done |= 1u << idx[j];
+	r->pend_on = 1;
+	r->pend_set = set;
+	r->pend_fuse = r->fuse_now;
+	r->pend_mc = m;
+	r->pend_done = done;
+	r->async_ms += now_ms() - t0;
+	return done;
+}
+
+int npu3588_group_end(struct npu3588 *r)
+{
+	unsigned ne, mc;
+	double t0 = now_ms();
+	int rc;
+
+	if (!r || !r->pend_on)
+		return -1;
+	r->pend_on = 0;
+	ne = r->pend->ne;
+	mc = r->pend_mc;
+	rc = run_job_finish(r, r->pend);
+	if (r->pend_set >= 0)
+		swap_set(r, (unsigned)r->pend_set);
+	if (rc) {
+		r->fuse_now = 0;
+		r->refused += ne;
+		return -1;
+	}
+	if (!r->pend_fuse)
+		deq_rows(r, r->pend->es, ne, r->pend_ys, mc);
+	r->fuse_now = 0;
+	r->rows += (unsigned long)mc * ne;
+	r->calls += ne;
+	r->async_jobs++;
+	r->async_wait_ms += r->last_wait_ms;
+	r->async_ms += now_ms() - t0;
+	return 0;
+}
+
 int npu3588_prepare(struct npu3588 *r, const struct npu_tensor *t)
 {
 	unsigned before;
 	double t0;
 
-	if (!r || r->dead || !t)
+	if (!r || r->dead || !t || pend_busy(r))
 		return -1;
 	before = (unsigned)r->packed;
 	t0 = now_ms();
@@ -3431,7 +3647,7 @@ int npu3588_attn(struct npu3588 *r, const struct npu3588_attn_job *a)
 	double t0 = now_ms();
 	int rc = -1;
 
-	if (!npu3588_attn_on(r) || !a || !a->m)
+	if (!npu3588_attn_on(r) || !a || !a->m || pend_busy(r))
 		return -1;
 	H = a->n_head; hd = a->hd; nkv = a->nkv;
 	T = (unsigned)a->pos0 + a->m;

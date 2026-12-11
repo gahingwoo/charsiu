@@ -228,6 +228,45 @@ static int prefill_chunk(struct llama_state *st, const struct llama_model *m,
 			chunk = t;
 	}
 
+	/*
+	 * TWO EVEN CHUNKS AS ONE CALL, under the prompt pipeline
+	 * (CHARSIU_PREFILL_PIPE=1, RK3588): this chunk and the next, at the
+	 * widths they would have run at alone -- the second padded as the last
+	 * chunk would be -- and the library told where the first ends, so the
+	 * device projects one while the CPU attends the other. A third chunk,
+	 * if there is one, is the next call's first.
+	 */
+	if (even && rem > chunk && llama_prefill_pipe_on(st)) {
+		int c1 = prefill_width(rem, chunk);
+		int r2 = rem - c1 < chunk ? rem - c1 : chunk;
+		int w2 = r2 == rem - c1 ? prefill_pad_width(r2, chunk) : 0;
+		int keep = c1 + r2;
+
+		if (!w2) {
+			w2 = prefill_width(r2, chunk);
+			keep = c1 + w2;
+		}
+		if (c1 >= 2 && w2 >= 2 && st->pos + c1 + w2 <= st->n_ctx) {
+			int32_t *buf = malloc((size_t)(c1 + w2) * sizeof(*buf));
+			int i, rc;
+
+			if (buf) {
+				memcpy(buf, ids, (size_t)keep * sizeof(*buf));
+				for (i = keep; i < c1 + w2; i++)
+					buf[i] = ids[keep - 1];
+				llama_prefill_pipe_at(st, c1);
+				rc = llama_prefill_batch_keep(st, m, buf, c1 + w2,
+							      st->pos, keep);
+				free(buf);
+				if (rc)
+					return 0;
+				*ran = c1 + w2;
+				*pad += c1 + w2 - keep;
+				return keep;
+			}
+		}
+	}
+
 	/* the pad rows are written to the cache, so they must fit in it */
 	if (w && st->pos + w <= st->n_ctx) {
 		int32_t *buf = malloc((size_t)w * sizeof(*buf));
