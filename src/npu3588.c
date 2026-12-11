@@ -1002,7 +1002,7 @@ struct npu3588 *npu3588_open(void)
 	r->ncores = cores_from_env();
 	r->prof = charsiu_env_flag("CHARSIU_NPU3588_PROF", 0);
 	r->lean = charsiu_env_flag("CHARSIU_NPU3588_LEAN_SYNC", 1);
-	r->sized = charsiu_env_flag("CHARSIU_NPU3588_SIZED", 0);
+	r->sized = charsiu_env_flag("CHARSIU_NPU3588_SIZED", 1);   /* r476 */
 	layout_from_env(r);
 	r->stream = (int)env_uint("CHARSIU_NPU3588_STREAM", 1, 0, 2, 1);
 	r->stream_nt = env_uint("CHARSIU_NPU3588_STREAM_NT", RK3588_STREAM_NMAX, 32,

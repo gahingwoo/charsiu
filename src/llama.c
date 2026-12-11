@@ -10831,6 +10831,12 @@ static int prefill_pipe_lag(void)
  * and the pipeline did not touch it). The numbers are the same either way:
  * the halves are what pipe_split gives a two-job chunk, every row quantised
  * alone and its int32 sums exact at any row count.
+ *
+ * ON BY DEFAULT AT 96 ROWS (r476, TaishanPi 4M, with CHARSIU_NPU3588_SIZED,
+ * text and charsiu_ppl fnv64 identical in every arm): Qwen3-0.6B 119 tokens
+ * 208-212 -> 186-194 ms, 127 tokens 215-219 -> 201-204, Llama-3.2-1B 128
+ * tokens 306-317 -> 277-286, Qwen3-1.7B 127 tokens 433-442 -> 397-402; a
+ * 164-token prompt (two jobs already) 260-263 -> 256-259.
  */
 static int prefill_pipe_one(void)
 {
@@ -10839,7 +10845,8 @@ static int prefill_pipe_one(void)
 	if (v < 0) {
 		const char *e = getenv("CHARSIU_PREFILL_PIPE_ONE");
 
-		v = e && *e ? atoi(e) : 0;
+		/* r476: 96 by default; 0 turns it off */
+		v = e && *e ? atoi(e) : 96;
 		if (v < 0)
 			v = 0;
 	}
