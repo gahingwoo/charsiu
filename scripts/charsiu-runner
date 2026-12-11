@@ -433,7 +433,13 @@ if [ -t 2 ] && [ -z "${CHARSIU_NO_PROGRESS:-}" ]; then
 	_rcf=$(mktemp "${TMPDIR:-/tmp}/charsiu.XXXXXX")
 	trap 'rm -f "$_rcf"' EXIT
 	trap : INT
-	{ { _r=0; env $E "$RUN" "$MODEL" -c "$CTX" -t "$THREADS" "$@" \
+	# AND THE SUBSHELL THAT WAITS FOR IT TRAPS ^C TOO. A trap is reset in
+	# a subshell, so under dash ^C killed the one that writes the status:
+	# a conversation that stopped a reply with ^C and ended with /quit
+	# exited 1, and the home screen said "charsiu stopped (code 1)". A
+	# caught (not ignored) signal is default again in charsiu_run, so ^C
+	# still ends a one-shot run, with 130.
+	{ { trap : INT; _r=0; env $E "$RUN" "$MODEL" -c "$CTX" -t "$THREADS" "$@" \
 		2>&1 1>&3 || _r=$?; echo "$_r" >"$_rcf"; } \
 		| (trap '' INT; stage_filter) >&2; } 3>&1
 	_r=$(cat "$_rcf" 2>/dev/null || true)
