@@ -27,9 +27,10 @@ Usage:
     CHARSIU_NPU=0 CHARSIU_NPU_QUANT=1 CHARSIU_CALIB=cal CHARSIU_CALIB_X=1 \\
       CHARSIU_CALIB_N=1024 charsiu_ppl MODEL.gguf calib.txt -c 1024 -n 1024
     # 2. quantise
-    gptq_w4g.py cal.x MODEL.gguf out.w4g [--src SRC.gguf] [--group 1024]
+    gptq_w4g.py cal.x[,cal2.x...] MODEL.gguf out.w4g [--src SRC.gguf] [--group 1024]
                 [--damp 0.01] [--actorder] [--rtn] [--only SUBSTR]
                 [--clip] [--noerr] [--nx N] [--holdout F]
+                [--resume PARTIAL.w4g]  (same settings; copies its whole records)
     # 3. run, with the board's own settings plus
     CHARSIU_W4_FILE=out.w4g
 
@@ -202,6 +203,27 @@ def clip_search(W, H, grp, grid):
     return best
 
 
+def read_done(path):
+    """Complete records of a w4g file an interrupted run left: {name: bytes}.
+    A record cut short at the end is dropped, so it is redone."""
+    done = {}
+    with open(path, "rb") as f:
+        if f.read(8) != MAGIC:
+            return done
+        (ln,) = struct.unpack("<I", f.read(4))
+        f.read(ln)
+        while True:
+            hdr = f.read(80 + 24)
+            if len(hdr) < 104:
+                break
+            n, k, grp = struct.unpack("<QQQ", hdr[80:])
+            body = f.read(n * k + n * (k // grp) * 4)
+            if len(body) < n * k + n * (k // grp) * 4:
+                break
+            done[hdr[:80].split(b"\0")[0].decode()] = hdr + body
+    return done
+
+
 def md5(path):
     h = hashlib.md5()
     with open(path, "rb") as f:
@@ -231,8 +253,15 @@ def main():
     do_rtn = "--rtn" in sys.argv
     do_clip = "--clip" in sys.argv
     noerr = "--noerr" in sys.argv
+    resume = arg("--resume")
+    done = read_done(resume) if resume else {}
 
-    xs = read_vectors(xpath)
+    # several calibration dumps, comma separated: H is built from all of
+    # them, a file at a time, so no more than one tensor's vectors are in
+    # memory at once
+    xpaths = xpath.split(",")
+    xall = [read_vectors(p) for p in xpaths]
+    xs = xall[0]
     rm = GGUFReader(mpath)
     rs = GGUFReader(src) if src else rm
     by_m = {t.name: t for t in rm.tensors}
@@ -254,6 +283,10 @@ def main():
         for name, (n, k, off, nx) in xs.items():
             if only and only not in name:
                 continue
+            if name in done:
+                out.write(done[name])
+                print(f"  {name:<28} taken from {os.path.basename(resume)}")
+                continue
             tm, ts = by_m.get(name), by_s.get(name)
             if tm is None or ts is None:
                 print(f"  {name}: not in the gguf, skipped")
@@ -265,13 +298,27 @@ def main():
                       f"{(n, k)}, skipped")
                 continue
             grp = charsiu_group(k, group)
-            X = np.asarray(load_x(xpath, off, nx, k), dtype=np.float64)
-            if nmax:
-                X = X[:nmax]
-            nh = len(X) - int(len(X) * holdout)
-            Xf, Xh = X[:nh], X[nh:]
-            H = (Xf.T @ Xf) / max(len(Xf), 1)
-            Hh = (Xh.T @ Xh) / max(len(Xh), 1) if len(Xh) else H
+            if len(xpaths) > 1:
+                H = np.zeros((k, k))
+                nxs = 0
+                for p, xd in zip(xpaths, xall):
+                    if name not in xd:
+                        continue
+                    _, _, o2, c2 = xd[name]
+                    X = np.asarray(load_x(p, o2, c2, k), dtype=np.float64)
+                    H += X.T @ X
+                    nxs += len(X)
+                H /= max(nxs, 1)
+                Hh = H
+                Xf, Xh = range(nxs), ()
+            else:
+                X = np.asarray(load_x(xpath, off, nx, k), dtype=np.float64)
+                if nmax:
+                    X = X[:nmax]
+                nh = len(X) - int(len(X) * holdout)
+                Xf, Xh = X[:nh], X[nh:]
+                H = (Xf.T @ Xf) / max(len(Xf), 1)
+                Hh = (Xh.T @ Xh) / max(len(Xh), 1) if len(Xh) else H
 
             shrink = clip_search(W, H, grp, [1.0, 0.95, 0.9, 0.85, 0.8]) \
                 if do_clip else None
