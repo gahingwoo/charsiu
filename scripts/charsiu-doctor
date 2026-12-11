@@ -2,13 +2,21 @@
 # Copyright (c) 2026 Jiaxing Hu <gahing@gahingwoo.com>
 # SPDX-License-Identifier: GPL-2.0
 #
-# charsiu-doctor: is this board able to run charsiu on the NPU, and if not,
-# which part is missing? Prints a plain report and exits non-zero if anything
-# CRITICAL failed, so it is scriptable and is the thing to paste into an issue.
+# charsiu-doctor: is this board able to run charsiu on the NPU at full speed,
+# and if not, which part is missing? Prints a plain report, with the fix under
+# each thing that is wrong, and exits non-zero if anything CRITICAL failed, so
+# it is scriptable and is the thing to paste into an issue.
 #
-#   charsiu-doctor        the report
-#   charsiu-doctor -q     failures and the verdict only
-#   charsiu-doctor --run  also generate a few tokens (slow: staging is ~20 s)
+#   charsiu-doctor          the report
+#   charsiu-doctor -q       problems and the verdict only
+#   charsiu-doctor --paste  the report, plain, for an issue
+#   charsiu-doctor --run    also generate a few tokens (loads the model first)
+#
+# READ-ONLY. It changes nothing; the fixes it prints are for a person to run.
+#
+# CHARSIU_SOC_ROOT prefixes every /sys, /proc and /dev path it reads (the same
+# hook charsiu_soc takes), so tests/doctor_fake_root.sh can hand it a made-up
+# RK3576 or RK3588.
 set -u
 
 CHARSIU_HERE=$(dirname "$0")
@@ -23,6 +31,7 @@ command -v ini_get >/dev/null 2>&1 \
 	|| { echo "$(basename "$0"): charsiu-lib.sh not found" >&2; exit 1; }
 
 CONF=$(charsiu_conf)
+R="${CHARSIU_SOC_ROOT:-}"
 QUIET=0; DORUN=0; PASTE=0
 for a in "$@"; do
 	case "$a" in
@@ -32,31 +41,40 @@ for a in "$@"; do
 	# ANSI, and it carries the things that are always asked for anyway --
 	# which kernel, which dtb, which model, what rate.
 	--paste) PASTE=1 ;;
+	-h|--help) sed -n '5,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 	esac
 done
+
+# THE KERNEL LOG CAN BE ROOT'S. With kernel.dmesg_restrict=1 (Debian and
+# Ubuntu kernels) `dmesg` as a user fails, grep counts zero lines of nothing,
+# and this used to report "no iommu faults" from a log it never read. Say
+# which it was: a count, or "could not read".
+npu_faults() {
+	_d=$(dmesg 2>/dev/null) || { echo unreadable; return; }
+	_n=$(printf '%s\n' "$_d" | grep -c 'MMU_DTE_ADDR\|job timed out') || _n=${_n:-0}
+	echo "${_n:-0}"
+}
+
 if [ "$PASTE" = 1 ]; then
 	printf '```\n'
 	printf 'charsiu-doctor --paste\n'
 	printf 'kernel   %s\n' "$(uname -r)"
 	# tr succeeds on empty input, so `cat ... | tr ... || uname -m` never
 	# reaches the fallback. Test the file instead of the pipeline.
-	if [ -r /proc/device-tree/model ]; then
-		printf 'machine  %s\n' "$(tr -d '\0' < /proc/device-tree/model)"
+	if [ -r "$R/proc/device-tree/model" ]; then
+		printf 'machine  %s\n' "$(tr -d '\0' < "$R/proc/device-tree/model")"
 	else
 		printf 'machine  %s\n' "$(uname -m)"
 	fi
-	printf 'accel    %s\n' "$([ -e "${CHARSIU_ACCEL_DEV:-/dev/accel/accel0}" ] && echo present || echo MISSING)"
-	n=0; for d in /sys/bus/platform/devices/*.npu; do [ -d "$d" ] && n=$((n+1)); done
+	printf 'accel    %s\n' "$([ -e "${CHARSIU_ACCEL_DEV:-$R/dev/accel/accel0}" ] && echo present || echo MISSING)"
+	n=0; for d in "$R"/sys/bus/platform/devices/*.npu; do [ -d "$d" ] && n=$((n+1)); done
 	printf 'npu      %d core(s)\n' "$n"
-	for r in /sys/class/regulator/regulator.*; do
+	for r in "$R"/sys/class/regulator/regulator.*; do
 		[ -r "$r/name" ] || continue
 		[ "$(cat "$r/name")" = vdd_npu_s0 ] || continue
 		printf 'rail     vdd_npu_s0 %s\n' "$(cat "$r/state" 2>/dev/null)"
 	done
-	# grep -c EXITS 1 WHEN THE COUNT IS ZERO, so `|| echo ?` fires on the
-	# perfectly good answer "0" and both get printed. Capture, then default.
-	nf=$(dmesg 2>/dev/null | grep -c 'MMU_DTE_ADDR\|job timed out') || nf=${nf:-0}
-	printf 'faults   %s in dmesg\n' "${nf:-?}"
+	printf 'faults   %s in dmesg\n' "$(npu_faults)"
 	printf '\n'
 	CHARSIU_CONFIG="$CONF" "$0" 2>&1 | sed 's/\x1b\[[0-9;]*m//g'
 	printf '```\n'
@@ -68,111 +86,370 @@ if [ -t 1 ]; then
 	C_D=$(printf '\033[2m'); C_B=$(printf '\033[1m'); C_0=$(printf '\033[0m')
 else C_G=; C_R=; C_Y=; C_D=; C_B=; C_0=; fi
 
-CRIT=0; WARN=0; OKC=0
-ok()   { OKC=$((OKC+1)); [ "$QUIET" = 1 ] || printf '  %s[ OK ]%s %s\n' "$C_G" "$C_0" "$*"; }
-bad()  { printf '  %s[FAIL]%s %s\n' "$C_R" "$C_0" "$*"; CRIT=$((CRIT+1)); }
-warn() { printf '  %s[WARN]%s %s\n' "$C_Y" "$C_0" "$*"; WARN=$((WARN+1)); }
-info() { [ "$QUIET" = 1 ] || printf '  %s[INFO]%s %s\n' "$C_D" "$C_0" "$*"; }
+CRIT=0; WARN=0; OKC=0; SHOWN=0; FIXW=fix
+ok()   { OKC=$((OKC+1)); SHOWN=0; [ "$QUIET" = 1 ] && return; SHOWN=1
+	 printf '  %s[ OK ]%s %s\n' "$C_G" "$C_0" "$*"; }
+bad()  { printf '  %s[FAIL]%s %s\n' "$C_R" "$C_0" "$*"; CRIT=$((CRIT+1)); SHOWN=1; FIXW=fix; }
+warn() { printf '  %s[WARN]%s %s\n' "$C_Y" "$C_0" "$*"; WARN=$((WARN+1)); SHOWN=1; FIXW=fix; }
+info() { SHOWN=0; FIXW=try; [ "$QUIET" = 1 ] && return; SHOWN=1
+	 printf '  %s[INFO]%s %s\n' "$C_D" "$C_0" "$*"; }
+# fix: the command under the line it belongs to, and only if that line was
+# printed (-q hides OK and INFO lines, and a fix with no problem above it
+# reads as an instruction to do something for no reason). Under an INFO line
+# it is optional, and says "try" rather than "fix".
+fix()  { [ "$SHOWN" = 1 ] || return 0; printf '         %s: %s\n' "$FIXW" "$*"; }
 hdr()  { [ "$QUIET" = 1 ] || printf '\n%s%s%s\n' "$C_B" "$*" "$C_0"; }
 
+ME=$(id -un 2>/dev/null || echo "$USER")
+ISROOT=0; [ "$(id -u)" = 0 ] && ISROOT=1
+in_group() { id -nG 2>/dev/null | tr ' ' '\n' | grep -qx "$1"; }
+# ls -l, not stat -c: busybox is often built without stat's -c.
+file_group() { ls -ldL "$1" 2>/dev/null | awk 'NR==1 {print $4}'; }
+# "0-3,6" -> "0 1 2 3 6"
+cpu_list() {
+	echo "$1" | tr ',' '\n' | awk -F- 'NF==2 {for (i=$1; i<=$2; i++) print i; next} NF==1 && $1 != "" {print $1}' | tr '\n' ' '
+}
+in_list() { case " $2 " in *" $1 "*) return 0 ;; esac; return 1; }
+rule_installed() {
+	for _d in "$R/etc/udev/rules.d" "$R/usr/lib/udev/rules.d" "$R/lib/udev/rules.d"; do
+		[ -f "$_d/$1" ] && return 0
+	done
+	return 1
+}
+# perm_fix PATH RULE TRIGGER: why the render group cannot write PATH, as the
+# one command that fixes it.
+perm_fix() {
+	if ! rule_installed "$2"; then
+		fix "install $2 into /etc/udev/rules.d (charsiu-install.sh and the .deb ship it), then: sudo udevadm control --reload && sudo udevadm trigger $3"
+	elif [ "$(file_group "$1")" != render ]; then
+		fix "the rule is installed but has not been applied: sudo udevadm trigger $3"
+	elif ! in_group render; then
+		if getent group render 2>/dev/null | cut -d: -f4 | tr ',' '\n' | grep -qx "$ME"; then
+			fix "$ME was added to group render after logging in: log out and back in"
+		else
+			fix "sudo usermod -aG render $ME, then log out and back in"
+		fi
+	else
+		fix "group render owns it but cannot write it: ls -l $1"
+	fi
+}
 
+
+# ---------------------------------------------------------------------------
+# THE INSTALL. A checker that does not know what it should find reports the
+# rest as healthy: a board once passed this 8 of 8 with eight of its twelve
+# user-layer scripts not installed. Look for every one of them, and ask the
+# binaries which commit they are.
+# ---------------------------------------------------------------------------
+hdr "the install"
+_miss=; _crit=; _n=0
+for _b in charsiu charsiu-runner charsiu_run charsiu_check \
+	  charsiu-config charsiu-get charsiu-list charsiu-rm charsiu-show \
+	  charsiu-ps charsiu-serve charsiu-update charsiu_serve \
+	  charsiu_vision charsiu_clip charsiu_whisper; do
+	_n=$((_n + 1))
+	[ -n "$(find_bin "$_b")" ] && continue
+	_miss="$_miss $_b"
+	case "$_b" in charsiu|charsiu-runner|charsiu_run) _crit="$_crit $_b" ;; esac
+done
+# The TUI layer is sourced, not run, and installed beside charsiu-lib.sh
+# without the execute bit, so find_bin (which wants -x) cannot see it.
+_n=$((_n + 1))
+[ -r "$(dirname "$_l")/charsiu-tui.sh" ] || _miss="$_miss charsiu-tui.sh"
+if [ -n "$_crit" ]; then
+	bad "missing:$_miss (charsiu cannot run without$_crit)"
+	fix "charsiu-install.sh again, or set CHARSIU_LIB to where they are"
+elif [ -n "$_miss" ]; then
+	warn "missing:$_miss (an older install, or a partial copy)"
+	fix "charsiu update, or charsiu-install.sh again"
+else
+	ok "all $_n commands and libraries are installed"
+fi
+RUNB=$(find_bin charsiu_run); CK=$(find_bin charsiu_check)
+_vr=; _vc=; _vi=
+[ -n "$RUNB" ] && { _vr=$("$RUNB" --version 2>/dev/null) || _vr="older than --version"; }
+[ -n "$CK" ]   && { _vc=$("$CK" --version 2>/dev/null)   || _vc="older than --version"; }
+[ -n "$RUNB" ] && [ -r "$(dirname "$RUNB")/COMMIT" ] && _vi=$(cat "$(dirname "$RUNB")/COMMIT")
+_vs=$(printf '%s\n' "$_vr" "$_vc" "$_vi" | grep -v '^$' | sort -u | wc -l)
+if [ "$_vs" -gt 1 ]; then
+	warn "the pieces are from different builds: charsiu_run ${_vr:-?}, charsiu_check ${_vc:-?}, install ${_vi:-?}"
+	fix "charsiu update"
+elif [ -n "$_vr" ]; then
+	ok "build $_vr"
+fi
+
+
+# ---------------------------------------------------------------------------
 hdr "the hardware"
 # The mainline rocket driver is an accel device, not a render node.
 # CHARSIU_ACCEL_DEV names it, as it does for charsiu-install.sh. A board with
 # more than one accel device should not need the two tools to disagree.
-ACCEL="${CHARSIU_ACCEL_DEV:-/dev/accel/accel0}"
+ACCEL="${CHARSIU_ACCEL_DEV:-$R/dev/accel/accel0}"
 if [ -e "$ACCEL" ]; then
 	ok "$ACCEL is present"
-	[ -r "$ACCEL" ] && [ -w "$ACCEL" ] \
-		&& ok "and this user can open it" \
-		|| bad "but this user cannot open it (group/permissions on $ACCEL)"
+	if [ -r "$ACCEL" ] && [ -w "$ACCEL" ]; then
+		ok "and $ME can open it"
+	else
+		_g=$(file_group "$ACCEL")
+		bad "but $ME cannot open it (it belongs to group ${_g:-?})"
+		if [ -n "$_g" ] && [ "$_g" != root ] && ! in_group "$_g"; then
+			fix "sudo usermod -aG $_g $ME, then log out and back in"
+		else
+			fix "ls -l $ACCEL; the rocket device should be group render, mode 0660"
+		fi
+	fi
 else
 	bad "$ACCEL is missing, so the rocket driver did not bind"
+	fix "a kernel with rocket for this SoC (charsiu-install.sh offers one); then lsmod | grep rocket"
 fi
 
-# WHICH CHIP. charsiu's NPU register stream is the RK3576's, and rocket runs
-# whatever it is given: on an RK3588 every job times out. The runtime reads
-# the same two places (charsiu_soc_detect in src/device.c) and, on anything
-# but an rk3576, says so once and stays on the CPU. CHARSIU_SOC_ROOT is the
-# same test hook it takes.
-R="${CHARSIU_SOC_ROOT:-}"
-SOC=
-for c in "$R"/sys/bus/platform/drivers/rocket/*/of_node/compatible; do
-	[ -r "$c" ] || continue
-	SOC=$(tr '\0' '\n' < "$c" | sed -n 's/^rockchip,\(rk35[0-9]*\)-rknn-core$/\1/p' | head -1)
-	[ -n "$SOC" ] || SOC=other
-	break
-done
-if [ -z "$SOC" ] && [ -r "$R/proc/device-tree/compatible" ]; then
-	SOC=other
-	for e in $(tr '\0' ' ' < "$R/proc/device-tree/compatible"); do
-		case "$e" in
-		rockchip,rk3576) SOC=rk3576 ;;
-		rockchip,rk3588|rockchip,rk3588s) SOC=rk3588 ;;
-		esac
-	done
-fi
-[ -n "${CHARSIU_SOC:-}" ] && SOC=$CHARSIU_SOC
+# WHICH CHIP. The runtime reads the same two places (charsiu_soc_detect in
+# src/device.c): the RK3576 runs int4 on two cores, the RK3588 its w8a8
+# backend on three, anything else stays on the CPU.
+SOC=$(charsiu_soc)
 case "${SOC:-}" in
-rk3576) ok "the SoC is an RK3576, the chip charsiu's NPU path is written for" ;;
-rk3588) ok "the SoC is an RK3588: charsiu runs its w8a8 backend there on three cores and speculates on it (int4 and AWQ stay on the CPU); full speed needs the NPU's DVFS and the 61-charsiu-npu-devfreq rule" ;;
+rk3576) ok "the SoC is an RK3576: int4 on two NPU cores" ;;
+rk3588) ok "the SoC is an RK3588: w8a8 on three NPU cores, speculation on (int4 and AWQ stay on the CPU)" ;;
 "")     warn "could not tell which SoC this is (no rocket core and no /proc/device-tree); charsiu will not use the NPU" ;;
-*)      bad "the SoC is ${SOC}, not an RK3576: charsiu's NPU register stream does not run on it, so charsiu runs on the CPU here whatever [npu] enable says" ;;
+*)      bad "the SoC is ${SOC}, not an RK3576 or RK3588: charsiu runs on the CPU here whatever [npu] enable says" ;;
 esac
 
-ncore=0
-[ "${SOC:-}" = rk3576 ] &&
-for d in /sys/bus/platform/devices/27700000.npu /sys/bus/platform/devices/27708000.npu; do
-	[ -d "$d" ] || continue
-	ncore=$((ncore + 1))
-	[ -e "$d/driver" ] || warn "${d##*/} exists but has no driver bound"
-done
-[ "${SOC:-}" = rk3576 ] && case "$ncore" in
-2) ok "both NPU cores are present (27700000.npu, 27708000.npu)" ;;
-1) warn "only ONE NPU core is enabled. charsiu's int4 decode wants both, and one core is about 1.4x slower" ;;
-0) bad "no NPU core in the device tree" ;;
+case "${SOC:-}" in
+rk3576) CORES="27700000.npu 27708000.npu"; WANT=2 ;;
+rk3588) CORES="fdab0000.npu fdac0000.npu fdad0000.npu"; WANT=3 ;;
+*)      CORES=; WANT=0 ;;
 esac
+ncore=0
+for c in $CORES; do
+	d="$R/sys/bus/platform/devices/$c"
+	[ -d "$d" ] || continue
+	if [ -e "$d/driver" ]; then ncore=$((ncore + 1))
+	else warn "$c exists but has no driver bound"; fi
+done
+if [ "$WANT" -gt 0 ]; then
+	if [ "$ncore" = "$WANT" ]; then
+		ok "all $WANT NPU cores are bound ($(echo $CORES | sed 's/ /, /g'))"
+	elif [ "$ncore" = 0 ]; then
+		bad "no NPU core is bound to rocket"
+		fix "dmesg | grep -i -e rocket -e npu"
+	else
+		warn "only $ncore of the $WANT NPU cores are bound; charsiu is slower on fewer"
+		fix "check the device tree enables every core: ls $R/sys/bus/platform/devices/ | grep npu"
+	fi
+fi
 
 # Informational: with the rail handed to the power domain it reads disabled at
 # rest, and that is CORRECT. It does not mean the NPU is broken.
-for r in /sys/class/regulator/regulator.*; do
+for r in "$R"/sys/class/regulator/regulator.*; do
 	[ -r "$r/name" ] || continue
 	[ "$(cat "$r/name")" = "vdd_npu_s0" ] || continue
 	st=$(cat "$r/state" 2>/dev/null)
-	info "vdd_npu_s0 is $st at rest (disabled here is correct: the rail follows the power domain)"
+	info "vdd_npu_s0 is $st at rest (disabled is fine: the rail follows the power domain)"
 done
 
+
+# ---------------------------------------------------------------------------
+hdr "the kernel"
+info "kernel $(uname -r)"
+# A built-in driver need not appear under /sys/module, so ask the driver core.
+if [ -d "$R/sys/bus/platform/drivers/rocket" ]; then
+	if [ -e "$R/sys/module/rocket/initstate" ]; then
+		_sv=$(cat "$R/sys/module/rocket/srcversion" 2>/dev/null)
+		info "rocket is a module${_sv:+, srcversion $_sv}"
+	else
+		info "rocket is built into the kernel"
+	fi
+elif [ -n "${SOC:-}" ] && [ "$SOC" != other ]; then
+	warn "the rocket driver is not loaded"
+	fix "sudo modprobe rocket; if that fails, this kernel does not have it"
+fi
+
+DEVF="$R/sys/class/devfreq/fdab0000.npu"
+if [ "${SOC:-}" = rk3588 ]; then
+	# Mainline pins the RK3588 NPU at 200 MHz. The README's NPU rows need
+	# Igor Paunovic's rocket DVFS series, which adds this devfreq device.
+	if [ ! -d "$DEVF" ]; then
+		warn "the NPU has no devfreq, so this kernel runs it at a fixed clock (mainline: 200 MHz) and the NPU is much slower than the README's rows"
+		fix "a kernel with Igor Paunovic's rocket DVFS series (posted, not merged)"
+	else
+		_gov=$(cat "$DEVF/governor" 2>/dev/null)
+		_max=$(cat "$DEVF/max_freq" 2>/dev/null); _min=$(cat "$DEVF/min_freq" 2>/dev/null)
+		ok "NPU DVFS is present (governor ${_gov:-?}, max $(( ${_max:-0} / 1000000 )) MHz)"
+		# charsiu raises min_freq to max_freq while it holds the NPU
+		# (src/npu3588.c, clock_hold): a prompt about a third faster.
+		if [ "${CHARSIU_NPU3588_CLOCK:-1}" = 0 ]; then
+			info "CHARSIU_NPU3588_CLOCK=0: charsiu leaves the NPU clock to the governor"
+		elif [ -w "$DEVF/min_freq" ]; then
+			ok "charsiu can hold the NPU clock at max while it runs"
+		else
+			warn "$ME cannot write the NPU's min_freq, so the clock is left to the governor and a prompt runs about a third slower"
+			perm_fix "$DEVF/min_freq" 61-charsiu-npu-devfreq.rules --subsystem-match=devfreq
+		fi
+		if [ -n "$_max" ] && [ "$_min" = "$_max" ] && command -v pgrep >/dev/null 2>&1 &&
+		   ! pgrep -f charsiu_run >/dev/null 2>&1; then
+			info "the NPU's min_freq is at max with no charsiu running: something else pinned it, or a charsiu was killed before giving it back; the NPU stays powered at idle"
+			fix "echo $(awk '{print $1}' "$DEVF/available_frequencies" 2>/dev/null) | sudo tee $DEVF/min_freq"
+		fi
+	fi
+	# Not visible from here, so said once rather than checked.
+	info "the README's RK3588 decode also has a rocket patch that keeps the IOMMU attached between jobs, in no kernel yet; without it decode is about 8% slower"
+fi
+
+if command -v dmesg >/dev/null 2>&1; then
+	n=$(npu_faults)
+	case "$n" in
+	unreadable)
+		info "the kernel log is root's here (kernel.dmesg_restrict), so it was not read"
+		fix "sudo charsiu-doctor reads it" ;;
+	0)	ok "no iommu faults and no job timeouts in dmesg" ;;
+	*)	warn "$n iommu-fault or job-timeout lines in dmesg"
+		fix "dmesg | grep -e MMU_DTE_ADDR -e 'job timed out'; a reboot clears a wedged NPU" ;;
+	esac
+else
+	info "dmesg unavailable, so the kernel log was not read"
+fi
+
+
+# ---------------------------------------------------------------------------
+hdr "speed"
 #
-# WHERE THE THREADS RUN, because on a big.LITTLE part it is worth 27.7% and
-# until 2026-09-11 nothing here mentioned it at all.
-#
+# WHERE THE THREADS RUN, because on a big.LITTLE part it is worth 27.7%.
 # Measured on a ROCK 4D, Qwen3-0.6B, ten passes: unpinned decode is BIMODAL
-# across a 28% spread -- 20.5 or 26.4 depending on where the scheduler put four
-# threads -- and pinned to the four A72s it is 26.4 with a 1.6% spread. charsiu
-# pins its calling thread to the fastest cluster itself now; this says whether
-# that will happen on THIS machine, because a default that silently does
-# nothing is the thing this tree keeps being caught by.
+# across a 28% spread, pinned to the four A72s it is 26.4 with a 1.6% spread.
+# charsiu pins its calling thread to the fastest cluster itself; this says
+# whether that will happen on THIS machine.
 #
-CL=$(for c in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/cpuinfo_max_freq; do
+CPUS="$R/sys/devices/system/cpu"
+CL=$(for c in "$CPUS"/cpu[0-9]*/cpufreq/cpuinfo_max_freq; do
 	[ -r "$c" ] && cat "$c"; done | sort -u | wc -l)
+FAST=
 if [ "${CL:-0}" -eq 0 ]; then
 	info "no cpufreq here, so charsiu will not pin anything (it needs cpuinfo_max_freq to tell the clusters apart)"
 elif [ "$CL" -eq 1 ]; then
 	info "one CPU cluster: nothing to pin to, and charsiu leaves the scheduler alone"
 else
-	FAST=$(for c in /sys/devices/system/cpu/cpu[0-9]*; do
-		f=$(cat "$c/cpufreq/cpuinfo_max_freq" 2>/dev/null || echo 0)
-		echo "$f ${c##*cpu}"; done | sort -rn |
-		awk 'NR==1{t=$1} $1==t{printf "%s%s", (n++?",":""), $2}')
-	TOP=$(for c in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/cpuinfo_max_freq; do
+	FAST=$(for c in "$CPUS"/cpu[0-9]*; do
+		[ -r "$c/cpufreq/cpuinfo_max_freq" ] || continue
+		echo "$(cat "$c/cpufreq/cpuinfo_max_freq") ${c##*cpu}"; done | sort -k1,1rn -k2,2n |
+		awk 'NR==1{t=$1} $1==t{printf "%s%s", (n++?" ":""), $2}')
+	TOP=$(for c in "$CPUS"/cpu[0-9]*/cpufreq/cpuinfo_max_freq; do
 		[ -r "$c" ] && cat "$c"; done | sort -rn | head -1)
-	ok "$CL CPU clusters; charsiu pins its calling thread to the fastest, CPUs $FAST at $((TOP / 1000)) MHz"
-	info "CHARSIU_AFFINITY=0 leaves it to the scheduler, which on this part costs a bimodal decode"
-	G=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null)
-	[ "$G" = performance ] ||
-		info "the governor is ${G:-unknown}, not performance -- every timing here will be noisier than it needs to be"
+	ok "$CL CPU clusters; charsiu pins to the fastest, CPUs $(echo $FAST | tr ' ' ,) at $((TOP / 1000)) MHz"
 fi
 
+# THE GOVERNOR. Armbian tunes ondemand at boot (up_threshold 25, io_is_busy,
+# sampling_down_factor 10); any governor switch drops that back to the
+# kernel's defaults (up_threshold 95) until the next boot. r458, RK3576
+# decode: performance about +6% over Armbian's ondemand, +15% over the
+# kernel-default one.
+for p in "$CPUS"/cpufreq/policy*; do
+	[ -r "$p/scaling_governor" ] || continue
+	g=$(cat "$p/scaling_governor"); pn=${p##*/}
+	case "$g" in
+	performance) ok "$pn: governor performance" ;;
+	ondemand)
+		ut=$(cat "$p/ondemand/up_threshold" 2>/dev/null || cat "$CPUS/cpufreq/ondemand/up_threshold" 2>/dev/null)
+		if [ -n "$ut" ] && [ "$ut" -ge 80 ]; then
+			warn "$pn: ondemand at the kernel's defaults (up_threshold $ut), measured about 15% slower decode than performance on an RK3576; a governor switch since boot drops Armbian's tuning"
+			fix "echo performance | sudo tee $p/scaling_governor (until reboot), or reboot to get Armbian's tuning back"
+		else
+			info "$pn: ondemand${ut:+ (up_threshold $ut)}; performance measured about 6% faster decode on an RK3576"
+			fix "echo performance | sudo tee $p/scaling_governor (until reboot; switching back does not restore Armbian's tuning, a reboot does)"
+		fi ;;
+	powersave)
+		warn "$pn: governor powersave, the CPUs stay at their lowest clock"
+		fix "echo performance | sudo tee $p/scaling_governor" ;;
+	*)	info "$pn: governor $g" ;;
+	esac
+	# THROTTLED, OR CAPPED BY HAND: either way the decode is slower than
+	# anything written down for this board.
+	cm=$(cat "$p/cpuinfo_max_freq" 2>/dev/null); sm=$(cat "$p/scaling_max_freq" 2>/dev/null)
+	if [ -n "$cm" ] && [ -n "$sm" ] && [ "$sm" -lt "$cm" ]; then
+		warn "$pn is capped at $((sm / 1000)) MHz of $((cm / 1000)) (thermal throttling, or a limit someone set)"
+		fix "if nothing is hot, it is a manual cap: echo $cm | sudo tee $p/scaling_max_freq"
+	fi
+done
+
+# /dev/cpu_dma_latency keeps the CPUs out of deep idle while the NPU is open
+# (src/npudev.c). It is root's unless 60-charsiu-cpu-dma-latency.rules hands
+# it to group render. Worth 6-19% of decode.
+DMA="$R/dev/cpu_dma_latency"
+case "${SOC:-}" in rk3576|rk3588)
+	if [ ! -e "$DMA" ]; then
+		info "no /dev/cpu_dma_latency in this kernel; nothing to hold"
+	elif [ "$ISROOT" = 1 ] || { [ -r "$DMA" ] && [ -w "$DMA" ]; }; then
+		ok "charsiu can hold /dev/cpu_dma_latency (keeps the CPUs out of deep idle between NPU jobs)"
+	else
+		warn "$ME cannot open /dev/cpu_dma_latency, so the CPUs drop into deep idle between NPU jobs: decode 6-19% slower"
+		perm_fix "$DMA" 60-charsiu-cpu-dma-latency.rules --sysname-match=cpu_dma_latency
+	fi ;;
+esac
+
+# THE NPU INTERRUPTS. rocket registers each core's IRQ under its device
+# name. They sit on cpu0 by default, and the right place differs by chip:
+# RK3588 (r446): on cpu0, an A55, they cost about 3% of decode; on an A76
+# they are cheaper, because the A76 they go to is spare. RK3576 (r470): all
+# four A72 run the decode's threads, so an IRQ there steals from them; cpu0
+# measured about 1% faster than any A72.
+IRQS=$(awk '$NF ~ /\.npu$/ {sub(":", "", $1); print $1}' "$R/proc/interrupts" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')
+if [ -n "$IRQS" ] && [ -n "$FAST" ]; then
+	_on=; _fast=1; _slow=1
+	for i in $IRQS; do
+		a=$(cat "$R/proc/irq/$i/effective_affinity_list" 2>/dev/null || cat "$R/proc/irq/$i/smp_affinity_list" 2>/dev/null)
+		_on="$_on $i:${a:-?}"
+		for c in $(cpu_list "${a:-}"); do
+			if in_list "$c" "$FAST"; then _slow=0; else _fast=0; fi
+		done
+	done
+	_on=$(echo $_on | sed 's/ /, /g')
+	_last=$(echo $FAST | awk '{print $NF}')
+	case "$SOC" in
+	rk3588)
+		if [ "$_fast" = 1 ]; then
+			ok "NPU interrupts on a big core (irq:cpu $_on)"
+		else
+			info "NPU interrupts on a little core (irq:cpu $_on): about 3% of decode"
+			fix "for i in $IRQS; do echo $_last | sudo tee /proc/irq/\$i/smp_affinity_list; done (until reboot)"
+		fi ;;
+	rk3576)
+		if [ "$_slow" = 1 ]; then
+			ok "NPU interrupts on a little core, where they measured best (irq:cpu $_on)"
+		else
+			info "NPU interrupts on a big core (irq:cpu $_on): on an RK3576 that measured about 1% slower than cpu0"
+			fix "for i in $IRQS; do echo 0 | sudo tee /proc/irq/\$i/smp_affinity_list; done"
+		fi ;;
+	esac
+elif [ -z "$IRQS" ] && [ -e "$ACCEL" ]; then
+	info "no NPU interrupt found in /proc/interrupts (looked for names ending in .npu)"
+fi
+
+# TEMPERATURES. Read every thermal zone; say the hottest, and warn when one is
+# within 5 C of its first passive trip, where the kernel starts cutting clocks.
+_hot=; _ht=-1000000; _near=
+for z in "$R"/sys/class/thermal/thermal_zone*; do
+	[ -r "$z/temp" ] || continue
+	t=$(cat "$z/temp" 2>/dev/null); ty=$(cat "$z/type" 2>/dev/null)
+	case "$t" in ''|*[!0-9-]*) continue ;; esac
+	[ "$t" -gt "$_ht" ] && { _ht=$t; _hot=$ty; }
+	trip=
+	for tt in "$z"/trip_point_*_type; do
+		[ -r "$tt" ] || continue
+		[ "$(cat "$tt")" = passive ] || continue
+		v=$(cat "${tt%_type}_temp" 2>/dev/null)
+		[ -n "$v" ] && { [ -z "$trip" ] || [ "$v" -lt "$trip" ]; } && trip=$v
+	done
+	[ -n "$trip" ] && [ "$t" -ge $((trip - 5000)) ] &&
+		_near="$_near $ty $((t / 1000)) C (throttles at $((trip / 1000)) C);"
+done
+if [ -n "$_near" ]; then
+	warn "close to throttling:${_near%;}"
+	fix "a heatsink or a fan; numbers taken now will be slower and noisier"
+elif [ -n "$_hot" ]; then
+	ok "hottest thermal zone: $_hot at $((_ht / 1000)) C"
+fi
+
+
+# ---------------------------------------------------------------------------
 hdr "the configuration"
 if [ -f "$CONF" ]; then
 	ok "config at $CONF"
@@ -186,18 +463,22 @@ if [ -f "$CONF" ]; then
 	*)   ok "channel $_ch" ;;
 	esac
 else
-	bad "no config at $CONF. Run charsiu-config"
+	bad "no config at $CONF"
+	fix "charsiu-config"
 fi
 KS=$(ini_get npu kslice)
 [ -n "$KS" ] && info "K slice $KS (written to both CHARSIU_NPU_KMAX and CHARSIU_NPU_W4_GROUP; they must match)"
 
+
+# ---------------------------------------------------------------------------
 hdr "the model"
 M=$(ini_get model path)
-CK=$(find_bin charsiu_check)
 if [ -z "$M" ]; then
 	bad "[model] path is not set"
+	fix "charsiu pull"
 elif [ ! -f "$M" ]; then
-	bad "$M does not exist. charsiu-get fetches one"
+	bad "$M does not exist"
+	fix "charsiu pull, or charsiu-config to pick one that is here"
 else
 	# busybox's stat needs FEATURE_STAT_FORMAT for -c and a rootfs here was
 	# built without it, so a 1321 MB model reported as 0 MB and the memory
@@ -212,24 +493,37 @@ else
 		out=$("$CK" -q "$M" 2>&1) && _r=0 || _r=$?
 		case "$_r" in
 		0) ok "charsiu can run it: $out" ;;
-		3) bad "[model] path points at something that is not a chat model:
-     $out
-     charsiu-config, or charsiu pull, to set a chat model" ;;
-		*) bad "charsiu CANNOT run it: $out" ;;
+		3) bad "[model] path points at something that is not a chat model: $out"
+		   fix "charsiu-config, or charsiu pull, to set a chat model" ;;
+		*) bad "charsiu CANNOT run it: $out"
+		   fix "charsiu pull, which only keeps files charsiu can run" ;;
 		esac
 	else
 		warn "charsiu_check not found, so the file was not verified"
 	fi
+	# A Q4_0 FILE IS ROUNDED TWICE. The Q8_0 file of the same model gives
+	# better weights at the same speed: every model on an RK3588, Qwen3-0.6B
+	# on an RK3576 (r461, r466). Suggest the zoo row only if charsiu-get has
+	# one, so this cannot name a model that cannot be pulled.
+	_q8=; GETB=$(find_bin charsiu-get)
+	case "$(basename "$M")" in
+	*Q4_0*) [ -n "$GETB" ] && _q8=$(grep "|$(basename "$M" | sed 's/Q4_0/Q8_0/')|" "$GETB" 2>/dev/null | head -1 | cut -d'|' -f1) ;;
+	esac
+	if [ -n "$_q8" ] && { [ "${SOC:-}" = rk3588 ] || { [ "${SOC:-}" = rk3576 ] && [ "$_q8" = qwen3-0.6b-q8 ]; }; }; then
+		info "the Q8_0 file of this model gives better text on this NPU at the same speed, for more memory"
+		fix "charsiu pull $_q8"
+	fi
 	# Staging builds a second, requantised copy of every routed tensor, so
 	# peak RSS runs well above the file size. Measured: a 1321 MB q8_0 file
 	# peaks at about 2535 MB.
-	free=$(awk '/^MemAvailable:/ {print int($2/1024)}' /proc/meminfo 2>/dev/null)
+	free=$(awk '/^MemAvailable:/ {print int($2/1024)}' "$R/proc/meminfo" 2>/dev/null)
 	if [ -n "$free" ]; then
 		need=$((sz * 2))
 		if [ "$free" -lt "$need" ]; then
-			warn "${free} MB available and staging this model peaks near ${need} MB"
+			warn "${free} MB available and loading this model peaks near ${need} MB"
+			fix "close other programs, or a smaller model (charsiu pull)"
 		else
-			ok "${free} MB available, staging peaks near ${need} MB"
+			ok "${free} MB available, loading peaks near ${need} MB"
 		fi
 	fi
 fi
@@ -238,46 +532,56 @@ fi
 # only chat models and a person who pulled a whisper model has no way to ask
 # whether the binary that runs it got installed.
 hdr "the other things it can run"
-_any=0
+_vis=0; _wh=0
 for _f in $(all_models 2>/dev/null) "$(ini_get model path)"; do
 	[ -f "$_f" ] || continue
 	[ -n "$CK" ] || continue
 	_o=$("$CK" -q "$_f" 2>&1) && continue     # 0: an ordinary chat model
 	case "$_o" in
-	VISION-TOWER*) _any=1; info "$(basename "$_f"): a vision tower" ;;
-	WHISPER*)      _any=1; info "$(basename "$_f"): a whisper model" ;;
+	VISION-TOWER*) _vis=1; info "$(basename "$_f"): a vision tower" ;;
+	WHISPER*)      _wh=1;  info "$(basename "$_f"): a whisper model" ;;
 	esac
 done
-for _b in charsiu_vision charsiu_clip charsiu_whisper; do
-	if [ -n "$(find_bin $_b)" ]; then
-		ok "$_b is installed"
-	else
-		warn "$_b is NOT installed, so a picture or a clip has nothing to run it"
-	fi
-done
-[ "$_any" = 1 ] || info "no vision towers or whisper models in the models directory"
+# installed or not is the install section's business; here, only whether
+# what was pulled has the program that runs it
+if [ "$_vis" = 1 ] && [ -z "$(find_bin charsiu_vision)" ]; then
+	warn "a vision tower is here and charsiu_vision is not installed, so nothing can describe a picture"
+	fix "charsiu update"
+fi
+if [ "$_wh" = 1 ] && [ -z "$(find_bin charsiu_whisper)" ]; then
+	warn "a whisper model is here and charsiu_whisper is not installed, so nothing can transcribe it"
+	fix "charsiu update"
+fi
+[ "$_vis$_wh" = 00 ] && info "no vision towers or whisper models in the models directory"
 
-hdr "the kernel's opinion"
-if command -v dmesg >/dev/null 2>&1; then
-	n=$(dmesg 2>/dev/null | grep -c 'MMU_DTE_ADDR\|job timed out' || true)
-	if [ "${n:-0}" -gt 0 ]; then
-		warn "$n iommu-fault or job-timeout lines in dmesg"
+
+# ---------------------------------------------------------------------------
+# THE NETWORK, for charsiu pull. Name resolution only: nothing is fetched.
+hdr "the network"
+if command -v getent >/dev/null 2>&1; then
+	_h=${HF_ENDPOINT:-https://huggingface.co}; _h=${_h#*://}; _h=${_h%%/*}; _h=${_h%%:*}
+	if command -v timeout >/dev/null 2>&1; then _t="timeout 5"; else _t=; fi
+	if $_t getent hosts "$_h" >/dev/null 2>&1; then
+		ok "$_h resolves, so charsiu pull can try it"
 	else
-		ok "no iommu faults and no job timeouts in dmesg"
+		warn "$_h does not resolve, so charsiu pull cannot fetch models"
+		fix "check the network: ip route; cat /etc/resolv.conf"
 	fi
 else
-	info "dmesg unavailable, so the kernel log was not read"
+	info "no getent here, so the network was not checked"
 fi
+
 
 if [ "$DORUN" = 1 ] && [ "$CRIT" = 0 ]; then
 	hdr "an actual decode"
 	L=$(find_bin charsiu); [ -n "$L" ] || L=$(dirname "$0")/charsiu
-	info "staging takes about 20 s before the first token"
+	info "the model loads before the first token; that can take a while"
 	if o=$("$L" -p "The capital of France is" -n 8 -q 2>&1); then
 		r=$(echo "$o" | grep -oE 'gen [0-9]+ tok in [0-9]+ ms, [0-9.]+ tok/s' || true)
 		[ -n "$r" ] && ok "$r" || warn "it ran but printed no rate"
 	else
 		bad "the decode failed"
+		fix "charsiu -p \"hello\" -n 8, and read what it prints"
 	fi
 fi
 
