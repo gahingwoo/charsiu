@@ -110,8 +110,6 @@ charsiu $VERSION, an open LLM runtime for the RK3576 and RK3588 NPUs
                               channel switches to it and stays (release: tagged
                               releases only; stable: the stable branch; dev:
                               the development branch with the board probes)
-                              dev adds the hardware probes and tracks the
-                              branch the work happens on
   $SELF update --auto         the same with no questions and no demo (-y);
                               auto = yes under [update] in config.ini keeps it
   $SELF setup                 the guided setup, on purpose
