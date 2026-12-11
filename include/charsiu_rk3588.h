@@ -82,6 +82,21 @@ struct rk3588_mm {
 	 * measured.
 	 */
 	unsigned stream;
+
+	/*
+	 * f16: fp16 in, fp16 weights, the fp32 accumulator out. The program is
+	 * rocket-userspace's gen_matmul_fp16 with fp32tofp16 = 0 and no
+	 * K accumulation (src/npu_regcmd.c, read at 45b913a), held to it word
+	 * for word by tools/rk3588_rku_diff.sh --f16. Their planner's rules
+	 * (rocket_matmul_plan): w = 1, h = M a multiple of 4 ("M == 1 ...
+	 * mis-computes on the HW height-1 conv geometry"), K a multiple of 32,
+	 * N of 16, and input and weights both resident: ceil(M K 2 / bank) +
+	 * ceil(N K 2 / bank) <= 12. The layouts are theirs: the input cube
+	 * C2 = 8 halves, the weights (N/16, K/32, 16, 32), the output the
+	 * C2 = 4 cube of fp32 (rk3588_unpack_output_i32 reads it, bits as they
+	 * are). Not run on a board by charsiu yet.
+	 */
+	unsigned f16;
 };
 
 #define RK3588_STREAM_NMAX 4096u
@@ -104,6 +119,14 @@ void rk3588_fill_bias(const struct rk3588_mm *mm, const uint8_t *B,
 void rk3588_unpack_output(const struct rk3588_mm *mm, const uint8_t *raw, uint8_t *C);
 /* out_i32: C is M x N int32, from the C2 = 4 int32 cube */
 void rk3588_unpack_output_i32(const struct rk3588_mm *mm, const int32_t *raw, int32_t *C);
+
+/* f16: A is M x K fp16 bits, B is N x K fp16 bits, both row major */
+size_t rk3588_f16_input_bytes(const struct rk3588_mm *mm);
+size_t rk3588_f16_weight_bytes(const struct rk3588_mm *mm);
+size_t rk3588_f16_output_bytes(const struct rk3588_mm *mm);
+int rk3588_f16_fits(const struct rk3588_mm *mm);
+void rk3588_pack_input_f16(const struct rk3588_mm *mm, const uint16_t *A, uint16_t *out);
+void rk3588_pack_weights_f16(const struct rk3588_mm *mm, const uint16_t *B, uint16_t *out);
 
 /* rows x k into rows x kp (kp >= k), the new columns `fill`: 0x80 is zero */
 void rk3588_pad_k(const uint8_t *src, unsigned rows, unsigned k, unsigned kp,
