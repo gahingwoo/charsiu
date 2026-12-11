@@ -34,6 +34,13 @@ Usage:
     # 3. run, with the board's own settings plus
     CHARSIU_W4_FILE=out.w4g
 
+CALIBRATE ON SEVERAL TEXTS AND MORE TOKENS THAN THE WIDEST k CAN USE. Measured
+on Qwen3-1.7B-Q4_0 (ffn_down k = 6144), desk board config, -n 300: 512 tokens
+of one book gave long.txt 37.80 -> 30.23 but a held-out text 52.09 -> 106.06,
+twice as bad as no GPTQ at all; 2044 tokens from four books (four dumps of
+512, summed here) gave 37.80 -> 27.46 and 52.09 -> 29.45. With fewer vectors
+than k, H is singular beyond the 1% damping and GPTQ fits the null space.
+
 --src takes the weights to quantise from another file of the same model (a
 Q8_0 or f16 gguf); the codes are still written for MODEL.gguf's tensor names
 and shapes, and every other weight still comes from MODEL.gguf at run time.
