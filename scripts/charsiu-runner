@@ -363,10 +363,14 @@ fi
 # shellcheck disable=SC2086
 if [ -t 2 ] && [ -z "${CHARSIU_NO_PROGRESS:-}" ]; then
 	# stderr through the bar, stdout straight to the terminal. The exit
-	# status has to come from charsiu_run and not from awk, hence the
-	# explicit plumbing rather than a plain pipeline.
-	{ env $E "$RUN" "$MODEL" -c "$CTX" -t "$THREADS" "$@" 2>&1 1>&3 \
-		| stage_filter >&2; } 3>&1
-	exit $?
+	# status has to come from charsiu_run and not from awk -- and a plain
+	# `{ a | b; }; exit $?` is b's, so a model the engine refused exited 0
+	# whenever stderr was a terminal. sh has no PIPESTATUS: the engine's
+	# status goes out on fd 4 and is read back. `|| _r=$?` and not a bare
+	# `; echo $?`, because set -e ends the group on the failure first.
+	{ _rc=$( { { _r=0; env $E "$RUN" "$MODEL" -c "$CTX" -t "$THREADS" "$@" \
+		2>&1 1>&3 3>&- 4>&- || _r=$?; echo "$_r" >&4; } \
+		| stage_filter >&2 3>&- 4>&-; } 4>&1 ); } 3>&1
+	exit "${_rc:-1}"
 fi
 exec env $E "$RUN" "$MODEL" -c "$CTX" -t "$THREADS" "$@"
