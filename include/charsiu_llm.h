@@ -1338,6 +1338,9 @@ uint64_t charsiu_pool_min(double units_per_us, int threads);
 double charsiu_pool_barrier_us(void);
 
 int charsiu_env_flag(const char *name, int dflt);
+/* 1 when the q4_0, q8_0 and q6_K matvecs take the SDOT kernels: the core has
+ * dotprod (HWCAP) and CHARSIU_CPU_SDOT is not 0. Same bits either way. */
+int charsiu_cpu_sdot(void);
 
 /*
  * How many prompt tokens the caller is about to feed in, before the first
