@@ -31,6 +31,7 @@
 #include "charsiu.h"
 #include "charsiu_llm.h"
 #include "charsiu_npu3588.h"
+#include "argmaxrow.h"
 #include "fp16plan.h"
 
 #if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
@@ -12225,14 +12226,29 @@ const float *llama_forward(struct llama_state *s, int32_t token, int pos)
 
 /* ---- sampling ------------------------------------------------------------ */
 
+/*
+ * The first index of the largest logit, NaN never winning past index 0. The
+ * loop this was compiled to a load-latency chain about half a millisecond
+ * long on Qwen3's vocabulary; src/argmaxrow.h has why, and
+ * tests/argmax_fused.c holds the vector form to the old loop.
+ * CHARSIU_ARGMAX_CHAIN=1 runs the old loop, as the control of an A/B: the
+ * index is the same either way, only the time moves.
+ */
 int32_t llama_argmax(const float *logits, uint32_t n)
 {
-	int32_t best = 0;
+	static int chain = -1;
 
-	for (uint32_t i = 1; i < n; i++)
-		if (logits[i] > logits[best])
-			best = (int32_t)i;
-	return best;
+	if (chain < 0)
+		chain = charsiu_env_flag("CHARSIU_ARGMAX_CHAIN", 0);
+	if (chain) {
+		int32_t best = 0;
+
+		for (uint32_t i = 1; i < n; i++)
+			if (logits[i] > logits[best])
+				best = (int32_t)i;
+		return best;
+	}
+	return charsiu_argmax_f32(logits, n);
 }
 
 struct pair { float p; int32_t i; };

@@ -348,7 +348,7 @@ $(BUILD)/rk3588_gemm_bench_sim: tools/rk3588_gemm_bench.c src/job_rk3588.c src/n
 # THE RK3588 BOARD KIT: what tools/rk3588_day_one.sh runs, in one directory.
 # KIT is outside the tree; the model is not copied (it is large).
 KIT ?= $(HOME)/Desktop/charsiu-rk3588-kit
-rk3588-kit: $(BUILD)/rk3588_gemm_test.aarch64 $(BUILD)/rk3588_gemm_bench.aarch64 $(BUILD)/charsiu_ppl.aarch64 $(BUILD)/charsiu_run.aarch64
+rk3588-kit: $(BUILD)/rk3588_gemm_test.aarch64 $(BUILD)/rk3588_gemm_bench.aarch64 $(BUILD)/charsiu_ppl.aarch64 $(BUILD)/charsiu_run.aarch64 $(BUILD)/argmax_bench.aarch64
 	rm -rf $(KIT) && mkdir -p $(KIT)
 	cp $(BUILD)/rk3588_gemm_test.aarch64 $(KIT)/rk3588_gemm_test
 	cp $(BUILD)/rk3588_gemm_bench.aarch64 $(KIT)/rk3588_gemm_bench
@@ -359,12 +359,13 @@ rk3588-kit: $(BUILD)/rk3588_gemm_test.aarch64 $(BUILD)/rk3588_gemm_bench.aarch64
 	cp tools/rk3588_spec_ab.sh $(KIT)/run-spec-ab.sh
 	cp $(BUILD)/charsiu_ppl.aarch64 $(KIT)/charsiu_ppl
 	cp $(BUILD)/charsiu_run.aarch64 $(KIT)/charsiu_run
+	cp $(BUILD)/argmax_bench.aarch64 $(KIT)/argmax_bench
 	cp scripts/charsiu-doctor scripts/charsiu-lib.sh tests/corpus/long.txt $(KIT)/
 	cp tools/rk3588_day_one.sh $(KIT)/run-day-one.sh
 	chmod 755 $(KIT)/run-day-one.sh $(KIT)/run-bench-sweep.sh $(KIT)/run-decode-ab.sh \
 		$(KIT)/run-decode-bench.sh $(KIT)/run-prompt-ab.sh $(KIT)/run-spec-ab.sh \
 		$(KIT)/charsiu-doctor
-	cd $(KIT) && sha256sum rk3588_gemm_test rk3588_gemm_bench charsiu_ppl charsiu_run \
+	cd $(KIT) && sha256sum rk3588_gemm_test rk3588_gemm_bench charsiu_ppl charsiu_run argmax_bench \
 		charsiu-doctor charsiu-lib.sh long.txt run-day-one.sh \
 		run-bench-sweep.sh run-decode-ab.sh run-decode-bench.sh run-prompt-ab.sh \
 		run-spec-ab.sh > SHA256SUMS
@@ -662,6 +663,13 @@ $(BUILD)/reuse_key: tests/reuse_key.c src/reusekey.h | $(BUILD)
 
 $(BUILD)/argmax_fused: tests/argmax_fused.c src/argmaxrow.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $< -lm
+
+# The greedy argmax timed, old loop against the vector one; run it on the board.
+$(BUILD)/argmax_bench: tools/argmax_bench.c src/argmaxrow.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $< -lm
+
+$(BUILD)/argmax_bench.aarch64: tools/argmax_bench.c src/argmaxrow.h | $(BUILD)
+	$(CROSS)gcc $(CFLAGS) -static -o $@ $< -lm
 
 $(BUILD)/even_ks: tests/even_ks.c src/kslice.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $<
