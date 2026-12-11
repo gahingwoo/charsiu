@@ -101,8 +101,9 @@ qwen2.5-coder-1.5b-q4|bartowski/Qwen2.5-Coder-1.5B-Instruct-GGUF|Qwen2.5-Coder-1
 phi3.5-mini-q4|bartowski/Phi-3.5-mini-instruct-GGUF|Phi-3.5-mini-instruct-Q4_0.gguf|2114|3.8B; check the card has room
 smollm3-3b-q4|unsloth/SmolLM3-3B-GGUF|SmolLM3-3B-Q4_0.gguf|1727|3B, reasoning, 65K context
 qwen3-0.6b-q4|ggml-org/Qwen3-0.6B-GGUF|Qwen3-0.6B-Q4_0.gguf|409|0.6B that reasons in <think>; smallest of the new ones
-qwen3-0.6b-q8|ggml-org/Qwen3-0.6B-GGUF|Qwen3-0.6B-Q8_0.gguf|767|same, at eight bits; the RK3576 makes better int4 from it than from the q4
+qwen3-0.6b-q8|ggml-org/Qwen3-0.6B-GGUF|Qwen3-0.6B-Q8_0.gguf|767|same, at eight bits; both NPUs make better weights from it than from the q4, same speed
 qwen3-1.7b-q4|unsloth/Qwen3-1.7B-GGUF|Qwen3-1.7B-Q4_0.gguf|1008|the sweet spot on this board
+qwen3-1.7b-q8|unsloth/Qwen3-1.7B-GGUF|Qwen3-1.7B-Q8_0.gguf|1750|same, at eight bits; better on the RK3588 at the same speed, 3.5 GB to run there
 qwen3-4b-q4|unsloth/Qwen3-4B-Instruct-2507-GGUF|Qwen3-4B-Instruct-2507-Q4_0.gguf|2266|4B, answers straight out with no <think>; check the card has room
 gemma3-270m-q8|unsloth/gemma-3-270m-it-GGUF|gemma-3-270m-it-Q8_0.gguf|278|tiny, and it still answers
 gemma3-1b-q4|unsloth/gemma-3-1b-it-GGUF|gemma-3-1b-it-Q4_0.gguf|689|32K context on a 512 sliding window
