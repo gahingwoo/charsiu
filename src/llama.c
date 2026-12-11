@@ -4717,6 +4717,28 @@ void llama_state_free(struct llama_state *s)
 			fwrite(&t->k, sizeof(t->k), 1, f);
 			fwrite(t->astat, sizeof(double), t->k, f);
 			wrote++;
+			/*
+			 * <file>.sq beside it, same record layout with 2k
+			 * doubles: mean x*x then mean x. CHARSIU_NPU_W4_ACLIP
+			 * reads it. The .awq file above is unchanged.
+			 */
+			if (t->asq) {
+				char sp[256];
+				FILE *sf;
+
+				for (uint64_t j = 0; j < 2 * t->k; j++)
+					t->asq[j] /= (double)t->acalls;
+				snprintf(sp, sizeof(sp), "%s.sq",
+					 getenv("CHARSIU_CALIB"));
+				sf = fopen(sp, wrote > 1 ? "ab" : "wb");
+				if (sf) {
+					fwrite(t->name, 1, sizeof(t->name), sf);
+					fwrite(&t->k, sizeof(t->k), 1, sf);
+					fwrite(t->asq, sizeof(double),
+					       2 * t->k, sf);
+					fclose(sf);
+				}
+			}
 			if (t->xcal && t->nxcal) {
 				char xp[256];
 				FILE *xf;

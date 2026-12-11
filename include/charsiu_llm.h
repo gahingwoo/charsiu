@@ -231,6 +231,9 @@ struct npu_tensor {
 			    * tensor a call; 0 when kscale is NULL */
 	double *astat;     /* k, the running sum of |x| over a calibration run */
 	uint64_t acalls;
+	double *asq;       /* k, the running sums of x*x and of x over the same
+			    * run: what CHARSIU_NPU_W4_ACLIP weighs the int4
+			    * rounding error by. 2k doubles, sq then sum. */
 	double *acov;      /* k*k, upper triangle, one named tensor only */
 	float *xcal;       /* nxcal * k input vectors, for offline GPTQ */
 	unsigned nxcal;

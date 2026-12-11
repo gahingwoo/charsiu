@@ -512,7 +512,99 @@ struct qrows {
 	size_t stride;
 	int pk;
 	double se, sw;
+	/*
+	 * CHARSIU_NPU_W4_ACLIP: per k weights of the rounding error, NULL
+	 * when off. h is E[x*x] (times kscale^2 under AWQ, since the row has
+	 * been divided by it), mu is E[x] (NULL unless the mean term is on).
+	 */
+	const double *h, *mu;
+	int acn, als;
+	double astep;
 };
+
+/*
+ * THE OUTPUT ERROR OF ONE GROUP AT ONE SCALE, under the calibration
+ * activations: E[(e . x)^2] with e = w - d*q. With only the diagonal second
+ * moment this is sum h_i e_i^2; with the mean, x is taken as independent
+ * coordinates with mean mu, which adds (sum mu_i e_i)^2 - sum mu_i^2 e_i^2.
+ * Codes are clamped to [-8, 7] exactly as the quantiser below writes them.
+ */
+static double aclip_err(const float *row, uint64_t lo, uint64_t hi, float dc,
+			const double *h, const double *mu)
+{
+	double err = 0.0, me = 0.0;
+
+	for (uint64_t i = lo; i < hi; i++) {
+		int v = (int)lrintf(row[i] / dc);
+		double e;
+
+		if (v > 7) v = 7;
+		if (v < -8) v = -8;
+		e = (double)row[i] - (double)v * dc;
+		if (mu) {
+			err += (h[i] - mu[i] * mu[i]) * e * e;
+			me += mu[i] * e;
+		} else {
+			err += h[i] * e * e;
+		}
+	}
+	return err + me * me;
+}
+
+static float aclip_search(const float *row, uint64_t lo, uint64_t hi,
+			  float vmax, const struct qrows *c)
+{
+	float bases[2] = { vmax / -8.0f, vmax / 7.0f };
+	float bestd = bases[0];
+	double best = -1.0;
+
+	if (vmax == 0.0f)
+		return 0.0f;
+	for (int b = 0; b < 2; b++) {
+		for (int ci = 0; ci <= c->acn; ci++) {
+			float dc = bases[b] * (float)(1.0 - c->astep * ci);
+			double err;
+
+			if (dc == 0.0f)
+				continue;
+			err = aclip_err(row, lo, hi, dc, c->h, c->mu);
+			if (best < 0.0 || err < best) {
+				best = err;
+				bestd = dc;
+			}
+		}
+	}
+	/*
+	 * Optional least squares refit of the step for the codes the best
+	 * candidate chose, under the same weighting, kept only if it lowers
+	 * the error after the codes are re-rounded at it. The mean term is
+	 * left out of the refit and in the acceptance test.
+	 */
+	for (int it = 0; it < c->als; it++) {
+		double num = 0.0, den = 0.0, err;
+		float nd;
+
+		for (uint64_t i = lo; i < hi; i++) {
+			int v = (int)lrintf(row[i] / bestd);
+
+			if (v > 7) v = 7;
+			if (v < -8) v = -8;
+			num += c->h[i] * (double)row[i] * v;
+			den += c->h[i] * (double)v * v;
+		}
+		if (den <= 0.0)
+			break;
+		nd = (float)(num / den);
+		if (nd == 0.0f || nd == bestd)
+			break;
+		err = aclip_err(row, lo, hi, nd, c->h, c->mu);
+		if (err >= best)
+			break;
+		best = err;
+		bestd = nd;
+	}
+	return bestd;
+}
 
 static void quant_rows(void *vc, uint64_t r0, uint64_t nr)
 {
@@ -706,7 +798,9 @@ static void quant_rows(void *vc, uint64_t r0, uint64_t nr)
 			 * instead. Off by default, kept as the control that
 			 * says a weight space objective is the wrong one.
 			 */
-			if (w4clip) {
+			if (c->h) {
+				d = aclip_search(row, lo, hi, vmax, c);
+			} else if (w4clip) {
 				/* best_err, in Latin letters. This was spelt
 				 * with a CYRILLIC small ie where the final e
 				 * should be, in all four places, so it built
@@ -1248,7 +1342,12 @@ int npu_tensor_build(struct npu_tensor *t, const struct gguf_tensor *w)
 	 * caching either would store weights that cannot be reproduced from
 	 * what the header claims.
 	 */
-	if (alpha == 0.0 && !getenv("CHARSIU_W4_FILE")) {
+	/* CHARSIU_NPU_W4_ACLIP's statistics are not in the record either */
+	const int aclip_on = getenv("CHARSIU_NPU_W4_ACLIP")
+		&& *getenv("CHARSIU_NPU_W4_ACLIP")
+		&& strcmp(getenv("CHARSIU_NPU_W4_ACLIP"), "0");
+
+	if (alpha == 0.0 && !getenv("CHARSIU_W4_FILE") && !aclip_on) {
 		wcache_setup(bits, grp);
 		if (wcache_read(t, w->name)) {
 			free(row);
@@ -1517,7 +1616,84 @@ no_awq:
 	{
 		struct qrows c = { t, w, k, ngrp, grp, bits, qmax,
 				   w4sym, w4clip, rms, midrise,
-				   npu_q_stride_t(t), t->packed, 0.0, 0.0 };
+				   npu_q_stride_t(t), t->packed, 0.0, 0.0,
+				   NULL, NULL, 0, 0, 0.0 };
+		double *ah = NULL;
+
+		/*
+		 * CHARSIU_NPU_W4_ACLIP=<calib>.sq: choose each int4 group's step
+		 * to minimise the OUTPUT error under the calibration
+		 * activations, E[(W x - Q(W) x)^2], rather than the weight
+		 * error CHARSIU_NPU_W4_CLIP minimised (which made KL worse).
+		 * Same storage, same hardware, one scale a group as before:
+		 * only the value of the scale changes. =1 runs the same search
+		 * with every h_i = 1, the weight-space control.
+		 */
+		const char *ac = getenv("CHARSIU_NPU_W4_ACLIP");
+
+		if (bits == 4 && ac && *ac && strcmp(ac, "0") && !w4sym
+		    && !midrise) {
+			int amean = charsiu_env_flag("CHARSIU_NPU_W4_ACLIP_MEAN",
+						     0);
+			int got = 0;
+
+			ah = calloc(2 * k, sizeof(*ah));
+			if (ah && !strcmp(ac, "1")) {
+				for (uint64_t i = 0; i < k; i++)
+					ah[i] = 1.0;
+				amean = 0;
+				got = 1;
+			} else if (ah) {
+				FILE *f = fopen(ac, "rb");
+				char nm[80];
+				uint64_t kk;
+
+				while (f && fread(nm, 1, sizeof(nm), f)
+					== sizeof(nm)
+				       && fread(&kk, sizeof(kk), 1, f) == 1) {
+					if (!strcmp(nm, w->name) && kk == k) {
+						got = fread(ah, sizeof(*ah),
+							    2 * k, f) == 2 * k;
+						break;
+					}
+					fseek(f, (long)(2 * kk * sizeof(double)),
+					      SEEK_CUR);
+				}
+				if (f)
+					fclose(f);
+			}
+			if (got) {
+				if (t->kscale)
+					for (uint64_t i = 0; i < k; i++) {
+						ah[i] *= (double)t->kscale[i]
+						       * t->kscale[i];
+						ah[k + i] *= t->kscale[i];
+					}
+				c.h = ah;
+				c.mu = amean ? ah + k : NULL;
+				c.acn = getenv("CHARSIU_NPU_W4_ACLIP_N")
+					? atoi(getenv("CHARSIU_NPU_W4_ACLIP_N"))
+					: 20;
+				c.astep = getenv("CHARSIU_NPU_W4_ACLIP_STEP")
+					? atof(getenv(
+					    "CHARSIU_NPU_W4_ACLIP_STEP"))
+					: 0.025;
+				c.als = getenv("CHARSIU_NPU_W4_ACLIP_LS")
+					? atoi(getenv("CHARSIU_NPU_W4_ACLIP_LS"))
+					: 0;
+			} else {
+				static int said;
+
+				if (!said) {
+					said = 1;
+					fprintf(stderr, "charsiu: "
+						"CHARSIU_NPU_W4_ACLIP has no "
+						"statistics for %s (first "
+						"miss); that tensor keeps the "
+						"plain scale\n", w->name);
+				}
+			}
+		}
 
 		/* the diagnostic is the only thing that crosses rows */
 		if (rms)
@@ -1526,9 +1702,10 @@ no_awq:
 			charsiu_parallel_for(quant_rows, &c, n);
 		se = c.se;
 		sw = c.sw;
+		free(ah);
 	}
 
-	if (alpha == 0.0 && !getenv("CHARSIU_W4_FILE"))
+	if (alpha == 0.0 && !getenv("CHARSIU_W4_FILE") && !aclip_on)
 		wcache_write(t, w->name);
 
 	/*
@@ -1592,6 +1769,7 @@ void npu_tensor_free(struct npu_tensor *t)
 	free(t->scale);
 	free(t->kscale);
 	free(t->astat);
+	free(t->asq);
 	free(t->acov);
 	free(t->xcal);
 	free(t->wsum);
@@ -1708,8 +1886,17 @@ void npu_calib_note(struct npu_tensor *t, const struct charsiu_act *a)
 		if (!t->astat)
 			return;
 	}
-	for (uint64_t i = 0; i < t->k; i++)
-		t->astat[i] += fabs((double)a->f[i]);
+	if (!t->asq)
+		t->asq = calloc(2 * t->k, sizeof(*t->asq));
+	for (uint64_t i = 0; i < t->k; i++) {
+		double v = a->f[i];
+
+		t->astat[i] += fabs(v);
+		if (t->asq) {
+			t->asq[i] += v * v;
+			t->asq[t->k + i] += v;
+		}
+	}
 	t->acalls++;
 
 	/*
