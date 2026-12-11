@@ -348,6 +348,9 @@ int main(int argc, char **argv)
 			"tensors, %u fell back to the built-in quantiser\n",
 			got, miss);
 	}
+	if (npu_wcache_hits())
+		fprintf(stderr, "charsiu_ppl: %u tensors read from the weight "
+			"cache\n", npu_wcache_hits());
 	printf("ppl %.4f  over %d scored positions of %d tokens  (%s%s)\n",
 	       exp(nll / scored), scored, n, path,
 	       prefix > 0 ? ", after a batched prompt prefix" : "");
