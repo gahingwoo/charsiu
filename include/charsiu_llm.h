@@ -1302,6 +1302,15 @@ int llama_batch_probe(struct llama_state *s, const struct llama_model *m,
  */
 int llama_prefill_chunk_cap(const struct llama_model *m);
 
+/*
+ * The prompt chunk a caller gets when CHARSIU_PREFILL_CHUNK is unset, and
+ * whether the chunks are cut even (CHARSIU_PREFILL_EVEN): on the RK3588
+ * backend the rows of one NPU job (128) and even, since every chunk is
+ * another pass over every weight and a small last chunk is a whole pass for
+ * a few rows; 80 and greedy everywhere else, as measured on the RK3576.
+ */
+int llama_prefill_chunk_default(const struct llama_state *s, int *even);
+
 /* `=0` and `=` are OFF, unset is `dflt`; see the note in gguf.c */
 /*
  * The pooling threshold, derived rather than tuned. `units_per_us` is the
