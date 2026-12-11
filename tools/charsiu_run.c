@@ -341,8 +341,12 @@ static void prefill_say_widths(const struct prefill_widths *pw)
 #define SPEC_AUTO (-5)
 
 /*
- * CHARSIU_NPU3588_SPEC=1 lets speculation run on the rk3588 NPU backend;
- * default off until the board has timed it. The verify pass there is the
+ * CHARSIU_NPU3588_SPEC=0 keeps speculation off the rk3588 NPU backend; on by
+ * default since r472 (TaishanPi 4M, 3 reps, text identical in every arm):
+ * Qwen3-0.6B decode with CHARSIU_SPEC=auto against off, 36.1 -> 85-88 tok/s
+ * on an explain prompt, 36.0 -> 59 on a copy list, 36.1 -> 82-84 on a
+ * story, 36.0 -> 56.5 on code; Llama-3.2-1B 21.5-21.9 -> 27-31; Qwen3-1.7B
+ * 15.1-15.2 -> 14.9-15.0 (the policy backs off where drafts are rejected). The verify pass there is the
  * batched forward that charsiu_ppl --batch scores, and that is the token
  * loop's logits to the bit at every chunk width from 2 up (the sim and the
  * board give the same fnv64 as the token loop), so it can change speed and
@@ -353,7 +357,7 @@ static void prefill_say_widths(const struct prefill_widths *pw)
  */
 static int r88_spec_ok(void)
 {
-	return charsiu_env_flag("CHARSIU_NPU3588_SPEC", 0);
+	return charsiu_env_flag("CHARSIU_NPU3588_SPEC", 1);
 }
 
 static int spec_parse(const char *v)
@@ -1087,6 +1091,11 @@ int main(int argc, char **argv)
 		 * not been found, and a rule that helps one model and cripples
 		 * another is not a rule.
 		 *
+		 * SUPERSEDED for n_embd >= 1024 on the NPU backends: see
+		 * llama_prefill_chunk_default (r456 on the RK3588, r471 on the
+		 * RK3576, cut even, text identical). What follows is the
+		 * history, and still the rule below 1024.
+		 *
 		 * 80 stays the default. CHARSIU_PREFILL_CHUNK=160 is worth
 		 * about 9% on Qwen3 at every length measured and is a
 		 * deployment's call until the SmolLM2 case is explained.
@@ -1105,7 +1114,7 @@ int main(int argc, char **argv)
 		 */
 		const char *ec = getenv("CHARSIU_PREFILL_CHUNK");
 		int even = 0;
-		int cdef = llama_prefill_chunk_default(st, &even);
+		int cdef = llama_prefill_chunk_default(st, &m, &even);
 		int chunk = ec ? atoi(ec) : cdef;
 		int cap = llama_prefill_chunk_cap(&m);
 
@@ -1525,9 +1534,9 @@ int main(int argc, char **argv)
 			fprintf(stderr, "charsiu: --spec is greedy only and "
 				"--temp was given; not speculating\n");
 		else if (llama_npu_is_rk3588(st) && !r88_spec_ok())
-			fprintf(stderr, "charsiu: --spec off, not on the "
-				"rk3588 NPU backend yet "
-				"(CHARSIU_NPU3588_SPEC=1 lets it)\n");
+			fprintf(stderr, "charsiu: --spec off on the "
+				"rk3588 NPU backend "
+				"(CHARSIU_NPU3588_SPEC=0 turned it off)\n");
 		else if (why)
 			fprintf(stderr, "charsiu: --spec off, the batched "
 				"forward refuses this model (%s)\n", why);

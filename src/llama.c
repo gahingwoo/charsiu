@@ -11929,12 +11929,30 @@ int llama_prefill_chunk_cap(const struct llama_model *m)
  * length (2 jobs for its 160 rows, and a 4 or 8 row tail). The rows of a job
  * are npu3588_rows_a_job, NPU3588_MMAX or fewer for a wide K slice.
  */
-int llama_prefill_chunk_default(const struct llama_state *s, int *even)
+/*
+ * AND ON THE RK3576, 160 CUT EVEN FOR A MODEL OF n_embd 1024 OR MORE. r471,
+ * TaishanPi 3M, text identical in every arm: against 80 greedy, prompts of
+ * ~164 / 256 / 323 tokens took Qwen3-0.6B 730-757 / 1946 / 2297-2318 ms to
+ * 674-700 / 1641-1648 / 2010-2012, Llama-3.2-1B 1043-1057 / 1837-1892 /
+ * 2308-2342 to 975-979 / 1695-1738 / 2056-2206, Qwen3-1.7B 1595-1605 /
+ * 3162-3261 / 3735-3744 to 1469-1499 / 2921-2993 / 3479-3579; 128 tokens
+ * (one chunk either way) the same. Even at 80 alone was slower. The width
+ * law and the ceiling still clamp it (prefill_width, the cap). Below 1024
+ * the old 80 stays: SmolLM2-135M (576) lost badly at 160 (the note in
+ * tools/charsiu_run.c) and nothing since has measured a small model.
+ */
+int llama_prefill_chunk_default(const struct llama_state *s,
+				const struct llama_model *m, int *even)
 {
 	if (s && s->r88) {
 		if (even)
 			*even = charsiu_env_flag("CHARSIU_PREFILL_EVEN", 1);
 		return (int)npu3588_rows_a_job(s->r88);
+	}
+	if (s && s->pool.dev && m && m->n_embd >= 1024) {
+		if (even)
+			*even = charsiu_env_flag("CHARSIU_PREFILL_EVEN", 1);
+		return 160;
 	}
 	if (even)
 		*even = charsiu_env_flag("CHARSIU_PREFILL_EVEN", 0);
@@ -12987,6 +13005,35 @@ int llama_spec_init(struct llama_spec *sp, const struct llama_model *m, int k,
 	if (!(sp->vscale > 0.0))
 		sp->vscale = 1.0;
 	sp->backoff = SPEC_BACKOFF0;
+	/*
+	 * CHARSIU_SPEC_TOLERATE=t (default 0, the rule as it was): a losing
+	 * pass stops speculation only once the ledger is more than t plain
+	 * steps in debt, not as soon as it is below zero. Where a pass costs
+	 * little over a plain step (the RK3588: a six-row pass about 1.5
+	 * steps, r447) one all-rejected pass is an expected event at 55%
+	 * acceptance, and stopping for 8, 16, 32 tokens on it is what made
+	 * auto lose to a fixed k=5 on a copy prompt (r447 board: auto 41.5
+	 * tok/s, k=5 55.2, plain 27.5). The gate still prices every pass
+	 * from this run's own measured acceptance and costs; t only widens
+	 * the bound on a misestimate by t plain steps a stop.
+	 *
+	 * Desk replay (tools/spec_replay.py, greedy histories from
+	 * charsiu_run_r88sim that print the board's text hash and the board's
+	 * k=5 counts to the pass), at the board's r447 costs (step 36.2, pass
+	 * w2/w4/w6 41/45/53 ms), x plain: copy auto 1.52, t=1 1.91, k=5 2.05,
+	 * best possible 2.28; explain auto 2.50, t=1 2.41, k=5 2.65, best
+	 * 2.81. With 30..100% of the drafts spoiled (same texts, three cost
+	 * sets), t=1 is 1.13..1.33x t=0 on copy at 30% and 50% spoiled, and
+	 * under it on explain: 4% unspoiled, 5..8% at 30% spoiled, 2% or less
+	 * elsewhere. A mixed result, hence a knob, for the board to price.
+	 */
+	{
+		const char *te = getenv("CHARSIU_SPEC_TOLERATE");
+
+		sp->tolerate = te && *te ? atof(te) : 0.0;
+		if (!(sp->tolerate >= 0.0 && sp->tolerate <= 64.0))
+			sp->tolerate = 0.0;
+	}
 	if (!sp->hist || !sp->logits_all) {
 		llama_spec_free(sp);
 		return -1;
@@ -12996,6 +13043,25 @@ int llama_spec_init(struct llama_spec *sp, const struct llama_model *m, int k,
 
 void llama_spec_free(struct llama_spec *sp)
 {
+	/*
+	 * CHARSIU_SPEC_DUMP=FILE, a desk knob: the history (prompt, then every
+	 * committed token) as "n_prompt N" and one id a line. Greedy decides
+	 * every token and the lookup reads only this, so a policy can be
+	 * replayed offline against it under any cost model
+	 * (tools/spec_replay.py) without running the model again.
+	 */
+	const char *dp = getenv("CHARSIU_SPEC_DUMP");
+
+	if (dp && *dp && sp->hist) {
+		FILE *f = fopen(dp, "w");
+
+		if (f) {
+			fprintf(f, "n_prompt %d\n", sp->n_prompt);
+			for (int i = 0; i < sp->n_hist; i++)
+				fprintf(f, "%d\n", (int)sp->hist[i]);
+			fclose(f);
+		}
+	}
 	free(sp->hist);
 	free(sp->logits_all);
 	memset(sp, 0, sizeof(*sp));
@@ -13080,6 +13146,8 @@ int llama_spec_step(struct llama_spec *sp, struct llama_state *s,
 	int d, nd, n, a, nc, wi, cold, pos0 = s->pos;
 	double t0, dt;
 
+	if (!sp->passes)
+		sp->n_prompt = sp->n_hist;
 	spec_push(sp, tok);
 	d = sp->off ? 0 : spec_draft(sp, drafts, sp->k);
 	/* every row must fit the cache, or the pass would write past it */
@@ -13225,7 +13293,8 @@ int llama_spec_step(struct llama_spec *sp, struct llama_state *s,
 			sp->ledger += gain;
 			if (sp->ledger > cap)
 				sp->ledger = cap;
-			if (gain < 0.0 && sp->ledger < 0.0) {
+			if (gain < 0.0 &&
+			    sp->ledger < -sp->tolerate * sp->t_plain) {
 				sp->backoff_left = sp->backoff;
 				sp->n_stops++;
 				sp->backoff *= 2;
@@ -13311,6 +13380,8 @@ void llama_spec_report(const struct llama_spec *sp, FILE *out)
 		fprintf(out, "; accept %.2f %.2f %.2f %.2f %.2f",
 			spec_alpha(sp, 0), spec_alpha(sp, 1), spec_alpha(sp, 2),
 			spec_alpha(sp, 3), spec_alpha(sp, 4));
+	if (sp->autok && sp->tolerate != 0.0)
+		fprintf(out, "; tolerate %g", sp->tolerate);
 	if (sp->vscale != 1.0)
 		fprintf(out, "; passes scaled x%.2f", sp->vscale);
 	fprintf(out, "]\n");
