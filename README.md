@@ -47,32 +47,34 @@ logits of charsiu's own CPU w8a8 path on one, two and three cores
 |---|---|---:|---:|
 | Qwen3-0.6B | llama.cpp, CPU, Q4_0 | **56.1** | 0.56 s |
 | | charsiu, CPU, w8a8 | 20.6 | 3.3 s |
-| | charsiu, NPU, w8a8 | 27.4 | **0.39 s** |
+| | charsiu, NPU, w8a8 | 31.5 | **0.30 s** |
 | Llama-3.2-1B | llama.cpp, CPU, Q4_0 | **30.0** | 1.02 s |
 | | charsiu, CPU, w8a8 | 15.4 | 7.5 s |
-| | charsiu, NPU, w8a8 | 18.7 | **0.56 s** |
+| | charsiu, NPU, w8a8 | 20.1 | **0.42 s** |
 | Qwen3-1.7B | llama.cpp, CPU, Q4_0 | **19.3** | 1.69 s |
 | | charsiu, CPU, w8a8 | 10.8 | 10.2 s |
-| | charsiu, NPU, w8a8 | 12.4 | **0.81 s** |
+| | charsiu, NPU, w8a8 | 13.8 | **0.60 s** |
 
 CPU governor `performance`, every CPU arm 4 threads on the four A76
-(`taskset -c 4-7`). NPU: three cores, Igor Paunovic's rocket DVFS, the NPU
-interrupts moved to an A76 (`/proc/irq/N/smp_affinity`; they sit on cpu0, an
-A55, by default, which costs about 3% of decode), charsiu holding the NPU
-clock at 1 GHz while it runs (below). charsiu: a 164-token prompt then 64
-decoded tokens, `--spec 0`, medians of three from one boot. llama.cpp
+(`taskset -c 4-7`). NPU: three cores, Igor Paunovic's rocket DVFS plus a
+rocket patch that keeps the IOMMU domain attached between jobs (not in any
+kernel yet; without it decode is about 8% slower), the NPU interrupts moved
+to an A76 (`/proc/irq/N/smp_affinity`; they sit on cpu0, an A55, by default,
+which costs about 3% of decode), charsiu holding the NPU clock at 1 GHz
+while it runs (below). The NPU rows are charsiu as a user runs it, no
+taskset: a 164-token prompt then 64 decoded tokens, `--spec 0`, `-t 4`,
+medians of four from one boot (2026-12-11, dev cc431fb). llama.cpp
 648018d: `llama-bench -p 164 -n 64 -t 4 -r 3`; the CPU rows are from
 2026-12-10.
 
-The NPU wins the prompt on every model (1.4x at 0.6B, 1.8x at 1B, 2.1x at
-1.7B). llama.cpp's CPU Q4_0 path still decodes 1.6x to 2x faster: the RK3588
-NPU has no int4, so charsiu streams int8 weights, twice Q4_0's bytes.
+The NPU wins the prompt on every model (1.9x at 0.6B, 2.4x at 1B, 2.8x at
+1.7B). llama.cpp's CPU Q4_0 path still decodes 1.4x to 1.8x faster: the
+RK3588 NPU has no int4, so charsiu streams int8 weights, twice Q4_0's bytes.
 
 Against Rockchip's own runtime (a citation from its benchmark.md, not run
 here: Qwen3-0.6B w8a8, 32.9 tok/s decode, 128 tokens in 199 ms) charsiu's
-0.6B decode is at about 83%, and about 91% (29.9 tok/s) with a rocket
-patch that keeps the IOMMU domain attached between jobs (not in any kernel
-yet); its prompt is at about two thirds.
+0.6B decode is at about 96%, and its prompt (1.80 ms a token) at about 86%
+of the vendor's rate per token.
 
 Mainline pins the RK3588 NPU at 200 MHz; the NPU rows need Igor Paunovic's
 rocket DVFS series, posted but not merged. Under its `simple_ondemand`
@@ -137,6 +139,12 @@ and `charsiu_ppl`.
 It loads llama, qwen2, qwen3, gemma3, gemma4 and phi3 gguf files (smollm3 loads
 but has never been run), llama.cpp `mmproj` files for vision and whisper.cpp
 files for speech.
+
+## Measuring
+
+- Give the `render` group `/dev/cpu_dma_latency` (`etc/udev/60-charsiu-cpu-dma-latency.rules`, installed by the installer and the .deb). Without it the CPUs may sleep deeply between NPU calls; that cost 6% of decode on a TaishanPi 3M and 19% on a CM5. charsiu says so at start.
+- Switching the CPU governor resets Armbian's boot tuning of `ondemand` (`io_is_busy`, `up_threshold`, `sampling_down_factor`, `sampling_rate`) to the kernel's defaults, which are slower. Compare arms within one boot, interleaved.
+- Check the temperature before and during a run. A board without its fan reached 86-88 C and throttled its big cores in most of a run; thirty back-to-back runs on it slowed from about 26 to 18-22 tok/s.
 
 ## Evidence
 
