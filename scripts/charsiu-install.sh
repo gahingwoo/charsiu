@@ -585,6 +585,11 @@ entry in the boot menu instead, then remove it by hand." defaultno || exit 0
 	for f in 60-charsiu-cpu-dma-latency.rules 61-charsiu-npu-devfreq.rules; do
 		[ -f "$PREFIX/usr/lib/udev/rules.d/$f" ] && as_root rm -f "$PREFIX/usr/lib/udev/rules.d/$f"
 	done
+	# and udev forgets them now, not at the next boot; the nodes keep
+	# group render until then, which is harmless and says nothing wrong
+	if [ -z "$PREFIX" ] && command -v udevadm >/dev/null 2>&1; then
+		as_root udevadm control --reload 2>/dev/null || true
+	fi
 	ui_msg "Removed. Models and config kept, and so is membership of the
 render group."
 	exit 0
@@ -1132,6 +1137,7 @@ Reboot, then run this again to finish the userspace."
 SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 npu_why() {
 	_r="${CHARSIU_SOC_ROOT:-}"
+	NPU_BL=""
 	NPU_KIND=kernel; NPU_FIX="sh $SELF --kernel"
 	# a rehearsal's tree is deleted on the way out; name one that stays
 	[ -n "${CHARSIU_DRY_SRC:-}" ] && NPU_FIX="curl -fsSL $CHARSIU_SELF_URL | sh -s -- --kernel"
@@ -1161,6 +1167,17 @@ disabled. A dtb that switches it on for this board is needed."
 	_kr=$(uname -r)
 	if [ ! -d "$_r/sys/module/rocket" ] && \
 	   ! grep -qs '/rocket\.ko' "$_r/lib/modules/$_kr/modules.builtin"; then
+		# AN RK3576 ROCKET WITHOUT THE SERIES IS BUILT, NOT LOADED, AND
+		# WOULD TAKE NOTHING IF IT WERE: mainline rocket has no RK3576
+		# compatible, so it never auto-loads, and "sudo modprobe rocket"
+		# was the wrong fix. modules.alias says which chips it knows.
+		if [ "${SOC:-}" = rk3576 ] && grep -qs '/rocket\.ko' "$_r/lib/modules/$_kr/modules.dep" && \
+		   [ -r "$_r/lib/modules/$_kr/modules.alias" ] && \
+		   ! grep -qs 'rk3576-rknn-core' "$_r/lib/modules/$_kr/modules.alias"; then
+			NPU_WHY="this kernel's rocket driver ($_kr) has no RK3576 support,
+so it is not loaded and would not take the NPU if it were."
+			return 0
+		fi
 		if grep -qs '/rocket\.ko' "$_r/lib/modules/$_kr/modules.dep"; then
 			_bl=$(grep -lsE '^[[:space:]]*blacklist[[:space:]]+rocket[[:space:]]*$' \
 				"$_r"/etc/modprobe.d/*.conf "$_r"/lib/modprobe.d/*.conf \
@@ -1170,6 +1187,7 @@ disabled. A dtb that switches it on for this board is needed."
 			# either way, and the file named for the boot after.
 			NPU_KIND=load
 			NPU_FIX="sudo modprobe rocket"
+			NPU_BL=$_bl
 			if [ -n "$_bl" ]; then
 				NPU_WHY="the rocket driver is blacklisted in ${_bl#"$_r"}, so it
 is not loaded at boot. Delete that line for the next boot."
@@ -1220,8 +1238,15 @@ else
 	# A DRIVER THAT IS THERE BUT NOT LOADED IS ONE COMMAND, not a kernel.
 	if [ "$NPU_KIND" = load ]; then
 		ui_warn "$ACCEL is missing: $(printf '%s' "$NPU_WHY" | tr '\n' ' ')"
-		if [ "$DRY" = 1 ]; then
-			as_root modprobe rocket
+		# A BLACKLIST IS SET ON PURPOSE, and --yes answers questions; it
+		# does not undo an admin's choice. On the TaishanPi 4M the stock
+		# rocket is blacklisted while a test rocket.ko is loaded by hand,
+		# and loading the stock one there is a hang. Asked even under
+		# --yes, and the dry run shows what the real run would do.
+		if [ -n "$NPU_BL" ] && [ "${CTUI_ASSUME:-}" = yes ]; then
+			ui_info "rocket is blacklisted on purpose somewhere, so --yes does not load it"
+		elif [ "$DRY" = 1 ]; then
+			[ "$DOKERNEL" != no ] && as_root modprobe rocket
 		elif [ "$DOKERNEL" != no ] && ui_yesno "No NPU device yet: $NPU_WHY
 
 Load it now?
@@ -1297,7 +1322,8 @@ if [ "$SOC" = rk3588 ] && [ "$NPU_OK" = 1 ]; then
 	else
 		ui_warn "this kernel has no NPU DVFS, so the NPU stays at 200 MHz and charsiu runs slower than it can"
 		ui_info "the fix is a kernel with Igor Paunovic's rocket DVFS series (not merged yet;
-  armbian/build#11800 carries it for Armbian). No command fixes it on this kernel."
+  proposed for Armbian in armbian/build#11800, not merged). No command fixes it
+  on this kernel."
 	fi
 fi
 
@@ -1674,6 +1700,11 @@ if [ -z "$PREFIX" ]; then
 				if [ "$DRY" = 1 ]; then
 					ui_info "$OWNER is not in the render group, which opens the NPU"
 					as_root usermod -aG render "$OWNER"
+				elif [ -n "${CHARSIU_UPDATING:-}" ] && [ "${CTUI_ASSUME:-}" = yes ]; then
+					# `charsiu update --auto` is a routine update and
+					# does not change /etc/group unattended
+					ui_warn "$OWNER is not in render, so charsiu runs on the CPU for $OWNER"
+					ui_info "to fix it:  sudo usermod -aG render $OWNER   (then log in again)"
 				elif ui_yesno "$OWNER is not in the render group. Only root and that
 group can open the NPU, so charsiu would run on the CPU for $OWNER.
 

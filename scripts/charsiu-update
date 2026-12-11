@@ -148,5 +148,8 @@ fi
 # HAND OVER RATHER THAN REBUILD HERE. The installer is the one place that
 # knows how to build, where the binaries go, and how to ask for root once.
 [ -n "$AUTO" ] && set -- --yes --no-demo "$@"
+# tells the installer this is a routine update: with --yes it prints, and
+# does not run, a usermod that would change /etc/group
+CHARSIU_UPDATING=1; export CHARSIU_UPDATING
 exec sh "$SRC/scripts/charsiu-install.sh" --no-kernel --no-model \
 	--channel "$CHANNEL" "$@"
