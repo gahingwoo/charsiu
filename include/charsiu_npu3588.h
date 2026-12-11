@@ -150,6 +150,27 @@ void npu3588_get_knobs(const struct npu3588 *r, struct npu3588_knobs *k);
 /* the forward passes' tokens, for the per-token figures in the summary */
 void npu3588_count_tokens(struct npu3588 *r, unsigned long n);
 
+/*
+ * One layer of a prompt chunk's attention on the NPU, in fp16
+ * (CHARSIU_NPU3588_ATTN=1, off by default; npu3588.c says what it rounds).
+ * Row r of the chunk is at position pos0 + r and sees positions 0 .. pos0 + r
+ * (no window). Query head h reads kv head h / (n_head / nkv). 0 on success,
+ * with out written; -1 leaves out to the caller's CPU arm.
+ */
+struct npu3588_attn_job {
+	unsigned m, n_head, nkv, hd;
+	int pos0;
+	float scale;
+	const float *q;          /* row r, head h at q + r * qstride + h * hd */
+	size_t qstride;
+	const float *k, *v;      /* position t, kv head g at k + t * kvt + g * kvh */
+	size_t kvt, kvh;
+	float *out;              /* row r, head h at out + r * ostride + h * hd */
+	size_t ostride;
+};
+int npu3588_attn_on(const struct npu3588 *r);
+int npu3588_attn(struct npu3588 *r, const struct npu3588_attn_job *a);
+
 /* ---- the simulator's side, present only under CHARSIU_RK3588_SIM ---- */
 
 /*
