@@ -20,6 +20,11 @@ done
 command -v ini_get >/dev/null 2>&1 \
 	|| { echo "$(basename "$0"): charsiu-lib.sh not found" >&2; exit 1; }
 
+case "${1:-}" in -h|--help)
+	echo "usage: charsiu show [MODEL]   what a model is and whether it can run here;"
+	echo "       no MODEL means the one the config points at"
+	exit 0 ;;
+esac
 M="${1:-}"
 [ -n "$M" ] || M=$(current_model)
 [ -n "$M" ] || { echo "charsiu show: no model set and none named" >&2; exit 2; }

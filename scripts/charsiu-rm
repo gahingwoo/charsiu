@@ -18,6 +18,11 @@ done
 command -v ini_get >/dev/null 2>&1 \
 	|| { echo "$(basename "$0"): charsiu-lib.sh not found" >&2; exit 1; }
 
+case "${1:-}" in -h|--help)
+	echo "usage: charsiu rm [-f] NAME...   delete models (charsiu list shows the names);"
+	echo "       -f also removes the model the config points at"
+	exit 0 ;;
+esac
 FORCE=0
 [ "${1:-}" = "-f" ] && { FORCE=1; shift; }
 [ $# -ge 1 ] || { echo "charsiu rm: which model? (charsiu list)" >&2; exit 2; }
