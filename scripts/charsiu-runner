@@ -241,6 +241,12 @@ POOLCPUS=$(ini_get run pool_cpus)
 DEBUG=$(ini_get debug enable)
 case "$DEBUG" in
 yes|1|true|on) env_default CHARSIU_STAGES 1 ;;
+# A QUESTION GETS AN ANSWER, NOT A BOARD LOG. Run one-shot, charsiu_run keeps
+# its running commentary -- pinned CPUs, the governor, the prompt's path and
+# forty lines of NPU accounting after the answer -- because that is what the
+# board rounds read. The front door turns it off; [debug] enable brings it
+# back. bench keeps it: the GB/s line it prints comes from that accounting.
+*) [ "$BENCH" = 1 ] || env_default CHARSIU_DIAG 0 ;;
 esac
 
 # anything under [extra] is passed through verbatim, which is the escape hatch

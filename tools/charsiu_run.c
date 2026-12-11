@@ -435,9 +435,10 @@ static void usage(void)
 "                 reset between them and each is separated by a marker\n"
 "                 line on stdout.\n"
 "  -i, --interactive  a conversation: the model and the NPU tensors stay\n"
-"                 staged, so every turn after the first costs a token and\n"
-"                 not the twenty seconds staging takes. /new starts\n"
-"                 over, /quit leaves, Ctrl-C stops a reply\n"
+"                 staged, so a turn after the first does not stage again.\n"
+"                 /new starts over, /quit leaves, Ctrl-C stops a reply.\n"
+"                 It also turns the running commentary off (CHARSIU_DIAG=1\n"
+"                 keeps it; CHARSIU_DIAG=0 turns it off in a one-shot run)\n"
 "  --hold-secs N  after generating, stay alive N seconds with the model\n"
 "                 still mapped and the NPU still open, so an idle session\n"
 "                 can be measured from outside\n"
@@ -1612,18 +1613,26 @@ int main(int argc, char **argv)
 	 * and a refused model is said once, because "speculation gained
 	 * nothing" and "speculation never ran" still read the same in a log.
 	 */
+	/*
+	 * AND ONCE A PROCESS, UNDER charsiu_diag(). This runs every turn, so a
+	 * conversation with a model the batched forward refuses printed the
+	 * same refusal under every question; auto not speculating is not
+	 * something the person asking has to act on.
+	 */
 	if (spec_k == SPEC_AUTO) {
 		const char *why = llama_batch_why_not(&m);
+		static int said;
+		int say = !quiet && charsiu_diag() && !said;
 
 		if (temp > 0.0f)
 			;
 		else if (llama_npu_is_rk3588(st) && !r88_spec_ok()) {
-			/* the verify pass is not proven on that backend yet */
-			if (!quiet)
+			if (say && ++said)
 				fprintf(stderr, "charsiu: speculation (auto) "
-					"off on the rk3588 NPU backend\n");
+					"off on the rk3588 NPU backend "
+					"(CHARSIU_NPU3588_SPEC=0)\n");
 		} else if (why) {
-			if (!quiet)
+			if (say && ++said)
 				fprintf(stderr, "charsiu: speculation (auto) "
 					"off, the batched forward refuses "
 					"this model (%s)\n", why);

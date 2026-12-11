@@ -552,17 +552,26 @@ static void clock_hold(struct npu3588 *r)
 			return;         /* already pinned, by us elsewhere or by root */
 		err = sysfs_write(p, maxf);
 		if (err) {
-			fprintf(stderr, "charsiu: rk3588 NPU clock left to the governor: %s "
-				"(%s); etc/udev/61-charsiu-npu-devfreq.rules lets the render "
-				"group raise it, which takes a prompt about a third faster\n",
+			/*
+			 * SAY WHAT TO DO, not where the rule lives in a source
+			 * tree the user never cloned: the installer puts it in
+			 * /usr/lib/udev/rules.d, and it only helps a user who is
+			 * in group render.
+			 */
+			fprintf(stderr, "charsiu: could not raise the NPU clock (%s: %s), "
+				"so a prompt runs about a third slower. The "
+				"61-charsiu-npu-devfreq udev rule from charsiu-install.sh "
+				"lets group render raise it; check this user is in render "
+				"and run: sudo udevadm trigger --subsystem-match=devfreq\n",
 				p, strerror(-err));
 			return;
 		}
 		snprintf(r->clk_path, sizeof(r->clk_path), "%s", p);
 		snprintf(r->clk_min, sizeof(r->clk_min), "%s", minf);
-		fprintf(stderr, "charsiu: rk3588 NPU clock held at %s Hz while charsiu has "
-			"the NPU (was %s; CHARSIU_NPU3588_CLOCK=0 leaves it alone)\n",
-			maxf, minf);
+		if (charsiu_diag())
+			fprintf(stderr, "charsiu: rk3588 NPU clock held at %s Hz while charsiu has "
+				"the NPU (was %s; CHARSIU_NPU3588_CLOCK=0 leaves it alone)\n",
+				maxf, minf);
 		return;
 	}
 }
@@ -1090,14 +1099,25 @@ struct npu3588 *npu3588_open(void)
 			return NULL;
 		}
 	}
-	fprintf(stderr, "charsiu: rk3588 NPU open: w8a8, int32 out, K sliced at %u "
-		"on the host, %u core%s (CHARSIU_NPU3588_CORES), one fd and one job a "
-		"core a call, each core packing only its own output channels (weights "
-		"take one copy in all, not one a core); int4 and the fp16 attention "
-		"mirror stay on the CPU\n",
-		r->kslice, r->ncores, r->ncores == 1 ? "" : "s");
+	/*
+	 * ONE LINE IN A CONVERSATION. That the NPU is on, and on how many
+	 * cores, is what a person at the prompt is owed; the geometry and the
+	 * knobs below are a board log's.
+	 */
+	if (charsiu_diag())
+		fprintf(stderr, "charsiu: rk3588 NPU open: w8a8, int32 out, K sliced at %u "
+			"on the host, %u core%s (CHARSIU_NPU3588_CORES), one fd and one job a "
+			"core a call, each core packing only its own output channels (weights "
+			"take one copy in all, not one a core); int4 and the fp16 attention "
+			"mirror stay on the CPU\n",
+			r->kslice, r->ncores, r->ncores == 1 ? "" : "s");
+	else
+		fprintf(stderr, "charsiu: NPU on, %u core%s\n",
+			r->ncores, r->ncores == 1 ? "" : "s");
 	clock_hold(r);
 #endif
+	if (!charsiu_diag())
+		return r;
 	if (r->lay != LAY_H || r->lean) {
 		char lb[64];
 
@@ -1178,7 +1198,8 @@ void npu3588_report(const struct npu3588 *r)
 	char line[256];
 	size_t at = 0;
 
-	if (!r)
+	/* commentary, like the rk3576 report: see charsiu_diag() */
+	if (!r || !charsiu_diag())
 		return;
 	fprintf(stderr, "charsiu: rk3588 NPU%s: %lu calls, %lu rows, %lu tasks, "
 		"%lu tensors packed, %lu refused to the CPU, %.1f ms on the device%s\n",
@@ -1624,7 +1645,8 @@ static struct r88_ent *ent_get(struct npu3588 *r, const struct npu_tensor *t)
 		if (why) {
 			static int said;
 
-			if (!said++)
+			/* quiet, the load counts these in one line instead */
+			if (charsiu_diag() && !said++)
 				fprintf(stderr, "charsiu: %s stays on the CPU on the rk3588 -- "
 					"%s (said once)\n", t->name, why);
 		}
