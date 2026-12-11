@@ -904,6 +904,27 @@ setup_trail() {
 	done
 }
 
+# setup_start: what a bare `charsiu` opens, asked once at the end of the
+# setup. The menu is the default; Skip keeps whatever the config says. In
+# plain mode (no full screen, a script, a test harness) it is not asked and
+# the default stands; CHARSIU_SETUP_ASK_START=1 asks there too, which is how
+# tests/tui_plain.sh drives it. Settings > Start changes it later.
+setup_start() {
+	c=$(ini_get ui start); : "${c:=menu}"
+	if [ "$CTUI" = plain ] && [ -z "${CHARSIU_SETUP_ASK_START:-}" ]; then
+		[ -n "$(ini_get ui start)" ] || ini_set ui start menu
+		return 0
+	fi
+	v=$(ui_pick -t "Set up charsiu" -d "$c" -o Choose -b Skip \
+"When you type charsiu, open:
+
+Scripts and pipes are not affected, and  charsiu chat  always starts
+a chat. Settings > Start changes this later." \
+		menu "the menu (default): chat, models, settings, doctor" \
+		chat "a chat straight away") || return 0
+	ini_set ui start "$v"
+}
+
 # setup_walk: 0 when the person chose to start chatting at the end.
 setup_walk() {
 	intro="charsiu runs AI chat models on this board, offline."
@@ -915,6 +936,7 @@ setup_walk() {
 		done
 		trail=$(setup_trail)
 		if [ -z "$next" ]; then
+			setup_start
 			mkdir -p "$(dirname "$STAMP")" 2>/dev/null || true
 			: > "$STAMP" 2>/dev/null || true
 			ui_ask -t "Set up charsiu" "$intro

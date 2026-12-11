@@ -61,7 +61,8 @@ run() {   # run SHELL SCRIPT ARGS... with the test environment, stdin as given
 	_sh=$1; shift
 	env -i PATH="$PATH" HOME="$T/home" CHARSIU_HOME="$T/home/.charsiu" \
 		CHARSIU_LIB="$LIB" CHARSIU_PLAIN=1 CHARSIU_ACCEL_DEV="$T/no-accel" \
-		CHARSIU_SOC=rk3576 TERM=dumb $_sh "$LIB/$@"
+		CHARSIU_SOC=rk3576 TERM=dumb ${ASK_START:+CHARSIU_SETUP_ASK_START=1} \
+		$_sh "$LIB/$@"
 }
 
 SHELLS=""
@@ -162,6 +163,21 @@ for SH in $SHELLS; do
 	case "$o" in *Tiny-Q4_0.gguf) ok "and wrote it to the config" ;; *) bad "model.path is $o" ;; esac
 	o=$(printf 'q\n' | run "$SH" charsiu-config --setup-once 2>&1)
 	case "$o" in "") ok "--setup-once is silent once done" ;; *) bad "--setup-once spoke: $o" ;; esac
+	o=$(run "$SH" charsiu-config get ui.start </dev/null)
+	[ "$o" = menu ] && ok "plain setup leaves a bare charsiu on the menu" || bad "ui.start after plain setup is $o"
+	# the start question, asked (it is skipped in plain mode unless told):
+	# 2 = a chat straight away, written; Skip (q) keeps what was there
+	fresh
+	o=$(printf '\n2\nn\nq\n' | ASK_START=1 run "$SH" charsiu-config --setup 2>&1)
+	case "$o" in *"When you type charsiu, open:"*"the menu (default)"*"a chat straight away"*) ok "setup asks what a bare charsiu opens" ;;
+	*) bad "no start question: $o" ;; esac
+	o=$(run "$SH" charsiu-config get ui.start </dev/null)
+	[ "$o" = chat ] && ok "the setup's start answer is saved" || bad "ui.start is $o, not chat"
+	fresh
+	printf '\nq\nn\nq\n' | ASK_START=1 run "$SH" charsiu-config --setup >/dev/null 2>&1
+	o=$(run "$SH" charsiu-config get ui.start </dev/null)
+	[ "$o" = menu ] && ok "skipping the start question keeps the menu" || bad "ui.start after skip is $o"
+	unset ASK_START   # a prefix assignment on a function can outlive the call in dash
 
 	# 9. ui.start = chat keeps the old front door, and --help is not a dialog
 	o=$(run "$SH" charsiu-config --help </dev/null 2>&1)
