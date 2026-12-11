@@ -2,18 +2,45 @@
 # Copyright (c) 2026 Jiaxing Hu <gahing@gahingwoo.com>
 # SPDX-License-Identifier: GPL-2.0
 #
-# charsiu-config: a front end to config.ini -- $HOME/.charsiu's if there is one,
-# /etc/charsiu's otherwise -- and to the charsiu tools.
+# charsiu-config: the home screen, the first-run setup, and every page behind
+# them. `charsiu` on a terminal opens this; `charsiu config get|set` is the same
+# settings for a script.
 #
-# NO CURSES. kiln's equivalent is a whiptail TUI because kiln runs on Armbian,
-# which has one. charsiu's rootfs is a minimal buildroot with no whiptail, no
-# dialog, no newt and no slang, and the board is normally driven over a
-# 1.5 Mbaud serial console where a full-screen redraw is worse than a numbered
-# menu anyway. So the menu is plain text and depends on nothing. If whiptail IS
-# present (running this on a real distro) it is used instead.
+# WHO THIS IS FOR. Somebody who has just flashed a board, logged in, and typed
+# the one word they were told. They do not know what a K slice is and should
+# never have to. So:
 #
-# config.ini stays the hand-editable source of truth: every write goes through
-# an in-place editor that preserves comments and keys this script never heard of.
+#   * THE FIRST SCREEN SAYS WHAT STATE THE BOARD IS IN (which chip, whether the
+#     NPU answered, which model is in use) before it asks for anything.
+#     raspi-config puts the board and its memory in the back title; crush's
+#     landing page is the model and the state of what it depends on. A menu
+#     that hides the state behind a "status" entry, which is what this was,
+#     makes somebody go looking for the one thing they wanted to know.
+#
+#   * EVERY ENTRY READS AS WHAT IT DOES, in words: Chat, Models, Settings,
+#     Doctor. The developer knobs are one level down, under Advanced, with
+#     their measured reasons attached.
+#
+#   * THE MENU IS A HUB. Chat, a download, the doctor: each comes back here
+#     instead of exiting, as ollama's launcher loops back to its menu. The
+#     cursor returns to where it was.
+#
+#   * THE DEFAULT FOLLOWS THE STATE. With no model, Enter goes to Models; with
+#     one, Enter is Chat. armbian-config shows or hides an entry by a condition
+#     on the system; the same idea, applied to the highlight so the list does
+#     not move under somebody's fingers.
+#
+#   * A FAILURE COMES WITH ITS FIX. The doctor page reads the doctor's report
+#     and puts the problems first, each with the command or the page that
+#     mends it.
+#
+#   * EVERY PAGE NAMES THE COMMAND THAT DOES THE SAME FROM A SHELL, in one
+#     line. Nobody has to learn it, and whoever wants to has been shown it.
+#
+# whiptail when it is there (Armbian ships it, and armbian-config is the tool
+# its owners have just used); numbered plain text on a serial console, a dumb
+# terminal, or CHARSIU_PLAIN=1. config.ini stays the hand-editable source of
+# truth: every write goes through the in-place editor in charsiu-lib.sh.
 set -u
 
 CHARSIU_HERE=$(dirname "$0")
@@ -29,351 +56,913 @@ command -v ini_get >/dev/null 2>&1 \
 
 # WHERE TO READ AND WHERE TO WRITE ARE NOT THE SAME QUESTION. charsiu_conf_w
 # copies an unwritable system config into $HOME rather than replacing the NAME
-# with one that does not exist, which is what made this screen say
+# with one that does not exist, which is what made the old model screen say
 # "now: (unset)" on a board whose config was fine and whose model was running.
 CONF=$(charsiu_conf_w)
 [ -f "$CONF" ] || CONF=$(charsiu_conf)
 MODELS_DIR="${CHARSIU_MODELS_DIR:-${CHARSIU_MODELS:-$CHARSIU_HOME/models}}"
 SELFURL=https://raw.githubusercontent.com/gahingwoo/charsiu/stable/scripts/charsiu-install.sh
+ISSUES=https://github.com/gahingwoo/charsiu/issues
+STAMP="${CHARSIU_STAMP:-$(dirname "$CONF")/.setup-done}"
+
+# ---------------------------------------------------------------------------
+# get / set, for scripts. Before the TUI is loaded, so a script that only
+# reads a value never meets a terminal check. The shape is git config's:
+# section.key, one value, printed back.
+# ---------------------------------------------------------------------------
+cfg_key() {   # cfg_key section.key -> "section key", or fail
+	case "$1" in
+	*.*) _s=${1%%.*}; _k=${1#*.} ;;
+	*)   echo "charsiu config: a key is section.key, like npu.enable" >&2; return 2 ;;
+	esac
+	case "$_s$_k" in
+	''|*[!A-Za-z0-9_]*) echo "charsiu config: no such key: $1" >&2; return 2 ;;
+	esac
+}
+case "${1:-}" in
+get)
+	if [ $# -lt 2 ]; then
+		[ -f "$CONF" ] || exit 0
+		awk '/^[ \t]*\[.*\][ \t]*$/ { s=$0; gsub(/^[ \t]*\[|\][ \t]*$/,"",s); next }
+		     /^[ \t]*[#;]/ || !/=/ || s == "" { next }
+		     { k=$0; sub(/=.*/,"",k); gsub(/^[ \t]+|[ \t]+$/,"",k)
+		       v=$0; sub(/^[^=]*=/,"",v); sub(/[ \t]#.*$/,"",v); gsub(/^[ \t]+|[ \t]+$/,"",v)
+		       print s "." k " = " v }' "$CONF"
+		exit 0
+	fi
+	cfg_key "$2" || exit 2
+	v=$(ini_get "$_s" "$_k")
+	[ -n "$v" ] || exit 1
+	echo "$v"; exit 0 ;;
+set)
+	[ $# -ge 3 ] || { echo "usage: charsiu config set section.key VALUE" >&2; exit 2; }
+	cfg_key "$2" || exit 2
+	ini_set "$_s" "$_k" "$3" || { echo "charsiu config: could not write $CONF" >&2; exit 1; }
+	echo "$2 = $3"; exit 0 ;;
+-h|--help)
+	# THIS WAS NOT HANDLED ONCE, so --help fell through to the menu and
+	# opened a full-screen dialog over a test harness's log.
+	cat <<'USAGE'
+charsiu-config: the home screen, the setup, and the settings behind them.
+
+  charsiu-config                  the home screen (what `charsiu` opens)
+  charsiu-config --setup          the first-run steps
+  charsiu-config --setup-once     the same, only if never finished
+  charsiu-config --page NAME      open one page: chat models settings
+                                  advanced doctor api update about
+  charsiu-config get [KEY]        print one setting, or all of them
+  charsiu-config set KEY VALUE    change one, e.g. set npu.enable no
+
+  CHARSIU_CONFIG      the file to read and edit (default ~/.charsiu/config.ini;
+                      when only /etc/charsiu/config.ini exists, root edits
+                      it and anyone else edits a copy in ~/.charsiu)
+  CHARSIU_MODELS_DIR  where models are downloaded
+  CHARSIU_PLAIN=1     numbered text instead of full-screen dialogs
+USAGE
+	exit 0 ;;
+esac
+
 for t in ${CHARSIU_LIB:+"$CHARSIU_LIB/charsiu-tui.sh"} \
-	 "$(dirname "$0")/charsiu-tui.sh" \
-	 "$(dirname "$0")/../scripts/charsiu-tui.sh" \
-	 "$(dirname "$0")/../opt/charsiu/charsiu-tui.sh" \
+	 "$CHARSIU_HERE/charsiu-tui.sh" \
+	 "$CHARSIU_HERE/../scripts/charsiu-tui.sh" \
+	 "$CHARSIU_HERE/../../opt/charsiu/charsiu-tui.sh" \
 	 /opt/charsiu/charsiu-tui.sh; do
 	[ -r "$t" ] && { . "$t"; break; }
 done
-command -v ui_menu >/dev/null 2>&1 || { echo "charsiu-tui.sh not found" >&2; exit 1; }
+command -v ui_pick >/dev/null 2>&1 || { echo "charsiu-tui.sh not found (or too old)" >&2; exit 1; }
 CTUI_TITLE="charsiu"
 
-here=$(dirname "$0")
-
-if [ -t 1 ]; then
-	C_B=$(printf '\033[1m'); C_G=$(printf '\033[1;32m')
-	C_Y=$(printf '\033[1;33m'); C_D=$(printf '\033[2m'); C_0=$(printf '\033[0m')
-else C_B=; C_G=; C_Y=; C_D=; C_0=; fi
-
 # ---------------------------------------------------------------------------
-# ini_set lives in charsiu-lib.sh: charsiu update writes settings too now.
+# WHAT THE BOARD IS DOING. Read fresh every time a screen is drawn, and all of
+# it cheap: a few sysfs reads and one header parse. Nothing here loads a model.
+# ---------------------------------------------------------------------------
 
-# A cancelled ui_input must not silently write an empty value into the
-# config. ask keeps the old value when the user backs out.
-ask() {   # ask PROMPT DEFAULT -> the answer, or DEFAULT if cancelled
-	v=$(ui_input "$1" "$2") || v="$2"
-	[ -n "$v" ] && echo "$v" || echo "$2"
+# size_mb FILE: through a symlink (stat -L), since a model directory of links
+# to a shared store is common and the link's own size is a few bytes.
+size_mb() {
+	_b=$(stat -L -c %s "$1" 2>/dev/null) || _b=""
+	case "$_b" in ''|*[!0-9]*) _b=$(file_bytes "$1") ;; esac
+	echo $(( _b / 1048576 ))
+}
+human_mb() {
+	if [ "$1" -ge 1024 ]; then awk -v m="$1" 'BEGIN { printf "%.1f GB\n", m / 1024 }'
+	else echo "$1 MB"; fi
+}
+ram_mb() { awk '/^MemTotal:/ { print int($2 / 1024) }' /proc/meminfo 2>/dev/null; }
+free_mb() { df -Pm "$1" 2>/dev/null | awk 'NR == 2 { print $4 }'; }
+stem() { _n=${1##*/}; echo "${_n%.gguf}"; }
+
+# kind FILE: chat | vision | whisper | bad | unknown, and KIND_WHY for bad.
+# charsiu_check -q is the runtime's own parser, a header read, about 5 ms:
+# exit 0 is a chat model, 3 is runnable but not a chat model.
+CK=$(find_bin charsiu_check)
+kind() {
+	KIND_WHY=""
+	[ -n "$CK" ] || { echo unknown; return; }
+	_o=$("$CK" -q "$1" 2>&1) && { echo chat; return; }
+	case "$_o" in
+	VISION-TOWER*) echo vision ;;
+	WHISPER*)      echo whisper ;;
+	*)             KIND_WHY=$(echo "$_o" | head -1); echo bad ;;
+	esac
 }
 
-pause() { [ "$CTUI" = whiptail ] || { printf '\n%spress enter%s ' "$C_D" "$C_0"; read -r _ || true; }; }
-
-# ---------------------------------------------------------------------------
-page_status() {
-	D=$(find_bin charsiu-doctor)
-	if [ -n "$D" ]; then CHARSIU_CONFIG="$CONF" "$D" || true
-	else echo "  charsiu-doctor not found"; fi
-	pause
+# active: the chat model a bare `charsiu` would run, or empty. The config's
+# choice when it is here, else the only model on disk -- the runner's rule.
+active() {
+	_a=$(ini_get model path)
+	[ -n "$_a" ] && _a=$(resolve_model "$_a")
+	if [ -z "$_a" ] && [ "$(all_models | wc -l)" -eq 1 ]; then
+		_a=$(all_models | head -1)
+	fi
+	echo "$_a"
+}
+chat_models() {
+	all_models | while IFS= read -r _f; do
+		[ "$(kind "$_f")" = chat ] && echo "$_f"
+	done
+	return 0
 }
 
-page_model() {
+# npu_state: ready | noperm | missing | off
+npu_state() {
+	case "$(ini_get npu enable)" in no|0|false|off) echo off; return ;; esac
+	_d=${CHARSIU_ACCEL_DEV:-/dev/accel/accel0}
+	if [ -e "$_d" ]; then
+		if [ -r "$_d" ] && [ -w "$_d" ]; then echo ready; else echo noperm; fi
+	else
+		echo missing
+	fi
+}
+soc_label() {
+	case "$(charsiu_soc)" in
+	rk3576) echo RK3576 ;; rk3588) echo RK3588 ;;
+	*) echo "not an RK3576 or RK3588" ;;
+	esac
+}
+board_line() {
+	_r=$(ram_mb)
+	if [ -n "$_r" ]; then echo "$(soc_label), $(human_mb "$_r") of memory"
+	else soc_label; fi
+}
+runs_on() {
+	case "$(npu_state)" in
+	ready)   echo "the NPU" ;;
+	noperm)  echo "the CPU: this user cannot open the NPU (see Doctor)" ;;
+	missing) echo "the CPU: no NPU driver on this system (see Doctor)" ;;
+	off)     echo "the CPU: the NPU is switched off in Settings" ;;
+	esac
+}
+ctx_words() { echo $(( ($1 * 3 / 4 + 5) / 10 * 10 )); }
+tilde() { case "$1" in "$HOME"/*) echo "~${1#"$HOME"}" ;; *) echo "$1" ;; esac; }
+
+version() {
+	_v=$(find_bin charsiu)
+	[ -n "$_v" ] && sed -n 's/^VERSION=//p' "$_v" 2>/dev/null | head -1
+}
+CTUI_BACKTITLE="charsiu $(version)"
+
+# after a command that writes to the terminal, give the person a moment to
+# read it before a dialog paints over it. Plain mode leaves it in scrollback.
+hold() {
+	[ "$CTUI" = whiptail ] || return 0
+	printf '\n  %s ' "${1:-Press Enter to go back.}" >&2
+	read -r _ || true
+}
+
+# ---------------------------------------------------------------------------
+# CHAT. The runner holds the conversation; this only frames it: what is
+# talking, where it runs, three things to type (crush's lesson: an empty
+# prompt teaches a new owner nothing), and the way back.
+# ---------------------------------------------------------------------------
+page_chat() {
+	m=$(active)
+	if [ -z "$m" ]; then
+		if [ -n "$(chat_models | head -1)" ]; then
+			ui_say -t "Chat" "Several models are here and none is chosen.
+Choose the one to talk to." "Choose"
+		else
+			ui_say -t "Chat" "There is no model on this board yet.
+The next screen downloads one." "Continue"
+		fi
+		page_models
+		m=$(active)
+		[ -n "$m" ] || return 0
+	fi
+	case "$(kind "$m")" in
+	chat|unknown) ;;
+	*) ui_say -t "Chat" "$(stem "$m") is not a chat model. Choose another in Models."
+	   return 0 ;;
+	esac
+	R=$(find_bin charsiu-runner)
+	[ -n "$R" ] || { ui_say "charsiu-runner is not installed. Reinstall charsiu."; return 0; }
+	ctx=$(ini_get run context); : "${ctx:=512}"
+	ui_clear
+	{
+		printf '%scharsiu%s  %s  on %s, remembers about %s words\n\n' \
+			"$T_B" "$T_0" "$(stem "$m")" "$(runs_on | sed 's/:.*//; s/^the //')" "$(ctx_words "$ctx")"
+		printf '  It takes a few seconds to load. Then type and press Enter.\n'
+		printf '  Some things to try:\n'
+		printf '    %swhat can you do?%s\n' "$T_D" "$T_0"
+		printf '    %sexplain what an NPU is, in two sentences%s\n' "$T_D" "$T_0"
+		printf '    %swrite a haiku about a circuit board%s\n' "$T_D" "$T_0"
+		printf '  /quit comes back to the menu.\n\n'
+	} >&2
+	rc=0
+	CHARSIU_CONFIG="$CONF" CHARSIU_MODEL="$m" "$R" || rc=$?
+	# 130 is Ctrl-C, 0 is /quit or Ctrl-D: both are leaving on purpose.
+	case "$rc" in
+	0|130) ;;
+	*) hold "charsiu stopped (code $rc); the lines above say why. Enter goes back." ;;
+	esac
+}
+
+# ---------------------------------------------------------------------------
+# MODELS. What is on the board, which one is in use, and the two ways to change
+# that. The download itself is charsiu-get's wizard, which knows the zoo.
+# ---------------------------------------------------------------------------
+page_models() {
+	m_last=""
 	while :; do
-		cur=$(ini_get model path)
+		cur=$(active)
 		set --
-		# BOTH DIRECTORIES. Every other place in this file already looks
-		# in /opt/charsiu/models as well, and only this screen did not, so
-		# the board's own model was invisible to the one page whose job is
-		# to pick it: the menu offered [get] and nothing else.
-		for f in "$MODELS_DIR"/*.gguf /opt/charsiu/models/*.gguf; do
-			[ -f "$f" ] || continue
-			case " $* " in *" $(basename "$f") "*) continue ;; esac
-			mb=$(( $(file_bytes "$f") / 1048576 ))
-			mark=""; [ "$f" = "$cur" ] && mark="  <- in use"
-			set -- "$@" "$(basename "$f")" "${mb}M$mark"
+		n=0
+		for f in $(all_models); do
+			n=$((n + 1))
+			k=$(kind "$f")
+			case "$k" in
+			chat)    d="chat" ;;
+			vision)  d="sees pictures (a vision tower)" ;;
+			whisper) d="hears (speech to text)" ;;
+			bad)     d="charsiu cannot run this file" ;;
+			*)       d="" ;;
+			esac
+			[ "$f" = "$cur" ] && d="$d, in use"
+			set -- "$@" "$(stem "$f")" "$(human_mb "$(size_mb "$f")"), $d"
 		done
-		set -- "$@" "[get]" "download one" "[check]" "gate a file by hand" "[back]" ""
-		sel=$(ui_menu "Model
-now: ${cur:-(unset)}" "$@") || return
+		set -- "$@" "Download" "get another model" "Remove" "delete one to free space"
+		fr=$(free_mb "$MODELS_DIR" 2>/dev/null || true)
+		[ -n "$fr" ] || fr=$(free_mb "$(dirname "$MODELS_DIR")" 2>/dev/null || true)
+		head="No models on this board yet. Download gets one."
+		[ "$n" -gt 0 ] && head="In use: $( [ -n "$cur" ] && stem "$cur" || echo "none chosen" )"
+		[ -n "$fr" ] && head="$head
+Free space: $(human_mb "$fr")"
+		# where the cursor starts: where it was, else the model in use,
+		# else Download when there is nothing to choose from
+		def=$m_last
+		if [ -z "$def" ]; then
+			if [ -n "$cur" ]; then def=$(stem "$cur")
+			elif [ "$n" -gt 0 ]; then def=$(stem "$(all_models | head -1)")
+			else def=Download; fi
+		fi
+		sel=$(ui_pick -t "Models" -d "$def" -o Select -b Back "$head
+Same from a shell: charsiu list, charsiu pull, charsiu rm NAME" "$@") || return 0
+		m_last=$sel
 		case "$sel" in
-		"[back]"|"") return ;;
-		"[get]")
-			G=$(find_bin charsiu-get)
-			[ -n "$G" ] && CHARSIU_MODELS_DIR="$MODELS_DIR" CHARSIU_LIB="${CHARSIU_LIB:-/opt/charsiu}" "$G" --wizard
-			pause ;;
-		"[check]")
-			CK=$(find_bin charsiu_check)
-			f=$(ask "file to check" "$cur")
-			[ -n "$CK" ] && "$CK" "$f"; pause ;;
-		*)
-			for _d in "$MODELS_DIR" /opt/charsiu/models; do
-				[ -f "$_d/$sel" ] && { sel="$_d/$sel"; break; }
-			done
-			# never point the config at a file the runtime cannot load
-			CK=$(find_bin charsiu_check)
-			if [ -n "$CK" ] && ! out=$("$CK" -q "$sel" 2>&1); then
-				ui_msg "Not selected.
-
-charsiu cannot run that file:
-  $out"
-				continue
-			fi
-			ini_set model path "$sel"
-			ui_note "set: $(basename "$sel")" ;;
+		Download) models_download ;;
+		Remove)   models_remove ;;
+		*)        models_use "$sel" || return 0 ;;
 		esac
 	done
 }
 
-page_run() {
-	printf '\n%sRun%s\n' "$C_B" "$C_0"
-	t=$(ask "threads" "$(ini_get run threads)");  ini_set run threads "$t"
-	c=$(ask "context, in tokens" "$(ini_get run context)"); ini_set run context "$c"
-	printf '  %sRK3576 is 4x A53 at 0-3 and 4x A72 at 4-7. Round 379 measured the\n' "$C_D"
-	printf '  A53s at 11.17 tok/s against 14.59, with no energy saving. Keep 4-7.%s\n' "$C_0"
-	p=$(ask "cpus" "$(ini_get run cpus)"); ini_set run cpus "$p"
-	pause
+# models_use NAME: returns non-zero when the person went on to chat, so the
+# models page does not reappear behind the conversation they just left.
+models_use() {
+	f=$(resolve_model "$1")
+	[ -n "$f" ] || return 0
+	case "$(kind "$f")" in
+	chat|unknown)
+		ini_set model path "$f"
+		if ui_ask -t "Models" "Now using $1." "Chat now" "Back"; then
+			page_chat; return 1
+		fi ;;
+	whisper)
+		ui_say -t "Models" "$1 turns speech into text. It is not a chat model,
+so it has a command of its own:
+
+  charsiu_whisper $f \\
+      --transcribe --audio clip.wav" ;;
+	vision)
+		ui_say -t "Models" "$1 is the eyes of a model that sees pictures. Keep it
+next to its chat half and ask about a picture with:
+
+  charsiu --image photo.jpg \"what is in this picture?\"" ;;
+	bad)
+		if ui_ask -t "Models" "charsiu cannot run $1:
+  $KIND_WHY
+
+Remove it to free the space?" "Remove" "Keep" defaultno; then
+			rm -f "$f" && ui_say -t "Models" "Removed $1."
+		fi ;;
+	esac
+	return 0
 }
 
-page_npu() {
-	printf '\n%sNPU%s\n' "$C_B" "$C_0"
-	e=$(ask "use the NPU (yes/no)" "$(ini_get npu enable)"); ini_set npu enable "$e"
-	printf '  %sone value, written to both CHARSIU_NPU_KMAX and CHARSIU_NPU_W4_GROUP.\n' "$C_D"
-	printf '  The group has to divide a tensor K or that tensor gets one scale\n'
-	printf '  for its whole row, and the slice can be no wider than the group.%s\n' "$C_0"
-	k=$(ask "K slice" "$(ini_get npu kslice)"); ini_set npu kslice "$k"
-	m=$(ask "max N" "$(ini_get npu maxn)"); ini_set npu maxn "$m"
-	f=$(ask "coefficient elements" "$(ini_get npu coef_elems)"); ini_set npu coef_elems "$f"
-	printf '  %sgroup fit gives a tensor whose K misses the width above the widest\n' "$C_D"
-	printf '  divisor of its own K instead of one scale a row. Measured on eight\n'
-	printf '  models: two are better on BOTH perplexity and decode, three are\n'
-	printf '  identical to the digit, two are worse. It is worth trying on your\n'
-	printf '  model and scoring it, and it is off because two of eight lose.%s\n' "$C_0"
-	g=$(ask "group fit (yes/no)" "$(ini_get npu group_fit)"); ini_set npu group_fit "$g"
-	pause
+models_download() {
+	G=$(find_bin charsiu-get)
+	[ -n "$G" ] || { ui_say "charsiu-get is not installed. Reinstall charsiu."; return 1; }
+	ui_clear
+	before=$(all_models | wc -l)
+	rc=0
+	CHARSIU_MODELS_DIR="$MODELS_DIR" CHARSIU_CONFIG="$CONF" "$G" --wizard || rc=$?
+	# the wizard writes its result as text (kept, where, how to run it), and
+	# a dialog drawn straight after would hide it. Backing out of its list
+	# wrote nothing worth stopping for.
+	if [ "$rc" != 0 ]; then
+		hold "The download did not finish (code $rc). Enter goes back."
+	elif [ "$(all_models | wc -l)" != "$before" ]; then
+		hold
+	fi
+	return "$rc"
 }
 
-page_debug() {
-	printf '\n%sDebug%s\n' "$C_B" "$C_0"
-	printf '  %sOn, every run prints where its time went per stage, and\n' "$C_D"
-	printf '  `charsiu bench` also measures whether batching the projections\n'
-	printf '  pays on this machine. Off by default: the timings cost about\n'
-	printf '  5 us a token, enough to spoil a timing round.%s\n' "$C_0"
-	e=$(ask "debug (yes/no)" "$(ini_get debug enable)"); ini_set debug enable "$e"
-	pause
-}
-
-page_show() {
-	L=$(find_bin charsiu)
-	printf '\n%sThe command this config produces%s\n\n' "$C_B" "$C_0"
-	[ -n "$L" ] && CHARSIU_CONFIG="$CONF" "$L" --show -p "The capital of France is" -n 64 \
-		     || echo "  charsiu launcher not found"
-	pause
+models_remove() {
+	cur=$(active)
+	set --
+	for f in $(all_models); do
+		d="$(human_mb "$(size_mb "$f")")"
+		[ "$f" = "$cur" ] && d="$d, in use"
+		set -- "$@" "$(stem "$f")" "$d"
+	done
+	[ $# -gt 0 ] || { ui_say -t "Remove" "There is nothing to remove."; return 0; }
+	sel=$(ui_pick -t "Remove a model" -o Remove -b Back \
+		"Which one? It can be downloaded again later." "$@") || return 0
+	f=$(resolve_model "$sel")
+	[ -n "$f" ] || return 0
+	extra=""
+	[ "$f" = "$cur" ] && extra="
+It is the model in use; another will have to be chosen."
+	ui_ask -t "Remove a model" "Delete $sel ($(human_mb "$(size_mb "$f")"))?$extra" \
+		"Delete" "Keep" defaultno || return 0
+	if rm -f "$f" 2>/dev/null; then
+		[ "$f" = "$cur" ] && ini_set model path ""
+		ui_say -t "Remove a model" "Deleted $sel."
+	else
+		ui_say -t "Remove a model" "Could not delete $f.
+It may belong to the system; try:  sudo rm \"$f\""
+	fi
 }
 
 # ---------------------------------------------------------------------------
-# FIRST RUN. Not a separate program and not an init script: an init script would
-# fight the round harness for the console on a test board, and a second program
-# would drift from this one. `charsiu-config --setup` walks the same pages in
-# the order a new board needs them.
+# SETTINGS. Four things a person might want to change, in their words, each
+# showing its value. The rest is under Advanced.
 # ---------------------------------------------------------------------------
+onoff() { case "$1" in yes|1|true|on) echo on ;; *) echo off ;; esac; }
+
+page_settings() {
+	s_last=""
+	while :; do
+		m=$(active)
+		ctx=$(ini_get run context); : "${ctx:=512}"
+		st=$(ini_get ui start); : "${st:=menu}"
+		ns=$(npu_state)
+		ne=$(ini_get npu enable); nd=$(onoff "${ne:-yes}")
+		case "$ns" in missing) nd="$nd (no NPU found here)" ;; noperm) nd="$nd (no permission, see Doctor)" ;; esac
+		sel=$(ui_pick -t "Settings" -d "${s_last:-Model}" -o Change -b Back \
+"Saved as you change them, in $(tilde "$CONF")
+Same from a shell: charsiu config set npu.enable no" \
+			Model    "$( [ -n "$m" ] && stem "$m" || echo "none chosen")" \
+			NPU      "$nd" \
+			Conversation "remembers about $(ctx_words "$ctx") words ($ctx tokens)" \
+			Start    "typing charsiu opens $( [ "$st" = chat ] && echo "a chat" || echo "this menu")" \
+			Advanced "threads, cores, NPU slicing, timings: for developers") || return 0
+		s_last=$sel
+		case "$sel" in
+		Model)    page_models ;;
+		NPU)      set_npu ;;
+		Conversation) set_memory ;;
+		Start)    set_start ;;
+		Advanced) page_advanced ;;
+		esac
+	done
+}
+
+set_npu() {
+	ne=$(ini_get npu enable); c=$(onoff "${ne:-yes}")
+	v=$(ui_pick -t "NPU" -d "$c" -o Choose -b Back \
+"The NPU is the part of the chip made for this work. On it, replies
+come several times faster than on the CPU. Off is for comparing the
+two, or for working around a problem the Doctor found." \
+		on "use the NPU when it is there (recommended)" \
+		off "always use the CPU") || return 0
+	case "$v" in on) ini_set npu enable yes ;; off) ini_set npu enable no ;; esac
+}
+
+set_memory() {
+	c=$(ini_get run context); : "${c:=512}"
+	case "$c" in 512|1024|2048|4096) ;; *) c=Custom ;; esac
+	v=$(ui_pick -t "Conversation length" -d "$c" -o Choose -b Back \
+"How much of the conversation the model can see at once, in tokens
+(a token is about three quarters of a word). More remembers longer
+chats, and uses more of the board's memory." \
+		512    "about 380 words; quickest, least memory" \
+		1024   "about 770 words" \
+		2048   "about 1500 words" \
+		4096   "about 3000 words; check the board has memory to spare" \
+		Custom "type a number") || return 0
+	if [ "$v" = Custom ]; then
+		v=$(ui_number "Context, in tokens (128 to 131072)" "$(ini_get run context)" 128 131072) || return 0
+	fi
+	ini_set run context "$v"
+}
+
+set_start() {
+	c=$(ini_get ui start); : "${c:=menu}"
+	v=$(ui_pick -t "Start" -d "$c" -o Choose -b Back \
+"What typing charsiu on its own opens, on a terminal.
+Scripts and pipes are not affected: they always get a direct answer,
+and  charsiu chat  always starts a chat." \
+		menu "this menu (recommended)" \
+		chat "a chat straight away, as before") || return 0
+	ini_set ui start "$v"
+}
+
+# ---------------------------------------------------------------------------
+# ADVANCED. The switches that decide the fast path, with the measurement that
+# sets each default, inside the dialog that asks -- not printed behind it,
+# where whiptail painted over the explanation before anyone read it.
+# ---------------------------------------------------------------------------
+page_advanced() {
+	a_last=""
+	while :; do
+		sel=$(ui_pick -t "Advanced" -d "${a_last:-Threads}" -o Change -b Back \
+"For measuring and development. The defaults are the measured best.
+Anything not listed here goes under [extra] in the file, as CHARSIU_*." \
+			Threads  "$(ini_get run threads || true)" \
+			Cores    "calling thread on CPUs $(ini_get run cpus || true)" \
+			Pool     "worker threads on CPUs $(ini_get run pool_cpus | grep . || echo "(all)")" \
+			Kslice   "$(ini_get npu kslice || true) (KMAX and W4_GROUP)" \
+			MaxN     "$(ini_get npu maxn || true)" \
+			Coef     "$(ini_get npu coef_elems || true) coefficient elements" \
+			GroupFit "$(onoff "$(ini_get npu group_fit)")" \
+			Timings  "$(onoff "$(ini_get debug enable)"), per-stage timings on every run" \
+			Command  "show the exact command charsiu runs" \
+			Edit     "open the file in a text editor") || return 0
+		a_last=$sel
+		case "$sel" in
+		Threads) v=$(ui_number "Threads (1 to 16)" "$(ini_get run threads)" 1 16) && ini_set run threads "$v" ;;
+		Cores)   adv_cpus run cpus "CPUs for the calling thread, like 4-7.
+
+The RK3576 is four A53s at 0-3 and four A72s at 4-7. Round 379
+measured the A53s at 11.17 tok/s against 14.59, with no energy
+saving. Keep 4-7." ;;
+		Pool)    adv_cpus run pool_cpus "CPUs for the worker threads, like 0-7; empty for all.
+
+A prompt is 4.3% faster with the pool on all eight, while decode is
+26% slower two runs in three if the calling thread lands on an A53:
+Cores keeps the caller on the fast cluster, this opens the rest." ;;
+		Kslice)  v=$(ui_number "K slice: one value, written to both CHARSIU_NPU_KMAX and
+CHARSIU_NPU_W4_GROUP, which must be equal or the int4 path is
+skipped without a word. The group has to divide a tensor's K or that
+tensor gets one scale for its whole row." "$(ini_get npu kslice)" 32 65536) \
+				&& ini_set npu kslice "$v" ;;
+		MaxN)    v=$(ui_number "Widest output (N) sent to the NPU. 262144 covers gemma3's
+output head; narrower puts that head on the CPU." "$(ini_get npu maxn)" 1 1048576) \
+				&& ini_set npu maxn "$v" ;;
+		Coef)    v=$(ui_number "Coefficient elements per NPU job." "$(ini_get npu coef_elems)" 1 1048576) \
+				&& ini_set npu coef_elems "$v" ;;
+		GroupFit)
+			v=$(ui_pick -t "Group fit" -d "$(onoff "$(ini_get npu group_fit)")" -o Choose -b Back \
+"Gives a tensor whose K misses the slice width the widest divisor of
+its own K, instead of one scale a row. Measured on eight models: two
+better on both perplexity and decode, three identical, two worse.
+Worth trying on your model and scoring; off because two of eight lose." \
+				on "fit the group to each tensor" off "one scale a row (default)") \
+				&& { [ "$v" = on ] && ini_set npu group_fit yes || ini_set npu group_fit no; } ;;
+		Timings)
+			v=$(ui_pick -t "Timings" -d "$(onoff "$(ini_get debug enable)")" -o Choose -b Back \
+"On, every run prints where its time went per stage, and charsiu
+bench also measures whether batching the projections pays. Off by
+default: the timings cost about 5 us a token." \
+				on "print stage timings" off "quiet (default)") \
+				&& { [ "$v" = on ] && ini_set debug enable yes || ini_set debug enable no; } ;;
+		Command) adv_command ;;
+		Edit)    adv_edit ;;
+		esac
+	done
+}
+
+adv_cpus() {   # adv_cpus SECTION KEY TEXT
+	v=$(ini_get "$1" "$2")
+	while :; do
+		v=$(ui_input "$3" "$v") || return 0
+		case "$v" in
+		*[!0-9,-]*) ui_say "\"$v\" is not a CPU list. Write it like 4-7 or 0,2,4." "Try again" ;;
+		*) ini_set "$1" "$2" "$v"; return 0 ;;
+		esac
+	done
+}
+
+adv_command() {
+	R=$(find_bin charsiu-runner)
+	[ -n "$R" ] || return 0
+	t=$(mktemp 2>/dev/null || echo "/tmp/charsiu-cmd.$$")
+	{
+		echo "The command a chat runs, with this config:"
+		echo
+		CHARSIU_CONFIG="$CONF" "$R" --show 2>&1 | fold -s -w 70
+		echo
+		echo "Same from a shell: charsiu --show"
+	} > "$t"
+	ui_view "The exact command" "$t"
+	rm -f "$t"
+}
+
+adv_edit() {
+	ed=${VISUAL:-${EDITOR:-}}
+	[ -n "$ed" ] || for e in nano vi; do command -v $e >/dev/null 2>&1 && { ed=$e; break; }; done
+	[ -n "$ed" ] || { ui_say "No text editor found. The file is $CONF"; return 0; }
+	ui_clear
+	$ed "$CONF"
+}
+
+# ---------------------------------------------------------------------------
+# DOCTOR. charsiu-doctor's report, read and sorted: the problems first, each
+# with what fixes it. The full report and a paste-ready copy are one key away.
+# ---------------------------------------------------------------------------
+
+# installer: how to run charsiu-install.sh on this machine. It is not
+# installed with the commands; charsiu update keeps a source tree in one of
+# these places, and with none the one-line fetch is the way.
+installer() {
+	for _d in "${XDG_CACHE_HOME:-$HOME/.cache}/charsiu/src" "$HOME/charsiu" /opt/charsiu/src; do
+		[ -f "$_d/scripts/charsiu-install.sh" ] && { echo "sh $(tilde "$_d")/scripts/charsiu-install.sh"; return; }
+	done
+	echo "curl -fsSL $SELFURL | sh -s --"
+}
+
+# issue LINE: a [FAIL] or [WARN] line of the doctor's, as two short lines --
+# what is wrong, in plain words, and what fixes it (possibly empty). Short on
+# purpose: the summary has to leave room for the menu under it at 80x24.
+issue() {
+	_w=$(echo "$1" | sed 's/^ *\[[A-Z ]*\] *//')
+	case "$1" in
+	*"rocket driver did not bind"*)
+		echo "No NPU driver on this system, so charsiu uses the CPU."
+		echo "$(installer) --kernel  (offers a kernel that has it)" ;;
+	*"cannot open it"*)
+		echo "This user may not use the NPU."
+		echo "sudo usermod -aG render $(id -un 2>/dev/null || echo "\$USER"), then log in again" ;;
+	*"path is not set"*)
+		echo "No model is chosen."; echo "Models, below" ;;
+	*"does not exist"*)
+		echo "The chosen model file is not there any more."; echo "Models, below" ;;
+	*"not a chat model"*)
+		echo "The chosen model is not a chat model."; echo "Models, below" ;;
+	*"CANNOT run it"*)
+		echo "charsiu cannot run the chosen model file."; echo "Models, below" ;;
+	*"only ONE NPU core"*)
+		echo "Only one of the two NPU cores is on: about 1.4x slower."
+		echo "a newer image or kernel enables both" ;;
+	*"staging this model peaks"*)
+		echo "Little free memory for this model."
+		echo "close other programs, or choose a smaller model" ;;
+	*"iommu-fault or job-timeout"*)
+		echo "The NPU has reported errors since this boot."
+		echo "restart the board; if it happens again, Save and open an issue" ;;
+	*"is NOT installed"*)
+		echo "${_w%% *} is missing, so pictures or audio cannot run."
+		echo "Update, below" ;;
+	*"no config at"*)
+		echo "There is no settings file yet."; echo "Setup, below" ;;
+	*"not an RK3576"*|*"could not tell which SoC"*)
+		echo "Not an RK3576 or RK3588 board, so charsiu uses the CPU."; echo "" ;;
+	*)
+		echo "$_w" | cut -c1-66; echo "" ;;
+	esac
+}
+
+page_doctor() {
+	D=$(find_bin charsiu-doctor)
+	[ -n "$D" ] || { ui_say "charsiu-doctor is not installed. Reinstall charsiu."; return 0; }
+	rep=$(mktemp 2>/dev/null || echo "/tmp/charsiu-doctor.$$")
+	d_last=""
+	while :; do
+		[ "$CTUI" = whiptail ] && ui_note "Checking this board..."
+		# to a file the doctor writes no colour, so the report is plain text
+		CHARSIU_CONFIG="$CONF" "$D" > "$rep" 2>&1 || true
+		nb=$(grep -c '\[FAIL\]' "$rep") || nb=0
+		nw=$(grep -c '\[WARN\]' "$rep") || nw=0
+		if [ "$nb" -eq 0 ] && [ "$nw" -eq 0 ]; then
+			sum="Everything checked is fine.
+
+Board:    $(board_line)
+Runs on:  $(runs_on)"
+		else
+			# problems before warnings, three at most: the rest is in
+			# Report, and a summary that pushes the menu off an 80x24
+			# screen is not a summary
+			sum=$(
+				[ "$nb" -gt 0 ] && printf '%d problem(s)' "$nb" || printf 'No problems'
+				printf ', %d warning(s):\n\n' "$nw"
+				# the three missing-tool warnings are one fact
+				{ grep '\[FAIL\]' "$rep"; grep '\[WARN\]' "$rep"; } |
+				awk '/NOT installed/ { if (seen++) next } 1' | head -3 |
+				while IFS= read -r l; do
+					fix=$(issue "$l" | sed -n 2p)
+					printf -- '- %s\n' "$(issue "$l" | sed -n 1p)"
+					[ -n "$fix" ] && printf '    fix: %s\n' "$fix"
+				done
+			)
+		fi
+		set -- Report "everything that was checked, $((nb + nw)) note(s)" \
+		       Save   "save a copy to paste into a bug report" \
+		       Again  "check again"
+		grep -qE 'path is not set|does not exist|CANNOT run it|not a chat model|staging this model peaks' "$rep" \
+			&& set -- Models "choose or download a model" "$@"
+		grep -q 'NOT installed' "$rep" && set -- "$@" Update "get the newest charsiu"
+		grep -q 'no config at' "$rep" && set -- Setup "run the first-run steps" "$@"
+		sel=$(ui_pick -t "Doctor" -d "${d_last:-$1}" -o Select -b Back "$sum
+
+Same from a shell: charsiu doctor" "$@") || break
+		d_last=$sel
+		case "$sel" in
+		Report) ui_view "Doctor: the full report" "$rep" ;;
+		Save)   doctor_save "$D" ;;
+		Again)  : ;;
+		Models) page_models ;;
+		Update) page_update ;;
+		Setup)  setup_walk && page_chat ;;
+		esac
+	done
+	rm -f "$rep"
+}
+
+doctor_save() {
+	out="$HOME/charsiu-report.txt"
+	if CHARSIU_CONFIG="$CONF" "$1" --paste > "$out" 2>&1; then :; fi
+	ui_say -t "Doctor" "Saved to $out
+
+Open an issue at $ISSUES
+and paste the whole file into it. It holds the kernel, the board, the
+model and what was checked; nothing personal."
+}
+
+# ---------------------------------------------------------------------------
+# API, UPDATE, ABOUT
+# ---------------------------------------------------------------------------
+page_api() {
+	S=$(find_bin charsiu-serve)
+	[ -n "$S" ] || { ui_say "charsiu-serve is not installed. Reinstall charsiu."; return 0; }
+	ip=$(hostname -I 2>/dev/null | awk '{print $1}')
+	ui_ask -t "API" "Other programs can use this model the way they use OpenAI's or
+ollama's: chat front ends, editors, scripts. This starts the
+server on port 11434 and keeps it running in this window.
+
+  address  http://${ip:-this-board}:11434/v1
+  stop it  Ctrl-C
+
+Same from a shell: charsiu serve" "Start" "Back" || return 0
+	ui_clear
+	rc=0
+	CHARSIU_CONFIG="$CONF" "$S" || rc=$?
+	case "$rc" in 0|130|143) ;; *) hold "The server stopped (code $rc). Enter goes back." ;; esac
+}
+
+page_update() {
+	U=$(find_bin charsiu-update)
+	if [ -z "$U" ]; then
+		ui_say -t "Update" "This charsiu cannot update itself. Install it again:
+
+  curl -fsSL $SELFURL -o install.sh && sh install.sh"
+		return 0
+	fi
+	ch=$(ini_get update channel); : "${ch:=stable}"
+	ui_ask -t "Update" "Download the newest charsiu ($ch) and reinstall it.
+Models, settings and the kernel are left as they are.
+
+Same from a shell: charsiu update" "Update" "Back" || return 0
+	ui_clear
+	# IT REPLACES THE SCRIPTS THIS MENU IS RUNNING FROM, so hand over with
+	# exec rather than returning into a file that is no longer on disk.
+	exec "$U"
+}
+
+page_about() {
+	t=$(mktemp 2>/dev/null || echo "/tmp/charsiu-about.$$")
+	cat > "$t" <<ABOUT
+charsiu $(version)
+
+Runs AI chat models on the NPU of Rockchip RK3576 and RK3588 boards,
+offline. Everything stays on this board.
+
+This board   $(board_line)
+Runs on      $(runs_on)
+Settings     $(tilde "$CONF")
+Models       $(model_dirs | while IFS= read -r d; do printf '%s ' "$(tilde "$d")"; done)
+
+The same things from a shell:
+  charsiu                  this menu
+  charsiu chat             a chat straight away
+  charsiu "a question"     one answer, then back to the shell
+  charsiu pull             download a model
+  charsiu list             the models here
+  charsiu doctor           what works and what does not
+  charsiu config get       every setting
+  charsiu --help           everything else
+
+Bugs and questions: $ISSUES
+ABOUT
+	ui_view "About charsiu" "$t"
+	rm -f "$t"
+}
+
 # ---------------------------------------------------------------------------
 # FIRST RUN, as a list of steps rather than a queue of questions.
 #
-# Taken from codex's onboarding (codex-rs/tui/src/onboarding/): a list of
-# steps, each of which ASSESSES ITSELF as hidden, complete or in progress. A
-# step that is already satisfied is never shown, a finished one stays on screen
-# as a record of what happened, and exactly one is being worked on. Somebody
-# coming back a second time sees only what is left, which is the difference
-# between a wizard and an interrogation.
+# codex's onboarding (codex-rs/tui/src/onboarding/): each step ASSESSES
+# ITSELF as done or to do; finished ones stay on screen as a trail, exactly one
+# is worked on, and somebody coming back sees only what is left.
 #
-# And from crush's splash: the empty state SHOWS EXAMPLES. A bare ">" teaches
-# a new owner of this board nothing at all; three things they can type teach
-# them the whole idea.
+# Two rules learned the hard way:
+#   * a step nothing here can fix (the kernel) is DONE with its finding as its
+#     label. Reported as "to do" it was picked again every pass and looped.
+#   * a step the person declined ends the walk. Asking again in a loop is
+#     what makes a wizard feel like an interrogation.
 #
-#   step_<name>_state  -> hidden | done | todo
-#   step_<name>_label  -> one line, for the trail
-#   step_<name>_do     -> make it done
+#   step_<name>_state -> done | todo | later
+#   step_<name>_label -> one line for the trail
+#   step_<name>_why   -> what the next screen will do, for the todo step
+#   step_<name>_do    -> make it done
 # ---------------------------------------------------------------------------
-STEPS="kernel model pick ready"
+STEPS="board model pick"
 
-# NOT A TODO. Nothing this screen can do makes an NPU appear, and a step that
-# reports "todo" forever is picked again on every pass -- which is exactly what
-# the first version did, looping on the same message. codex's model has a place
-# for this: a COMPLETE step whose label carries the finding. It is checked, it
-# is reported, and the run continues on the CPU.
-step_kernel_state() { echo done; }
-step_kernel_label() {
-	if [ -e "${CHARSIU_ACCEL_DEV:-/dev/accel/accel0}" ]; then
-		echo "the NPU is here and this kernel drives it"
-	else
-		echo "no NPU here: it will run on the CPU, about three times slower"
-	fi
+step_board_state() { echo done; }
+step_board_label() {
+	case "$(npu_state)" in
+	ready)   echo "This board: $(soc_label), NPU ready" ;;
+	noperm)  echo "This board: $(soc_label), NPU present but not usable by $(id -un 2>/dev/null) (Doctor shows the fix)" ;;
+	off)     echo "This board: $(soc_label), NPU switched off in Settings" ;;
+	missing) echo "This board: no NPU driver here, so it runs on the CPU (slower)" ;;
+	esac
 }
-step_model_state() {
-	[ -n "$(ls "$MODELS_DIR"/*.gguf /opt/charsiu/models/*.gguf 2>/dev/null | head -1)" ] \
-		&& echo done || echo todo
-}
+
+step_model_state() { [ -n "$(chat_models | head -1)" ] && echo done || echo todo; }
 step_model_label() {
-	n=$(ls "$MODELS_DIR"/*.gguf /opt/charsiu/models/*.gguf 2>/dev/null | wc -l)
-	[ "$n" -gt 0 ] && echo "$n model(s) on this board" || echo "no model yet"
+	n=$(chat_models | wc -l)
+	if [ "$n" -gt 0 ]; then echo "Models: $n on this board"; else echo "Download a model"; fi
 }
-step_model_do() {
-	G=$(find_bin charsiu-get)
-	[ -n "$G" ] || { ui_msg "charsiu-get is missing."; return 1; }
-	CHARSIU_MODELS_DIR="$MODELS_DIR" CHARSIU_LIB="${CHARSIU_LIB:-/opt/charsiu}" \
-		"$G" --wizard
+step_model_why() {
+	echo "A model is the file that does the talking, from 0.1 to 2.7 GB.
+The next screen lists the ones that run here, smallest first; the
+small ones download in a minute and are fine for a first try."
 }
+step_model_do() { models_download; }
 
+# THE CONFIG'S OWN CHOICE, not active()'s fallback. With the shipped
+# placeholder path and one model on disk the runner copes by itself, but the
+# front door tests the config, and a setup that called this done without
+# writing it ran again at every bare `charsiu`.
+chosen() {
+	_c=$(ini_get model path)
+	[ -n "$_c" ] && _c=$(resolve_model "$_c")
+	echo "$_c"
+}
 step_pick_state() {
-	[ "$(step_model_state)" = done ] || { echo hidden; return; }
-	cur=$(ini_get model path)
-	[ -n "$cur" ] && [ -f "$cur" ] && echo done || echo todo
+	[ "$(step_model_state)" = done ] || { echo later; return; }
+	a=$(chosen)
+	[ -n "$a" ] && [ "$(kind "$a")" = chat ] && echo done || echo todo
 }
 step_pick_label() {
-	cur=$(ini_get model path)
-	[ -n "$cur" ] && [ -f "$cur" ] && echo "using $(basename "$cur")" \
-	                              || echo "no model chosen"
+	a=$(chosen)
+	if [ "$(step_pick_state)" = done ]; then echo "Talking to: $(stem "$a")"
+	else echo "Choose which model to talk to"; fi
+}
+step_pick_why() {
+	if [ "$(chat_models | wc -l)" -eq 1 ]; then
+		echo "One model is here: $(stem "$(chat_models)"). Continue to use it."
+	else
+		echo "Several models are here. The next screen chooses one."
+	fi
 }
 step_pick_do() {
-	# One model and nothing to decide: choose it and say so, rather than
-	# opening a menu with one row in it.
-	only=$(ls "$MODELS_DIR"/*.gguf /opt/charsiu/models/*.gguf 2>/dev/null)
-	n=$(echo "$only" | wc -l)
-	if [ "$n" = 1 ]; then
-		ini_set model path "$only"
-		ui_note "using $(basename "$only")"
-		return 0
-	fi
-	page_model
+	n=$(chat_models | wc -l)
+	if [ "$n" -eq 1 ]; then ini_set model path "$(chat_models)"; return 0; fi
+	sel=""
+	set --
+	for f in $(chat_models); do set -- "$@" "$(stem "$f")" "$(human_mb "$(size_mb "$f")")"; done
+	sel=$(ui_pick -t "Set up charsiu" -o Choose -b Later "Which model should charsiu talk with?" "$@") || return 1
+	ini_set model path "$(resolve_model "$sel")"
 }
 
-step_ready_state() {
-	[ "$(step_pick_state)" = done ] && echo todo || echo hidden
-}
-step_ready_label() { echo "ready"; }
-step_ready_do() {
-	mkdir -p "$(dirname "$STAMP")" 2>/dev/null || true
-	: > "$STAMP" 2>/dev/null || true
-	# crush's lesson: do not hand anyone an empty prompt.
-	hint=""
-	[ -e "${CHARSIU_ACCEL_DEV:-/dev/accel/accel0}" ] || hint="
-
-There is no NPU on this kernel, so this runs on the CPU. To fix
-that, /opt/charsiu/charsiu-install.sh can fetch a kernel that has
-the driver."
-	ui_msg "Ready.$hint
-
-Type  charsiu  and ask it something. To start with, try:
-
-    what can you do
-    explain what an NPU is, briefly
-    write a haiku about a circuit board
-
-  charsiu list     what is on this board
-  charsiu pull     get another model
-  charsiu doctor   when something looks wrong"
-	return 0
-}
-
-setup_walk() {
-	ui_msg "charsiu
-
-An open runtime for the RK3576 NPU. The kernel driver is mainline
-rocket and the userspace is this: no vendor stack anywhere in the
-path.
-
-A few things to check, then it runs."
-
-	# up to one pass per step, plus one more so a step that was unblocked by
-	# an earlier one gets its turn
-	pass=0
-	while [ "$pass" -lt 3 ]; do
-		pass=$((pass + 1))
-		todo=0
-		trail=""
-		for st in $STEPS; do
-			s=$("step_${st}_state")
-			l=$("step_${st}_label")
-			case "$s" in
-			hidden) continue ;;
-			done)   trail="$trail
-  ${T_G}done${T_0}  $l" ;;
-			todo)   trail="$trail
-  ${T_Y}next${T_0}  $l" ;;
-			esac
-		done
-		[ -n "$trail" ] && printf '%s\n' "$trail" >&2
-
-		for st in $STEPS; do
-			[ "$("step_${st}_state")" = todo ] || continue
-			todo=1
-			"step_${st}_do" || true
-			break
-		done
-		[ "$todo" = 0 ] && break
+setup_trail() {
+	for st in $STEPS; do
+		case "$("step_${st}_state")" in
+		done)  printf '  [done]  %s\n' "$("step_${st}_label")" ;;
+		todo)  printf '  [next]  %s\n' "$("step_${st}_label")" ;;
+		later) printf '  [    ]  %s\n' "$("step_${st}_label")" ;;
+		esac
 	done
-	return 0
 }
 
-STAMP="${CHARSIU_STAMP:-$(dirname "$CONF")/.setup-done}"
+# setup_walk: 0 when the person chose to start chatting at the end.
+setup_walk() {
+	intro="charsiu runs AI chat models on this board, offline."
+	tried=""
+	while :; do
+		next=""
+		for st in $STEPS; do
+			[ "$("step_${st}_state")" = todo ] && { next=$st; break; }
+		done
+		trail=$(setup_trail)
+		if [ -z "$next" ]; then
+			mkdir -p "$(dirname "$STAMP")" 2>/dev/null || true
+			: > "$STAMP" 2>/dev/null || true
+			ui_ask -t "Set up charsiu" "$intro
+
+$trail
+
+Ready. Start a chat and try:
+    what can you do?
+    explain what an NPU is, in two sentences
+
+Afterwards, type  charsiu  for the menu: models, settings, doctor." "Start chatting" "Menu"
+			return
+		fi
+		# a step that is still to do after its own screen ran was declined
+		# or failed: stop here instead of asking the same thing again.
+		case " $tried " in *" $next "*) return 1 ;; esac
+		tried="$tried $next"
+		ui_ask -t "Set up charsiu" "$intro
+
+$trail
+
+$("step_${next}_why")" "Continue" "Later" || return 1
+		"step_${next}_do" || return 1
+	done
+}
+
+# ---------------------------------------------------------------------------
+# HOME
+# ---------------------------------------------------------------------------
+home() {
+	h_last=""
+	# a newer release, asked about at most once a day, in the background;
+	# the line appears from the cache, so the first screen never waits
+	UC=$(find_bin charsiu-update-check)
+	[ -n "$UC" ] && "$UC" --kick
+	while :; do
+		news=""
+		[ -n "$UC" ] && news=$("$UC" --notice)
+		m=$(active)
+		if [ -n "$m" ]; then
+			mline="$(stem "$m") ($(human_mb "$(size_mb "$m")"))"
+			chat_d="talk to $(stem "$m")"
+			def=Chat
+		else
+			mline="none yet"
+			chat_d="no model yet: start with Models"
+			def=Models
+		fi
+		# the version is in the back title on a full screen; plain text has
+		# no back title, so there it heads the menu
+		ht=charsiu; [ "$CTUI" = whiptail ] || ht="charsiu $(version)"
+		sel=$(ui_pick -t "$ht" -d "${h_last:-$def}" -o Select -b Exit \
+"Board    $(board_line)
+Model    $mline
+Runs on  $(runs_on)${news:+
+
+New: $news}" \
+			Chat     "$chat_d" \
+			Models   "choose, download or remove a model" \
+			Settings "NPU, conversation length, advanced" \
+			Doctor   "check this board and fix problems" \
+			API      "let other programs use the model" \
+			Update   "$( [ -n "$news" ] && echo "a newer charsiu is out: get it" || echo "get the newest charsiu")" \
+			About    "what this is, where files are, commands") || return 0
+		h_last=$sel
+		case "$sel" in
+		Chat)     page_chat ;;
+		Models)   page_models ;;
+		Settings) page_settings ;;
+		Doctor)   page_doctor ;;
+		API)      page_api ;;
+		Update)   page_update ;;
+		About)    page_about ;;
+		esac
+	done
+}
+
 case "${1:-}" in
-"")           : ;;
---setup)      setup_walk; exit $? ;;
---setup-once) [ -e "$STAMP" ] && exit 0; setup_walk; exit $? ;;
--h|--help)
-	# THIS WAS NOT HANDLED, so `charsiu-config --help` fell through to the
-	# menu and opened a full-screen dialog. On a board whose test harness
-	# logs to the same console that is not a small thing: whiptail clears the
-	# screen, and round 381 lost its first two arms to it.
-	cat <<'USAGE'
-charsiu-config: pick a model, threads, context, and the NPU switches.
-
-  charsiu-config              the menu
-  charsiu-config --setup      the first-run walkthrough
-  charsiu-config --setup-once the same, but only if it has never been run
-  charsiu-config --help       this
-
-  CHARSIU_CONFIG      the file to edit (default ~/.charsiu/config.ini; when
-                      only /etc/charsiu/config.ini exists, root edits it and
-                      anyone else edits a copy in ~/.charsiu)
-  CHARSIU_MODELS_DIR  where to look for models
-  CHARSIU_PLAIN=1     no full-screen dialogs, plain text instead
-USAGE
-	exit 0 ;;
+"")           home ;;
+--setup)      setup_walk && page_chat; home ;;
+--setup-once) [ -e "$STAMP" ] && exit 0; setup_walk && page_chat; home ;;
+--page)
+	case "${2:-}" in
+	chat)     page_chat ;;
+	models)   page_models ;;
+	settings) page_settings ;;
+	advanced) page_advanced ;;
+	doctor)   page_doctor ;;
+	api)      page_api ;;
+	update)   page_update ;;
+	about)    page_about ;;
+	*) echo "charsiu-config: no page called '${2:-}'. Try --help." >&2; exit 2 ;;
+	esac ;;
 *)
 	echo "charsiu-config: unknown argument: $1" >&2
 	echo "try: charsiu-config --help" >&2
 	exit 2 ;;
 esac
-
-while :; do
-	c=$(ui_menu "charsiu-config    $CONF" \
-		status "what works and what does not" \
-		model  "pick, fetch, or check one" \
-		run    "threads, context, cores" \
-		npu    "the switches that decide the fast path" \
-		show   "the exact command this produces" \
-		debug  "stage timings, and the batching benchmark" \
-		chat   "run it now" \
-		update "fetch the latest charsiu and reinstall it" \
-		quit   "") || exit 0
-	case "$c" in
-	status) page_status ;;
-	model)  page_model ;;
-	run)    page_run ;;
-	npu)    page_npu ;;
-	show)   page_show ;;
-	debug)  page_debug ;;
-	chat)   L=$(find_bin charsiu); [ -n "$L" ] && CHARSIU_CONFIG="$CONF" "$L" --chat || true; pause ;;
-	update)
-		# IT REPLACES THE SCRIPTS THIS MENU IS RUNNING FROM, so hand
-		# over with exec rather than returning into a page that is no
-		# longer the one on disk.
-		U=$(find_bin charsiu-update)
-		if [ -z "$U" ]; then
-			ui_msg "charsiu-update is not installed.
-
-This charsiu predates it. Install again and it will be there:
-  curl -fsSL $SELFURL -o install.sh && sh install.sh"
-			pause
-		else
-			exec "$U"
-		fi ;;
-	quit|"") exit 0 ;;
-	esac
-done
+exit 0
