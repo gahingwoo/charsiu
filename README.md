@@ -153,6 +153,12 @@ and `charsiu_ppl`.
 | `CHARSIU_NPU=0` | CPU only |
 | `CHARSIU_SPEC=0` | speculation off |
 
+`charsiu serve` answers on port 11434 (ollama's), one request at a time. It
+reads `messages`, `system`, `stream`, `max_tokens`, `temperature`, `top_p`,
+`seed` and `stop`, and ignores the rest; `charsiu serve --help` has the list.
+It feeds the prompt one token at a time and does not speculate, so a long
+prompt, and decode on the RK3588, are slower than in `charsiu`.
+
 It loads llama, qwen2, qwen3, gemma3, gemma4 and phi3 gguf files (smollm3 loads
 but has never been run), llama.cpp `mmproj` files for vision and whisper.cpp
 files for speech.
