@@ -6,13 +6,18 @@
 #
 # ONE RULE DECIDES WHO SEES WHAT, AND THERE IS NO FLAG FOR IT:
 #
-#     charsiu, nothing set up yet -> the guided screen
-#     charsiu, already set up      -> a conversation
+#     charsiu, nothing set up yet  -> the guided setup, then the home screen
+#     charsiu, set up, a terminal  -> the home screen, Enter starts a chat
+#     charsiu chat                 -> a conversation, straight away
 #     charsiu <anything else>      -> the command, and never a dialog
+#     charsiu with no terminal     -> a conversation on stdin, as it always was
 #
 # Somebody who bought this board because it looked interesting types `charsiu`
-# and is led through it. Somebody who lives in a terminal types `charsiu pull x`
-# and never meets a dialog at all. Neither has to know the other mode exists.
+# and is led through it, and every later `charsiu` shows them the board's state
+# and what they can do, with Chat under the cursor -- ollama's bare command now
+# opens the same kind of launcher. Somebody who lives in a terminal types
+# `charsiu chat` or `charsiu pull x` and never meets a dialog, and
+# `charsiu config set ui.start chat` restores the old bare behaviour.
 #
 # THE CLI SHAPE IS NOT INVENTED HERE. It follows ollama, whose users already
 # know `run / pull / list / ls / rm / show / ps / serve`, and claude code, where
@@ -63,7 +68,9 @@ usage() {
 cat <<USAGE
 charsiu $VERSION, an open LLM runtime for the RK3576 NPU
 
-  $SELF                       a conversation, or the guided setup on a new board
+  $SELF                       the home screen: chat, models, settings, doctor
+                              (the guided setup on a new board)
+  $SELF chat                  a conversation, straight away
   $SELF "what is a bandgap"   ask once and exit
   $SELF -p "..."              print mode; reads a pipe:  cat f | $SELF -p "sum up"
   $SELF --image FILE "..."    ask about a picture; needs a model that sees,
@@ -83,7 +90,9 @@ charsiu $VERSION, an open LLM runtime for the RK3576 NPU
                               branch the work happens on
   $SELF update --auto         the same with no questions and no demo (-y);
                               auto = yes under [update] in config.ini keeps it
-  $SELF setup                 the guided screen, on purpose
+  $SELF setup                 the guided setup, on purpose
+  $SELF config [get|set ...]  the settings; get lists them, set KEY VALUE
+                              changes one (e.g. set npu.enable no)
 
   Two things here are not conversations, so they are their own commands:
 
@@ -100,6 +109,8 @@ case "${1:-}" in
 -h|--help|help)  usage; exit 0 ;;
 -V|--version)    echo "charsiu $VERSION"; exit 0 ;;
 setup)           _b=$(need_bin charsiu-config) || exit; exec "$_b" --setup ;;
+config)          shift; _b=$(need_bin charsiu-config) || exit; exec "$_b" "$@" ;;
+chat)            shift; _b=$(need_bin charsiu-runner) || exit; exec "$_b" "$@" ;;
 update)          shift; _b=$(need_bin charsiu-update) || exit; exec "$_b" "$@" ;;
 doctor)          shift; _b=$(need_bin charsiu-doctor) || exit; exec "$_b" "$@" ;;
 pull)            shift
@@ -126,6 +137,17 @@ if [ $# -eq 0 ] && { ! configured || ! have_model; }; then
 	# Not an error and not a lecture. A board with nothing on it should walk
 	# somebody through it, once, and never mention it again.
 	_b=$(need_bin charsiu-config) || exit; exec "$_b" --setup
+fi
+
+# THE HOME SCREEN, only for a person at a terminal. A pipe, a script or a
+# test harness that runs a bare `charsiu` gets the conversation on stdin it
+# always got: the screen needs both ends to be a terminal, and CHARSIU_PLAIN
+# does not change that decision, only how the screen is drawn.
+if [ $# -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then
+	case "$(ini_get ui start)" in
+	chat) ;;
+	*) _b=$(need_bin charsiu-config) || exit; exec "$_b" ;;
+	esac
 fi
 
 _b=$(need_bin charsiu-runner) || exit; exec "$_b" "$@"
