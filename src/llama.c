@@ -26,6 +26,7 @@
 #include <unistd.h>
 #include <limits.h>
 #include <sys/syscall.h>
+#include <sys/stat.h>
 #include <linux/futex.h>
 
 #include "charsiu.h"
@@ -3737,6 +3738,253 @@ static int subtensor(struct gguf_tensor *dst, const struct gguf_tensor *src,
 	return 0;
 }
 
+/*
+ * MD5, RFC 1321, for one purpose: saying whether a calibration file shipped
+ * for a model belongs to the model file on disk. The zoo publishes md5s, so
+ * that is the key the shipped file carries.
+ */
+struct md5c {
+	uint32_t h[4];
+	uint64_t len;
+	unsigned char buf[64];
+	unsigned nb;
+};
+
+static void md5_block(uint32_t h[4], const unsigned char *p)
+{
+	static const uint32_t K[64] = {
+		0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf,
+		0x4787c62a, 0xa8304613, 0xfd469501, 0x698098d8, 0x8b44f7af,
+		0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e,
+		0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa,
+		0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6,
+		0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8,
+		0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+		0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+		0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039,
+		0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244, 0x432aff97,
+		0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d,
+		0x85845dd1, 0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1,
+		0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391 };
+	static const unsigned char R[64] = {
+		7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+		5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+		4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+		6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21 };
+	uint32_t w[16], a = h[0], b = h[1], c = h[2], d = h[3];
+
+	for (int i = 0; i < 16; i++)
+		w[i] = (uint32_t)p[4 * i] | (uint32_t)p[4 * i + 1] << 8 |
+		       (uint32_t)p[4 * i + 2] << 16 | (uint32_t)p[4 * i + 3] << 24;
+	for (int i = 0; i < 64; i++) {
+		uint32_t f, t;
+		int g;
+
+		if (i < 16) { f = (b & c) | (~b & d); g = i; }
+		else if (i < 32) { f = (d & b) | (~d & c); g = (5 * i + 1) & 15; }
+		else if (i < 48) { f = b ^ c ^ d; g = (3 * i + 5) & 15; }
+		else { f = c ^ (b | ~d); g = (7 * i) & 15; }
+		t = d;
+		d = c;
+		c = b;
+		f += a + K[i] + w[g];
+		b += (f << R[i]) | (f >> (32 - R[i]));
+		a = t;
+	}
+	h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+}
+
+static void md5_init(struct md5c *c)
+{
+	c->h[0] = 0x67452301; c->h[1] = 0xefcdab89;
+	c->h[2] = 0x98badcfe; c->h[3] = 0x10325476;
+	c->len = 0;
+	c->nb = 0;
+}
+
+static void md5_add(struct md5c *c, const unsigned char *p, size_t n)
+{
+	c->len += n;
+	if (c->nb) {
+		while (n && c->nb < 64) { c->buf[c->nb++] = *p++; n--; }
+		if (c->nb < 64)
+			return;
+		md5_block(c->h, c->buf);
+		c->nb = 0;
+	}
+	for (; n >= 64; p += 64, n -= 64)
+		md5_block(c->h, p);
+	memcpy(c->buf, p, n);
+	c->nb = (unsigned)n;
+}
+
+static void md5_hex(struct md5c *c, char out[33])
+{
+	uint64_t bits = c->len * 8;
+	unsigned char pad = 0x80, z = 0, l[8];
+
+	md5_add(c, &pad, 1);
+	while (c->nb != 56)
+		md5_add(c, &z, 1);
+	for (int i = 0; i < 8; i++)
+		l[i] = (unsigned char)(bits >> (8 * i));
+	md5_add(c, l, 8);
+	for (int i = 0; i < 16; i++)
+		snprintf(out + 2 * i, 3, "%02x",
+			 (unsigned)(c->h[i / 4] >> (8 * (i % 4))) & 0xff);
+}
+
+/*
+ * The model's md5, remembered beside the weight cache as "size mtime md5" so
+ * it is read once per file and not once per load: hashing a gigabyte is
+ * seconds on the board. 0 on success.
+ */
+static int model_md5(const char *path, char out[33])
+{
+	struct stat sb;
+	char memo[1100], line[128];
+	const char *xdg = getenv("XDG_CACHE_HOME"), *home = getenv("HOME");
+	const char *base = strrchr(path, '/');
+	unsigned long long ms, mt;
+	char mh[40];
+	FILE *f;
+
+	if (stat(path, &sb))
+		return -1;
+	base = base ? base + 1 : path;
+	memo[0] = '\0';
+	if (xdg && *xdg)
+		snprintf(memo, sizeof(memo), "%s/charsiu/%s.md5", xdg, base);
+	else if (home && *home)
+		snprintf(memo, sizeof(memo), "%s/.cache/charsiu/%s.md5", home,
+			 base);
+	if (*memo && (f = fopen(memo, "r"))) {
+		int ok = fgets(line, sizeof(line), f) &&
+			 sscanf(line, "%llu %llu %39s", &ms, &mt, mh) == 3 &&
+			 ms == (unsigned long long)sb.st_size &&
+			 mt == (unsigned long long)sb.st_mtime &&
+			 strlen(mh) == 32;
+
+		fclose(f);
+		if (ok) {
+			memcpy(out, mh, 33);
+			return 0;
+		}
+	}
+	f = fopen(path, "rb");
+	if (!f)
+		return -1;
+	{
+		struct md5c c;
+		unsigned char *buf = malloc(1 << 20);
+		size_t got;
+
+		if (!buf) {
+			fclose(f);
+			return -1;
+		}
+		md5_init(&c);
+		while ((got = fread(buf, 1, 1 << 20, f)) > 0)
+			md5_add(&c, buf, got);
+		free(buf);
+		fclose(f);
+		md5_hex(&c, out);
+	}
+	if (*memo) {
+		char dir[1100];
+		char *sl;
+
+		snprintf(dir, sizeof(dir), "%s", memo);
+		sl = strrchr(dir, '/');
+		if (sl) {
+			*sl = '\0';
+			mkdir(dir, 0755);
+		}
+		f = fopen(memo, "w");
+		if (f) {
+			fprintf(f, "%llu %llu %s\n",
+				(unsigned long long)sb.st_size,
+				(unsigned long long)sb.st_mtime, out);
+			fclose(f);
+		}
+	}
+	return 0;
+}
+
+/*
+ * INT4 STEPS CHOSEN BY CALIBRATION, ON WHEN THE MODEL'S OWN TABLE IS HERE.
+ *
+ * <model>.gguf.aclip is what charsiu-get fetches beside a zoo model: the step
+ * CHARSIU_NPU_W4_ACLIP's search chose for every row and group of every int4
+ * projection, recorded on the desk from calibration text that is not an
+ * evaluation text, behind a header naming the md5 and size of the gguf it was
+ * recorded on (npuquant.c, ACLIP_TABLE_MAGIC). When the gguf on disk is that
+ * file, CHARSIU_NPU_W4_ACLIP is pointed at it. The table holds the search's
+ * answer, so the board does not search: staging costs what it costs plain.
+ *
+ * The environment wins, as it does for .awq: CHARSIU_NPU_W4_ACLIP=0 is off,
+ * any other value is what the caller asked for. A table for some other gguf is
+ * declined out loud. Only an int4 run reads it at all.
+ */
+static void aclip_auto(const char *path)
+{
+	const char *w4 = getenv("CHARSIU_NPU_W4V"), *w4b = getenv("CHARSIU_NPU_W4");
+	char sib[1100], text[512], md5[33], want[40] = "";
+	unsigned long long want_size = 0;
+	char magic[8];
+	uint32_t tl;
+	struct stat sb;
+	FILE *f;
+	int len;
+
+	if (getenv("CHARSIU_NPU_W4_ACLIP"))
+		return;
+	/* an offline weight file decides the int4 weights on its own */
+	if (getenv("CHARSIU_W4_FILE") && *getenv("CHARSIU_W4_FILE"))
+		return;
+	if (!((w4 && *w4 && *w4 != '0') || (w4b && *w4b && *w4b != '0')))
+		return;
+	len = snprintf(sib, sizeof(sib), "%s.aclip", path);
+	if (len < 0 || (size_t)len >= sizeof(sib) || !(f = fopen(sib, "rb")))
+		return;
+	if (fread(magic, 1, sizeof(magic), f) != sizeof(magic) ||
+	    memcmp(magic, "CSACLIP2", sizeof(magic)) ||
+	    fread(&tl, sizeof(tl), 1, f) != 1) {
+		fclose(f);
+		fprintf(stderr, "charsiu: %s is not a charsiu calibration "
+			"file; the int4 steps stay plain\n", sib);
+		return;
+	}
+	if (tl >= sizeof(text))
+		tl = sizeof(text) - 1;
+	tl = (uint32_t)fread(text, 1, tl, f);
+	text[tl] = '\0';
+	fclose(f);
+	{
+		const char *p = strstr(text, "md5=");
+		const char *q = strstr(text, "size=");
+
+		if (p)
+			sscanf(p + 4, "%32[0-9a-f]", want);
+		if (q)
+			want_size = strtoull(q + 5, NULL, 10);
+	}
+	if (stat(path, &sb) || strlen(want) != 32 ||
+	    want_size != (unsigned long long)sb.st_size) {
+		fprintf(stderr, "charsiu: %s was recorded on another file "
+			"(size); the int4 steps stay plain\n", sib);
+		return;
+	}
+	if (model_md5(path, md5) || strcmp(md5, want)) {
+		fprintf(stderr, "charsiu: %s was recorded on another file "
+			"(md5); the int4 steps stay plain\n", sib);
+		return;
+	}
+	setenv("CHARSIU_NPU_W4_ACLIP", sib, 1);
+	fprintf(stderr, "charsiu: int4 steps chosen by calibration (%s); "
+		"CHARSIU_NPU_W4_ACLIP=0 for the plain ones\n", sib);
+}
+
 int llama_load(struct llama_model *m, const char *path)
 {
 	char arch[64] = "llama";
@@ -3776,6 +4024,8 @@ int llama_load(struct llama_model *m, const char *path)
 			}
 		}
 	}
+
+	aclip_auto(path);
 
 	gguf_get_str(&m->gguf, "general.architecture", arch, sizeof(arch));
 	/*

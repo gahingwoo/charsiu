@@ -31,5 +31,7 @@ for a in "$@"; do
 		rc=1; continue
 	fi
 	rm -f "$t" && echo "removed $t"
+	# its int4 step table (charsiu-get) belongs to that file and no other
+	[ -f "$t.aclip" ] && rm -f "$t.aclip" && echo "removed $t.aclip"
 done
 exit $rc
