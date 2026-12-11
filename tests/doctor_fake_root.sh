@@ -94,7 +94,7 @@ has "$o" "cannot open /dev/cpu_dma_latency" rk3588
 has "$o" "install 60-charsiu-cpu-dma-latency.rules" rk3588
 has "$o" "policy4: ondemand at the kernel's defaults" rk3588
 has "$o" "policy4 is capped at 1416 MHz of 2256" rk3588
-has "$o" "close to throttling: bigcore0-thermal 83 C" rk3588
+has "$o" "near its thermal limit: bigcore0-thermal 83 C" rk3588
 has "$o" "policy0: governor performance" rk3588
 
 # the rule installed but not applied, then the file writable
@@ -127,6 +127,12 @@ w "$T/76/proc/irq/100/effective_affinity_list" 7
 o=$(run "$T/76")
 has "$o" "NPU interrupts on a big core" rk3576-moved
 has "$o" "echo 0 | sudo tee /proc/irq/\$i/smp_affinity_list" rk3576-moved
+# one IRQ whose list covers both clusters is said as that, not as "a big core"
+w "$T/76/proc/irq/100/effective_affinity_list" 0-7
+o=$(run "$T/76")
+has "$o" "NPU interrupts may land on either cluster" rk3576-span
+hasnt "$o" "NPU interrupts on a big core" rk3576-span
+w "$T/76/proc/irq/100/effective_affinity_list" 7
 # one core gone
 rm -rf "$T/76/sys/bus/platform/devices/27708000.npu"
 o=$(run "$T/76")

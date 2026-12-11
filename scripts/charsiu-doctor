@@ -13,6 +13,8 @@
 #   charsiu-doctor --run    also generate a few tokens (loads the model first)
 #
 # READ-ONLY. It changes nothing; the fixes it prints are for a person to run.
+# It is not quite offline: the network section asks DNS for huggingface.co
+# (or HF_ENDPOINT's host), one lookup, nothing about this board.
 #
 # CHARSIU_SOC_ROOT prefixes every /sys, /proc and /dev path it reads (the same
 # hook charsiu_soc takes), so tests/doctor_fake_root.sh can hand it a made-up
@@ -276,13 +278,14 @@ if [ "${SOC:-}" = rk3588 ]; then
 		_max=$(cat "$DEVF/max_freq" 2>/dev/null); _min=$(cat "$DEVF/min_freq" 2>/dev/null)
 		ok "NPU DVFS is present (governor ${_gov:-?}, max $(( ${_max:-0} / 1000000 )) MHz)"
 		# charsiu raises min_freq to max_freq while it holds the NPU
-		# (src/npu3588.c, clock_hold): a prompt about a third faster.
+		# (src/npu3588.c, clock_hold). r447: the 0.6B prompt took 1.5x
+		# the time without it, Llama-3.2-1B and Qwen3-1.7B 13-14% more.
 		if [ "${CHARSIU_NPU3588_CLOCK:-1}" = 0 ]; then
 			info "CHARSIU_NPU3588_CLOCK=0: charsiu leaves the NPU clock to the governor"
 		elif [ -w "$DEVF/min_freq" ]; then
 			ok "charsiu can hold the NPU clock at max while it runs"
 		else
-			warn "$ME cannot write the NPU's min_freq, so the clock is left to the governor and a prompt runs about a third slower"
+			warn "$ME cannot write the NPU's min_freq, so the clock is left to the governor and a prompt runs slower (r447: 1.5x the time on Qwen3-0.6B, 13-14% on the 1B and 1.7B)"
 			perm_fix "$DEVF/min_freq" 61-charsiu-npu-devfreq.rules --subsystem-match=devfreq
 		fi
 		if [ -n "$_max" ] && [ "$_min" = "$_max" ] && command -v pgrep >/dev/null 2>&1 &&
@@ -292,7 +295,7 @@ if [ "${SOC:-}" = rk3588 ]; then
 		fi
 	fi
 	# Not visible from here, so said once rather than checked.
-	info "the README's RK3588 decode also has a rocket patch that keeps the IOMMU attached between jobs, in no kernel yet; without it decode is about 8% slower"
+	info "the README's RK3588 decode also has a rocket patch that keeps the IOMMU attached between jobs, in no kernel yet; without it decode is slower (r447: Qwen3-0.6B 8%, Llama-3.2-1B 2.4%, Qwen3-1.7B 3.4%)"
 fi
 
 if command -v dmesg >/dev/null 2>&1; then
@@ -300,7 +303,7 @@ if command -v dmesg >/dev/null 2>&1; then
 	case "$n" in
 	unreadable)
 		info "the kernel log is root's here (kernel.dmesg_restrict), so it was not read"
-		fix "sudo charsiu-doctor reads it" ;;
+		fix "sudo charsiu-doctor" ;;
 	0)	ok "no iommu faults and no job timeouts in dmesg" ;;
 	*)	warn "$n iommu-fault or job-timeout lines in dmesg"
 		fix "dmesg | grep -e MMU_DTE_ADDR -e 'job timed out'; a reboot clears a wedged NPU" ;;
@@ -393,17 +396,30 @@ esac
 # measured about 1% faster than any A72.
 IRQS=$(awk '$NF ~ /\.npu$/ {sub(":", "", $1); print $1}' "$R/proc/interrupts" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')
 if [ -n "$IRQS" ] && [ -n "$FAST" ]; then
-	_on=; _fast=1; _slow=1
+	_on=; _fast=1; _slow=1; _span=0
 	for i in $IRQS; do
 		a=$(cat "$R/proc/irq/$i/effective_affinity_list" 2>/dev/null || cat "$R/proc/irq/$i/smp_affinity_list" 2>/dev/null)
 		_on="$_on $i:${a:-?}"
+		_hf=0; _hs=0
 		for c in $(cpu_list "${a:-}"); do
-			if in_list "$c" "$FAST"; then _slow=0; else _fast=0; fi
+			if in_list "$c" "$FAST"; then _slow=0; _hf=1; else _fast=0; _hs=1; fi
 		done
+		[ "$_hf$_hs" = 11 ] && _span=1
 	done
 	_on=$(echo $_on | sed 's/ /, /g')
+	# ONE IRQ whose list covers both clusters (the boot value can be 0-7
+	# where effective_affinity_list is missing) is neither case below
+	_irqsoc=$SOC
+	if [ "$_span" = 1 ]; then
+		info "NPU interrupts may land on either cluster (irq:cpu $_on)"
+		case "$SOC" in
+		rk3588) fix "for i in $IRQS; do echo $(echo $FAST | awk '{print $NF}') | sudo tee /proc/irq/\$i/smp_affinity_list; done (until reboot)" ;;
+		rk3576) fix "for i in $IRQS; do echo 0 | sudo tee /proc/irq/\$i/smp_affinity_list; done" ;;
+		esac
+		_irqsoc=
+	fi
 	_last=$(echo $FAST | awk '{print $NF}')
-	case "$SOC" in
+	case "$_irqsoc" in
 	rk3588)
 		if [ "$_fast" = 1 ]; then
 			ok "NPU interrupts on a big core (irq:cpu $_on)"
@@ -439,10 +455,10 @@ for z in "$R"/sys/class/thermal/thermal_zone*; do
 		[ -n "$v" ] && { [ -z "$trip" ] || [ "$v" -lt "$trip" ]; } && trip=$v
 	done
 	[ -n "$trip" ] && [ "$t" -ge $((trip - 5000)) ] &&
-		_near="$_near $ty $((t / 1000)) C (throttles at $((trip / 1000)) C);"
+		_near="$_near $ty $((t / 1000)) C (first passive trip $((trip / 1000)) C);"
 done
 if [ -n "$_near" ]; then
-	warn "close to throttling:${_near%;}"
+	warn "near its thermal limit:${_near%;}"
 	fix "a heatsink or a fan; numbers taken now will be slower and noisier"
 elif [ -n "$_hot" ]; then
 	ok "hottest thermal zone: $_hot at $((_ht / 1000)) C"
@@ -502,14 +518,24 @@ else
 		warn "charsiu_check not found, so the file was not verified"
 	fi
 	# A Q4_0 FILE IS ROUNDED TWICE. The Q8_0 file of the same model gives
-	# better weights at the same speed: every model on an RK3588, Qwen3-0.6B
-	# on an RK3576 (r461, r466). Suggest the zoo row only if charsiu-get has
+	# better weights at the same speed where it was measured: Qwen3-0.6B,
+	# Llama-3.2-1B and Qwen3-1.7B on an RK3588 (r466), Qwen3-0.6B on an
+	# RK3576 (r461). Other models are not named until they are measured. Suggest the zoo row only if charsiu-get has
 	# one, so this cannot name a model that cannot be pulled.
 	_q8=; GETB=$(find_bin charsiu-get)
 	case "$(basename "$M")" in
 	*Q4_0*) [ -n "$GETB" ] && _q8=$(grep "|$(basename "$M" | sed 's/Q4_0/Q8_0/')|" "$GETB" 2>/dev/null | head -1 | cut -d'|' -f1) ;;
 	esac
-	if [ -n "$_q8" ] && { [ "${SOC:-}" = rk3588 ] || { [ "${SOC:-}" = rk3576 ] && [ "$_q8" = qwen3-0.6b-q8 ]; }; }; then
+	# AND ON AN RK3576 A Q4_0 FILE UNDER 1B DOES NOT CHAT AT ALL: Qwen3-0.6B
+	# from it loops or turns to gibberish at int4, greedy or sampled. That
+	# is a failure, not a hint (small_q4_rk3576 in charsiu-lib.sh).
+	if small_q4_rk3576 "$M" "${SOC:-}"; then
+		bad "on an RK3576 a Q4_0 file of a model this small loops or gives gibberish (int4 rounds it twice)"
+		fix "charsiu pull ${_q8:-the model's Q8_0 file}   (the Q8_0 file; the same speed)"
+	elif case "${SOC:-}:$_q8" in
+	     rk3588:qwen3-0.6b-q8|rk3588:llama3.2-1b-q8|rk3588:qwen3-1.7b-q8|rk3576:qwen3-0.6b-q8) true ;;
+	     *) false ;;
+	     esac; then
 		info "the Q8_0 file of this model gives better text on this NPU at the same speed, for more memory"
 		fix "charsiu pull $_q8"
 	fi
@@ -560,7 +586,13 @@ fi
 hdr "the network"
 if command -v getent >/dev/null 2>&1; then
 	_h=${HF_ENDPOINT:-https://huggingface.co}; _h=${_h#*://}; _h=${_h%%/*}; _h=${_h%%:*}
-	if command -v timeout >/dev/null 2>&1; then _t="timeout 5"; else _t=; fi
+	# busybox before 1.30 spells it `timeout -t 5`; a spelling it rejects
+	# made the lookup fail and the check say "does not resolve"
+	_t=
+	if command -v timeout >/dev/null 2>&1; then
+		if timeout 5 true 2>/dev/null; then _t="timeout 5"
+		elif timeout -t 5 true 2>/dev/null; then _t="timeout -t 5"; fi
+	fi
 	if $_t getent hosts "$_h" >/dev/null 2>&1; then
 		ok "$_h resolves, so charsiu pull can try it"
 	else
