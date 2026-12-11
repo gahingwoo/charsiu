@@ -131,6 +131,13 @@ size_t rk3588_output_bytes(const struct rk3588_mm *mm);
 /* A is M x K uint8, row major. B is N x K uint8, one row per output channel. */
 void rk3588_pack_input(const struct rk3588_mm *mm, const uint8_t *A, uint8_t *out);
 void rk3588_pack_weights(const struct rk3588_mm *mm, const uint8_t *B, uint8_t *out);
+/*
+ * rk3588_pack_weights' bytes for n = 32, k = kp (a multiple of 32), B the
+ * int8 codes + 0x80 with zero codes in the padding: one group of 32 rows of a
+ * K slice (columns k0 .. k0 + kw, padded to kp), written as memcpys.
+ */
+void rk3588_pack_group(const int8_t *q, size_t stride, unsigned nrows,
+		       unsigned k0, unsigned kw, unsigned kp, uint8_t *dst);
 /* bias is N int32 in the accumulator's units, or NULL for none */
 void rk3588_fill_bias(const struct rk3588_mm *mm, const uint8_t *B,
 		      const int32_t *bias, int32_t *out);

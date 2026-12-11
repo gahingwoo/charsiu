@@ -273,7 +273,7 @@ static void grp(struct npu3588 *r, const struct npu_tensor *const *g, unsigned n
 			if ((want >> i) & 1)
 				npu_matvec(g[i], &a, R[i] + (size_t)y * g[i]->n, 0, g[i]->n);
 		}
-		if (via_matvec) {
+		if (via_matvec == 1) {
 			unsigned d = npu3588_matvec_group(r, g, ng, &a, ys);
 
 			got = y ? got & d : d;
@@ -281,10 +281,35 @@ static void grp(struct npu3588 *r, const struct npu_tensor *const *g, unsigned n
 	}
 	if (!via_matvec)
 		got = npu3588_matmul_group(r, g, ng, X, m, Y);
+	/*
+	 * THE SAME ROUNDS IN TWO HALVES (npu3588_group_begin / _end), one job's
+	 * rows at a time, as the prompt pipeline runs them: the same bits as
+	 * the reference, and every other entry refused while one is in flight.
+	 */
+	if (via_matvec == 2) {
+		unsigned mj = npu3588_rows_a_job(r);
+
+		for (unsigned r0 = 0; r0 < m; r0 += mj) {
+			unsigned mc = m - r0 < mj ? m - r0 : mj, d;
+			float *ys[NPU3588_GROUP_MAX];
+
+			for (unsigned i = 0; i < ng; i++)
+				ys[i] = Y[i] + (size_t)r0 * g[i]->n;
+			d = npu3588_group_begin(r, g, ng, X + (size_t)r0 * k, mc, ys);
+			if (d && npu3588_prepare(r, g[0]) == 0) {
+				printf("    a call while a round is in flight was not refused  FAIL\n");
+				fails++;
+			}
+			if (d && npu3588_group_end(r))
+				d = 0;
+			got = r0 ? got & d : d;
+		}
+	}
 	npu3588_core_stats(r, 0, &j1, NULL);
-	rounds = via_matvec ? m : (m + npu3588_rows_a_job(r) - 1) / npu3588_rows_a_job(r);
+	rounds = via_matvec == 1 ? m : (m + npu3588_rows_a_job(r) - 1) / npu3588_rows_a_job(r);
 	printf("  group %-14s M=%-3u %-7s mask %#x (want %#x), core 0 ran %lu jobs for %u rounds  %s\n",
-	       label, m, via_matvec ? "matvec" : "matmul", got, want, j1 - j0, rounds,
+	       label, m, via_matvec == 1 ? "matvec" : via_matvec ? "async" : "matmul", got, want,
+	       j1 - j0, rounds,
 	       got == want && j1 - j0 == rounds ? "ok" : "FAIL");
 	if (got != want || j1 - j0 != rounds)
 		fails++;
@@ -536,13 +561,17 @@ int main(void)
 				grp(r, qkv, 3, 1, 1, 0x7, "q,k,v");
 				grp(r, qkv, 3, 4, 0, 0x7, "q,k,v");
 				grp(r, qkv, 3, 130, 0, 0x7, "q,k,v");
+				grp(r, qkv, 3, 130, 2, 0x7, "q,k,v");
+				grp(r, qkv + 2, 1, 84, 2, 0x1, "v alone");
 				grp(r, gu, 2, 1, 1, 0x3, "gate,up");
 				grp(r, gu, 2, 16, 0, 0x3, "gate,up big");
+				grp(r, gu, 2, 16, 2, 0x3, "gate,up big");
 				/* single calls after the big round: the small scratch is back */
 				one(r, &ts[4], 1, 1);
 				one(r, &kk, 4, 0);
 				grp(r, mixed, 4, 1, 1, 0xc, "refused+k");
 				grp(r, mixed, 4, 4, 0, 0xc, "refused+k");
+				grp(r, mixed, 4, 4, 2, 0xc, "refused+k");
 				grp(r, sqkv, 3, 1, 1, 0x7, "smol q,k,v");
 				grp(r, sqkv, 3, 7, 0, 0x7, "smol q,k,v");
 				grp(r, sgu, 2, 1, 1, 0x3, "smol gate,up");

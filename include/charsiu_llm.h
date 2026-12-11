@@ -1260,6 +1260,9 @@ struct llama_state {
 	 * nothing of the RK3576 path runs. NULL everywhere else.
 	 */
 	struct npu3588 *r88;
+	/* the next batched chunk's split for the prompt pipeline, 0 for none
+	 * (llama_prefill_pipe_at); read and cleared by that chunk */
+	int pipe_h;
 };
 
 /* whether this state's projections go to the RK3588 backend */
@@ -1311,6 +1314,18 @@ int llama_prefill_chunk_cap(const struct llama_model *m);
  */
 int llama_prefill_chunk_default(const struct llama_state *s, int *even);
 
+/*
+ * THE PROMPT PIPELINE (CHARSIU_PREFILL_PIPE=1, RK3588 backend only): a chunk
+ * of two NPU jobs' rows runs as two halves, the device projecting one while
+ * the CPU does the other's attention and elementwise stages. Every row's
+ * arithmetic is the one it has without it. llama_prefill_pipe_on says whether
+ * it is on for this state; llama_prefill_pipe_at(s, h) asks the next batched
+ * chunk to split at row h (a caller pairing two of its even chunks). Without
+ * that, a chunk wider than one job and no wider than two splits even.
+ */
+int llama_prefill_pipe_on(const struct llama_state *s);
+void llama_prefill_pipe_at(struct llama_state *s, int h);
+
 /* `=0` and `=` are OFF, unset is `dflt`; see the note in gguf.c */
 /*
  * The pooling threshold, derived rather than tuned. `units_per_us` is the
@@ -1323,6 +1338,9 @@ uint64_t charsiu_pool_min(double units_per_us, int threads);
 double charsiu_pool_barrier_us(void);
 
 int charsiu_env_flag(const char *name, int dflt);
+/* 1 when the q4_0, q8_0 and q6_K matvecs take the SDOT kernels: the core has
+ * dotprod (HWCAP) and CHARSIU_CPU_SDOT is not 0. Same bits either way. */
+int charsiu_cpu_sdot(void);
 
 /*
  * How many prompt tokens the caller is about to feed in, before the first

@@ -2750,6 +2750,38 @@ static int npu_mode(void)
 }
 
 /*
+ * RK3588 DECODE ON THE CPU, THE PROMPT ON THE NPU (CHARSIU_NPU3588_DECODE_CPU=1,
+ * default 0 until a board round prices it).
+ *
+ * The RK3588 NPU has no int4, so every decode token streams the weights as
+ * int8 -- 596 MB a token for Qwen3-0.6B -- while the gguf's own q4_0 is 335
+ * MB. Decode is bandwidth bound on both sides (~19-21 GB/s, r445: llama.cpp
+ * q4_0 on the four A76 decodes 0.6B at 56 tok/s, Llama-1B 30, 1.7B 19.3,
+ * against the NPU's 31.5 / 20.1 / 13.8), so the half-size stream on the CPU
+ * is the faster one IF the CPU kernel is fast enough to reach the wall, which
+ * is what the SDOT kernels in gguf.c are for.
+ *
+ * THIS IS AN ACCURACY CHANGE, NOT A SPEED KNOB: outside a prompt every
+ * projection takes the gguf path (q4_0 weights as stored, activations in
+ * blocks of 32, like llama.cpp) instead of the NPU's format (int8 weights,
+ * one scale a row, the activation under ONE scale). The prompt's cache is
+ * still the NPU's. Scored on the desk simulator, decode positions only
+ * (charsiu_ppl --prefix, long.txt), it is the better of the two formats:
+ * Qwen3-0.6B-Q4_0 -n 512 --prefix 128 45.19 -> 44.13, Llama-3.2-1B-Q4_0-pure
+ * -n 320 --prefix 64 18.86 -> 18.39. The text is not the NPU arm's text.
+ */
+static int r88_decode_cpu(const struct llama_state *s)
+{
+	static int v = -1;
+
+	if (!s->r88 || g_pstat_prompt)
+		return 0;
+	if (v < 0)
+		v = charsiu_env_flag("CHARSIU_NPU3588_DECODE_CPU", 0);
+	return v;
+}
+
+/*
  * THE BODY OF THIS MOVED TO src/npupool.c, so that a graph which is not the
  * language model can stage a weight the same way. What is left is the shape the
  * rest of this file calls it in.
@@ -2980,7 +3012,8 @@ static void matvec_pair(struct llama_state *s, const float *x,
 	 * whole round -- goes through matvec_again on its own, which is the
 	 * per tensor path this replaces. CHARSIU_NPU_NOGROUP is the control.
 	 */
-	if (s->r88 && !group_off() && npu_mode() && s->act.npu_ok) {
+	if (s->r88 && !group_off() && npu_mode() && s->act.npu_ok &&
+	    !r88_decode_cpu(s)) {
 		const struct npu_tensor *gt[3];
 		float *gy[3];
 		unsigned idx[3], ng = 0, done = 0;
@@ -3030,7 +3063,8 @@ static void matvec_again(struct llama_state *s, const struct gguf_tensor *w,
 	const struct npu_tensor *nt = NULL;
 
 	/* f32 and f16 stay where they are: the NPU takes int8 operands */
-	if (npu_mode() && a->npu_ok && w->type != GGML_F32 && w->type != GGML_F16)
+	if (npu_mode() && a->npu_ok && w->type != GGML_F32 &&
+	    w->type != GGML_F16 && !r88_decode_cpu(s))
 		nt = npu_get(s, w);
 
 	/* the hardware path is one submit and does not fan out */
@@ -9987,8 +10021,9 @@ static int r88_rows(struct llama_state *s, const struct gguf_tensor *w,
 {
 	const struct npu_tensor *nt;
 
+	/* a verify row must compute what the single step computes */
 	if (!s->r88 || !npu_mode() || !s->act.q1 || n < 1 ||
-	    w->type == GGML_F32 || w->type == GGML_F16)
+	    w->type == GGML_F32 || w->type == GGML_F16 || r88_decode_cpu(s))
 		return 0;
 	nt = npu_get(s, w);
 	/* the rows are k apart and the answers nout apart: both the tensor's */
@@ -10016,7 +10051,8 @@ static int r88_rows_group(struct llama_state *s,
 	float *gy[NPU3588_GROUP_MAX];
 	unsigned idx[NPU3588_GROUP_MAX], ng = 0, got, done = 0;
 
-	if (!npu_mode() || !s->act.q1 || nt > NPU3588_GROUP_MAX)
+	if (!npu_mode() || !s->act.q1 || nt > NPU3588_GROUP_MAX ||
+	    r88_decode_cpu(s))
 		return 0;
 	for (unsigned i = 0; i < nt; i++) {
 		const struct gguf_tensor *w = ws[i];
@@ -10642,6 +10678,454 @@ static int batch_ok(const struct llama_model *m)
 }
 
 /*
+ * ROW r OF A BATCHED CHUNK INTO LAYER l's CACHE, at position pos: the float
+ * cache (rounded when kv_bits), the half cache and the fp16 mirror, from the
+ * row's roped k and its v where the projections left them. The batched layer
+ * loop calls it a row at a time after the rope, and the prompt pipeline over
+ * its half's rows, so the two cannot write the cache two ways.
+ */
+static void kv_put_row(struct llama_state *s, const struct llama_model *m,
+		       const struct llama_layer *L, uint32_t l, uint32_t hd,
+		       uint32_t hdmax, int r, int pos)
+{
+	const float *kr = s->bk + (size_t)r * m->n_head_kv * hd;
+	const float *vr = s->bv + (size_t)r * m->n_head_kv * hd;
+
+	/* the cache is strided by hdmax, written at hd, and
+	 * a shared KV layer has nothing of its own to store:
+	 * it reads what L->kv_from wrote. Writing here would
+	 * put this layer's q-only garbage over the slot the
+	 * layer it borrows from just filled. */
+	if (L->wk)
+		for (uint32_t kh = 0; kh < m->n_head_kv; kh++) {
+			size_t off = ((size_t)(l * m->n_head_kv
+				      + kh)
+				      * s->n_ctx + pos) * hdmax;
+
+			const float *ks = kr + kh * hd;
+			const float *vs = vr + kh * hd;
+
+			/* NOT BY MOVING kr. The first draft
+			 * rebased kr inside this loop, which
+			 * made head kh+1 read one head_dim on
+			 * from head kh's slot instead of a
+			 * whole context away. A simulation with
+			 * that in it would have been measured
+			 * and believed. */
+			if (kv_bits()) {
+				kv_round(s->kcache + off, ks,
+					 hd, kv_bits());
+				if (kv_v_chan())
+					kv_round_chan(s, m, l,
+						kh, hd, hdmax,
+						pos, vs,
+						kv_bits());
+				else
+					kv_round(s->vcache
+						 + off, vs, hd,
+						 kv_bits());
+				ks = s->kcache + off;
+				vs = s->vcache + off;
+			} else {
+				memcpy(s->kcache + off, ks,
+				       hd * sizeof(float));
+				memcpy(s->vcache + off, vs,
+				       hd * sizeof(float));
+			}
+			/* the half cache, from the same
+			 * numbers the float one now holds */
+			if (s->kc16) {
+				kv16_put(s->kc16 + off, ks, hd);
+				kv16_put(s->vc16 + off, vs, hd);
+			}
+			/* the fp16 mirror is written HERE and
+			 * not from the float cache: the same
+			 * source, the same instant, so the two
+			 * cannot drift by a rope or a norm */
+			/* NOT FROM A VERIFY PASS: nothing in
+			 * it reads the mirror, its rejected
+			 * rows are rolled back, and the first
+			 * one past the prompt's rung repacked
+			 * every surface -- 690 ms at 1448
+			 * tokens, Qwen3-1.7B on the CM5.
+			 * attn_npu_catchup fills these
+			 * positions from the float cache when
+			 * a batched layer next needs them. */
+			if (!s->in_verify)
+				attn_npu_append(s, l, kh, hd,
+						pos, ks, vs);
+		}
+}
+
+/*
+ * THE PROMPT PIPELINE (CHARSIU_PREFILL_PIPE=1, the RK3588 backend only).
+ *
+ * The batched layer loop runs every stage of a chunk in sequence, so the CPU
+ * sleeps in the NPU's wait and the NPU idles through the CPU's attention: on a
+ * TaishanPi 4M, Qwen3-0.6B, a 164-token prompt is about a quarter attention
+ * on the CPU and two thirds projections, and of the projections about 80 ms
+ * of 296 is the device itself (r449 pp-1: 153 ms on the device for the
+ * prompt, one decode token and two heads), the rest the host's quantise, pack,
+ * sums and dequant.
+ *
+ * A chunk of two NPU jobs' rows is split in two halves, A = rows [0, h) and
+ * B = rows [h, n), and their stages are interleaved: the device runs one
+ * half's projection while the CPU runs the other half's attention or
+ * elementwise stage. Per layer each half is four device rounds (q k v; o;
+ * gate up; down) and four CPU stages after them (rope, cache and attention;
+ * residual and ffn norm; silu * up; residual and the next layer's attention
+ * norm). The rounds alternate A, B, A, B on the device, B LAG rounds behind,
+ * and the CPU stage that follows one half's round runs while the other half's
+ * next round is on the device (npu3588_group_begin, the stage, then
+ * npu3588_group_end). LAG 1 puts B's attention against A's gate+up and A's
+ * against B's down, the two largest rounds; LAG 2 swaps the pairs.
+ *
+ * ON BY DEFAULT on the RK3588 (only s->r88 asks). r463 and r465, TaishanPi
+ * 4M, no taskset, LAG 1, text identical in every arm and charsiu_ppl fnv64
+ * 03c746f55ef4530c either way: 164-token prompts 292 -> 262 ms (Qwen3-0.6B),
+ * 412 -> 354 (Llama-3.2-1B), 595 -> 515 (Qwen3-1.7B); 325 tokens -6..-8%;
+ * a 120-token prompt (one job) and decode unchanged. LAG 2 and 0 were slower
+ * than 1. CHARSIU_PREFILL_PIPE=0 is the control.
+ *
+ * NOTHING HERE CHANGES A NUMBER. Each round is the round the unsplit loop
+ * makes for those rows (one job: the halves are no wider than a job), every
+ * row is quantised alone, and the int32 sums are exact; the CPU stages are the
+ * same per row functions over the same rows. The order is legal because B's
+ * attention at layer l reads A's cache at layer l, written in A's attention
+ * stage, which runs before B's at every LAG; and A never reads B (causal).
+ * The two halves are the two chunks the caller would have run one after the
+ * other, at the same widths, so the pass count over the weights is the same.
+ */
+static int prefill_pipe(void)
+{
+	static int v = -1;
+
+	if (v < 0)
+		v = charsiu_env_flag("CHARSIU_PREFILL_PIPE", 1);   /* r463, r465 */
+	return v;
+}
+
+static int prefill_pipe_lag(void)
+{
+	static int v = -1;
+
+	if (v < 0) {
+		const char *e = getenv("CHARSIU_PREFILL_PIPE_LAG");
+
+		v = e && *e ? atoi(e) : 1;
+		if (v < 0)
+			v = 0;
+		if (v > 3)
+			v = 3;
+	}
+	return v;
+}
+
+int llama_prefill_pipe_on(const struct llama_state *s)
+{
+	return s && s->r88 && prefill_pipe();
+}
+
+void llama_prefill_pipe_at(struct llama_state *s, int h)
+{
+	if (s)
+		s->pipe_h = h;
+}
+
+/*
+ * Where this chunk splits, or 0 to run it the ordinary way. The caller's split
+ * (llama_prefill_pipe_at) when it gave one, else an even one when the chunk is
+ * wider than one job and no wider than two; either way both halves must fit in
+ * one job, or a half's round would be two.
+ */
+static int pipe_split(struct llama_state *s, const struct llama_model *m, int n)
+{
+	static int said;
+	int h = s->pipe_h, mj;
+
+	s->pipe_h = 0;
+	if (!prefill_pipe() || !s->r88 || s->in_verify || dbg_layers() ||
+	    attn_block_rows() <= 0 || m->n_embd_pl)
+		return 0;
+	if (stage_on > 0) {
+		/* its stages overlap, so a stage table of it would be fiction */
+		if (!said++)
+			fprintf(stderr, "charsiu: the prompt pipeline is off under "
+				"CHARSIU_STAGES (its stages overlap)\n");
+		return 0;
+	}
+	for (uint32_t l = 0; l < m->n_layer; l++)
+		if (!m->layers[l].wk || m->layers[l].pl_inp_gate)
+			return 0;
+	mj = (int)npu3588_rows_a_job(s->r88);
+	if (h <= 0) {
+		if (n <= mj || n > 2 * mj)
+			return 0;
+		h = ((n / 2) + 3) & ~3;
+	}
+	if (h < 2 || n - h < 2 || h > mj || n - h > mj)
+		return 0;
+	return h;
+}
+
+struct pipe_ctx {
+	struct llama_state *s;
+	const struct llama_model *m;
+	int n, pos0;
+	int r0[2], nr[2];
+	uint32_t hdmax, gqa;
+	float scale;
+	const float *freqf;
+	/* the round in flight: whose, and which members it took */
+	int on, c, op;
+	uint32_t l, k;
+	unsigned nw, taken;
+	const struct gguf_tensor *ws[3];
+	float *ys[3];
+	const float *X;
+};
+
+/* round op (0 q k v, 1 o, 2 gate up, 3 down) of layer l for half c */
+static void pipe_round(struct pipe_ctx *p, int c, uint32_t l, int op)
+{
+	struct llama_state *s = p->s;
+	const struct llama_model *m = p->m;
+	const struct llama_layer *L = &m->layers[l];
+	uint32_t hd = L->head_dim ? L->head_dim : p->hdmax;
+	uint32_t nff = L->n_ff ? L->n_ff : m->n_ff;
+	size_t r0 = (size_t)p->r0[c];
+	unsigned nw = 0;
+
+	p->c = c;
+	p->l = l;
+	p->op = op;
+	switch (op) {
+	case 0:
+		p->X = s->bxb + r0 * m->n_embd;
+		p->k = m->n_embd;
+		p->ws[nw] = L->wq; p->ys[nw++] = s->bq + r0 * m->n_head * hd;
+		p->ws[nw] = L->wk; p->ys[nw++] = s->bk + r0 * m->n_head_kv * hd;
+		if (L->wv) {
+			p->ws[nw] = L->wv;
+			p->ys[nw++] = s->bv + r0 * m->n_head_kv * hd;
+		}
+		break;
+	case 1:
+		p->X = s->bao + r0 * m->n_head * hd;
+		p->k = m->n_head * hd;
+		p->ws[nw] = L->wo; p->ys[nw++] = s->bxo + r0 * m->n_embd;
+		break;
+	case 2:
+		p->X = s->bxb + r0 * m->n_embd;
+		p->k = m->n_embd;
+		p->ws[nw] = L->gate; p->ys[nw++] = s->bhb + r0 * nff;
+		p->ws[nw] = L->up; p->ys[nw++] = s->bhb2 + r0 * nff;
+		break;
+	default:
+		p->X = s->bhb + r0 * nff;
+		p->k = nff;
+		p->ws[nw] = L->down; p->ys[nw++] = s->bxo + r0 * m->n_embd;
+	}
+	p->nw = nw;
+}
+
+/*
+ * Submit the round; whatever the backend does not take is computed here and
+ * now (on the CPU when a round is in flight, since every other entry of the
+ * backend refuses then -- the same bits either way).
+ */
+static void pipe_begin(struct pipe_ctx *p, int c, uint32_t l, int op)
+{
+	struct llama_state *s = p->s;
+	const struct npu_tensor *gt[3];
+	float *gy[3];
+	unsigned gi[3], ng = 0, got = 0;
+
+	pipe_round(p, c, l, op);
+	p->taken = 0;
+	if (npu_mode() && s->act.q1)
+		for (unsigned i = 0; i < p->nw; i++) {
+			const struct gguf_tensor *w = p->ws[i];
+			const struct npu_tensor *t;
+
+			if (w->type == GGML_F32 || w->type == GGML_F16)
+				continue;
+			t = npu_get(s, w);
+			if (!t || t->k != w->ne[0] || t->n != w->ne[1] ||
+			    t->k != p->k)
+				continue;
+			gt[ng] = t;
+			gy[ng] = p->ys[i];
+			gi[ng++] = i;
+		}
+	if (ng)
+		got = npu3588_group_begin(s->r88, gt, ng, p->X,
+					  (unsigned)p->nr[c], gy);
+	for (unsigned j = 0; j < ng; j++)
+		if (got & (1u << j))
+			p->taken |= 1u << gi[j];
+	p->on = got != 0;
+	for (unsigned i = 0; i < p->nw; i++)
+		if (!(p->taken & (1u << i)))
+			matmul_rows(s, p->ws[i], p->X, p->nr[c], p->ys[i], p->k,
+				    (uint32_t)p->ws[i]->ne[1]);
+}
+
+static void pipe_end(struct pipe_ctx *p)
+{
+	struct llama_state *s = p->s;
+	const struct llama_model *m = p->m;
+	const struct llama_layer *L = &m->layers[p->l];
+
+	if (p->on) {
+		p->on = 0;
+		/* a failed round turned the backend off: every member again,
+		 * now on the CPU */
+		if (npu3588_group_end(s->r88))
+			for (unsigned i = 0; i < p->nw; i++)
+				if (p->taken & (1u << i))
+					matmul_rows(s, p->ws[i], p->X,
+						    p->nr[p->c], p->ys[i], p->k,
+						    (uint32_t)p->ws[i]->ne[1]);
+	}
+	if (p->op == 0 && !L->wv) {
+		uint32_t hd = L->head_dim ? L->head_dim : p->hdmax;
+		size_t w = (size_t)m->n_head_kv * hd;
+
+		memcpy(s->bv + (size_t)p->r0[p->c] * w,
+		       s->bk + (size_t)p->r0[p->c] * w,
+		       (size_t)p->nr[p->c] * w * sizeof(float));
+	}
+}
+
+struct pipe_rows_job {
+	void (*fn)(void *, uint64_t, uint64_t);
+	void *ctx;
+	uint64_t r0;
+};
+
+static void pipe_rows_off(void *v, uint64_t i0, uint64_t n)
+{
+	struct pipe_rows_job *j = v;
+
+	j->fn(j->ctx, j->r0 + i0, n);
+}
+
+/* rows [r0, r0 + nr) of a per row stage, pooled as the layer loop pools it */
+static void pipe_rows(void (*fn)(void *, uint64_t, uint64_t), void *ctx,
+		      int r0, int nr, int pool)
+{
+	struct pipe_rows_job j = { fn, ctx, (uint64_t)r0 };
+
+	if (pool && row_pool_for(nr))
+		charsiu_parallel_for(pipe_rows_off, &j, (uint64_t)nr);
+	else
+		fn(ctx, (uint64_t)r0, (uint64_t)nr);
+}
+
+/* the CPU stage after round op of layer l, over half c's rows */
+static int pipe_stage(struct pipe_ctx *p, int c, uint32_t l, int op)
+{
+	struct llama_state *s = p->s;
+	const struct llama_model *m = p->m;
+	const struct llama_layer *L = &m->layers[l];
+	uint32_t hd = L->head_dim ? L->head_dim : p->hdmax;
+	uint32_t nff = L->n_ff ? L->n_ff : m->n_ff;
+	int r0 = p->r0[c], nr = p->nr[c];
+	struct norm_rows_job nj = { s, m, L };
+
+	switch (op) {
+	case 0: {
+		const float *qg = NULL, *kg = NULL;
+		struct rope_rows_job rj;
+		struct attn_block_job bj = {
+			s, L->kv_from >= 0 ? (uint32_t)L->kv_from : l,
+			p->pos0 + r0, nr, L->swa, (int)m->n_swa,
+			hd, p->hdmax, m->n_head_kv * p->hdmax, p->gqa,
+			m->n_head_kv, m->n_head, p->scale,
+			s->bq + (size_t)r0 * m->n_head * hd,
+			s->bao + (size_t)r0 * m->n_head * hd, 0, 0, 0, 0
+		};
+
+		if (L->q_norm && s->qkgain) {
+			gguf_row_f32(L->q_norm, 0, s->qkgain);
+			qg = s->qkgain;
+			if (L->k_norm && s->qkgain2) {
+				gguf_row_f32(L->k_norm, 0, s->qkgain2);
+				kg = s->qkgain2;
+			}
+		}
+		rj = (struct rope_rows_job){ s, m, L, hd, p->hdmax, p->pos0,
+					     L->swa, p->n, p->freqf, qg, kg };
+		pipe_rows(rope_rows, &rj, r0, nr, rope_pool());
+		for (int r = r0; r < r0 + nr; r++)
+			kv_put_row(s, m, L, l, hd, p->hdmax, r, p->pos0 + r);
+		return attn_block(&bj) ? -1 : 0;
+	}
+	case 1:
+		pipe_rows(res1_rows, &nj, r0, nr, 1);
+		return 0;
+	case 2: {
+		struct silu_rows_job sj = { s, m->ffn_gelu, nff };
+
+		pipe_rows(silu_rows, &sj, r0, nr, 1);
+		return 0;
+	}
+	default:
+		pipe_rows(res2_rows, &nj, r0, nr, 1);
+		if (L->out_scale) {
+			float sc = 1.0f;
+
+			gguf_row_f32(L->out_scale, 0, &sc);
+			for (int r = r0; r < r0 + nr; r++) {
+				float *xr = s->bx + (size_t)r * m->n_embd;
+
+				for (uint32_t i = 0; i < m->n_embd; i++)
+					xr[i] *= sc;
+			}
+		}
+		if (l + 1 < m->n_layer) {
+			struct norm_rows_job nn = { s, m, &m->layers[l + 1] };
+
+			pipe_rows(norm1_rows, &nn, r0, nr, 1);
+		}
+		return 0;
+	}
+}
+
+/*
+ * The schedule. Step st puts half c's round i on the device -- c = st % 2,
+ * i = st / 2 for A and (st - 1) / 2 - LAG for B, i counting 4 a layer -- and,
+ * while it runs, the CPU stage of the round the previous step put there. A
+ * step whose round does not exist (B before it starts, A after it is done)
+ * only runs that stage. Each half's round i + 1 starts two steps after its
+ * round i, so its stage i has run in between.
+ */
+static int pipe_layers(struct pipe_ctx *p)
+{
+	const struct llama_model *m = p->m;
+	int lag = prefill_pipe_lag(), tot = 4 * (int)m->n_layer;
+	int last = 2 * (tot - 1 + lag) + 2, pc = -1, pi = 0, rc = 0;
+	struct norm_rows_job nj = { p->s, m, &m->layers[0] };
+
+	pipe_rows(norm1_rows, &nj, 0, p->n, 1);
+	for (int st = 0; st <= last; st++) {
+		int c = st & 1, i = c ? (st - 1) / 2 - lag : st / 2;
+		int dev = i >= 0 && i < tot;
+
+		if (dev)
+			pipe_begin(p, c, (uint32_t)(i / 4), i % 4);
+		if (pc >= 0 && !rc)
+			rc = pipe_stage(p, pc, (uint32_t)(pi / 4), pi % 4);
+		if (dev)
+			pipe_end(p);
+		pc = dev ? c : -1;
+		pi = i;
+	}
+	return rc;
+}
+
+/*
  * THE LAYERS, AND ONLY THE LAYERS. Everything from the embedding lookup to
  * the last residual add, over n rows at pos0, with the KV cache written for
  * every row. What it leaves behind is s->bx: n rows of the final residual
@@ -10893,6 +11377,23 @@ static int batch_layers(struct llama_state *s, const struct llama_model *m,
 		bstage_chunks++;
 	}
 
+	{
+		int h = pipe_split(s, m, n);
+
+		if (h) {
+			struct pipe_ctx pc = {
+				s, m, n, pos0, { 0, h }, { h, n - h },
+				hdmax, gqa, scale, freqf, 0, 0, 0, 0, 0, 0, 0,
+				{ NULL }, { NULL }, NULL
+			};
+
+			if (pipe_layers(&pc))
+				return -1;
+			npu3588_count_tokens(s->r88, (unsigned long)n);
+			return 0;
+		}
+	}
+
 	for (uint32_t l = 0; l < m->n_layer; l++) {
 		const struct llama_layer *L = &m->layers[l];
 		uint32_t hd = L->head_dim ? L->head_dim : hdmax;
@@ -11073,70 +11574,7 @@ static int batch_layers(struct llama_state *s, const struct llama_model *m,
 			float *vr = s->bv + (size_t)r * m->n_head_kv * hd;
 
 			(void)qr; (void)kr; (void)vr;
-			/* the cache is strided by hdmax, written at hd, and
-			 * a shared KV layer has nothing of its own to store:
-			 * it reads what L->kv_from wrote. Writing here would
-			 * put this layer's q-only garbage over the slot the
-			 * layer it borrows from just filled. */
-			if (L->wk)
-				for (uint32_t kh = 0; kh < m->n_head_kv; kh++) {
-					size_t off = ((size_t)(l * m->n_head_kv
-						      + kh)
-						      * s->n_ctx + pos) * hdmax;
-
-					const float *ks = kr + kh * hd;
-					const float *vs = vr + kh * hd;
-
-					/* NOT BY MOVING kr. The first draft
-					 * rebased kr inside this loop, which
-					 * made head kh+1 read one head_dim on
-					 * from head kh's slot instead of a
-					 * whole context away. A simulation with
-					 * that in it would have been measured
-					 * and believed. */
-					if (kv_bits()) {
-						kv_round(s->kcache + off, ks,
-							 hd, kv_bits());
-						if (kv_v_chan())
-							kv_round_chan(s, m, l,
-								kh, hd, hdmax,
-								pos, vs,
-								kv_bits());
-						else
-							kv_round(s->vcache
-								 + off, vs, hd,
-								 kv_bits());
-						ks = s->kcache + off;
-						vs = s->vcache + off;
-					} else {
-						memcpy(s->kcache + off, ks,
-						       hd * sizeof(float));
-						memcpy(s->vcache + off, vs,
-						       hd * sizeof(float));
-					}
-					/* the half cache, from the same
-					 * numbers the float one now holds */
-					if (s->kc16) {
-						kv16_put(s->kc16 + off, ks, hd);
-						kv16_put(s->vc16 + off, vs, hd);
-					}
-					/* the fp16 mirror is written HERE and
-					 * not from the float cache: the same
-					 * source, the same instant, so the two
-					 * cannot drift by a rope or a norm */
-					/* NOT FROM A VERIFY PASS: nothing in
-					 * it reads the mirror, its rejected
-					 * rows are rolled back, and the first
-					 * one past the prompt's rung repacked
-					 * every surface -- 690 ms at 1448
-					 * tokens, Qwen3-1.7B on the CM5.
-					 * attn_npu_catchup fills these
-					 * positions from the float cache when
-					 * a batched layer next needs them. */
-					if (!s->in_verify)
-						attn_npu_append(s, l, kh, hd,
-								pos, ks, vs);
-				}
+			kv_put_row(s, m, L, l, hd, hdmax, r, pos);
 			if (attn_block_rows() > 0) {
 				/*
 				 * The roped q goes back to its row; the
@@ -11536,6 +11974,8 @@ int llama_prefill_batch_keep(struct llama_state *s,
 		return -1;
 	llama_prefill_scope(n);
 	rc = batch_layers(s, m, toks, n, pos0);
+	/* a split asked for and not taken (a refusal) is not the next chunk's */
+	s->pipe_h = 0;
 	llama_prefill_scope(0);
 	if (rc)
 		return -1;

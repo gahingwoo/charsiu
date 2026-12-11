@@ -1387,6 +1387,11 @@ void charsiu_act_free(struct charsiu_act *a)
  *
  * CHARSIU_ACT_EAGER does both up front, which is every round before 377.
  */
+#if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
+static float act_amax(const float *x, int n);
+static int act_codes(const float *x, int n, float id, int8_t *q);
+#endif
+
 void charsiu_act_blocks(struct charsiu_act *a)
 {
 	const float *x = a->f;
@@ -1398,6 +1403,36 @@ void charsiu_act_blocks(struct charsiu_act *a)
 		int base = i * 32;
 		float amax = 0.0f, sum = 0.0f, d, id;
 
+#if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
+		/*
+		 * THE BLOCK CODES WITHOUT A LIBM CALL AN ELEMENT. The loop
+		 * below is the reference and called lrintf 32 times a block;
+		 * the CPU decode's "quantising x" was 1.0 ms of a 20 ms
+		 * Qwen3-0.6B token on the desk. A whole block takes
+		 * act_amax and act_codes, the pair charsiu_act_q1 uses and
+		 * tests/act_q1_neon.c holds to the scalar loop byte for
+		 * byte: the same amax (vmaxnm skips a NaN as `av > amax`
+		 * does), x * id in float, round to nearest even. act_codes
+		 * clamps to +-127 and this loop does not, which changes
+		 * nothing: it runs only for a finite id above zero, where
+		 * every |x * id| is at most amax * id < 127.5. The sum stays
+		 * the scalar loop's, in its order, since q4_1 reads it.
+		 * tests/act_blocks_neon.c holds the two to every byte.
+		 */
+		if (base + 32 <= n) {
+			amax = act_amax(x + base, 32);
+			d = amax / 127.0f;
+			id = d != 0.0f ? 1.0f / d : 0.0f;
+			if (act_codes(x + base, 32, id, a->q + base)) {
+				for (int j = 0; j < 32; j++)
+					sum += x[base + j];
+				a->d[i] = d;
+				a->bs[i] = sum;
+				continue;
+			}
+			amax = 0.0f;
+		}
+#endif
 		for (int j = 0; j < 32; j++) {
 			float v = base + j < n ? x[base + j] : 0.0f;
 			float av = v < 0.0f ? -v : v;
@@ -1878,6 +1913,226 @@ static void dotq_q8_0_m(const struct block_q8_0 *b, const struct charsiu_act *a,
 
 #endif
 
+/* ---- the SDOT kernels, for a core that has them --------------------------- */
+
+/*
+ * THE CPU DECODE WAS COMPUTE BOUND ON A CORE WITH SDOT, NOT MEMORY BOUND.
+ *
+ * On the RK3588's four A76 the q4_0 matvec above moved about 7 GB/s a token
+ * while llama.cpp moved about 19 on the same board, same model file, same
+ * boot (r445: 0.6B tg 56 tok/s against this path's 20.6 at 335 MB a token).
+ * Per block of 32 it widened with vmull/vpadal eight times, reduced across
+ * lanes once, and converted the block's half scale in software, branches and
+ * all, per row per block.
+ *
+ * These do FOUR ROWS against one activation block, the integer part with SDOT
+ * (ARMv8.2 dotprod: the A76 has it, the A72 and A53 of the RK3576 do not, so
+ * it is chosen at run time from HWCAP), and the four rows' block sums reduced
+ * together into one int32x4 with three pairwise adds.
+ *
+ * THE ANSWER IS THE SAME BITS. The integer block sum is exact in either form.
+ * Each lane of the float step is the scalar kernel's own expression in its
+ * own order, s = s + ((d_w * d_a) * (float)isum), as three separate vector
+ * ops (the tree builds -std=c11, so the scalar form is not contracted into a
+ * fused multiply add either), and the half scale converts with FCVT, which is
+ * exact for every finite half. tests/sdot_exact.c holds that to memcmp on
+ * random tensors, every row count 1..9 and the ragged tails; CHARSIU_CPU_SDOT=0
+ * is the old kernel, for the A/B.
+ */
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON) \
+	&& defined(__linux__) && !defined(CHARSIU_NO_SDOT)
+#include <sys/auxv.h>
+#ifndef HWCAP_ASIMDDP
+#define HWCAP_ASIMDDP (1 << 20)
+#endif
+#define CHARSIU_HAVE_SDOT 1
+
+int charsiu_cpu_sdot(void)
+{
+	static int v = -1;
+
+	if (v < 0)
+		v = charsiu_env_flag("CHARSIU_CPU_SDOT", 1) &&
+		    (getauxval(AT_HWCAP) & HWCAP_ASIMDDP) != 0;
+	return v;
+}
+
+static inline float h2f_hw(uint16_t h)
+{
+	__fp16 f;
+
+	memcpy(&f, &h, 2);
+	return (float)f;
+}
+
+#define SDOT_FN __attribute__((target("arch=armv8.2-a+dotprod")))
+
+/* four block sums, one a lane, exactly */
+SDOT_FN static inline int32x4_t sdot_reduce4(int32x4_t a0, int32x4_t a1,
+					     int32x4_t a2, int32x4_t a3)
+{
+	return vpaddq_s32(vpaddq_s32(a0, a1), vpaddq_s32(a2, a3));
+}
+
+SDOT_FN static inline int32x4_t sdot_q4_0(const struct block_q4_0 *b,
+					  int8x16_t x0, int8x16_t x1)
+{
+	const uint8x16_t m4 = vdupq_n_u8(0x0f);
+	const int8x16_t eight = vdupq_n_s8(8);
+	uint8x16_t p = vld1q_u8(b->qs);
+	int8x16_t lo = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(p, m4)), eight);
+	int8x16_t hi = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(p, 4)), eight);
+
+	return vdotq_s32(vdotq_s32(vdupq_n_s32(0), lo, x0), hi, x1);
+}
+
+SDOT_FN static inline int32x4_t sdot_q8_0(const struct block_q8_0 *b,
+					  int8x16_t x0, int8x16_t x1)
+{
+	return vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(b->qs), x0),
+			 vld1q_s8(b->qs + 16), x1);
+}
+
+/*
+ * One row, the tail of a range that is not a multiple of four: the scalar
+ * kernel's expression with SDOT for the integer part.
+ */
+SDOT_FN static float sdot_row_q4_0(const struct block_q4_0 *b,
+				   const struct charsiu_act *a, uint64_t nb)
+{
+	float s = 0.0f;
+
+	for (uint64_t i = 0; i < nb; i++) {
+		int8x16_t x0 = vld1q_s8(a->q + i * 32);
+		int8x16_t x1 = vld1q_s8(a->q + i * 32 + 16);
+
+		s += h2f_hw(b[i].d) * a->d[i] *
+		     (float)vaddvq_s32(sdot_q4_0(&b[i], x0, x1));
+	}
+	return s;
+}
+
+SDOT_FN static float sdot_row_q8_0(const struct block_q8_0 *b,
+				   const struct charsiu_act *a, uint64_t nb)
+{
+	float s = 0.0f;
+
+	for (uint64_t i = 0; i < nb; i++) {
+		int8x16_t x0 = vld1q_s8(a->q + i * 32);
+		int8x16_t x1 = vld1q_s8(a->q + i * 32 + 16);
+
+		s += h2f_hw(b[i].d) * a->d[i] *
+		     (float)vaddvq_s32(sdot_q8_0(&b[i], x0, x1));
+	}
+	return s;
+}
+
+/* the four rows' half scales of block i, as one float32x4 */
+#define SDOT_SCALES4(b0, b1, b2, b3, i) ({				\
+	uint16x4_t _h = vdup_n_u16((b0)[i].d);				\
+	_h = vset_lane_u16((b1)[i].d, _h, 1);				\
+	_h = vset_lane_u16((b2)[i].d, _h, 2);				\
+	_h = vset_lane_u16((b3)[i].d, _h, 3);				\
+	vcvt_f32_f16(vreinterpret_f16_u16(_h)); })
+
+#define SDOT_ROWS(T, BYTES, KERN, ROW)					\
+SDOT_FN static void sdot_rows_##T(const uint8_t *base, uint64_t nc,	\
+				  const struct charsiu_act *a,		\
+				  float *y, uint64_t r0, uint64_t n)	\
+{									\
+	const uint64_t nb = nc / 32, rs = nb * (BYTES);			\
+	uint64_t r = 0;							\
+									\
+	for (; r + 4 <= n; r += 4) {					\
+		const struct block_##T *b0 = (const void *)(base + (r0 + r) * rs); \
+		const struct block_##T *b1 = (const void *)((const uint8_t *)b0 + rs); \
+		const struct block_##T *b2 = (const void *)((const uint8_t *)b1 + rs); \
+		const struct block_##T *b3 = (const void *)((const uint8_t *)b2 + rs); \
+		float32x4_t s = vdupq_n_f32(0.0f);			\
+									\
+		for (uint64_t i = 0; i < nb; i++) {			\
+			int8x16_t x0 = vld1q_s8(a->q + i * 32);		\
+			int8x16_t x1 = vld1q_s8(a->q + i * 32 + 16);	\
+			int32x4_t t = sdot_reduce4(KERN(&b0[i], x0, x1), \
+						   KERN(&b1[i], x0, x1), \
+						   KERN(&b2[i], x0, x1), \
+						   KERN(&b3[i], x0, x1)); \
+			float32x4_t d = vmulq_n_f32(SDOT_SCALES4(b0, b1, b2, b3, i), \
+						    a->d[i]);		\
+									\
+			s = vaddq_f32(s, vmulq_f32(d, vcvtq_f32_s32(t))); \
+		}							\
+		vst1q_f32(y + r0 + r, s);				\
+	}								\
+	for (; r < n; r++)						\
+		y[r0 + r] = ROW((const struct block_##T *)		\
+				(base + (r0 + r) * rs), a, nb);		\
+}
+
+SDOT_ROWS(q4_0, 18, sdot_q4_0, sdot_row_q4_0)
+
+/*
+ * q6_K, one row: the NEON kernel's loop with SDOT for each sixteen-weight run
+ * and FCVT for the half. Same expression, same order, same bits. It is the
+ * tied head of Qwen3-1.7B (255 MB of a 1050 MB decode token).
+ */
+SDOT_FN static float sdot_row_q6_K(const struct block_q6_K *b,
+				   const struct charsiu_act *a, uint64_t nb)
+{
+	const uint8x16_t m4 = vdupq_n_u8(0x0f);
+	const uint8x16_t m3 = vdupq_n_u8(0x03);
+	const int8x16_t bias = vdupq_n_s8(32);
+	float s = 0.0f;
+
+	for (uint64_t i = 0; i < nb; i++) {
+		float d = h2f_hw(b[i].d);
+
+		for (unsigned n = 0; n < 2; n++) {
+			const uint8_t *ql = b[i].ql + n * 64;
+			const uint8_t *qh = b[i].qh + n * 32;
+			const int8_t *sc = b[i].scales + n * 8;
+			const int8_t *xq = a->q + i * 256 + n * 128;
+			const float *xd = a->d + i * 8 + n * 4;
+
+			for (unsigned g = 0; g < 2; g++) {
+				unsigned l0 = g * 16;
+				uint8x16_t p0 = vld1q_u8(ql + l0);
+				uint8x16_t p1 = vld1q_u8(ql + 32 + l0);
+				uint8x16_t hb = vld1q_u8(qh + l0);
+				int8x16_t q[4];
+
+				q[0] = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(
+					vandq_u8(p0, m4),
+					vshlq_n_u8(vandq_u8(hb, m3), 4))), bias);
+				q[1] = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(
+					vandq_u8(p1, m4),
+					vshlq_n_u8(vandq_u8(vshrq_n_u8(hb, 2), m3), 4))), bias);
+				q[2] = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(
+					vshrq_n_u8(p0, 4),
+					vshlq_n_u8(vandq_u8(vshrq_n_u8(hb, 4), m3), 4))), bias);
+				q[3] = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(
+					vshrq_n_u8(p1, 4),
+					vshlq_n_u8(vandq_u8(vshrq_n_u8(hb, 6), m3), 4))), bias);
+
+				for (unsigned t = 0; t < 4; t++)
+					s += d * (float)sc[g + 2 * t] * xd[t] *
+					     (float)vaddvq_s32(vdotq_s32(
+						vdupq_n_s32(0), q[t],
+						vld1q_s8(xq + t * 32 + l0)));
+			}
+		}
+	}
+	return s;
+}
+SDOT_ROWS(q8_0, 34, sdot_q8_0, sdot_row_q8_0)
+
+#else
+int charsiu_cpu_sdot(void)
+{
+	return 0;
+}
+#endif
+
 /*
  * M activations against one weight, reading the weight ONCE.
  *
@@ -1954,6 +2209,26 @@ void gguf_matvec(const struct gguf_tensor *w, const struct charsiu_act *a,
 	 * as a float either way.
 	 */
 	if (a->quantised) {
+#ifdef CHARSIU_HAVE_SDOT
+		if (charsiu_cpu_sdot() && nc % 32 == 0) {
+			if (w->type == GGML_Q4_0) {
+				sdot_rows_q4_0(base, nc, a, y, row0, nrows);
+				return;
+			}
+			if (w->type == GGML_Q8_0) {
+				sdot_rows_q8_0(base, nc, a, y, row0, nrows);
+				return;
+			}
+			if (w->type == GGML_Q6_K && nc % 256 == 0) {
+				for (uint64_t r = 0; r < nrows; r++)
+					y[row0 + r] = sdot_row_q6_K(
+						(const struct block_q6_K *)
+						(base + (row0 + r) * nc / 256 * 210),
+						a, nc / 256);
+				return;
+			}
+		}
+#endif
 		switch (w->type) {
 		case GGML_Q8_0:
 			for (uint64_t r = 0; r < nrows; r++)
@@ -2013,6 +2288,16 @@ void gguf_matvec(const struct gguf_tensor *w, const struct charsiu_act *a,
 	}
 }
 
+/* CHARSIU_ROW_F32_SCALAR=1: gguf_row_f32's scalar loops, the control */
+static int row_f32_scalar(void)
+{
+	static int v = -1;
+
+	if (v < 0)
+		v = charsiu_env_flag("CHARSIU_ROW_F32_SCALAR", 0);
+	return v;
+}
+
 void gguf_row_f32(const struct gguf_tensor *w, uint64_t row, float *dst)
 {
 	uint64_t nc = w->ne[0];
@@ -2036,9 +2321,37 @@ void gguf_row_f32(const struct gguf_tensor *w, uint64_t row, float *dst)
 			dst[i] = bf16_to_float(r[i]);
 		break;
 	}
+	/*
+	 * Q8_0 and Q4_0 are the formats staging dequantises a whole model of
+	 * (npu_tensor_build, a row at a time), and the scalar loops were not
+	 * vectorised by the compiler. The NEON forms compute the same products:
+	 * a small integer converts to float exactly, and d * that is the one
+	 * rounding either way. tests/row_f32_neon.c holds them to the scalar
+	 * loops (CHARSIU_ROW_F32_SCALAR=1) bit for bit.
+	 */
 	case GGML_Q8_0: {
 		const struct block_q8_0 *b = (const void *)(base + row * nc / 32 * 34);
 
+#if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
+		if (!row_f32_scalar()) {
+			for (uint64_t i = 0; i < nc / 32; i++) {
+				float32x4_t d = vdupq_n_f32(half_to_float(b[i].d));
+				float *o = dst + i * 32;
+
+				for (unsigned h = 0; h < 2; h++) {
+					int8x16_t q = vld1q_s8(b[i].qs + h * 16);
+					int16x8_t lo = vmovl_s8(vget_low_s8(q));
+					int16x8_t hi = vmovl_s8(vget_high_s8(q));
+
+					vst1q_f32(o + h * 16 + 0, vmulq_f32(d, vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo)))));
+					vst1q_f32(o + h * 16 + 4, vmulq_f32(d, vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo)))));
+					vst1q_f32(o + h * 16 + 8, vmulq_f32(d, vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi)))));
+					vst1q_f32(o + h * 16 + 12, vmulq_f32(d, vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi)))));
+				}
+			}
+			break;
+		}
+#endif
 		for (uint64_t i = 0; i < nc / 32; i++) {
 			float d = half_to_float(b[i].d);
 
@@ -2050,6 +2363,32 @@ void gguf_row_f32(const struct gguf_tensor *w, uint64_t row, float *dst)
 	case GGML_Q4_0: {
 		const struct block_q4_0 *b = (const void *)(base + row * nc / 32 * 18);
 
+#if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
+		if (!row_f32_scalar()) {
+			const int8x16_t eight = vdupq_n_s8(8);
+
+			for (uint64_t i = 0; i < nc / 32; i++) {
+				float32x4_t d = vdupq_n_f32(half_to_float(b[i].d));
+				uint8x16_t q = vld1q_u8(b[i].qs);
+				int8x16_t nib[2] = {
+					vsubq_s8(vreinterpretq_s8_u8(vandq_u8(q, vdupq_n_u8(0x0f))), eight),
+					vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(q, 4)), eight),
+				};
+				float *o = dst + i * 32;
+
+				for (unsigned h = 0; h < 2; h++) {
+					int16x8_t lo = vmovl_s8(vget_low_s8(nib[h]));
+					int16x8_t hi = vmovl_s8(vget_high_s8(nib[h]));
+
+					vst1q_f32(o + h * 16 + 0, vmulq_f32(d, vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo)))));
+					vst1q_f32(o + h * 16 + 4, vmulq_f32(d, vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo)))));
+					vst1q_f32(o + h * 16 + 8, vmulq_f32(d, vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi)))));
+					vst1q_f32(o + h * 16 + 12, vmulq_f32(d, vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi)))));
+				}
+			}
+			break;
+		}
+#endif
 		for (uint64_t i = 0; i < nc / 32; i++) {
 			float d = half_to_float(b[i].d);
 

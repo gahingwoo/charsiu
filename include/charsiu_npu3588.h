@@ -115,6 +115,20 @@ unsigned npu3588_matmul_group(struct npu3588 *r, const struct npu_tensor *const 
 			      unsigned n, const float *X, unsigned m, float *const *Ys);
 
 /*
+ * npu3588_matmul_group's round in two halves, so the CPU can work while the
+ * device runs it (the prompt pipeline). _begin quantises m rows of X (m at
+ * most npu3588_rows_a_job, one round), packs and submits them, and returns
+ * the mask of members taken, 0 for none (nothing in flight, nothing written).
+ * _end waits, sums and dequantises into the Ys given to _begin, bit for bit
+ * npu3588_matmul_group's, and returns 0; -1 means the round failed, the
+ * backend is off and the caller recomputes every member taken. One round in
+ * flight at a time; every other entry refuses until its _end.
+ */
+unsigned npu3588_group_begin(struct npu3588 *r, const struct npu_tensor *const *ts,
+			     unsigned n, const float *X, unsigned m, float *const *Ys);
+int npu3588_group_end(struct npu3588 *r);
+
+/*
  * Pack t now (at load) rather than on its first call. 0 if it is packed,
  * -1 if this backend refuses it; either way a later call behaves as it would
  * have. The time goes to the open column of the close() summary.
