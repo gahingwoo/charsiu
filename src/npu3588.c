@@ -253,12 +253,21 @@ struct npu3588 {
 	int prof;
 	double pt[6];
 	/*
-	 * CHARSIU_NPU3588_CPU_FRAC=f (default 0, off; 0 .. 1): a decode call's
+	 * CHARSIU_NPU3588_CPU_FRAC=f (default 0.35; 0 is off; 0 .. 1): a decode call's
 	 * tensors give about f of every core's channels, in groups of 32, to
 	 * the CPU, which computes them on the pool between the submits and the
 	 * waits -- the time the A76s otherwise spend blocked on the fence.
-	 * CHARSIU_NPU3588_CPU_FRAC_HEAD (default: CPU_FRAC) is the same for a
-	 * tensor wider than CPU_HEAD_N (the output head). The CPU's dot product
+	 * CHARSIU_NPU3588_CPU_FRAC_HEAD (default 0) is the same for a tensor
+	 * wider than CPU_HEAD_N (the output head).
+	 *
+	 * r462, TaishanPi 4M, no taskset, -t 4, 164-token prompt, -n 128, 3
+	 * interleaved reps, text and charsiu_ppl fnv64 identical at every f:
+	 * Qwen3-0.6B 32.03-32.07 tok/s at 0, 32.43-32.79 at 0.1, 32.54-32.88 at
+	 * 0.2, 33.51-33.94 at 0.35, 33.00-33.46 at 0.5; Qwen3-1.7B 13.97-14.05
+	 * at 0, 14.40-14.64 at 0.35, 13.82-14.07 at 0.5. The head at 0.2 did not
+	 * add to 0.2 alone. The CPU's share at 0.35 is ~127 us a call (0.6B),
+	 * ~410 (1.7B): the fixed part of the NPU's wait, not its bandwidth, is
+	 * what it hides, so the gain is a few percent and peaks below 0.5. The CPU's dot product
 	 * is the int8 x int8 -> int32 sum of the same codes, exact in any
 	 * order, and the dequant is dequant_row's, so the bits do not move.
 	 * hyb_dot: SDOT is there (HWCAP_ASIMDDP); without it the widening
@@ -986,8 +995,9 @@ struct npu3588 *npu3588_open(void)
 	 * --verify at chunk widths 2, 4 and 6. 0 turns it off.
 	 */
 	r->stream_rows = env_uint("CHARSIU_NPU3588_STREAM_ROWS", 8, 0, 16, 1);
-	r->cpu_frac = env_frac("CHARSIU_NPU3588_CPU_FRAC", 0.0);
-	r->cpu_frac_head = env_frac("CHARSIU_NPU3588_CPU_FRAC_HEAD", r->cpu_frac);
+	/* r462: 0.35 of the layers, none of the head (see the struct) */
+	r->cpu_frac = env_frac("CHARSIU_NPU3588_CPU_FRAC", 0.35);
+	r->cpu_frac_head = env_frac("CHARSIU_NPU3588_CPU_FRAC_HEAD", 0.0);
 	r->hyb_dot = cpu_has_dot();
 	{
 		const char *e = getenv("CHARSIU_NPU_SPIN_US");
@@ -2073,7 +2083,13 @@ struct cpu_ctx {
 #define CPU_ITEM 8u
 
 #if defined(__aarch64__)
-__attribute__((target("+dotprod")))
+/* SDOT through asm: GCC 12's arm_neon.h will not inline vdotq_s32 into a
+ * function whose target attribute adds dotprod, so the instruction is
+ * written out and the assembler told the extension is there. Only reached
+ * when HWCAP_ASIMDDP says the CPU has it. */
+#define SDOT(acc, a, b) \
+	__asm__(".arch armv8.2-a+dotprod\n\tsdot %0.4s, %1.16b, %2.16b" \
+		: "+w"(acc) : "w"(a), "w"(b))
 static void dot_rows_sdot(const int8_t *w, size_t stride, unsigned nr,
 			  const int8_t *x, unsigned k, int32_t *out)
 {
@@ -2083,13 +2099,13 @@ static void dot_rows_sdot(const int8_t *w, size_t stride, unsigned nr,
 		int32_t s;
 
 		for (; i + 64 <= k; i += 64) {
-			a0 = vdotq_s32(a0, vld1q_s8(w + i), vld1q_s8(x + i));
-			a1 = vdotq_s32(a1, vld1q_s8(w + i + 16), vld1q_s8(x + i + 16));
-			a2 = vdotq_s32(a2, vld1q_s8(w + i + 32), vld1q_s8(x + i + 32));
-			a3 = vdotq_s32(a3, vld1q_s8(w + i + 48), vld1q_s8(x + i + 48));
+			SDOT(a0, vld1q_s8(w + i), vld1q_s8(x + i));
+			SDOT(a1, vld1q_s8(w + i + 16), vld1q_s8(x + i + 16));
+			SDOT(a2, vld1q_s8(w + i + 32), vld1q_s8(x + i + 32));
+			SDOT(a3, vld1q_s8(w + i + 48), vld1q_s8(x + i + 48));
 		}
 		for (; i + 16 <= k; i += 16)
-			a0 = vdotq_s32(a0, vld1q_s8(w + i), vld1q_s8(x + i));
+			SDOT(a0, vld1q_s8(w + i), vld1q_s8(x + i));
 		s = vaddvq_s32(vaddq_s32(vaddq_s32(a0, a1), vaddq_s32(a2, a3)));
 		for (; i < k; i++)
 			s += (int32_t)w[i] * (int32_t)x[i];
