@@ -61,8 +61,14 @@ MODELS="${CHARSIU_MODELS:-$CHARSIU_HOME/models}"
 SYSMODELS=$CHARSIU_SYS_MODELS
 
 
-have_model() { [ -n "$(all_models | head -1)" ]; }
-configured() { m=$(ini_get model path); [ -n "$m" ] && [ -f "$m" ]; }
+# THE CONFIGURED MODEL IS THE TEST, AND IT IS RESOLVED THE WAY THE RUNNER
+# RESOLVES IT. This also asked for a model in the models directories, so a
+# config naming a file anywhere else sent a bare `charsiu` back to the guided
+# setup every time, with the model it had just been pointed at sitting there.
+configured() {
+	m=$(ini_get model path)
+	[ -n "$m" ] && [ -n "$(resolve_model "$m")" ]
+}
 
 # update_notice: one line on stderr when a newer charsiu is known, for a
 # person at a terminal only. Scripts, pipes and `charsiu serve` never see it,
@@ -79,11 +85,12 @@ update_notice() {
 
 usage() {
 cat <<USAGE
-charsiu $VERSION, an open LLM runtime for the RK3576 NPU
+charsiu $VERSION, an open LLM runtime for the RK3576 and RK3588 NPUs
 
   $SELF                       the home screen: chat, models, settings, doctor
                               (the guided setup on a new board)
   $SELF chat                  a conversation, straight away
+                              (type / for the commands, Ctrl-C stops a reply)
   $SELF "what is a bandgap"   ask once and exit
   $SELF -p "..."              print mode; reads a pipe:  cat f | $SELF -p "sum up"
   $SELF --image FILE "..."    ask about a picture; needs a model that sees,
@@ -146,7 +153,7 @@ esac
 # ---------------------------------------------------------------------------
 # No subcommand. Decide between the guided screen and a conversation.
 # ---------------------------------------------------------------------------
-if [ $# -eq 0 ] && { ! configured || ! have_model; }; then
+if [ $# -eq 0 ] && ! configured; then
 	# Not an error and not a lecture. A board with nothing on it should walk
 	# somebody through it, once, and never mention it again.
 	_b=$(need_bin charsiu-config) || exit; exec "$_b" --setup
