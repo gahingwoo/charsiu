@@ -108,8 +108,8 @@ static int cbuf_refuses(uint32_t con0, uint32_t wsize1, unsigned w, unsigned h,
 
 	if (atom < 2)
 		atom = 2;
-	if (db + wb != 12 || (con0 & (3u << 12))) {
-		*why = "CNA_CBUF_CON0 is not a 12-bank split without reuse";
+	if (db + wb != 12 || (con0 & (1u << 13))) {
+		*why = "CNA_CBUF_CON0 is not a 12-bank split without weight reuse";
 		return -1;
 	}
 	if (wsize1 != k) {
@@ -258,6 +258,23 @@ static int sim_task_f16(const uint64_t *words, size_t n, rk3588_sim_resolve res,
 	}
 	free(X);
 	free(row);
+	return 0;
+}
+
+/*
+ * What a task leaves in the data banks, for DATA_REUSE: the input address,
+ * CNA_DATA_SIZE0 and 1, the data bank count. key[4] is 1 when the task
+ * itself asks to reuse what is there. 0 on success.
+ */
+int rk3588_sim_input_key(const uint64_t *words, size_t n, uint32_t key[5])
+{
+	uint32_t con0 = 0;
+
+	if (!reg_last(words, n, 0x1070, &key[0]) || !reg_last(words, n, 0x1020, &key[1]) ||
+	    !reg_last(words, n, 0x1024, &key[2]) || !reg_last(words, n, 0x1040, &con0))
+		return -1;
+	key[3] = con0 & 0xf;
+	key[4] = (con0 >> 12) & 1;
 	return 0;
 }
 

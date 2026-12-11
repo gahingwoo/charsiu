@@ -97,6 +97,16 @@ struct rk3588_mm {
 	 * are). Not run on a board by charsiu yet.
 	 */
 	unsigned f16;
+
+	/*
+	 * data_reuse: CNA_CBUF_CON0 DATA_REUSE (bit 12). The CNA does not fetch
+	 * the input again; it reads what the previous task on this core left in
+	 * the data banks. Legal only when that task read the same input (same
+	 * address, same cube, same data banks), which the caller knows and the
+	 * emitter cannot. rocket-userspace carries the same bit
+	 * (cna_desc.data_reuse); ggml-rocket reports +7% from it.
+	 */
+	unsigned data_reuse;
 };
 
 #define RK3588_STREAM_NMAX 4096u
