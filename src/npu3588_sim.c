@@ -30,8 +30,13 @@
  * DPU_DST_SURF_STRIDE agreeing with that cube; whether the CNA reads a wide
  * cube that way at every M is the board's question (rk3588_gemm_bench).
  *
- * Only the int32 arm: anything else is refused with a reason, not
- * approximated.
+ * The int32 arm, and the fp16 arm (rk3588_mm.f16, fp16 in, fp32 out): the
+ * input cube C2 = 8 halves, ((c / 8) * h + y) * 8 + c % 8; the weights
+ * (N/16, K/32, 16, 32); the output the same C2 = 4 cube of fp32 the int32
+ * arm writes. The fp16 sum is taken in fp32 in ascending K, which is a
+ * reference for where the bytes go, not a model of the MAC's rounding: the
+ * board compares against fp32 with a tolerance. Anything else is refused
+ * with a reason, not approximated.
  */
 #include <stdlib.h>
 #include <string.h>
@@ -127,6 +132,135 @@ static int cbuf_refuses(uint32_t con0, uint32_t wsize1, unsigned w, unsigned h,
 #define NEED(reg, var) \
 	do { if (!reg_last(words, n, (reg), &(var))) { *why = "a register the program needs is not written"; return -1; } } while (0)
 
+static float half_to_float(uint16_t h)
+{
+#if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
+	__fp16 f;
+
+	memcpy(&f, &h, sizeof(f));
+	return (float)f;
+#else
+	uint32_t s = (uint32_t)(h & 0x8000) << 16, e = (h >> 10) & 0x1f, m = h & 0x3ff, u;
+	float f;
+
+	if (e == 0) {
+		if (!m) {
+			u = s;
+		} else {
+			e = 127 - 15 + 1;
+			while (!(m & 0x400)) {
+				m <<= 1;
+				e--;
+			}
+			u = s | (e << 23) | ((m & 0x3ff) << 13);
+		}
+	} else if (e == 31) {
+		u = s | 0x7f800000u | (m << 13);
+	} else {
+		u = s | ((e + 127 - 15) << 23) | (m << 13);
+	}
+	memcpy(&f, &u, sizeof(f));
+	return f;
+#endif
+}
+
+#define F16_FMT ((5u << 29) | (2u << 26) | 2u)
+
+/* the fp16 arm: the same register reads, fp16 widths and gen_matmul_fp16's rules */
+static int sim_task_f16(const uint64_t *words, size_t n, rk3588_sim_resolve res,
+			void *ctx, const char **why)
+{
+	uint32_t size0 = 0, size1 = 0, wsize0 = 0, wsize1 = 0, chan = 0, con0 = 0;
+	uint32_t con1 = 0, misc = 0, bs = 0, bn = 0, ew = 0, brdma = 0, cvt_scale = 0;
+	uint32_t line = 0, dsurf = 0, dout0 = 0, in_addr = 0, w_addr = 0, out_addr = 0;
+	const size_t bank = 32768;
+	unsigned w, h, k, nch, db, wb;
+	size_t out_surf, in_len, w_len, out_len;
+	const uint16_t *in, *wt;
+	uint8_t *out;
+	float *X, *row;
+
+	NEED(0x1020, size0);   NEED(0x1024, size1);   NEED(0x1030, wsize0);
+	NEED(0x1034, wsize1);  NEED(0x403c, chan);    NEED(0x1040, con0);
+	NEED(0x100c, con1);    NEED(0x3010, misc);    NEED(0x4040, bs);
+	NEED(0x4060, bn);      NEED(0x4070, ew);      NEED(0x501c, brdma);
+	NEED(0x4084, cvt_scale); NEED(0x107c, line);  NEED(0x4024, dsurf);
+	NEED(0x3014, dout0);
+	NEED(0x1070, in_addr); NEED(0x1110, w_addr);  NEED(0x4020, out_addr);
+	if (con1 != ((2u << 7) | (2u << 4)) || misc != ((2u << 8) | 1)) {
+		*why = "an fp32-out program whose CNA or CORE precision is not fp16";
+		return -1;
+	}
+	if (!(bs & 1) || !(bn & 1) || !(ew & 1) || brdma || cvt_scale != 1) {
+		*why = "not the plain fp16 program (a DPU stage, the bias read or a convert is live)";
+		return -1;
+	}
+	w = size0 >> 16;
+	h = size0 & 0xffff;
+	k = (size1 >> 16) + 1;
+	nch = (chan >> 16) + 1;
+	if (w != 1 || !h || h % 4 || (size1 & 0xffff) != k || k % 32 || nch % 16 ||
+	    (chan & 0xffff) + 1 != nch) {
+		*why = "not w = 1, M % 4, K % 32, N % 16";
+		return -1;
+	}
+	if (dout0 != ((h - 1) << 16) || line != 4 || (size_t)(dsurf >> 4) != h) {
+		*why = "a size or stride is not the packed 1 x M cube";
+		return -1;
+	}
+	if (wsize0 != k * 2 * nch || wsize1 != k * 2) {
+		*why = "CNA_WEIGHT_SIZE0/1 are not the fp16 weight bytes";
+		return -1;
+	}
+	db = con0 & 0xf;
+	wb = (con0 >> 4) & 0xf;
+	if (db + wb != 12 || (con0 & (3u << 12)) ||
+	    db < ((size_t)h * k * 2 + bank - 1) / bank ||
+	    wb < ((size_t)nch * k * 2 + bank - 1) / bank) {
+		*why = "the input and the weights are not both resident in their banks";
+		return -1;
+	}
+	out_surf = (size_t)h * 16;
+	in_len = (size_t)h * k * 2;
+	w_len = (size_t)nch * k * 2;
+	out_len = (size_t)(nch / 4 - 1) * out_surf + (size_t)h * 16;
+	in = res(ctx, in_addr, in_len, 0);
+	wt = res(ctx, w_addr, w_len, 0);
+	out = res(ctx, out_addr, out_len, 1);
+	if (!in || !wt || !out) {
+		*why = !in ? "the input range is outside every input buffer of the job"
+		     : !wt ? "the weight range is outside every input buffer of the job"
+		     : "the output range is outside every output buffer of the job";
+		return -1;
+	}
+	X = malloc((size_t)h * k * sizeof(*X));
+	row = malloc((size_t)k * sizeof(*row));
+	if (!X || !row) {
+		free(X); free(row);
+		*why = "out of memory";
+		return -1;
+	}
+	for (unsigned y = 0; y < h; y++)
+		for (unsigned c = 0; c < k; c++)
+			X[(size_t)y * k + c] = half_to_float(in[((size_t)(c / 8) * h + y) * 8 + c % 8]);
+	for (unsigned o = 0; o < nch; o++) {
+		for (unsigned c = 0; c < k; c++)
+			row[c] = half_to_float(wt[(size_t)(o / 16) * 16 * k + (size_t)(c / 32) * 512 +
+						  (o % 16) * 32 + c % 32]);
+		for (unsigned y = 0; y < h; y++) {
+			float acc = 0.0f;
+
+			for (unsigned c = 0; c < k; c++)
+				acc += X[(size_t)y * k + c] * row[c];
+			memcpy(out + (o / 4) * out_surf + (size_t)y * 16 + (o % 4) * 4,
+			       &acc, sizeof(acc));
+		}
+	}
+	free(X);
+	free(row);
+	return 0;
+}
+
 int rk3588_sim_task(const uint64_t *words, size_t n, rk3588_sim_resolve res,
 		    void *ctx, const char **why)
 {
@@ -159,7 +293,9 @@ int rk3588_sim_task(const uint64_t *words, size_t n, rk3588_sim_resolve res,
 		return -1;
 	}
 
-	/* the int32 arm and nothing else: the raw accumulator, nothing after it */
+	if (fmt == F16_FMT)
+		return sim_task_f16(words, n, res, ctx, why);
+	/* the int32 arm: the raw accumulator, nothing after it */
 	if (fmt != 4u << 29 || !(bs & 1) || !(bn & 1) || !(ew & 1) || brdma ||
 	    !(cvt0 & 1) || cvt_off || cvt_scale != 1 || cvt_shift) {
 		*why = "not the int32-out program (a DPU stage, the bias read or a convert is live)";

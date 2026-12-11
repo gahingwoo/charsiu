@@ -4,7 +4,7 @@
  * The RK3588 stream as text, one 64-bit word a line, for diffing it against
  * another encoder's (tools/rk3588_rku_diff.sh does rocket-userspace's).
  *
- *   rk3588_emit_dump [--i32] [--slack S] [--w W] [--stream] M K N
+ *   rk3588_emit_dump [--i32] [--slack S] [--w W] [--stream] [--f16] M K N
  *
  * --stream lets the weights stream through the CBUF (rk3588_mm.stream), so
  * the one task covers up to RK3588_STREAM_NMAX channels.
@@ -47,13 +47,15 @@ int main(int argc, char **argv)
 			mm.in_slack = (unsigned)atoi(argv[++a]);
 		else if (!strcmp(argv[a], "--stream"))
 			mm.stream = 1;
+		else if (!strcmp(argv[a], "--f16"))
+			mm.f16 = 1;
 		else if (!strcmp(argv[a], "--w") && a + 1 < argc)
 			w = (unsigned)atoi(argv[++a]);
 		else
 			break;
 	}
 	if (argc - a != 3 || !w) {
-		fprintf(stderr, "usage: rk3588_emit_dump [--i32] [--slack S] [--w W] [--stream] M K N\n");
+		fprintf(stderr, "usage: rk3588_emit_dump [--i32] [--slack S] [--w W] [--stream] [--f16] M K N\n");
 		return 2;
 	}
 	m = (unsigned)atoi(argv[a]);
@@ -65,7 +67,7 @@ int main(int argc, char **argv)
 	}
 	mm.w = w;
 	mm.h = m / w;
-	nt = rk3588_max_tile_n(&mm);
+	nt = mm.f16 ? 0 : rk3588_max_tile_n(&mm);
 	if (nt && nt < mm.n) {
 		fprintf(stderr, "rk3588_emit_dump: N %u tiled, this is the first tile of %u\n",
 			mm.n, nt);
