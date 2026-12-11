@@ -166,6 +166,10 @@ struct r88_rc {
 /* the alternate scratch sets a call may swap in, below */
 enum { SCR_BIG, SCR_BATCH, SCR_ALT };
 
+/* CHARSIU_NPU3588_SIZED's classes: 64 KiB to 16 MiB in half octaves */
+#define SZ_CLASSES 17u
+#define SZ_BASE    (64u << 10)
+
 struct r88_core {
 	struct charsiu_device *dev;          /* NULL in the simulator */
 	struct charsiu_bo in, out, reg;      /* scratch, grown, never shrunk */
@@ -180,6 +184,12 @@ struct r88_core {
 	 * _group). Decode's in, out and reg are then sized by decode alone.
 	 */
 	struct r88_scr alt[SCR_ALT];
+	/*
+	 * CHARSIU_NPU3588_SIZED=1: a batched call's in and out from the class
+	 * its own bytes fall in (sized_class), so o and down stop paying
+	 * gate+up's sync. See sets_enter.
+	 */
+	struct charsiu_bo bin[SZ_CLASSES], bout[SZ_CLASSES];
 	struct charsiu_task *tasks;          /* this core's job of this call */
 	unsigned taskcap, ntask;
 	uint32_t ins[1 + NPU3588_GROUP_MAX], outs[2];
@@ -222,6 +232,16 @@ struct r88_core {
 
 struct r88_pend;
 
+/*
+ * The scratch a round runs in: the alternate set swapped in (or -1), and
+ * under CHARSIU_NPU3588_SIZED each core's in and out class (or -1).
+ * sets_enter fills it and swaps them in, sets_leave swaps them back.
+ */
+struct r88_sets {
+	int set;
+	int ci[NPU3588_CORES_MAX], co[NPU3588_CORES_MAX];
+};
+
 struct npu3588 {
 	int sim, dead;
 	unsigned ncores;
@@ -253,7 +273,8 @@ struct npu3588 {
 	 * the two did not cover.
 	 */
 	struct r88_pend *pend;
-	int pend_on, pend_set, pend_fuse;
+	struct r88_sets pend_sets;
+	int pend_on, pend_fuse;
 	unsigned pend_mc, pend_done;
 	float *pend_ys[NPU3588_GROUP_MAX];
 	unsigned long async_jobs, pend_refused;
@@ -296,6 +317,15 @@ struct npu3588 {
 	/* PROF: the out prep that ends every wait, by out size (<64 KiB, <1 MiB, more) */
 	double osync[3];
 	unsigned long nosync[3];
+	/*
+	 * The bytes the syncs of a call walk, summed over calls and cores (the
+	 * simulator counts them too): [0] out's prep at the end of the wait,
+	 * [1] in's fini after packing. A sync is the whole BO, so this is BO
+	 * sizes, not bytes written. Printed under PROF.
+	 */
+	double syncb[2];
+	/* CHARSIU_NPU3588_SIZED: see struct r88_core's bin and bout */
+	int sized;
 	/*
 	 * CHARSIU_NPU3588_LAYOUT: how a BATCHED call's padded M lies on the
 	 * input cube (decode is always w = 1, h = 1 or 4). LAY_H is w = 1 and M on
@@ -972,6 +1002,7 @@ struct npu3588 *npu3588_open(void)
 	r->ncores = cores_from_env();
 	r->prof = charsiu_env_flag("CHARSIU_NPU3588_PROF", 0);
 	r->lean = charsiu_env_flag("CHARSIU_NPU3588_LEAN_SYNC", 1);
+	r->sized = charsiu_env_flag("CHARSIU_NPU3588_SIZED", 1);   /* r476 */
 	layout_from_env(r);
 	r->stream = (int)env_uint("CHARSIU_NPU3588_STREAM", 1, 0, 2, 1);
 	r->stream_nt = env_uint("CHARSIU_NPU3588_STREAM_NT", RK3588_STREAM_NMAX, 32,
@@ -1108,6 +1139,10 @@ void npu3588_close(struct npu3588 *r)
 			hw_free(r, k, &k->aout[p]);
 			hw_free(r, k, &k->areg[p]);
 		}
+		for (unsigned a = 0; a < SZ_CLASSES; a++) {
+			hw_free(r, k, &k->bin[a]);
+			hw_free(r, k, &k->bout[a]);
+		}
 		for (unsigned a = 0; a < SCR_ALT; a++) {
 			hw_free(r, k, &k->alt[a].in);
 			hw_free(r, k, &k->alt[a].out);
@@ -1204,6 +1239,11 @@ void npu3588_report(const struct npu3588 *r)
 					"out %s: %lu, %.1f us each, %.1f ms in all\n",
 					b == 0 ? "< 64 KiB" : b == 1 ? "< 1 MiB" : ">= 1 MiB",
 					r->nosync[b], r->osync[b] * 1e3 / r->nosync[b], r->osync[b]);
+	if (r->prof)
+		fprintf(stderr, "charsiu: rk3588 NPU sync bytes (whole BOs, all cores): out prep "
+			"%.1f MiB, in fini %.1f MiB; sized batched scratch %s "
+			"(CHARSIU_NPU3588_SIZED)\n", r->syncb[0] / 1048576.0,
+			r->syncb[1] / 1048576.0, r->sized ? "on" : "off");
 	if (r->prof) {
 		/* the wait by tensor shape (n x k), summed over tensors of that shape */
 		struct { unsigned n, k; double w; unsigned long c, t; } sh[32];
@@ -1678,6 +1718,7 @@ static void fini_inputs(struct npu3588 *r, unsigned busy, unsigned upto)
 			if (r->core[c].use_reg)
 				hw_fini(r, &r->core[c], &r->core[c].reg);
 			hw_fini(r, &r->core[c], &r->core[c].in);
+			r->syncb[1] += (double)r->core[c].in.size;
 		}
 }
 
@@ -2035,16 +2076,116 @@ static int run_job_set(struct npu3588 *r, struct r88_ent *const *es, unsigned ne
 	return batched ? SCR_BATCH : -1;
 }
 
+/*
+ * CHARSIU_NPU3588_SIZED: the class of a buffer that must hold need bytes,
+ * and that class's size. Class i is SZ_BASE * 2^(i / 2), times sqrt(2) for
+ * an odd i, rounded up to a page: half octaves, so a call's buffer is at
+ * most 1.42 times what it needs, and the sync it pays with it. -1 past the
+ * last class (the call keeps the batched set).
+ */
+static size_t sized_bytes(unsigned i)
+{
+	size_t b = (size_t)SZ_BASE << (i / 2);
+
+	if (i & 1)
+		b = (size_t)((double)b * 1.4142135623730951);
+	return ALIGN_UP(b, 4096);
+}
+
+static int sized_class(size_t need)
+{
+	for (unsigned i = 0; i < SZ_CLASSES; i++)
+		if (need <= sized_bytes(i))
+			return (int)i;
+	return -1;
+}
+
+static void sized_swap(struct r88_core *k, const struct r88_sets *sw, unsigned c)
+{
+	struct charsiu_bo t;
+
+	if (sw->ci[c] >= 0) {
+		t = k->in; k->in = k->bin[sw->ci[c]]; k->bin[sw->ci[c]] = t;
+	}
+	if (sw->co[c] >= 0) {
+		t = k->out; k->out = k->bout[sw->co[c]]; k->bout[sw->co[c]] = t;
+	}
+}
+
+/*
+ * The scratch of a round of these members at m rows, swapped in: the set of
+ * run_job_set, and under CHARSIU_NPU3588_SIZED=1, for a batched round in the
+ * batched set, each core's in and out of the class its own bytes fall in, in
+ * place of the batched set's, which grow to the largest batched round (gate +
+ * up of a full chunk) and charge that size to every batched sync: the out prep
+ * that ends each wait and the in fini after packing (rocket's PREP_BO and
+ * FINI_BO take a handle and sync the whole BO). The bytes the job reads and
+ * writes, and where in the buffer, are the same either way; only the buffers'
+ * addresses change, and a batched round's streams are emitted every call (the
+ * register cache is decode's), so nothing keeps an old address. Each class is
+ * allocated at its full size once and never regrown, so run_job_start's grow
+ * never moves it. The needs are run_job_start's: its in_need and out_need for
+ * a batched round (no diagonal, no CPU share). run_job and the prompt
+ * pipeline (npu3588_group_begin / _end) both bracket a round with
+ * sets_enter / sets_leave, so a round in flight owns what it was packed into.
+ */
+static void sets_enter(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
+		       unsigned m, int batched, struct r88_sets *sw)
+{
+	sw->set = run_job_set(r, es, ne, m, batched);
+	for (unsigned c = 0; c < NPU3588_CORES_MAX; c++)
+		sw->ci[c] = sw->co[c] = -1;
+	if (sw->set >= 0)
+		swap_set(r, (unsigned)sw->set);
+	if (r->sized && sw->set == SCR_BATCH && ne && es[0]->ks <= 64) {
+		unsigned stream = streams_m(r, batched, m), w, h;
+		size_t in_need = 0;
+
+		lay_dims(r, batched, m, &w, &h);
+		for (unsigned s = 0; s < es[0]->ks; s++) {
+			struct rk3588_mm mm = slice_mm(es[0], s, w, h, es[0]->np, stream);
+
+			in_need += ALIGN_UP(rk3588_input_bytes(&mm), 256);
+		}
+		for (unsigned c = 0; c < r->ncores; c++) {
+			struct r88_core *k = &r->core[c];
+			size_t o = 0;
+			int a = sized_class(in_need + IN_MARGIN), b;
+
+			for (unsigned i = 0; i < ne; i++)
+				if (es[i]->cn[c])
+					o += out_bytes(es[i], es[i]->cn[c], w * h, 0);
+			b = sized_class(o + OUT_MARGIN);
+			if (a >= 0 && !k->bin[a].handle &&
+			    hw_alloc(r, k, sized_bytes((unsigned)a), &k->bin[a]))
+				a = -1;
+			if (b >= 0 && !k->bout[b].handle &&
+			    hw_alloc(r, k, sized_bytes((unsigned)b), &k->bout[b]))
+				b = -1;
+			sw->ci[c] = a;
+			sw->co[c] = b;
+			sized_swap(k, sw, c);
+		}
+	}
+}
+
+static void sets_leave(struct npu3588 *r, const struct r88_sets *sw)
+{
+	for (unsigned c = 0; c < r->ncores; c++)
+		sized_swap(&r->core[c], sw, c);
+	if (sw->set >= 0)
+		swap_set(r, (unsigned)sw->set);
+}
+
 static int run_job(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 		   const int8_t *q1, size_t stride, unsigned m, int batched)
 {
-	int set = run_job_set(r, es, ne, m, batched), ret;
+	struct r88_sets sw;
+	int ret;
 
-	if (set >= 0)
-		swap_set(r, (unsigned)set);
+	sets_enter(r, es, ne, m, batched, &sw);
 	ret = run_job_on(r, es, ne, q1, stride, m, batched);
-	if (set >= 0)
-		swap_set(r, (unsigned)set);
+	sets_leave(r, &sw);
 	return ret;
 }
 
@@ -2766,6 +2907,7 @@ static int run_job_finish(struct npu3588 *r, struct r88_pend *p)
 			continue;
 		}
 		nwaited |= 1u << c;
+		r->syncb[0] += (double)r->core[c].out.size;
 	}
 	r->last_wait_ms = now_ms() - tw;
 	if (failed) {
@@ -3287,7 +3429,6 @@ unsigned npu3588_group_begin(struct npu3588 *r, const struct npu_tensor *const *
 	unsigned idx[NPU3588_GROUP_MAX], ne, done = 0;
 	size_t stride;
 	double t0 = now_ms();
-	int set;
 
 	if (!r || r->dead || r->pend_on || !m || m > r->mmax || !n ||
 	    n > NPU3588_GROUP_MAX || !ts[0])
@@ -3304,12 +3445,9 @@ unsigned npu3588_group_begin(struct npu3588 *r, const struct npu_tensor *const *
 	for (unsigned j = 0; j < ne; j++)
 		r->pend_ys[j] = r->fys[j] = Ys[idx[j]];
 	r->fuse_now = r->fuse_deq && npu_out8_mode() <= 0;
-	set = run_job_set(r, es, ne, m, 1);
-	if (set >= 0)
-		swap_set(r, (unsigned)set);
+	sets_enter(r, es, ne, m, 1, &r->pend_sets);
 	if (run_job_start(r, es, ne, r->q1, stride, m, 1, r->pend)) {
-		if (set >= 0)
-			swap_set(r, (unsigned)set);
+		sets_leave(r, &r->pend_sets);
 		r->fuse_now = 0;
 		r->refused += ne;
 		return 0;
@@ -3317,7 +3455,6 @@ unsigned npu3588_group_begin(struct npu3588 *r, const struct npu_tensor *const *
 	for (unsigned j = 0; j < ne; j++)
 		done |= 1u << idx[j];
 	r->pend_on = 1;
-	r->pend_set = set;
 	r->pend_fuse = r->fuse_now;
 	r->pend_mc = m;
 	r->pend_done = done;
@@ -3337,8 +3474,7 @@ int npu3588_group_end(struct npu3588 *r)
 	ne = r->pend->ne;
 	mc = r->pend_mc;
 	rc = run_job_finish(r, r->pend);
-	if (r->pend_set >= 0)
-		swap_set(r, (unsigned)r->pend_set);
+	sets_leave(r, &r->pend_sets);
 	if (rc) {
 		r->fuse_now = 0;
 		r->refused += ne;
