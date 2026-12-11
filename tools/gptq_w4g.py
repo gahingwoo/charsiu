@@ -324,7 +324,9 @@ def main():
                 if do_clip else None
             d0 = charsiu_scales(W, grp)
             d = charsiu_scales(W, grp, shrink)
-            Qr = rtn(W, d0, grp)
+            # the RTN codes are only needed as the control or for the error
+            # report; on the output head they are a second copy of W
+            Qr = rtn(W, d0, grp) if (do_rtn or not noerr) else None
             if do_rtn:
                 Q, d = Qr, d0
             else:
