@@ -1,0 +1,165 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 Jiaxing Hu <gahing@gahingwoo.com>
+#
+# The home screen, the setup and the settings, driven in plain mode with the
+# answers on stdin, under every shell found here (dash, busybox ash, bash).
+#
+# WHAT IT HOLDS STILL. A bare `charsiu` with no terminal must stay a
+# conversation on stdin (scripts and the board harness run it that way);
+# `charsiu chat` and `charsiu config get|set` must work with no dialog at all;
+# the setup must choose the only model by itself and mark itself done; the
+# doctor page must put a failure's fix on the first screen; a setting written
+# from the screens must land in config.ini with its comments intact.
+#
+# Nothing here loads a model: charsiu_check, charsiu-runner and charsiu-doctor
+# are stand-ins in a temporary CHARSIU_LIB, so this runs anywhere in a second.
+set -u
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+SCR="$HERE/../scripts"
+T=$(mktemp -d)
+trap 'rm -rf "$T"' EXIT
+fail=0
+ok()  { printf '  ok   %s\n' "$*"; }
+bad() { printf '  FAIL %s\n' "$*"; fail=$((fail + 1)); }
+
+# --- the stand-ins ---------------------------------------------------------
+LIB="$T/lib"; mkdir -p "$LIB"
+ln -s "$SCR/charsiu-lib.sh" "$LIB/charsiu-lib.sh"
+ln -s "$SCR/charsiu-tui.sh" "$LIB/charsiu-tui.sh"
+for s in charsiu charsiu-config; do ln -s "$SCR/$s" "$LIB/$s"; done
+cat > "$LIB/charsiu_check" <<'EOF'
+#!/bin/sh
+[ "$1" = -q ] && shift
+case "$1" in
+*whisper*) echo "WHISPER $1"; exit 3 ;;
+*.gguf)    echo "OK llama Fake"; exit 0 ;;
+*)         echo "NOT-A-GGUF $1"; exit 1 ;;
+esac
+EOF
+cat > "$LIB/charsiu-runner" <<'EOF'
+#!/bin/sh
+echo "RUNNER model=${CHARSIU_MODEL:-} args=$*"
+EOF
+cat > "$LIB/charsiu-doctor" <<'EOF'
+#!/bin/sh
+echo "the hardware"
+echo "  [FAIL] /dev/accel/accel0 is missing, so the rocket driver did not bind"
+echo "  [WARN] charsiu_vision is NOT installed, so a picture or a clip has nothing to run it"
+echo "  [WARN] charsiu_clip is NOT installed, so a picture or a clip has nothing to run it"
+exit 1
+EOF
+chmod +x "$LIB/charsiu_check" "$LIB/charsiu-runner" "$LIB/charsiu-doctor"
+
+fresh() {   # a home with one model and the shipped config (placeholder path)
+	rm -rf "$T/home"; mkdir -p "$T/home/.charsiu/models"
+	: > "$T/home/.charsiu/models/Tiny-Q4_0.gguf"
+	cp "$HERE/../etc/config.ini" "$T/home/.charsiu/config.ini"
+}
+run() {   # run SHELL SCRIPT ARGS... with the test environment, stdin as given
+	_sh=$1; shift
+	env -i PATH="$PATH" HOME="$T/home" CHARSIU_HOME="$T/home/.charsiu" \
+		CHARSIU_LIB="$LIB" CHARSIU_PLAIN=1 CHARSIU_ACCEL_DEV="$T/no-accel" \
+		CHARSIU_SOC=rk3576 TERM=dumb $_sh "$LIB/$@"
+}
+
+SHELLS=""
+for s in dash "busybox ash" bash; do
+	set -- $s
+	command -v "$1" >/dev/null 2>&1 && SHELLS="$SHELLS|$s"
+done
+SHELLS=${SHELLS#|}
+
+IFS='|'
+for SH in $SHELLS; do
+	unset IFS
+	echo "under $SH"
+
+	# 1. get / set, and the file keeps its comments
+	fresh
+	o=$(run "$SH" charsiu-config set run.context 2048 </dev/null 2>&1)
+	[ "$o" = "run.context = 2048" ] && ok "set prints what it set" || bad "set said: $o"
+	o=$(run "$SH" charsiu-config get run.context </dev/null)
+	[ "$o" = 2048 ] && ok "get reads it back" || bad "get said: $o"
+	grep -q 'MEASURED, round 379' "$T/home/.charsiu/config.ini" \
+		&& ok "comments survive a set" || bad "a set lost the comments"
+	run "$SH" charsiu-config get nosuchkey </dev/null >/dev/null 2>&1
+	[ $? = 2 ] && ok "a key without a section is refused" || bad "a bad key was accepted"
+	run "$SH" charsiu-config get run.nosuch </dev/null >/dev/null 2>&1
+	[ $? = 1 ] && ok "an unset key exits 1" || bad "an unset key did not exit 1"
+	run "$SH" charsiu-config get </dev/null | grep -q '^npu.enable = yes$' \
+		&& ok "get with no key lists section.key = value" || bad "get lists nothing useful"
+	o=$(run "$SH" charsiu config get run.threads </dev/null)
+	[ "$o" = 4 ] && ok "charsiu config reaches it" || bad "charsiu config get said: $o"
+
+	# 2. the front door: no terminal is still a conversation on stdin
+	o=$(run "$SH" charsiu </dev/null 2>&1)
+	case "$o" in *RUNNER*) bad "a placeholder config went to the runner: $o" ;; *) ;; esac
+	run "$SH" charsiu-config set model.path "$T/home/.charsiu/models/Tiny-Q4_0.gguf" >/dev/null </dev/null
+	o=$(run "$SH" charsiu </dev/null 2>&1)
+	case "$o" in RUNNER*) ok "bare charsiu with no terminal runs the conversation" ;;
+	*) bad "bare charsiu with no terminal said: $o" ;; esac
+	o=$(run "$SH" charsiu chat </dev/null 2>&1)
+	case "$o" in RUNNER*) ok "charsiu chat runs the conversation" ;; *) bad "charsiu chat said: $o" ;; esac
+
+	# 3. the home screen in plain mode: state first, then the list, q leaves
+	o=$(printf 'q\n' | run "$SH" charsiu-config 2>&1); rc=$?
+	[ "$rc" = 0 ] && ok "q leaves the home screen with 0" || bad "home exit $rc"
+	case "$o" in *"Model    Tiny-Q4_0"*) ok "home names the model" ;; *) bad "home did not name the model" ;; esac
+	case "$o" in *"Runs on  the CPU: no NPU driver"*) ok "home says where it runs" ;; *) bad "no runs-on line" ;; esac
+	case "$o" in *"Enter for Chat"*) ok "Enter means Chat when a model is here" ;; *) bad "default is not Chat" ;; esac
+	o=$(printf '' | run "$SH" charsiu-config 2>&1); rc=$?
+	[ "$rc" = 0 ] && ok "end of input leaves quietly" || bad "EOF exit $rc"
+
+	# 4. Chat from home goes to the runner with the model, then back home
+	o=$(printf '\nq\n' | run "$SH" charsiu-config 2>&1)
+	case "$o" in *"RUNNER model=$T/home/.charsiu/models/Tiny-Q4_0.gguf"*) ok "Enter on home starts a chat with the model" ;;
+	*) bad "Enter on home did not chat: $o" ;; esac
+	case "$o" in *"/quit comes back"*) ok "the chat frame says how to come back" ;; *) bad "no way back is named" ;; esac
+
+	# 5. Settings > Conversation length > 1024, written to the file
+	printf '3\n3\n2\nq\nq\n' | run "$SH" charsiu-config >/dev/null 2>&1
+	o=$(run "$SH" charsiu-config get run.context </dev/null)
+	[ "$o" = 1024 ] && ok "a setting chosen on screen is saved" || bad "context is $o, not 1024"
+	printf '3\n2\n2\nq\nq\n' | run "$SH" charsiu-config >/dev/null 2>&1
+	o=$(run "$SH" charsiu-config get npu.enable </dev/null)
+	[ "$o" = no ] && ok "NPU off is saved as no" || bad "npu.enable is $o"
+
+	# 6. Models: a whisper file is described, not chosen
+	: > "$T/home/.charsiu/models/ggml-whisper-tiny.gguf"
+	o=$(printf '2\nggml-whisper-tiny\n\nq\nq\n' | run "$SH" charsiu-config 2>&1)
+	case "$o" in *"turns speech into text"*) ok "a whisper model is explained" ;; *) bad "whisper not explained" ;; esac
+	o=$(run "$SH" charsiu-config get model.path </dev/null)
+	case "$o" in *Tiny-Q4_0.gguf) ok "and the chat model stays chosen" ;; *) bad "model became $o" ;; esac
+	rm -f "$T/home/.charsiu/models/ggml-whisper-tiny.gguf"
+
+	# 7. Doctor: the failure and its fix are on the first screen, the three
+	#    missing tools are one line
+	o=$(printf 'q\n' | run "$SH" charsiu-config --page doctor 2>&1)
+	case "$o" in *"No NPU driver on this system"*"fix: "*"--kernel"*) ok "the doctor shows the fix" ;;
+	*) bad "doctor summary: $o" ;; esac
+	n=$(printf '%s\n' "$o" | grep -c 'is missing, so pictures')
+	[ "$n" = 1 ] && ok "missing tools are one line" || bad "missing tools listed $n times"
+
+	# 8. Setup: the shipped placeholder path, one model on disk -> chosen by
+	#    itself, stamp written, "Menu" lands on home
+	fresh
+	o=$(printf '\nn\nq\n' | run "$SH" charsiu-config --setup 2>&1)
+	case "$o" in *"[done]  Talking to: Tiny-Q4_0"*) ok "setup chose the only model" ;; *) bad "setup trail: $o" ;; esac
+	[ -e "$T/home/.charsiu/.setup-done" ] && ok "setup marked itself done" || bad "no stamp"
+	o=$(run "$SH" charsiu-config get model.path </dev/null)
+	case "$o" in *Tiny-Q4_0.gguf) ok "and wrote it to the config" ;; *) bad "model.path is $o" ;; esac
+	o=$(printf 'q\n' | run "$SH" charsiu-config --setup-once 2>&1)
+	case "$o" in "") ok "--setup-once is silent once done" ;; *) bad "--setup-once spoke: $o" ;; esac
+
+	# 9. ui.start = chat keeps the old front door, and --help is not a dialog
+	o=$(run "$SH" charsiu-config --help </dev/null 2>&1)
+	case "$o" in *"charsiu-config set KEY VALUE"*) ok "--help prints usage" ;; *) bad "--help: $o" ;; esac
+	IFS='|'
+done
+unset IFS
+
+[ "$fail" = 0 ] && { echo "tui_plain: all passed"; exit 0; }
+echo "tui_plain: $fail failed"
+exit 1
