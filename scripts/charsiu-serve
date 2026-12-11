@@ -25,6 +25,20 @@ CONF=$(charsiu_conf)
 BIN=$(find_bin charsiu_serve)
 [ -n "$BIN" ] || { echo "charsiu serve: charsiu_serve is not built" >&2; exit 1; }
 
+# --help answers before anything else: it used to need a model in the config
+# first, and then printed a usage line only after "is not an option".
+for a in "$@"; do
+	case "$a" in
+	-h|--help)
+		echo "usage: charsiu serve [--port N] [--host ADDR] [-c CTX] [--name NAME]"
+		echo "  the model, context and threads come from config.ini; -c here"
+		echo "  overrides the context, CHARSIU_MODEL=FILE serves another file."
+		echo "  What the engine takes:"
+		echo
+		exec "$BIN" --help ;;
+	esac
+done
+
 MODEL="${CHARSIU_MODEL:-$(ini_get model path)}"
 # THE SAME FALLBACK THE RUNNER HAS. It was added there and not here, so a
 # config naming a model that is gone worked from `charsiu` and died from
@@ -80,13 +94,20 @@ POOLCPUS=$(ini_get run pool_cpus)
 # whatever --port said, which is worse than printing nothing: it hands somebody
 # an address that does not answer and sends them looking for a network fault.
 PORT=11434
+HOST=""
 prev=""
 for a in "$@"; do
-	[ "$prev" = "--port" ] && { PORT="$a"; break; }
+	[ "$prev" = "--port" ] && PORT="$a"
+	[ "$prev" = "--host" ] && HOST="$a"
 	prev="$a"
 done
-ip=$(ip -4 addr show scope global 2>/dev/null \
-     | awk '/inet /{sub("/.*","",$2); print $2; exit}')
+# AND THE ADDRESS HAS TO BE ONE IT LISTENS ON. With --host 127.0.0.1 the
+# first global address was printed, and nothing answers there.
+case "$HOST" in
+""|0.0.0.0) ip=$(ip -4 addr show scope global 2>/dev/null \
+		 | awk '/inet /{sub("/.*","",$2); print $2; exit}') ;;
+*)          ip="$HOST" ;;
+esac
 if [ -n "$ip" ]; then
 	printf '\n  reachable at  http://%s:%s\n' "$ip" "$PORT" >&2
 	printf '    OpenAI     %s/v1/chat/completions\n' "http://$ip:$PORT" >&2
