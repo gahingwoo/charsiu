@@ -10821,6 +10821,31 @@ static int prefill_pipe_lag(void)
 	return v;
 }
 
+/*
+ * CHARSIU_PREFILL_PIPE_ONE=n (default 0, off): a chunk of ONE job's rows, at
+ * least n of them, is split in two even halves too. Each half is then a job of
+ * its own, so the chunk makes two passes over the weights where it made one;
+ * what it buys is the CPU's attention and elementwise stages of one half
+ * behind the device's round of the other. Whether that nets a gain at 100 to
+ * 128 rows is the board's question (a 120-token prompt was one job in r463,
+ * and the pipeline did not touch it). The numbers are the same either way:
+ * the halves are what pipe_split gives a two-job chunk, every row quantised
+ * alone and its int32 sums exact at any row count.
+ */
+static int prefill_pipe_one(void)
+{
+	static int v = -1;
+
+	if (v < 0) {
+		const char *e = getenv("CHARSIU_PREFILL_PIPE_ONE");
+
+		v = e && *e ? atoi(e) : 0;
+		if (v < 0)
+			v = 0;
+	}
+	return v;
+}
+
 int llama_prefill_pipe_on(const struct llama_state *s)
 {
 	return s && s->r88 && prefill_pipe();
@@ -10835,7 +10860,8 @@ void llama_prefill_pipe_at(struct llama_state *s, int h)
 /*
  * Where this chunk splits, or 0 to run it the ordinary way. The caller's split
  * (llama_prefill_pipe_at) when it gave one, else an even one when the chunk is
- * wider than one job and no wider than two; either way both halves must fit in
+ * wider than one job and no wider than two (or, under CHARSIU_PREFILL_PIPE_ONE,
+ * one job's rows and at least that many); either way both halves must fit in
  * one job, or a half's round would be two.
  */
 static int pipe_split(struct llama_state *s, const struct llama_model *m, int n)
@@ -10859,7 +10885,9 @@ static int pipe_split(struct llama_state *s, const struct llama_model *m, int n)
 			return 0;
 	mj = (int)npu3588_rows_a_job(s->r88);
 	if (h <= 0) {
-		if (n <= mj || n > 2 * mj)
+		if (n > 2 * mj)
+			return 0;
+		if (n <= mj && (!prefill_pipe_one() || n < prefill_pipe_one() || n < 8))
 			return 0;
 		h = ((n / 2) + 3) & ~3;
 	}
