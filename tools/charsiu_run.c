@@ -1828,7 +1828,8 @@ next:
 		 * slower on its own; what a throttle looks like is a gap wider
 		 * than that alongside a temperature that climbed.
 		 */
-		if (!interactive && produced >= 8 && t_half > 0.0) {
+		if (!interactive && produced >= 8 && t_half > 0.0 &&
+		    charsiu_diag()) {
 			int h = produced / 2;
 			double first = t_half - t0;
 			double second = t_gen - first;
@@ -1849,7 +1850,10 @@ next:
 			printf("]\n");
 		}
 		if (spec_on) {
-			llama_spec_report(&spec, stdout);
+			/* the pass accounting is a board log's; a turn in a
+			 * conversation ended on its tok/s line above */
+			if (charsiu_diag())
+				llama_spec_report(&spec, stdout);
 			llama_spec_free(&spec);
 			spec_on = 0;
 		}
