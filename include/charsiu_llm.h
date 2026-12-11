@@ -1452,8 +1452,10 @@ struct llama_spec {
 	int sh_n, sh_i;
 	int backoff, backoff_left;
 	double ledger;          /* ms saved by speculating since the last stop */
+	double tolerate;        /* CHARSIU_SPEC_TOLERATE, plain steps of debt */
 	unsigned long n_nodraft, n_gate, n_hold, n_stops, n_probe;
 	double ms_spec, ms_plain;
+	int n_prompt;            /* history length at the first step */
 };
 /* k < 0 is the policy with up to -k drafts; k > 0 is forced k */
 int  llama_spec_init(struct llama_spec *sp, const struct llama_model *m, int k,
