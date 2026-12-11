@@ -54,6 +54,10 @@
 #endif
 #include <errno.h>
 #include <math.h>
+#if defined(__aarch64__) && defined(__linux__)
+#include <asm/hwcap.h>
+#include <sys/auxv.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -105,6 +109,13 @@ struct r88_ent {
 	 */
 	unsigned char sub[NPU3588_CORES_MAX];
 	short slab[NPU3588_CORES_MAX];
+	/*
+	 * CHARSIU_NPU3588_CPU_FRAC: the channels core c runs in a DECODE call,
+	 * the first dn[c] of its share; the CPU computes the rest of the share
+	 * (cpu_rows) while the cores stream theirs. dn == cn without the knob,
+	 * and a batched call always runs all of cn.
+	 */
+	unsigned dn[NPU3588_CORES_MAX];
 	double pwait;            /* CHARSIU_NPU3588_PROF: ms waited, this tensor */
 	unsigned long pcalls, ptasks;
 };
@@ -241,6 +252,31 @@ struct npu3588 {
 	 */
 	int prof;
 	double pt[6];
+	/*
+	 * CHARSIU_NPU3588_CPU_FRAC=f (default 0.35; 0 is off; 0 .. 1): a decode call's
+	 * tensors give about f of every core's channels, in groups of 32, to
+	 * the CPU, which computes them on the pool between the submits and the
+	 * waits -- the time the A76s otherwise spend blocked on the fence.
+	 * CHARSIU_NPU3588_CPU_FRAC_HEAD (default 0) is the same for a tensor
+	 * wider than CPU_HEAD_N (the output head).
+	 *
+	 * r462, TaishanPi 4M, no taskset, -t 4, 164-token prompt, -n 128, 3
+	 * interleaved reps, text and charsiu_ppl fnv64 identical at every f:
+	 * Qwen3-0.6B 32.03-32.07 tok/s at 0, 32.43-32.79 at 0.1, 32.54-32.88 at
+	 * 0.2, 33.51-33.94 at 0.35, 33.00-33.46 at 0.5; Qwen3-1.7B 13.97-14.05
+	 * at 0, 14.40-14.64 at 0.35, 13.82-14.07 at 0.5. The head at 0.2 did not
+	 * add to 0.2 alone. The CPU's share at 0.35 is ~127 us a call (0.6B),
+	 * ~410 (1.7B): the fixed part of the NPU's wait, not its bandwidth, is
+	 * what it hides, so the gain is a few percent and peaks below 0.5. The CPU's dot product
+	 * is the int8 x int8 -> int32 sum of the same codes, exact in any
+	 * order, and the dequant is dequant_row's, so the bits do not move.
+	 * hyb_dot: SDOT is there (HWCAP_ASIMDDP); without it the widening
+	 * multiply-accumulate, the same int32.
+	 */
+	double cpu_frac, cpu_frac_head;
+	int hyb_dot;
+	unsigned long cpu_rows_done, cpu_calls;
+	double cpu_ms;
 	/* PROF: the out prep that ends every wait, by out size (<64 KiB, <1 MiB, more) */
 	double osync[3];
 	unsigned long nosync[3];
@@ -828,6 +864,35 @@ static unsigned env_uint(const char *name, unsigned dflt, unsigned lo, unsigned 
 static void lay_dims(const struct npu3588 *r, int batched, unsigned m,
 		     unsigned *w, unsigned *h);
 
+/* a fraction in [0, 1] from the environment; anything else is said and dflt */
+static double env_frac(const char *name, double dflt)
+{
+	const char *e = getenv(name);
+	char *end;
+	double v;
+
+	if (!e || !*e)
+		return dflt;
+	v = strtod(e, &end);
+	if (*end || !(v >= 0.0 && v <= 1.0)) {
+		fprintf(stderr, "charsiu: %s=%s refused: it must be a number from 0 to 1; "
+			"using %g\n", name, e, dflt);
+		return dflt;
+	}
+	return v;
+}
+
+/* the int8 dot product instruction (SDOT, FEAT_DotProd): A76 and A55, not A72/A53 */
+static int cpu_has_dot(void)
+{
+#if defined(__aarch64__) && defined(__linux__)
+	return charsiu_env_flag("CHARSIU_NPU3588_CPU_SDOT", 1)
+		&& (getauxval(AT_HWCAP) & HWCAP_ASIMDDP) != 0;
+#else
+	return 0;
+#endif
+}
+
 /* whether a call of this kind streams its weights (CHARSIU_NPU3588_STREAM) */
 static unsigned streams(const struct npu3588 *r, int batched)
 {
@@ -930,6 +995,10 @@ struct npu3588 *npu3588_open(void)
 	 * --verify at chunk widths 2, 4 and 6. 0 turns it off.
 	 */
 	r->stream_rows = env_uint("CHARSIU_NPU3588_STREAM_ROWS", 8, 0, 16, 1);
+	/* r462: 0.35 of the layers, none of the head (see the struct) */
+	r->cpu_frac = env_frac("CHARSIU_NPU3588_CPU_FRAC", 0.35);
+	r->cpu_frac_head = env_frac("CHARSIU_NPU3588_CPU_FRAC_HEAD", 0.0);
+	r->hyb_dot = cpu_has_dot();
 	{
 		const char *e = getenv("CHARSIU_NPU_SPIN_US");
 
@@ -1094,6 +1163,12 @@ void npu3588_report(const struct npu3588 *r)
 			r->pt[0] * 1e3 / r->calls, r->pt[1] * 1e3 / r->calls,
 			r->pt[2] * 1e3 / r->calls, r->pt[3] * 1e3 / r->calls,
 			r->pt[4] * 1e3 / r->calls, r->pt[5] * 1e3 / r->calls, r->calls);
+	if (r->cpu_frac > 0.0 || r->cpu_frac_head > 0.0)
+		fprintf(stderr, "charsiu: rk3588 CPU share of decode calls (CHARSIU_NPU3588_CPU_FRAC "
+			"%g, head %g, %s): %lu calls, %lu rows, %.1f ms, %.1f us a call\n",
+			r->cpu_frac, r->cpu_frac_head, r->hyb_dot ? "SDOT" : "no SDOT",
+			r->cpu_calls, r->cpu_rows_done, r->cpu_ms,
+			r->cpu_calls ? r->cpu_ms * 1e3 / r->cpu_calls : 0.0);
 	if (r->prof)
 		for (unsigned b = 0; b < 3; b++)
 			if (r->nosync[b])
@@ -1246,6 +1321,29 @@ static size_t slice_woff(const struct r88_ent *e, unsigned c, unsigned s)
 	return off;
 }
 
+/* a tensor this wide takes CHARSIU_NPU3588_CPU_FRAC_HEAD: the output head */
+#define CPU_HEAD_N 32768u
+
+/*
+ * Each core's decode share against the CPU's (CHARSIU_NPU3588_CPU_FRAC): the
+ * core keeps the first dn[c] channels of its share, the CPU takes the rest,
+ * in whole groups of 32 so the core's tiles still start where the pack put
+ * them (a group of 32 channels is 32 * kp contiguous bytes, see ent_pack).
+ * Channels past n are padding and nobody computes them.
+ */
+static void ent_split_cpu(const struct npu3588 *r, struct r88_ent *e)
+{
+	double f = e->n > CPU_HEAD_N ? r->cpu_frac_head : r->cpu_frac;
+
+	for (unsigned c = 0; c < r->ncores; c++) {
+		unsigned g = e->cn[c] / 32, gc = (unsigned)(g * f + 0.5);
+
+		if (gc > g)
+			gc = g;
+		e->dn[c] = (g - gc) * 32;
+	}
+}
+
 /* the cores' shares of np, in groups of 32, as even as the groups allow */
 static void ent_split(const struct npu3588 *r, struct r88_ent *e)
 {
@@ -1257,6 +1355,7 @@ static void ent_split(const struct npu3588 *r, struct r88_ent *e)
 		e->c0[c] = a * 32;
 		e->cn[c] = (b - a) * 32;
 	}
+	ent_split_cpu(r, e);
 }
 
 /*
@@ -1829,10 +1928,10 @@ static int fuse_ok(const struct npu3588 *r, struct r88_ent *const *es, unsigned 
 }
 
 /* member e's int32 output on core c: per slice, or the ks x ks diagonal cube */
-static size_t out_bytes(const struct r88_ent *e, unsigned c, unsigned mp, int diag)
+static size_t out_bytes(const struct r88_ent *e, unsigned cn, unsigned mp, int diag)
 {
-	return diag ? (size_t)e->ks * e->ks * e->cn[c] * 4
-		    : (size_t)mp * e->cn[c] * 4 * e->ks;
+	return diag ? (size_t)e->ks * e->ks * cn * 4
+		    : (size_t)mp * cn * 4 * e->ks;
 }
 
 static int run_job(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
@@ -1849,7 +1948,7 @@ static int run_job(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 		size_t o = 0;
 
 		for (unsigned i = 0; i < ne; i++)
-			o += out_bytes(es[i], c, w * h, diag);
+			o += out_bytes(es[i], es[i]->cn[c], w * h, diag);
 		if (o > most)
 			most = o;
 	}
@@ -1950,6 +2049,180 @@ static struct r88_rc *rc_add(struct r88_core *k, struct r88_ent *const *es, unsi
 	return x;
 }
 
+/*
+ * THE CPU'S SHARE OF A DECODE CALL (CHARSIU_NPU3588_CPU_FRAC). Channels
+ * [c0 + dn, c0 + cn) of core c's share, below n, from the tensor's own int8
+ * rows (t->q, row major, k a row: what ent_pack packed from) against the
+ * call's q1, into acc where the slice sums would have put them, so the
+ * caller's dequant reads every channel the same way. The int32 dot product of
+ * the same codes is exact in any order, which is what makes it the NPU's.
+ *
+ * WHY: a decode round's wait is a fixed ~40-80 us (submit, the cores
+ * starting, the interrupt) plus the bytes at ~29 GB/s, and during the fixed
+ * part nothing reads DRAM while the A76s sit blocked on the fence. Round 371
+ * measured this split dead on the RK3576 (CHARSIU_NPU_CPU_FRAC: one A72
+ * thread unpacking int4 was sixteen times slower a row than the NPU); here
+ * the rows are int8, the CPU has SDOT and four A76 on the pool, and
+ * llama.cpp's Q4_0 decode on the same board moves 23 GB/s on them.
+ */
+struct cpu_seg {
+	const struct r88_ent *e;
+	unsigned o0, o1;         /* channels o0 .. o1 - 1 of the tensor */
+	int32_t *acc;            /* the member's np sums (m = 1) */
+	uint64_t first;          /* the first item of this segment */
+};
+
+struct cpu_ctx {
+	struct cpu_seg seg[NPU3588_CORES_MAX * NPU3588_GROUP_MAX];
+	unsigned nseg;
+	const int8_t *q1;
+	int dot;
+};
+
+/* channels a pool item: a few rows, so a 1024-row share is ~40 items */
+#define CPU_ITEM 8u
+
+#if defined(__aarch64__)
+/* SDOT through asm: GCC 12's arm_neon.h will not inline vdotq_s32 into a
+ * function whose target attribute adds dotprod, so the instruction is
+ * written out and the assembler told the extension is there. Only reached
+ * when HWCAP_ASIMDDP says the CPU has it. */
+#define SDOT(acc, a, b) \
+	__asm__(".arch armv8.2-a+dotprod\n\tsdot %0.4s, %1.16b, %2.16b" \
+		: "+w"(acc) : "w"(a), "w"(b))
+static void dot_rows_sdot(const int8_t *w, size_t stride, unsigned nr,
+			  const int8_t *x, unsigned k, int32_t *out)
+{
+	for (unsigned r = 0; r < nr; r++, w += stride) {
+		int32x4_t a0 = vdupq_n_s32(0), a1 = a0, a2 = a0, a3 = a0;
+		unsigned i = 0;
+		int32_t s;
+
+		for (; i + 64 <= k; i += 64) {
+			SDOT(a0, vld1q_s8(w + i), vld1q_s8(x + i));
+			SDOT(a1, vld1q_s8(w + i + 16), vld1q_s8(x + i + 16));
+			SDOT(a2, vld1q_s8(w + i + 32), vld1q_s8(x + i + 32));
+			SDOT(a3, vld1q_s8(w + i + 48), vld1q_s8(x + i + 48));
+		}
+		for (; i + 16 <= k; i += 16)
+			SDOT(a0, vld1q_s8(w + i), vld1q_s8(x + i));
+		s = vaddvq_s32(vaddq_s32(vaddq_s32(a0, a1), vaddq_s32(a2, a3)));
+		for (; i < k; i++)
+			s += (int32_t)w[i] * (int32_t)x[i];
+		out[r] = s;
+	}
+}
+#endif
+
+/* the same sums without SDOT: |w|, |x| <= 128, so a product fits int16 */
+static void dot_rows_plain(const int8_t *w, size_t stride, unsigned nr,
+			   const int8_t *x, unsigned k, int32_t *out)
+{
+	for (unsigned r = 0; r < nr; r++, w += stride) {
+		unsigned i = 0;
+		int32_t s = 0;
+#if defined(__aarch64__)
+		int32x4_t a = vdupq_n_s32(0);
+
+		for (; i + 16 <= k; i += 16) {
+			int8x16_t wv = vld1q_s8(w + i), xv = vld1q_s8(x + i);
+
+			a = vpadalq_s16(a, vmull_s8(vget_low_s8(wv), vget_low_s8(xv)));
+			a = vpadalq_s16(a, vmull_high_s8(wv, xv));
+		}
+		s = vaddvq_s32(a);
+#endif
+		for (; i < k; i++)
+			s += (int32_t)w[i] * (int32_t)x[i];
+		out[r] = s;
+	}
+}
+
+static void cpu_items(void *v, uint64_t i0, uint64_t n)
+{
+	const struct cpu_ctx *x = v;
+	unsigned sg = 0;
+
+	for (uint64_t it = i0; it < i0 + n; it++) {
+		const struct cpu_seg *g;
+		const struct r88_ent *e;
+		unsigned o, nr;
+
+		while (sg + 1 < x->nseg && it >= x->seg[sg + 1].first)
+			sg++;
+		g = &x->seg[sg];
+		e = g->e;
+		o = g->o0 + (unsigned)(it - g->first) * CPU_ITEM;
+		nr = g->o1 - o < CPU_ITEM ? g->o1 - o : CPU_ITEM;
+#if defined(__aarch64__)
+		if (x->dot) {
+			dot_rows_sdot(e->t->q + (size_t)o * e->k, e->k, nr, x->q1, e->k,
+				      g->acc + o);
+			continue;
+		}
+#endif
+		dot_rows_plain(e->t->q + (size_t)o * e->k, e->k, nr, x->q1, e->k, g->acc + o);
+	}
+}
+
+/* every member's CPU channels of a decode call, on the pool; how many rows */
+static unsigned long cpu_rows(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
+			      const int8_t *q1)
+{
+	struct cpu_ctx cc;
+	uint64_t items = 0;
+	unsigned long rows = 0;
+
+	cc.nseg = 0;
+	cc.q1 = q1;
+	cc.dot = r->hyb_dot;
+	for (unsigned c = 0; c < r->ncores; c++)
+		for (unsigned i = 0; i < ne; i++) {
+			const struct r88_ent *e = es[i];
+			unsigned o0 = e->c0[c] + e->dn[c], o1 = e->c0[c] + e->cn[c];
+			struct cpu_seg *g = &cc.seg[cc.nseg];
+
+			if (o1 > e->n)
+				o1 = e->n;
+			if (o0 >= o1)
+				continue;
+			g->e = e;
+			g->o0 = o0;
+			g->o1 = o1;
+			g->acc = r->acc + r->accoff[i];
+			g->first = items;
+			items += (o1 - o0 + CPU_ITEM - 1) / CPU_ITEM;
+			rows += o1 - o0;
+			cc.nseg++;
+		}
+	if (items)
+		charsiu_parallel_for(cpu_items, &cc, items);
+	return rows;
+}
+
+/* acc room for ne members of m rows; accoff set. 0 on success */
+static int acc_room(struct npu3588 *r, struct r88_ent *const *es, unsigned ne, unsigned m)
+{
+	size_t need = 0;
+
+	for (unsigned i = 0; i < ne; i++) {
+		r->accoff[i] = need;
+		need += (size_t)m * es[i]->np;
+	}
+	if (need > r->acccap) {
+		int32_t *na = realloc(r->acc, need * sizeof(*na));
+
+		if (!na)
+			return -1;
+		r->acc = na;
+		r->acccap = need;
+	}
+	return 0;
+}
+
+/* a member's channels on core c this call: all of its share, or the NPU's part */
+#define CN(e, c) (hyb ? (e)->dn[c] : (e)->cn[c])
+
 static int run_job_on(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 		      const int8_t *q1, size_t stride, unsigned m, int batched)
 {
@@ -1960,6 +2233,9 @@ static int run_job_on(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 	unsigned stream = streams_m(r, batched, m);
 	int diag = diag_ok(r, es, ne, batched);
 	int fused = fuse_ok(r, es, ne, batched);
+	/* CHARSIU_NPU3588_CPU_FRAC: a decode call shares its channels with the CPU */
+	int hyb = !batched && m == 1 && !diag && !fused
+		&& (r->cpu_frac > 0.0 || r->cpu_frac_head > 0.0);
 	/* the register cache tells a diagonal or fused round from a sliced one */
 	unsigned rkey = stream | (unsigned)diag << 2 | (unsigned)fused << 3;
 	size_t in_need = 0, inoff[64];
@@ -2014,16 +2290,16 @@ static int run_job_on(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 			const struct r88_ent *e = es[i];
 
 			ooff[c][i] = out_need;
-			if (!e->cn[c])
+			if (!CN(e, c))
 				continue;
-			out_need += out_bytes(e, c, mp, diag);
+			out_need += out_bytes(e, CN(e, c), mp, diag);
 			if (fused) {
 				/* the pass is counted once, at the first member with channels */
 				unsigned all = 0, nt;
 				struct rk3588_mm mm;
 
 				for (unsigned j = 0; j < ne; j++)
-					all += es[j]->cn[c];
+					all += CN(es[j], c);
 				if (nk)
 					continue;
 				mm = slice_mm(e, 0, w, h, all, stream);
@@ -2034,7 +2310,7 @@ static int run_job_on(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 				continue;
 			}
 			if (diag) {
-				struct rk3588_mm mm = diag_mm(e, e->cn[c]);
+				struct rk3588_mm mm = diag_mm(e, CN(e, c));
 				unsigned nt = tile_n(r, &mm);
 
 				if (!nt)
@@ -2043,12 +2319,12 @@ static int run_job_on(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 				continue;
 			}
 			for (unsigned s = 0; s < e->ks; s++) {
-				struct rk3588_mm mm = slice_mm(e, s, w, h, e->cn[c], stream);
+				struct rk3588_mm mm = slice_mm(e, s, w, h, CN(e, c), stream);
 				unsigned nt = tile_n(r, &mm);
 
 				if (!nt)
 					return -1;
-				nk += (e->cn[c] + nt - 1) / nt;
+				nk += (CN(e, c) + nt - 1) / nt;
 			}
 		}
 		if (!nk)
@@ -2088,7 +2364,7 @@ static int run_job_on(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 			return -1;
 		k->use_reg = 1;
 	}
-	if (first == r->ncores)
+	if (first == r->ncores && !hyb)
 		return -1;
 	/*
 	 * CPU ownership of in and reg. PREP_BO takes a handle and nothing else
@@ -2173,14 +2449,14 @@ static int run_job_on(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 		int have_last = 0;
 
 		for (unsigned i = 0; i < ne; i++)
-			fall += es[i]->cn[c];
+			fall += CN(es[i], c);
 		for (unsigned i = 0; i < ne; i++)
 			cm[i] = 0;
 		for (unsigned i = 0; i < ne; i++) {
 			const struct r88_ent *e = es[i];
-			size_t out_slice = (size_t)mp * e->cn[c] * 4;
+			size_t out_slice = (size_t)mp * CN(e, c) * 4;
 
-			if (!e->cn[c] || fdone)
+			if (!CN(e, c) || fdone)
 				continue;
 			/*
 			 * A diagonal round is one pass over every slice's kernels;
@@ -2190,8 +2466,8 @@ static int run_job_on(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 			fdone = fused;
 			for (unsigned s = 0; s < (diag ? 1 : e->ks); s++) {
 				unsigned kp = diag ? e->kslice : slice_kp(e, s);
-				struct rk3588_mm mm = diag ? diag_mm(e, e->cn[c])
-						    : slice_mm(e, s, w, h, fused ? fall : e->cn[c], stream);
+				struct rk3588_mm mm = diag ? diag_mm(e, CN(e, c))
+						    : slice_mm(e, s, w, h, fused ? fall : CN(e, c), stream);
 				unsigned nt = tile_n(r, &mm), nall = mm.n;
 
 				mm.input_addr = (uint32_t)(k->in.dma_address + inoff[s]);
@@ -2258,6 +2534,8 @@ static int run_job_on(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 		tq = t;
 	}
 	fini_inputs(r, busy, r->ncores);
+	if (hyb && acc_room(r, es, ne, m))
+		return -1;
 
 	/* every job submitted, then every job waited on */
 	t0 = now_ms();
@@ -2276,7 +2554,7 @@ static int run_job_on(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 			const struct r88_ent *e = es[i];
 			int seen = 0;
 
-			if (!e->cn[c])
+			if (!CN(e, c))
 				continue;
 			/* a slab the CPU wrote goes to the device before its first job */
 			if (e->sub[c] && k->slab[e->slab[c]].dirty) {
@@ -2309,6 +2587,22 @@ static int run_job_on(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 		double t = now_ms();
 		r->pt[3] += t - tq;
 		tq = t;
+	}
+	/*
+	 * The CPU's channels while the cores run theirs. Not after a failed
+	 * submit: the call is about to fail as a whole and nothing of it is read.
+	 */
+	if (hyb && !failed) {
+		double tc = now_ms();
+		unsigned long rows = cpu_rows(r, es, ne, q1);
+
+		if (rows) {
+			r->cpu_rows_done += rows;
+			r->cpu_calls++;
+		}
+		r->cpu_ms += now_ms() - tc;
+		if (r->prof)
+			tq = now_ms();
 	}
 	/*
 	 * Every core that took a job is waited on, even after another failed,
@@ -2414,15 +2708,15 @@ static int run_job_on(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 				continue;
 			for (unsigned i = 0; i < ne; i++) {
 				const struct r88_ent *e = es[i];
-				unsigned end = e->c0[c] + e->cn[c] < e->n ? e->c0[c] + e->cn[c] : e->n;
+				unsigned end = e->c0[c] + CN(e, c) < e->n ? e->c0[c] + CN(e, c) : e->n;
 				struct sum_seg *g = &sc.seg[sc.nseg];
 
-				if (!e->cn[c] || end <= e->c0[c])
+				if (!CN(e, c) || end <= e->c0[c])
 					continue;
 				g->e = e;
 				g->raw = (const int32_t *)((const uint8_t *)r->core[c].out.map +
 							   ooff[c][i]);
-				g->slice_words = diag ? (size_t)e->cn[c] * e->ks + 4 : (size_t)mp * e->cn[c];
+				g->slice_words = diag ? (size_t)CN(e, c) * e->ks + 4 : (size_t)mp * CN(e, c);
 				g->acc = r->acc + r->accoff[i];
 				g->c0 = e->c0[c];
 				g->first = items;
@@ -2448,6 +2742,8 @@ static int run_job_on(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 		r->pt[5] += now_ms() - tq;
 	return 0;
 }
+
+#undef CN
 
 /*
  * npu_matvec's dequant for int8 with one scale a row, expression for
@@ -2541,8 +2837,16 @@ int npu3588_matvec(struct npu3588 *r, const struct npu_tensor *t,
 	 * same order, so the same bits, one pool dispatch and one 600 KB copy
 	 * fewer a token on Qwen3. A narrow call keeps its two serial passes.
 	 */
+	/*
+	 * NOT WITH A CPU SHARE (CHARSIU_NPU3588_CPU_FRAC): the CPU's channels
+	 * land in acc, which only the two-pass path reads, so a fused call
+	 * would dequantise the NPU's channels and leave the CPU's as garbage.
+	 * The head shares at CPU_FRAC_HEAD, and a layer as wide as 16384..32768
+	 * (a 7B's ffn) at CPU_FRAC, whose default is not 0.
+	 */
 	r->fuse_now = r->fuse_deq && r->hostpool && e->n >= HOST_POOL_ITEMS * 4 &&
-		      npu_out8_mode() <= 0;
+		      npu_out8_mode() <= 0 &&
+		      (e->n > CPU_HEAD_N ? r->cpu_frac_head : r->cpu_frac) <= 0.0;
 	r->fys[0] = y;
 	r->dec_d1 = a->d1;
 	if (run_job(r, &e, 1, a->q1, 0, 1, 0)) {
