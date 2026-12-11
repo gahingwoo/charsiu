@@ -278,6 +278,8 @@ int charsiu_threads(void);
 
 int  npu_tensor_build(struct npu_tensor *t, const struct gguf_tensor *w);
 void npu_tensor_free(struct npu_tensor *t);
+/* tensors CHARSIU_W4_FILE supplied, and (in *missed) the ones it did not */
+unsigned npu_w4file_count(unsigned *missed);
 void npu_matvec(const struct npu_tensor *t, const struct charsiu_act *a,
 		float *y, uint64_t row0, uint64_t nrows);
 

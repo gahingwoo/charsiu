@@ -907,6 +907,57 @@ static int w4file_codes(FILE *f, struct npu_tensor *t, uint64_t n, uint64_t k)
 	return 1;
 }
 
+/* the v2 offline format's magic; see the CHARSIU_W4_FILE block below */
+#define W4G_MAGIC "CHW4GQ02"
+
+/* counted so a run can say how much of the model came from the file */
+static unsigned w4file_loaded, w4file_missed;
+
+unsigned npu_w4file_count(unsigned *missed)
+{
+	if (missed)
+		*missed = w4file_missed;
+	return w4file_loaded;
+}
+
+/*
+ * One v2 record's codes and scales, read into scratch and checked BEFORE
+ * anything in t is touched. A code outside the nibble range is refused rather
+ * than clamped: it means the file is not what it says it is.
+ */
+static int w4file_v2(FILE *f, struct npu_tensor *t, uint64_t n, uint64_t k,
+		     uint64_t ngrp)
+{
+	const int pk = t->packed;
+	const size_t stride = npu_q_stride_t(t);
+	int8_t *codes = malloc((size_t)n * k);
+	float *sc = malloc((size_t)n * ngrp * sizeof(float));
+	uint64_t r, i;
+	int ok = codes && sc
+		&& fread(codes, 1, (size_t)n * k, f) == (size_t)n * k
+		&& fread(sc, sizeof(float), (size_t)(n * ngrp), f)
+			== (size_t)(n * ngrp);
+
+	for (i = 0; ok && i < n * k; i++)
+		if (codes[i] < -8 || codes[i] > 7)
+			ok = 0;
+	for (i = 0; ok && i < n * ngrp; i++)
+		if (!isfinite(sc[i]))
+			ok = 0;
+	if (ok) {
+		for (r = 0; r < n; r++) {
+			memset(t->q + r * stride, 0, stride);
+			for (i = 0; i < k; i++)
+				q_put(t->q + r * stride, i, codes[r * k + i],
+				      pk);
+		}
+		memcpy(t->scale, sc, (size_t)n * ngrp * sizeof(float));
+	}
+	free(codes);
+	free(sc);
+	return ok;
+}
+
 int npu_tensor_build(struct npu_tensor *t, const struct gguf_tensor *w)
 {
 	uint64_t n = w->ne[1], k = w->ne[0];
@@ -1710,29 +1761,86 @@ no_awq:
 
 	/*
 	 * CHARSIU_W4_FILE replaces what was just computed with weights prepared
-	 * offline. The format is one record a tensor: an 80 byte name, n and k
-	 * as u64, then n*k signed bytes of nibble values and n floats of scale.
+	 * offline. Two formats.
+	 *
+	 * The first, which tools/gptq.py wrote in August, is one record a tensor:
+	 * an 80 byte name, n and k as u64, then n*k signed bytes of nibble values
+	 * and n floats of scale -- ONE SCALE A ROW, whatever group the tensor was
+	 * built with.
+	 *
+	 * The second starts with the eight bytes W4G_MAGIC and carries the GROUP:
+	 * a u32 length and that many bytes of free text (what the file was made
+	 * from), then per tensor an 80 byte name, n, k and grp as u64, n*k signed
+	 * bytes of codes and n*(k/grp) floats of scale in scale[row*ngrp+g]
+	 * order, which is the layout quant_rows writes and npudev reads.
+	 *
+	 * A v2 record is taken ONLY IF ITS GROUP IS THE ONE THIS TENSOR WAS JUST
+	 * BUILT WITH. The group decides how npudev slices K, so a file that
+	 * agreed with the shape but not the group would change the dispatch,
+	 * and the point of offline weights is that the board runs exactly the
+	 * jobs it runs today with different numbers in them. It is also taken
+	 * only at four bits and without AWQ: an INT8_LAYERS tensor has no use
+	 * for nibbles, and an AWQ tensor keeps a k factor the file knows nothing
+	 * about, so the codes would be divided by a factor nobody multiplies.
+	 *
 	 * Only the VALUES change; the shape, the wsum and everything downstream
 	 * is recomputed here from them, so a bad file cannot quietly disagree
-	 * with the rest of the pipeline.
+	 * with the rest of the pipeline. Everything is read into scratch first:
+	 * a record that fails halfway leaves the built-in weights untouched,
+	 * where the first version had already overwritten part of t->q.
 	 */
 	if (getenv("CHARSIU_W4_FILE")) {
 		FILE *f = fopen(getenv("CHARSIU_W4_FILE"), "rb");
-		char nm[80];
-		uint64_t fn, fk;
-		int got = 0;
+		char nm[80], magic[8];
+		uint64_t fn, fk, fg;
+		int got = 0, v2 = 0;
+		const char *why = "not in the file";
 
+		if (f && fread(magic, 1, sizeof(magic), f) == sizeof(magic) &&
+		    !memcmp(magic, W4G_MAGIC, sizeof(magic))) {
+			uint32_t tl;
+
+			v2 = 1;
+			if (fread(&tl, sizeof(tl), 1, f) != 1 ||
+			    fseek(f, (long)tl, SEEK_CUR))
+				why = "a v2 header that does not read";
+		} else if (f) {
+			rewind(f);
+		}
+		if (v2 && (bits != 4 || alpha != 0.0 || midrise)) {
+			why = bits != 4 ? "an eight bit tensor"
+			    : alpha != 0.0 ? "an AWQ tensor"
+			    : "the midrise grid";
+			fclose(f);
+			f = NULL;
+		}
 		while (f && fread(nm, 1, sizeof(nm), f) == sizeof(nm)
 		       && fread(&fn, sizeof(fn), 1, f) == 1
-		       && fread(&fk, sizeof(fk), 1, f) == 1) {
+		       && fread(&fk, sizeof(fk), 1, f) == 1
+		       && (!v2 || fread(&fg, sizeof(fg), 1, f) == 1)) {
+			uint64_t fng = v2 ? (fg && fk % fg == 0 ? fk / fg : 0) : 1;
+
+			if (!fng) {
+				why = "a record with a group that does not divide k";
+				break;
+			}
 			if (!strcmp(nm, w->name) && fn == n && fk == k) {
-				got = w4file_codes(f, t, n, k)
-				      && fread(t->scale, sizeof(float), n, f)
-					      == n;
+				if (v2 && fg != grp) {
+					why = "a record at a different group";
+					break;
+				}
+				if (v2)
+					got = w4file_v2(f, t, n, k, fng);
+				else
+					got = w4file_codes(f, t, n, k)
+					      && fread(t->scale, sizeof(float), n, f)
+						      == n;
+				if (!got)
+					why = "a record that does not read";
 				break;
 			}
 			fseek(f, (long)((size_t)fn * fk
-					+ fn * sizeof(float)), SEEK_CUR);
+					+ fn * fng * sizeof(float)), SEEK_CUR);
 		}
 		if (f)
 			fclose(f);
@@ -1740,7 +1848,8 @@ no_awq:
 			const int pk = t->packed;
 			const size_t stride = npu_q_stride_t(t);
 
-			t->kgroup = k;               /* one scale a row */
+			if (!v2)
+				t->kgroup = k;       /* one scale a row */
 			for (uint64_t r = 0; r < n; r++) {
 				const int8_t *qr = t->q + r * stride;
 				int32_t sum = 0;
@@ -1749,10 +1858,13 @@ no_awq:
 					sum += q_at(qr, i, pk);
 				t->wsum[r] = sum;
 			}
-			fprintf(stderr, "w4file: %s loaded\n", w->name);
+			w4file_loaded++;
+			if (charsiu_env_flag("CHARSIU_W4_FILE_VERBOSE", 0))
+				fprintf(stderr, "w4file: %s loaded\n", w->name);
 		} else {
-			fprintf(stderr, "w4file: %s NOT in the file, "
-				"using the built-in quantiser\n", w->name);
+			w4file_missed++;
+			fprintf(stderr, "w4file: %s NOT loaded (%s), "
+				"using the built-in quantiser\n", w->name, why);
 		}
 	}
 

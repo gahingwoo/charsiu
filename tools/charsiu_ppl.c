@@ -339,6 +339,15 @@ int main(int argc, char **argv)
 	fprintf(stderr, "\r%*s\r", 40, "");
 	fprintf(stderr, "charsiu_ppl: logits fnv64 %016llx  nll %a\n",
 		(unsigned long long)fnv, nll);
+	/* an offline weight file that matched nothing must not read as one
+	 * that matched everything: say how many tensors it actually supplied */
+	if (getenv("CHARSIU_W4_FILE")) {
+		unsigned miss, got = npu_w4file_count(&miss);
+
+		fprintf(stderr, "charsiu_ppl: CHARSIU_W4_FILE supplied %u "
+			"tensors, %u fell back to the built-in quantiser\n",
+			got, miss);
+	}
 	printf("ppl %.4f  over %d scored positions of %d tokens  (%s%s)\n",
 	       exp(nll / scored), scored, n, path,
 	       prefix > 0 ? ", after a batched prompt prefix" : "");
