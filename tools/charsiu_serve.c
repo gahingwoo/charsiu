@@ -9,10 +9,8 @@
  * people who live in a terminal. The shortest path to "open a browser and talk
  * to it" is to speak a protocol the browsers' front ends already speak, which
  * is what ollama did and why it had a graphical story long before it had a GUI.
- * Two endpoints are enough for that:
- *
- *     POST /v1/chat/completions      with stream:true as server-sent events
- *     GET  /v1/models
+ * The endpoints and the request fields it reads are listed in usage() below,
+ * which is what --help prints.
  *
  * ONE REQUEST AT A TIME, ON PURPOSE. The NPU is a single serial resource:
  * two decodes do not overlap, they queue, and a threaded server would only move
@@ -36,6 +34,9 @@
 #include <errno.h>
 #include <time.h>
 #include <signal.h>
+#include <stdarg.h>
+#include <arpa/inet.h>
+#include <sys/time.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include "charsiu_llm.h"
@@ -54,19 +55,35 @@ static enum chat_fmt CHAT = CHAT_LLAMA3;   /* set from the vocabulary at load */
  * The API is stateless and the client resends the whole history every turn, so
  * the previous version threw the cache away and re-ran all of it: turn ten
  * re-prefilled the nine turns before it. That is O(n^2) on exactly the workload
- * where prefill hurts, and prefill cannot be made faster here -- the NPU is
- * already at this board's memory roof, and both batching levers measured dead.
- * So it is made to happen once instead.
+ * where prefill hurts, so it is made to happen once instead.
+ *
+ * THIS FEEDS THE PROMPT ONE TOKEN AT A TIME, AND DOES NOT SPECULATE. When this
+ * was written batching had measured dead; charsiu_run has since shipped batched
+ * prefill (llama_prefill_batch) and, on the RK3588, speculation on by default,
+ * and neither reaches this file. So a long new prompt here, and decode on the
+ * RK3588, are slower than the same thing through `charsiu`.
  */
-static int32_t CACHED[16384];
-static int CACHED_N;
+static int32_t *CACHED;
+static int CACHED_N, CACHED_MAX;
+
+/*
+ * The buffers a request is built in, sized from the context at startup. They
+ * were fixed (64 KB of prompt, 32 KB a message, 8192 token ids), so a -c past
+ * 8192 could never be filled, and a long conversation was cut at whatever byte
+ * the buffer ended on -- or ran past it: chat_turn returns what it WOULD have
+ * written, and adding that to the offset walked off the end of the prompt.
+ */
+static char *PROMPT, *CONTENT;
+static size_t PROMPT_MAX;
+static int32_t *IDS;
+static int IDS_MAX;
 
 /* forward one token and remember that the cache now holds it */
 static const float *feed(int32_t tok)
 {
 	const float *l = llama_forward(ST, tok, ST->pos);
 
-	if (CACHED_N < (int)(sizeof(CACHED) / sizeof(CACHED[0])))
+	if (CACHED_N < CACHED_MAX)
 		CACHED[CACHED_N++] = tok;
 	return l;
 }
@@ -90,11 +107,26 @@ static const char *j_find(const char *s, const char *end, const char *key)
 			/* only a key at OUR depth counts: a "content" inside a
 			 * nested message object must not answer for the request's
 			 * own fields. */
+			/*
+			 * AND ONLY A KEY: the string has to be followed by a
+			 * colon. Anthropic's text block is {"type":"text",
+			 * "text":"..."}, and the VALUE "text" matched first, so
+			 * every such turn read as empty and the model answered
+			 * the system prompt alone.
+			 */
 			if (depth == 1 && (size_t)(end - p) > kl + 1 &&
 			    !strncmp(p + 1, key, kl) && p[kl + 1] == '"') {
 				const char *q = p + kl + 2;
-				while (q < end && (*q == ' ' || *q == ':')) q++;
-				return q;
+
+				while (q < end && (*q == ' ' || *q == '\t' ||
+						   *q == '\n' || *q == '\r'))
+					q++;
+				if (q < end && *q == ':') {
+					for (q++; q < end && (*q == ' ' || *q == '\t' ||
+							      *q == '\n' || *q == '\r'); q++)
+						;
+					return q;
+				}
 			}
 			instr = 1;
 			continue;
@@ -105,7 +137,25 @@ static const char *j_find(const char *s, const char *end, const char *key)
 	return NULL;
 }
 
-/* Copy a JSON string value into dst, resolving escapes. Returns bytes written. */
+static unsigned j_hex4(const char *p, const char *end)
+{
+	unsigned cp = 0;
+
+	for (int i = 0; i < 4; i++) {
+		char c = p + i < end ? p[i] : '0';
+
+		cp = cp * 16 + (unsigned)(c >= '0' && c <= '9' ? c - '0' :
+				(c | 32) >= 'a' && (c | 32) <= 'f' ? (c | 32) - 'a' + 10 : 0);
+	}
+	return cp;
+}
+
+/*
+ * Copy a JSON string value into dst, resolving escapes. Returns bytes written.
+ * J_TRUNC is set if the value did not fit, so the caller can refuse the
+ * request instead of answering a question that was cut off half way.
+ */
+static int J_TRUNC;
 static size_t j_str(const char *p, const char *end, char *dst, size_t max)
 {
 	size_t n = 0;
@@ -124,19 +174,38 @@ static size_t j_str(const char *p, const char *end, char *dst, size_t max)
 			case 'u': {
 				/* \uXXXX has to become utf-8 or the prompt is
 				 * mangled for every language that needs it. */
-				unsigned cp = 0;
-				for (int i = 1; i <= 4 && p + i < end; i++) {
-					char c = p[i];
-					cp = cp * 16 + (c <= '9' ? c - '0'
-						      : (c | 32) - 'a' + 10);
-				}
+				unsigned cp = j_hex4(p + 1, end);
+
 				p += 4;
+				/*
+				 * A CHARACTER PAST U+FFFF IS TWO ESCAPES, a
+				 * surrogate pair, and Python's json.dumps writes
+				 * every emoji that way by default. Encoding each
+				 * half on its own made six bytes that are not
+				 * utf-8 at all.
+				 */
+				if (cp >= 0xd800 && cp < 0xdc00 && p + 6 < end &&
+				    p[1] == '\\' && p[2] == 'u') {
+					unsigned lo = j_hex4(p + 3, end);
+
+					if (lo >= 0xdc00 && lo < 0xe000) {
+						cp = 0x10000 + ((cp - 0xd800) << 10) +
+						     (lo - 0xdc00);
+						p += 6;
+					}
+				}
+				if (cp >= 0xd800 && cp < 0xe000) cp = 0xfffd;
 				if (cp < 0x80) dst[n++] = (char)cp;
 				else if (cp < 0x800) {
 					dst[n++] = (char)(0xc0 | (cp >> 6));
 					dst[n++] = (char)(0x80 | (cp & 0x3f));
-				} else {
+				} else if (cp < 0x10000) {
 					dst[n++] = (char)(0xe0 | (cp >> 12));
+					dst[n++] = (char)(0x80 | ((cp >> 6) & 0x3f));
+					dst[n++] = (char)(0x80 | (cp & 0x3f));
+				} else {
+					dst[n++] = (char)(0xf0 | (cp >> 18));
+					dst[n++] = (char)(0x80 | ((cp >> 12) & 0x3f));
 					dst[n++] = (char)(0x80 | ((cp >> 6) & 0x3f));
 					dst[n++] = (char)(0x80 | (cp & 0x3f));
 				}
@@ -149,6 +218,8 @@ static size_t j_str(const char *p, const char *end, char *dst, size_t max)
 		}
 		dst[n++] = *p++;
 	}
+	if (p < end && *p != '"')
+		J_TRUNC = 1;
 	dst[n] = 0;
 	return n;
 }
@@ -184,8 +255,12 @@ static size_t j_content(const char *p, const char *end, char *dst, size_t max)
 			if (--depth == 0 && obj) {
 				const char *t = j_find(obj, p + 1, "text");
 
-				if (t && *t == '"' && n + 8 < max)
-					n += j_str(t, p + 1, dst + n, max - n);
+				if (t && *t == '"') {
+					if (n + 8 < max)
+						n += j_str(t, p + 1, dst + n, max - n);
+					else
+						J_TRUNC = 1;
+				}
 			}
 			continue;
 		}
@@ -216,34 +291,112 @@ static void j_escape(FILE *f, const char *s, size_t n)
 	}
 }
 
-/* ---- the prompt ---------------------------------------------------------- */
 
 /*
- * Turn the messages array into a Llama 3 conversation.
+ * IS THE BODY JSON AT ALL. The reader above is forgiving on purpose, and that
+ * made a truncated or misquoted body come back as "no messages" or, worse, as
+ * an answer to whatever half of it parsed. A client author needs to hear that
+ * the body is broken, so check its shape once before reading anything out of it.
+ */
+static const char *jv_ws(const char *p, const char *e)
+{
+	while (p < e && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r'))
+		p++;
+	return p;
+}
+
+static const char *jv_str(const char *p, const char *e)
+{
+	for (p++; p < e; p++) {
+		if (*p == '\\') { p++; continue; }
+		if (*p == '"') return p + 1;
+		if ((unsigned char)*p < 0x20) return NULL;
+	}
+	return NULL;
+}
+
+static const char *jv_val(const char *p, const char *e, int depth)
+{
+	p = jv_ws(p, e);
+	if (p >= e || depth > 64) return NULL;
+	if (*p == '{' || *p == '[') {
+		int obj = *p == '{';
+		char close = obj ? '}' : ']';
+
+		p = jv_ws(p + 1, e);
+		if (p < e && *p == close) return p + 1;
+		for (;;) {
+			if (obj) {
+				p = jv_ws(p, e);
+				if (p >= e || *p != '"' || !(p = jv_str(p, e)))
+					return NULL;
+				p = jv_ws(p, e);
+				if (p >= e || *p != ':') return NULL;
+				p++;
+			}
+			if (!(p = jv_val(p, e, depth + 1))) return NULL;
+			p = jv_ws(p, e);
+			if (p >= e) return NULL;
+			if (*p == ',') { p++; continue; }
+			return *p == close ? p + 1 : NULL;
+		}
+	}
+	if (*p == '"') return jv_str(p, e);
+	if (e - p >= 4 && (!strncmp(p, "true", 4) || !strncmp(p, "null", 4)))
+		return p + 4;
+	if (e - p >= 5 && !strncmp(p, "false", 5)) return p + 5;
+	if (*p == '-' || (*p >= '0' && *p <= '9')) {
+		for (p++; p < e && strchr("0123456789.eE+-", *p); p++)
+			;
+		return p;
+	}
+	return NULL;
+}
+
+static int j_valid(const char *b, const char *e)
+{
+	const char *p = jv_ws(b, e);
+
+	if (p >= e || *p != '{' || !(p = jv_val(p, e, 0))) return 0;
+	return jv_ws(p, e) == e;
+}
+
+/* ---- the prompt ---------------------------------------------------------- */
+
+enum { P_OK = 0, P_NO_MESSAGES = -1, P_TOO_LONG = -2, P_EMPTY = -3 };
+
+/*
+ * Turn the messages array into the model's own conversation format.
  *
  * THE MIDDLE TOKEN OF A TURN HEADER IS ORDINARY TEXT.
  * <|start_header_id|>user<|end_header_id|> is marker, word, marker, and getting
  * that wrong is what put a bare "assistant" into four rounds of board logs.
+ *
+ * A CONVERSATION THAT DOES NOT FIT IS REFUSED, NOT CUT. The old loop stopped
+ * adding turns when the buffer was nearly full, which kept the oldest turns and
+ * dropped the newest -- the question itself -- and then answered anyway.
  */
-static size_t build_prompt(const char *body, const char *end, char *out, size_t max)
+static int build_prompt(const char *body, const char *end, char *out, size_t max,
+			size_t *plen)
 {
 	const char *msgs = j_find(body, end, "messages");
-	size_t n = 0;
+	size_t n = 0, k;
+	int turns = 0;
 
-	if (!msgs || *msgs != '[') return 0;
+	*plen = 0;
+	J_TRUNC = 0;
+	if (!msgs || *msgs != '[') return P_NO_MESSAGES;
 
+#define ADD(expr) do { k = (expr); if (k >= max - n) return P_TOO_LONG; \
+		       n += k; } while (0)
 	/*
 	 * ANTHROPIC PUTS THE SYSTEM PROMPT AT THE TOP LEVEL, not in the
 	 * messages array. Dropping it means ignoring every instruction a client
 	 * like Claude Code sends, while looking like it worked.
 	 */
 	const char *sys = j_find(body, end, "system");
-	if (sys) {
-		static char sbuf[16384];
-
-		if (j_content(sys, end, sbuf, sizeof(sbuf)) > 0)
-			n += chat_turn(out + n, max - n, CHAT, "system", sbuf);
-	}
+	if (sys && j_content(sys, end, CONTENT, PROMPT_MAX) > 0)
+		ADD(chat_turn(out + n, max - n, CHAT, "system", CONTENT));
 
 	const char *p = msgs + 1;
 	int depth = 0, instr = 0;
@@ -260,43 +413,324 @@ static size_t build_prompt(const char *body, const char *end, char *out, size_t 
 		if (*p == '}') {
 			if (--depth == 0 && obj) {
 				char role[32] = "user";
-				static char content[32768];
 				const char *r = j_find(obj, p + 1, "role");
 				const char *c = j_find(obj, p + 1, "content");
 
 				if (r) j_str(r, p + 1, role, sizeof(role));
-				content[0] = 0;
-				if (c) j_content(c, p + 1, content, sizeof(content));
-				n += chat_turn(out + n, max - n, CHAT, role, content);
-				if (n + 256 >= max) break;
+				CONTENT[0] = 0;
+				if (c) j_content(c, p + 1, CONTENT, PROMPT_MAX);
+				if (CONTENT[0] && strcmp(role, "system"))
+					turns++;
+				ADD(chat_turn(out + n, max - n, CHAT, role, CONTENT));
 			}
 			continue;
 		}
 		if (*p == ']' && depth == 0) break;
 	}
-	n += chat_open(out + n, max - n, CHAT, "assistant");
-	return n;
+	if (J_TRUNC) return P_TOO_LONG;
+	if (!turns) return P_EMPTY;
+	ADD(chat_open(out + n, max - n, CHAT, "assistant"));
+#undef ADD
+	*plen = n;
+	return P_OK;
 }
 
 /* ---- http ---------------------------------------------------------------- */
 
-static void hdr(FILE *f, const char *ctype, int chunked)
+static void hdr_status(FILE *f, const char *status, const char *ctype)
 {
-	fprintf(f, "HTTP/1.1 200 OK\r\nContent-Type: %s\r\n", ctype);
+	fprintf(f, "HTTP/1.1 %s\r\nContent-Type: %s\r\n", status, ctype);
 	/* so a page served from anywhere can talk to the board directly */
 	fputs("Access-Control-Allow-Origin: *\r\n"
 	      "Access-Control-Allow-Headers: *\r\n"
-	      "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n", f);
-	if (chunked) fputs("Cache-Control: no-cache\r\nConnection: close\r\n", f);
+	      "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+	      /* one request per connection; say so, or a keep-alive client
+	       * waits for a second response that is never coming */
+	      "Connection: close\r\n", f);
+	if (!strcmp(ctype, "text/event-stream"))
+		fputs("Cache-Control: no-cache\r\n", f);
 	fputs("\r\n", f);
 }
 
-static void send_models(FILE *f)
+static void hdr(FILE *f, const char *ctype)
 {
-	hdr(f, "application/json", 0);
-	fprintf(f, "{\"object\":\"list\",\"data\":[{\"id\":\"%s\","
-		   "\"object\":\"model\",\"created\":%ld,\"owned_by\":\"charsiu\"}]}\n",
-		MODEL_NAME, (long)time(NULL));
+	hdr_status(f, "200 OK", ctype);
+}
+
+/*
+ * An error in the dialect the client speaks. OpenAI's SDKs read error.message
+ * and error.type; Anthropic's read type:"error" and error.type. A bare status
+ * line with no body, which is what a 404 and a 500 used to be, shows up in a
+ * front end as "unknown error".
+ */
+static void send_err(FILE *f, const char *status, int anth, const char *type,
+		     const char *code, const char *fmt, ...)
+	__attribute__((format(printf, 6, 7)));
+
+static void send_err(FILE *f, const char *status, int anth, const char *type,
+		     const char *code, const char *fmt, ...)
+{
+	char msg[512];
+	va_list ap;
+
+	va_start(ap, fmt);
+	vsnprintf(msg, sizeof(msg), fmt, ap);
+	va_end(ap);
+	hdr_status(f, status, "application/json");
+	if (anth) {
+		fprintf(f, "{\"type\":\"error\",\"error\":{\"type\":\"%s\","
+			   "\"message\":\"", type);
+		j_escape(f, msg, strlen(msg));
+		fputs("\"}}\n", f);
+	} else {
+		fputs("{\"error\":{\"message\":\"", f);
+		j_escape(f, msg, strlen(msg));
+		fprintf(f, "\",\"type\":\"%s\",\"param\":null,", type);
+		if (code) fprintf(f, "\"code\":\"%s\"}}\n", code);
+		else fputs("\"code\":null}}\n", f);
+	}
+	fprintf(stderr, "  %.3s %s\n", status, msg);
+}
+
+static void send_models(FILE *f, const char *path)
+{
+	const char *one = strstr(path, "/v1/models/");
+
+	hdr(f, "application/json");
+	/* GET /v1/models/NAME is what an SDK's models.retrieve() calls, and it
+	 * wants the one object, not the list */
+	if (one && one[11])
+		fprintf(f, "{\"id\":\"%s\",\"object\":\"model\",\"created\":%ld,"
+			   "\"owned_by\":\"charsiu\"}\n",
+			MODEL_NAME, (long)time(NULL));
+	else
+		fprintf(f, "{\"object\":\"list\",\"data\":[{\"id\":\"%s\","
+			   "\"object\":\"model\",\"created\":%ld,"
+			   "\"owned_by\":\"charsiu\"}]}\n",
+			MODEL_NAME, (long)time(NULL));
+}
+
+static void send_health(FILE *f)
+{
+	hdr(f, "application/json");
+	fprintf(f, "{\"status\":\"ok\",\"model\":\"%s\",\"context\":%d}\n",
+		MODEL_NAME, N_CTX);
+}
+
+/*
+ * HAS THE CLIENT HUNG UP. Nothing is written during a prompt or during a reply
+ * that is not streamed, so a write failure cannot say so; a socket whose peer
+ * closed reads as end of file. A client that gave up used to keep the NPU busy
+ * to the last token while everyone behind it waited.
+ */
+static int client_gone(int fd)
+{
+	char c;
+	ssize_t r = recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+
+	return r == 0 ||
+	       (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
+}
+
+/* Anthropic clients ask how big a conversation is before sending it. */
+static void count_tokens(FILE *f, const char *body, size_t blen)
+{
+	size_t plen;
+	int n = 0, rc;
+
+	if (!j_valid(body, body + blen)) {
+		send_err(f, "400 Bad Request", 1, "invalid_request_error", NULL,
+			 "the request body is not valid JSON");
+		return;
+	}
+	rc = build_prompt(body, body + blen, PROMPT, PROMPT_MAX, &plen);
+	if (rc == P_OK)
+		n = tokenizer_encode(M.tk, PROMPT, 1, IDS, IDS_MAX);
+	if (rc == P_TOO_LONG || n < 0) {
+		send_err(f, "400 Bad Request", 1, "invalid_request_error", NULL,
+			 "the conversation is longer than the %d-token context",
+			 N_CTX);
+		return;
+	}
+	hdr(f, "application/json");
+	fprintf(f, "{\"input_tokens\":%d}\n", n);
+}
+
+/* ---- the reply, as it is written ----------------------------------------- */
+
+#define N_STOP 8
+#define STOP_LEN 128
+
+/*
+ * Every piece of text goes through here on its way to the client, for two
+ * reasons the old loop did not have:
+ *
+ * STOP SEQUENCES. "stop" (OpenAI) and "stop_sequences" (Anthropic) were read by
+ * nobody, so a client relying on them got the text past the point it asked to
+ * end. Text that could be the start of a stop sequence is held back until the
+ * next token says whether it is one, so the stop string itself never reaches
+ * the client, streamed or not.
+ *
+ * WHOLE CHARACTERS. A token can end half way through a utf-8 character, a
+ * Chinese one or an emoji, and a server-sent event carrying half a character is
+ * not valid utf-8: strict clients drop the event or the stream. The tail of an
+ * unfinished character waits for the token that completes it.
+ */
+struct emit {
+	FILE *f;
+	int anth, stream, gone, hit;      /* hit: 1 + the stop that matched */
+	const char *id;
+	long created;
+	char pend[1024];
+	size_t plen;
+	char *acc;
+	size_t alen, acap;
+	char (*stops)[STOP_LEN];
+	int nstop;
+};
+
+static void em_write(struct emit *e, const char *s, size_t n)
+{
+	if (!n || e->gone) return;
+	if (!e->stream) {
+		if (e->alen + n + 1 > e->acap) {
+			size_t cap = (e->alen + n + 1) * 2;
+			char *a = realloc(e->acc, cap);
+
+			if (!a) return;
+			e->acc = a;
+			e->acap = cap;
+		}
+		memcpy(e->acc + e->alen, s, n);
+		e->alen += n;
+		return;
+	}
+	if (e->anth)
+		fputs("event: content_block_delta\ndata: {\"type\":"
+		      "\"content_block_delta\",\"index\":0,\"delta\":"
+		      "{\"type\":\"text_delta\",\"text\":\"", e->f);
+	else
+		fprintf(e->f, "data: {\"id\":\"%s\",\"object\":"
+			   "\"chat.completion.chunk\",\"created\":%ld,"
+			   "\"model\":\"%s\",\"choices\":[{\"index\":0,"
+			   "\"delta\":{\"content\":\"",
+			e->id, e->created, MODEL_NAME);
+	j_escape(e->f, s, n);
+	fputs(e->anth ? "\"}}\n\n" : "\"},\"finish_reason\":null}]}\n\n", e->f);
+	fflush(e->f);
+	if (ferror(e->f)) e->gone = 1;
+}
+
+/* how much of s[0..n) ends on a character boundary */
+static size_t utf8_whole(const char *s, size_t n)
+{
+	size_t i = n;
+	int cont = 0, need;
+	unsigned char c;
+
+	while (i > 0 && cont < 3 && ((unsigned char)s[i - 1] & 0xc0) == 0x80) {
+		i--;
+		cont++;
+	}
+	if (i == 0) return n;
+	c = (unsigned char)s[i - 1];
+	need = c >= 0xf0 ? 4 : c >= 0xe0 ? 3 : c >= 0xc0 ? 2 : 1;
+	if (need == 1 || cont + 1 >= need) return n;
+	return i - 1;
+}
+
+static void em_text(struct emit *e, const char *s, size_t n)
+{
+	size_t safe, best = (size_t)-1;
+	int which = -1;
+
+	if (e->hit) return;
+	if (n > sizeof(e->pend) - e->plen) {   /* cannot happen with a token */
+		em_write(e, e->pend, e->plen);
+		e->plen = 0;
+		if (n > sizeof(e->pend)) { em_write(e, s, n); return; }
+	}
+	memcpy(e->pend + e->plen, s, n);
+	e->plen += n;
+
+	for (int i = 0; i < e->nstop; i++) {
+		const char *m = memmem(e->pend, e->plen, e->stops[i],
+				       strlen(e->stops[i]));
+
+		if (m && (size_t)(m - e->pend) < best) {
+			best = (size_t)(m - e->pend);
+			which = i;
+		}
+	}
+	if (which >= 0) {
+		em_write(e, e->pend, best);
+		e->plen = 0;
+		e->hit = which + 1;
+		return;
+	}
+	safe = e->plen;
+	for (int i = 0; i < e->nstop; i++) {
+		size_t sl = strlen(e->stops[i]);
+
+		for (size_t k = sl - 1 < e->plen ? sl - 1 : e->plen; k > 0; k--)
+			if (!memcmp(e->pend + e->plen - k, e->stops[i], k)) {
+				if (e->plen - k < safe) safe = e->plen - k;
+				break;
+			}
+	}
+	safe = utf8_whole(e->pend, safe);
+	em_write(e, e->pend, safe);
+	memmove(e->pend, e->pend + safe, e->plen - safe);
+	e->plen -= safe;
+}
+
+static void em_flush(struct emit *e)
+{
+	if (!e->hit) em_write(e, e->pend, e->plen);
+	e->plen = 0;
+}
+
+/*
+ * "stop": "x" or "stop": ["x", "y"], and Anthropic's "stop_sequences": [...].
+ * Returns the count, or -1 with *why set.
+ */
+static int parse_stops(const char *body, const char *end,
+		       char stops[N_STOP][STOP_LEN], const char **why)
+{
+	const char *v = j_find(body, end, "stop_sequences");
+	int n = 0;
+
+	if (!v) v = j_find(body, end, "stop");
+	if (!v || *v == 'n') return 0;          /* absent or null */
+	if (*v == '"') {
+		J_TRUNC = 0;
+		j_str(v, end, stops[0], STOP_LEN);
+		if (J_TRUNC) { *why = "a stop sequence is longer than 127 bytes"; return -1; }
+		return stops[0][0] ? 1 : 0;
+	}
+	if (*v != '[') { *why = "stop must be a string or an array of strings"; return -1; }
+	for (v++; v < end; ) {
+		v = jv_ws(v, end);
+		if (v < end && *v == ',') { v++; continue; }
+		if (v >= end || *v == ']') break;
+		if (*v != '"') { *why = "stop must be a string or an array of strings"; return -1; }
+		if (n == N_STOP) { *why = "at most 8 stop sequences"; return -1; }
+		J_TRUNC = 0;
+		j_str(v, end, stops[n], STOP_LEN);
+		if (J_TRUNC) { *why = "a stop sequence is longer than 127 bytes"; return -1; }
+		if (stops[n][0]) n++;
+		v = jv_str(v, end);
+		if (!v) break;
+	}
+	return n;
+}
+
+static double now_s(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
 }
 
 /*
@@ -305,36 +739,27 @@ static void send_models(FILE *f)
  * wrapping, so duplicating the sampling loop to serve both would be two places
  * to get temperature and EOG wrong instead of one.
  */
-static void send_health(FILE *f)
-{
-	hdr(f, "application/json", 0);
-	fprintf(f, "{\"status\":\"ok\",\"model\":\"%s\",\"context\":%d}\n",
-		MODEL_NAME, N_CTX);
-}
-
-/* Anthropic clients ask how big a conversation is before sending it. */
-static void count_tokens(FILE *f, const char *body, size_t blen)
-{
-	static char prompt[65536];
-	static int32_t ids[8192];
-	size_t plen = build_prompt(body, body + blen, prompt, sizeof(prompt));
-	int n = 0;
-
-	if (plen)
-		n = tokenizer_encode(M.tk, prompt, 1, ids,
-				     (int)(sizeof(ids) / sizeof(ids[0])));
-	if (n < 0) n = 0;
-	hdr(f, "application/json", 0);
-	fprintf(f, "{\"input_tokens\":%d}\n", n);
-}
-
-static void chat(FILE *f, const char *body, size_t blen, int anth)
+static void chat(FILE *f, int fd, const char *body, size_t blen, int anth)
 {
 	const char *end = body + blen;
-	static char prompt[65536];
-	static int32_t ids[8192];
-	int n_gen = 512, stream = 0, i, produced = 0;
+	int n_gen = 512, stream = 0, i, produced = 0, rc;
 	long created = (long)time(NULL);
+	static unsigned long reqno;
+	char id[64];
+	char stops[N_STOP][STOP_LEN];
+	const char *why_bad = NULL;
+	size_t plen;
+	double t0 = now_s();
+
+	snprintf(id, sizeof(id), "%s%ld%03lu", anth ? "msg_" : "chatcmpl-",
+		 created, ++reqno % 1000);
+
+	if (!j_valid(body, end)) {
+		send_err(f, "400 Bad Request", anth, "invalid_request_error", NULL,
+			 blen ? "the request body is not valid JSON"
+			      : "the request has no body");
+		return;
+	}
 
 	const char *v = j_find(body, end, "stream");
 	if (v && !strncmp(v, "true", 4)) stream = 1;
@@ -343,18 +768,36 @@ static void chat(FILE *f, const char *body, size_t blen, int anth)
 	if (v && *v >= '0' && *v <= '9') n_gen = atoi(v);
 	if (n_gen < 1) n_gen = 1;
 	if (n_gen > 4096) n_gen = 4096;
-	float temp = TEMP;
+	float temp = TEMP, top_p = TOP_P;
 	v = j_find(body, end, "temperature");
-	if (v && ((*v >= '0' && *v <= '9') || *v == '-')) temp = (float)atof(v);
+	if (v && ((*v >= '0' && *v <= '9') || *v == '-' || *v == '.'))
+		temp = (float)atof(v);
+	v = j_find(body, end, "top_p");
+	if (v && ((*v >= '0' && *v <= '9') || *v == '.')) {
+		float t = (float)atof(v);
 
-	size_t plen = build_prompt(body, end, prompt, sizeof(prompt));
-	if (!plen) {
-		fputs("HTTP/1.1 400 Bad Request\r\n"
-		      "Access-Control-Allow-Origin: *\r\n"
-		      "Content-Type: application/json\r\n\r\n", f);
-		fputs(anth ? "{\"type\":\"error\",\"error\":{\"type\":"
-			     "\"invalid_request_error\",\"message\":\"no messages\"}}\n"
-			   : "{\"error\":{\"message\":\"no messages\"}}\n", f);
+		if (t > 0.0f && t <= 1.0f) top_p = t;
+	}
+	/* "seed" makes a sampled reply repeatable; without it the stream of
+	 * random numbers carries on from the last request */
+	uint64_t rng, *rngp = &SEED;
+	v = j_find(body, end, "seed");
+	if (v && *v >= '0' && *v <= '9') {
+		rng = strtoull(v, NULL, 10) + 1;
+		rngp = &rng;
+	}
+	int nstop = parse_stops(body, end, stops, &why_bad);
+	if (nstop < 0) {
+		send_err(f, "400 Bad Request", anth, "invalid_request_error", NULL,
+			 "%s", why_bad);
+		return;
+	}
+
+	rc = build_prompt(body, end, PROMPT, PROMPT_MAX, &plen);
+	if (rc == P_NO_MESSAGES || rc == P_EMPTY) {
+		send_err(f, "400 Bad Request", anth, "invalid_request_error", NULL,
+			 rc == P_NO_MESSAGES ? "the request has no messages array"
+					     : "messages has no text in it");
 		return;
 	}
 
@@ -362,19 +805,28 @@ static void chat(FILE *f, const char *body, size_t blen, int anth)
 		ST = llama_state_new(&M, N_CTX);
 		CACHED_N = 0;
 	}
-	if (!ST) { fputs("HTTP/1.1 500 Internal Server Error\r\n\r\n", f); return; }
+	if (!ST) {
+		send_err(f, "500 Internal Server Error", anth, "api_error", NULL,
+			 "no memory for a %d-token context", N_CTX);
+		return;
+	}
 	charsiu_npu_idle(ST->pool.dev, 0);   /* the hold is back before the first token */
 
-	int n_ids = tokenizer_encode(M.tk, prompt, 1, ids, (int)(sizeof(ids)/sizeof(ids[0])));
+	int n_ids = rc == P_OK ? tokenizer_encode(M.tk, PROMPT, 1, IDS, IDS_MAX) : -1;
 	if (n_ids < 1 || n_ids + 8 >= ST->n_ctx) {
-		fprintf(f, "HTTP/1.1 400 Bad Request\r\n"
-			   "Access-Control-Allow-Origin: *\r\n"
-			   "Content-Type: application/json\r\n\r\n");
-		fprintf(f, anth ? "{\"type\":\"error\",\"error\":{\"type\":"
-				  "\"invalid_request_error\",\"message\":\"the "
-				  "conversation does not fit in %d tokens\"}}\n"
-				: "{\"error\":{\"message\":\"the conversation "
-				  "does not fit in %d tokens\"}}\n", ST->n_ctx);
+		char what[96];
+
+		if (n_ids >= 1)
+			snprintf(what, sizeof(what), "%d tokens and the context "
+				 "holds %d", n_ids, ST->n_ctx);
+		else
+			snprintf(what, sizeof(what), "longer than the %d-token "
+				 "context", ST->n_ctx);
+		send_err(f, "400 Bad Request", anth, "invalid_request_error",
+			 "context_length_exceeded",
+			 "the conversation is %s; send less history, or restart "
+			 "charsiu serve with a larger context ([run] context in "
+			 "config.ini)", what);
 		return;
 	}
 	if (n_ids + n_gen >= ST->n_ctx) n_gen = ST->n_ctx - n_ids - 1;
@@ -399,7 +851,7 @@ static void chat(FILE *f, const char *body, size_t blen, int anth)
 	if (noreuse < 0)
 		noreuse = charsiu_env_flag("CHARSIU_NO_KV_REUSE", 0);
 	while (!noreuse && keep < CACHED_N && keep < n_ids - 1 &&
-	       CACHED[keep] == ids[keep])
+	       CACHED[keep] == IDS[keep])
 		keep++;
 	if (keep > ST->pos)
 		keep = ST->pos;          /* never claim more than the cache holds */
@@ -407,116 +859,151 @@ static void chat(FILE *f, const char *body, size_t blen, int anth)
 	CACHED_N = keep;
 
 	const float *logits = NULL;
-	for (i = keep; i < n_ids; i++)
-		logits = feed(ids[i]);
-	if (keep)
-		fprintf(stderr, "  kv: kept %d of %d prompt tokens\n", keep, n_ids);
+	for (i = keep; i < n_ids; i++) {
+		if (((i - keep) & 31) == 31 && client_gone(fd)) {
+			fprintf(stderr, "  client hung up during the prompt\n");
+			return;
+		}
+		logits = feed(IDS[i]);
+	}
+	double t1 = now_s();
 
-	if (stream) hdr(f, "text/event-stream", 1);
+	struct emit e = { .f = f, .anth = anth, .stream = stream, .id = id,
+			  .created = created, .stops = stops, .nstop = nstop };
+
+	if (stream) hdr(f, "text/event-stream");
 	if (stream && anth) {
 		fprintf(f, "event: message_start\ndata: {\"type\":\"message_start\","
-			   "\"message\":{\"id\":\"msg_%ld\",\"type\":\"message\","
+			   "\"message\":{\"id\":\"%s\",\"type\":\"message\","
 			   "\"role\":\"assistant\",\"model\":\"%s\",\"content\":[],"
 			   "\"stop_reason\":null,\"stop_sequence\":null,"
 			   "\"usage\":{\"input_tokens\":%d,\"output_tokens\":0}}}\n\n",
-			created, MODEL_NAME, n_ids);
+			id, MODEL_NAME, n_ids);
 		fputs("event: content_block_start\ndata: {\"type\":"
 		      "\"content_block_start\",\"index\":0,\"content_block\":"
 		      "{\"type\":\"text\",\"text\":\"\"}}\n\n", f);
 		fflush(f);
+	} else if (stream) {
+		/* OpenAI's first chunk names the role; some clients wait for it */
+		fprintf(f, "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\","
+			   "\"created\":%ld,\"model\":\"%s\",\"choices\":[{\"index\":0,"
+			   "\"delta\":{\"role\":\"assistant\",\"content\":\"\"},"
+			   "\"finish_reason\":null}]}\n\n", id, created, MODEL_NAME);
+		fflush(f);
 	}
+	if (ferror(f)) e.gone = 1;
 
-	static char acc[65536];
-	size_t alen = 0;
 	int hit_eog = 0;
 
-	for (i = 0; i < n_gen; i++) {
+	for (i = 0; i < n_gen && !e.gone && !e.hit; i++) {
 		int32_t tok = temp > 0.0f
-			? llama_sample(logits, M.n_vocab, temp, TOP_P, &SEED)
+			? llama_sample(logits, M.n_vocab, temp, top_p, rngp)
 			: llama_argmax(logits, M.n_vocab);
 		int len;
 		const char *s;
 
 		if (tokenizer_is_eog(M.tk, tok)) { hit_eog = 1; break; }
 		s = tokenizer_decode(M.tk, tok, &len);
-		if (!tokenizer_is_control(M.tk, tok) && len > 0) {
-			if (stream && anth) {
-				fputs("event: content_block_delta\ndata: {\"type\":"
-				      "\"content_block_delta\",\"index\":0,\"delta\":"
-				      "{\"type\":\"text_delta\",\"text\":\"", f);
-				j_escape(f, s, (size_t)len);
-				fputs("\"}}\n\n", f);
-				fflush(f);
-			} else if (stream) {
-				fprintf(f, "data: {\"id\":\"chatcmpl-%ld\",\"object\":"
-					   "\"chat.completion.chunk\",\"created\":%ld,"
-					   "\"model\":\"%s\",\"choices\":[{\"index\":0,"
-					   "\"delta\":{\"content\":\"",
-					created, created, MODEL_NAME);
-				j_escape(f, s, (size_t)len);
-				fputs("\"},\"finish_reason\":null}]}\n\n", f);
-				fflush(f);
-			} else if (alen + (size_t)len < sizeof(acc)) {
-				memcpy(acc + alen, s, (size_t)len);
-				alen += (size_t)len;
-			}
-		}
+		if (!tokenizer_is_control(M.tk, tok) && len > 0)
+			em_text(&e, s, (size_t)len);
 		produced++;
-		if (ST->pos >= ST->n_ctx) break;
+		if (e.hit) break;
+		if (client_gone(fd)) e.gone = 1;
+		if (e.gone || ST->pos >= ST->n_ctx) break;
 		logits = feed(tok);
 		if (!logits) break;
 	}
+	em_flush(&e);
+	double t2 = now_s();
 
 	/* Both dialects distinguish "it finished" from "it ran out of room",
 	 * and this reported "stop" either way, so a truncated answer looked
-	 * complete to any client that checks. */
-	const char *why = anth ? (hit_eog ? "end_turn" : "max_tokens")
-			       : (hit_eog ? "stop" : "length");
+	 * complete to any client that checks. A stop sequence is a finish. */
+	const char *why = anth ? (e.hit ? "stop_sequence" : hit_eog ? "end_turn"
+								 : "max_tokens")
+			       : (e.hit || hit_eog ? "stop" : "length");
+
+	fprintf(stderr, "  prompt %d tok (%d new) %.1f s, reply %d tok %.1f s, %s\n",
+		n_ids, n_ids - keep, t1 - t0, produced, t2 - t1,
+		e.gone ? "client hung up" : why);
+	if (e.gone) { free(e.acc); return; }
 
 	if (stream && anth) {
 		fputs("event: content_block_stop\ndata: {\"type\":"
 		      "\"content_block_stop\",\"index\":0}\n\n", f);
 		fprintf(f, "event: message_delta\ndata: {\"type\":\"message_delta\","
-			   "\"delta\":{\"stop_reason\":\"%s\",\"stop_sequence\":null},"
-			   "\"usage\":{\"output_tokens\":%d}}\n\n", why, produced);
+			   "\"delta\":{\"stop_reason\":\"%s\",\"stop_sequence\":", why);
+		if (e.hit) {
+			fputc('"', f);
+			j_escape(f, stops[e.hit - 1], strlen(stops[e.hit - 1]));
+			fputc('"', f);
+		} else {
+			fputs("null", f);
+		}
+		fprintf(f, "},\"usage\":{\"output_tokens\":%d}}\n\n", produced);
 		fputs("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n", f);
 	} else if (stream) {
-		fprintf(f, "data: {\"id\":\"chatcmpl-%ld\",\"object\":"
+		fprintf(f, "data: {\"id\":\"%s\",\"object\":"
 			   "\"chat.completion.chunk\",\"created\":%ld,\"model\":\"%s\","
 			   "\"choices\":[{\"index\":0,\"delta\":{},"
-			   "\"finish_reason\":\"%s\"}]}\n\n"
-			   "data: [DONE]\n\n", created, created, MODEL_NAME, why);
+			   "\"finish_reason\":\"%s\"}],\"usage\":{"
+			   "\"prompt_tokens\":%d,\"completion_tokens\":%d,"
+			   "\"total_tokens\":%d}}\n\n"
+			   "data: [DONE]\n\n", id, created, MODEL_NAME, why,
+			n_ids, produced, n_ids + produced);
 	} else if (anth) {
-		hdr(f, "application/json", 0);
-		fprintf(f, "{\"id\":\"msg_%ld\",\"type\":\"message\","
+		hdr(f, "application/json");
+		fprintf(f, "{\"id\":\"%s\",\"type\":\"message\","
 			   "\"role\":\"assistant\",\"model\":\"%s\","
 			   "\"content\":[{\"type\":\"text\",\"text\":\"",
-			created, MODEL_NAME);
-		j_escape(f, acc, alen);
-		fprintf(f, "\"}],\"stop_reason\":\"%s\",\"stop_sequence\":null,"
-			   "\"usage\":{\"input_tokens\":%d,\"output_tokens\":%d}}\n",
-			why, n_ids, produced);
+			id, MODEL_NAME);
+		j_escape(f, e.acc, e.alen);
+		fprintf(f, "\"}],\"stop_reason\":\"%s\",\"stop_sequence\":", why);
+		if (e.hit) {
+			fputc('"', f);
+			j_escape(f, stops[e.hit - 1], strlen(stops[e.hit - 1]));
+			fputc('"', f);
+		} else {
+			fputs("null", f);
+		}
+		fprintf(f, ",\"usage\":{\"input_tokens\":%d,\"output_tokens\":%d}}\n",
+			n_ids, produced);
 	} else {
-		hdr(f, "application/json", 0);
-		fprintf(f, "{\"id\":\"chatcmpl-%ld\",\"object\":\"chat.completion\","
+		hdr(f, "application/json");
+		fprintf(f, "{\"id\":\"%s\",\"object\":\"chat.completion\","
 			   "\"created\":%ld,\"model\":\"%s\",\"choices\":[{\"index\":0,"
 			   "\"message\":{\"role\":\"assistant\",\"content\":\"",
-			created, created, MODEL_NAME);
-		j_escape(f, acc, alen);
+			id, created, MODEL_NAME);
+		j_escape(f, e.acc, e.alen);
 		fprintf(f, "\"},\"finish_reason\":\"%s\"}],\"usage\":{"
 			   "\"prompt_tokens\":%d,\"completion_tokens\":%d,"
 			   "\"total_tokens\":%d}}\n",
 			why, n_ids, produced, n_ids + produced);
 	}
 	fflush(f);
+	free(e.acc);
 }
+
+/* a body bigger than this is not a conversation that fits any context here */
+#define BODY_MAX (16u << 20)
 
 static void serve_one(int fd)
 {
-	FILE *f = fdopen(fd, "r+");
+	FILE *f;
 	char line[8192], method[16] = "", path[256] = "";
 	size_t clen = 0;
+	int expect = 0, chunked = 0, have_len = 0;
+	/*
+	 * A CLIENT THAT CONNECTS AND SAYS NOTHING used to hold the server
+	 * forever: requests are served one at a time, so everyone behind it
+	 * waited too. Thirty seconds to send a request, and thirty to take each
+	 * piece of a reply.
+	 */
+	struct timeval tv = { .tv_sec = 30 };
 
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+	f = fdopen(fd, "r+");
 	if (!f) { close(fd); return; }
 	setvbuf(f, NULL, _IONBF, 0);
 
@@ -524,20 +1011,29 @@ static void serve_one(int fd)
 	sscanf(line, "%15s %255s", method, path);
 	while (fgets(line, sizeof(line), f)) {
 		if (line[0] == '\r' || line[0] == '\n') break;
-		if (!strncasecmp(line, "Content-Length:", 15))
-			clen = (size_t)strtoul(line + 15, NULL, 10);
+		if (!strncasecmp(line, "Content-Length:", 15)) {
+			clen = (size_t)strtoull(line + 15, NULL, 10);
+			have_len = 1;
+		} else if (!strncasecmp(line, "Expect:", 7) &&
+			   strcasestr(line, "100-continue")) {
+			expect = 1;
+		} else if (!strncasecmp(line, "Transfer-Encoding:", 18) &&
+			   strcasestr(line, "chunked")) {
+			chunked = 1;
+		}
 	}
+	int anth = strstr(path, "/messages") != NULL;
 
 	if (!strcmp(method, "OPTIONS")) {
-		hdr(f, "text/plain", 0);
+		hdr(f, "text/plain");
 	} else if (!strcmp(method, "GET") && strstr(path, "/v1/models")) {
-		send_models(f);
+		send_models(f, path);
 	} else if (!strcmp(method, "GET") &&
 		   (!strcmp(path, "/health") || !strcmp(path, "/v1/health"))) {
 		/* Nearly every client probes this before it will talk. */
 		send_health(f);
 	} else if (!strcmp(method, "GET") && !strcmp(path, "/")) {
-		hdr(f, "text/plain", 0);
+		hdr(f, "text/plain");
 		fprintf(f, "charsiu, model %s, context %d\n"
 			   "POST /v1/chat/completions      (OpenAI)\n"
 			   "POST /v1/messages              (Anthropic)\n"
@@ -546,23 +1042,94 @@ static void serve_one(int fd)
 			MODEL_NAME, N_CTX);
 	} else if (!strcmp(method, "POST") &&
 		   (strstr(path, "/chat/completions") || strstr(path, "/messages"))) {
-		char *body = malloc(clen + 1);
+		char *body;
+		size_t got = 0;
 
+		if (chunked && !have_len) {
+			send_err(f, "411 Length Required", anth,
+				 "invalid_request_error", NULL,
+				 "send the body with a Content-Length");
+			fclose(f);
+			return;
+		}
+		if (clen > BODY_MAX) {
+			send_err(f, "413 Payload Too Large", anth,
+				 "request_too_large", NULL,
+				 "the body is %zu bytes; the most this takes is %u",
+				 clen, BODY_MAX);
+			fclose(f);
+			return;
+		}
+		/*
+		 * curl sends "Expect: 100-continue" with any body over a
+		 * kilobyte and then waits a whole second for this line before
+		 * sending it anyway: a second added to every long prompt.
+		 */
+		if (expect && clen)
+			fputs("HTTP/1.1 100 Continue\r\n\r\n", f);
+		body = malloc(clen + 1);
 		if (!body) { fclose(f); return; }
-		size_t got = clen ? fread(body, 1, clen, f) : 0;
+		while (got < clen) {
+			size_t r = fread(body + got, 1, clen - got, f);
+
+			if (!r) break;
+			got += r;
+		}
 		body[got] = 0;
 		fprintf(stderr, "  POST %s  %zu bytes\n", path, got);
+		if (got < clen)
+			send_err(f, "400 Bad Request", anth, "invalid_request_error",
+				 NULL, "the body ended after %zu of %zu bytes",
+				 got, clen);
 		/* count_tokens must be tested BEFORE /messages: it contains it. */
-		if (strstr(path, "/count_tokens"))
+		else if (strstr(path, "/count_tokens"))
 			count_tokens(f, body, got);
 		else
-			chat(f, body, got, strstr(path, "/messages") != NULL);
+			chat(f, fd, body, got, anth);
 		free(body);
 	} else {
-		fputs("HTTP/1.1 404 Not Found\r\n"
-		      "Access-Control-Allow-Origin: *\r\n\r\n", f);
+		send_err(f, "404 Not Found", anth, "not_found_error", NULL,
+			 "no %s %s here; GET / lists what there is", method, path);
 	}
 	fclose(f);
+}
+
+static void usage(FILE *o)
+{
+	fprintf(o,
+"usage: charsiu_serve MODEL.gguf [--port N] [--host ADDR] [-c CTX] [-t THREADS]\n"
+"                     [--name NAME]\n"
+"\n"
+"  --port N      the port (default 11434, ollama's, so its clients just work)\n"
+"  --host ADDR   the address to listen on (default 0.0.0.0, every interface;\n"
+"                127.0.0.1 answers only on this machine)\n"
+"  -c CTX        context in tokens, prompt and reply together (default 2048)\n"
+"  -t THREADS    read and NOT used: CHARSIU_THREADS sets the CPU threads,\n"
+"                and without it every CPU is used\n"
+"  --name NAME   the model name clients see (default: the file's name)\n"
+"\n"
+"endpoints\n"
+"  POST /v1/chat/completions      OpenAI\n"
+"  POST /v1/messages              Anthropic\n"
+"  POST /v1/messages/count_tokens Anthropic\n"
+"  GET  /v1/models  /v1/models/NAME  /health  /\n"
+"\n"
+"what a request may set\n"
+"  messages        system, user and assistant turns; the text parts of a\n"
+"                  content array (images and tool results are skipped)\n"
+"  system          Anthropic's top-level system prompt\n"
+"  stream          true: server-sent events, in either dialect\n"
+"  max_tokens      default 512, at most 4096 (max_completion_tokens too)\n"
+"  temperature     default 0, the most likely token every time\n"
+"  top_p           default 0.9; only used when temperature is above 0\n"
+"  seed            makes a sampled reply repeatable\n"
+"  stop            OpenAI: a string or up to 8 (stop_sequences in Anthropic)\n"
+"  Everything else is ignored, \"model\" included: the loaded model answers.\n"
+"\n"
+"One request at a time: the NPU is serial, so a second client waits its turn.\n"
+"A client that hangs up stops its own reply. A conversation longer than the\n"
+"context is refused with a 400, not cut. A follow-up that repeats the last\n"
+"conversation only runs its new part through the model.\n");
 }
 
 int main(int argc, char **argv)
@@ -580,6 +1147,10 @@ int main(int argc, char **argv)
 	const char *host = "0.0.0.0";
 
 	for (i = 1; i < argc; i++) {
+		if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
+			usage(stdout);
+			return 0;
+		}
 		if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--host") && i + 1 < argc) host = argv[++i];
 		else if (!strcmp(argv[i], "-c") && i + 1 < argc) N_CTX = atoi(argv[++i]);
@@ -587,14 +1158,31 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "--name") && i + 1 < argc) MODEL_NAME = argv[++i];
 		else if (argv[i][0] != '-' && !path) path = argv[i];
 		else {
-			fprintf(stderr,
-"usage: charsiu_serve MODEL.gguf [--port N] [--host A] [-c CTX] [-t THREADS] [--name NAME]\n"
-"  POST /v1/chat/completions   (stream:true supported)\n"
-"  GET  /v1/models\n");
+			fprintf(stderr, "charsiu_serve: %s is not an option here\n\n",
+				argv[i]);
+			usage(stderr);
 			return 2;
 		}
 	}
-	if (!path) { fprintf(stderr, "charsiu_serve: which model?\n"); return 2; }
+	if (!path) { usage(stderr); return 2; }
+	if (port < 1 || port > 65535) {
+		fprintf(stderr, "charsiu_serve: --port %d is not a port\n", port);
+		return 2;
+	}
+
+	struct sockaddr_in a;
+
+	memset(&a, 0, sizeof(a));
+	a.sin_family = AF_INET;
+	a.sin_port = htons((unsigned short)port);
+	/* any address, not only the two the old test knew: a board with two
+	 * interfaces can serve one of them, and a typo is an error, not every
+	 * interface at once */
+	if (inet_pton(AF_INET, host, &a.sin_addr) != 1) {
+		fprintf(stderr, "charsiu_serve: --host %s is not an IPv4 address\n",
+			host);
+		return 2;
+	}
 
 	/* a client that hangs up mid-stream must not take the server with it */
 	signal(SIGPIPE, SIG_IGN);
@@ -614,6 +1202,20 @@ int main(int argc, char **argv)
 	if (N_CTX <= 0) N_CTX = (int)M.n_ctx_train;
 	ST = llama_state_new(&M, N_CTX);
 	if (!ST) { fprintf(stderr, "charsiu_serve: no room for %d tokens\n", N_CTX); return 1; }
+
+	/* a prompt of N_CTX tokens is a few bytes a token; 64 is generous, and
+	 * a larger request is refused as too long, never cut */
+	PROMPT_MAX = (size_t)N_CTX * 64 + 65536;
+	IDS_MAX = N_CTX + 16;
+	CACHED_MAX = N_CTX + 16;
+	PROMPT = malloc(PROMPT_MAX);
+	CONTENT = malloc(PROMPT_MAX);
+	IDS = malloc((size_t)IDS_MAX * sizeof(*IDS));
+	CACHED = malloc((size_t)CACHED_MAX * sizeof(*CACHED));
+	if (!PROMPT || !CONTENT || !IDS || !CACHED) {
+		fprintf(stderr, "charsiu_serve: out of memory\n");
+		return 1;
+	}
 
 	/* stage the NPU NOW, not on the first request. Twenty seconds of
 	 * silence is acceptable at startup and is not acceptable in a reply. */
@@ -637,16 +1239,13 @@ int main(int argc, char **argv)
 
 	int s = socket(AF_INET, SOCK_STREAM, 0);
 	int one = 1;
-	struct sockaddr_in a;
 
 	setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-	memset(&a, 0, sizeof(a));
-	a.sin_family = AF_INET;
-	a.sin_port = htons((unsigned short)port);
-	a.sin_addr.s_addr = !strcmp(host, "127.0.0.1") ? htonl(INADDR_LOOPBACK)
-							: htonl(INADDR_ANY);
 	if (bind(s, (struct sockaddr *)&a, sizeof(a)) < 0) {
-		fprintf(stderr, "charsiu_serve: port %d: %s\n", port, strerror(errno));
+		fprintf(stderr, "charsiu_serve: %s:%d: %s%s\n", host, port,
+			strerror(errno),
+			errno == EADDRINUSE ? " (another charsiu serve or ollama? "
+					      "try --port)" : "");
 		return 1;
 	}
 	listen(s, 8);
