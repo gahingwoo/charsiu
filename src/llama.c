@@ -31,6 +31,8 @@
 #include "charsiu.h"
 #include "charsiu_llm.h"
 #include "charsiu_npu3588.h"
+#include "argmaxrow.h"
+#include "samplerow.h"
 #include "fp16plan.h"
 
 #if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
@@ -12225,87 +12227,52 @@ const float *llama_forward(struct llama_state *s, int32_t token, int pos)
 
 /* ---- sampling ------------------------------------------------------------ */
 
+/*
+ * The first index of the largest logit, NaN never winning past index 0. The
+ * loop this was compiled to a load-latency chain about half a millisecond
+ * long on Qwen3's vocabulary; src/argmaxrow.h has why, and
+ * tests/argmax_fused.c holds the vector form to the old loop.
+ * CHARSIU_ARGMAX_CHAIN=1 runs the old loop, as the control of an A/B: the
+ * index is the same either way, only the time moves.
+ */
 int32_t llama_argmax(const float *logits, uint32_t n)
 {
-	int32_t best = 0;
+	static int chain = -1;
 
-	for (uint32_t i = 1; i < n; i++)
-		if (logits[i] > logits[best])
-			best = (int32_t)i;
-	return best;
+	if (chain < 0)
+		chain = charsiu_env_flag("CHARSIU_ARGMAX_CHAIN", 0);
+	if (chain) {
+		int32_t best = 0;
+
+		for (uint32_t i = 1; i < n; i++)
+			if (logits[i] > logits[best])
+				best = (int32_t)i;
+		return best;
+	}
+	return charsiu_argmax_f32(logits, n);
 }
 
-struct pair { float p; int32_t i; };
-
-static int pair_desc(const void *a, const void *b)
-{
-	const struct pair *x = a, *y = b;
-
-	return x->p < y->p ? 1 : x->p > y->p ? -1 : 0;
-}
-
+/*
+ * Temperature and nucleus sampling. The default (top_p in (0, 1)) sorts only
+ * the pairs it can reach instead of the whole vocabulary; src/samplerow.h has
+ * why and what makes the draw the old one, and tests/sample_fast.c holds the
+ * two against each other. CHARSIU_SAMPLE_SORT=1 runs the old full sort, as
+ * the control of an A/B: the token is the same either way, only the time
+ * moves.
+ */
 int32_t llama_sample(const float *logits, uint32_t n, float temp, float top_p,
 		     uint64_t *rng)
 {
-	struct pair *p;
-	float sum = 0.0f, mx = logits[0], cum = 0.0f, r;
+	static int sorted = -1;
 	int32_t out;
-	uint32_t keep;
 
 	if (temp <= 0.0f)
 		return llama_argmax(logits, n);
-
-	p = malloc((size_t)n * sizeof(*p));
-	if (!p)
-		return llama_argmax(logits, n);
-
-	for (uint32_t i = 1; i < n; i++)
-		if (logits[i] > mx)
-			mx = logits[i];
-	for (uint32_t i = 0; i < n; i++) {
-		p[i].p = expf((logits[i] - mx) / temp);
-		p[i].i = (int32_t)i;
-		sum += p[i].p;
-	}
-	for (uint32_t i = 0; i < n; i++)
-		p[i].p /= sum;
-
-	qsort(p, n, sizeof(*p), pair_desc);
-
-	if (top_p <= 0.0f || top_p >= 1.0f) {
-		keep = n;
-	} else {
-		keep = n;
-		for (uint32_t i = 0; i < n; i++) {
-			cum += p[i].p;
-			if (cum >= top_p) {
-				keep = i + 1;
-				break;
-			}
-		}
-	}
-
-	cum = 0.0f;
-	for (uint32_t i = 0; i < keep; i++)
-		cum += p[i].p;
-
-	/* xorshift64*, so a seed reproduces a run exactly */
-	*rng ^= *rng >> 12; *rng ^= *rng << 25; *rng ^= *rng >> 27;
-	r = (float)((*rng * 2685821657736338717ull) >> 11) / 9007199254740992.0f;
-	r *= cum;
-
-	out = p[keep - 1].i;
-	cum = 0.0f;
-	for (uint32_t i = 0; i < keep; i++) {
-		cum += p[i].p;
-		if (r < cum) {
-			out = p[i].i;
-			break;
-		}
-	}
-
-	free(p);
-	return out;
+	if (sorted < 0)
+		sorted = charsiu_env_flag("CHARSIU_SAMPLE_SORT", 0);
+	out = sorted ? charsiu_sample_sorted(logits, n, temp, top_p, rng)
+		     : charsiu_sample_nucleus(logits, n, temp, top_p, rng);
+	return out < 0 ? llama_argmax(logits, n) : out;
 }
 
 /*
