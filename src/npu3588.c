@@ -340,6 +340,21 @@ struct npu3588 {
 	 */
 	int hostpool;
 	/*
+	 * CHARSIU_NPU3588_FUSE_DEQ=1 (default): a batched call's slice sums and
+	 * its dequant are one pass. The sum goes straight from the four lanes
+	 * into deq_span's expression and into Y, instead of to acc and back in
+	 * a second pool pass; the same operations in the same order, so the
+	 * same bits (npu3588_host runs both). =0 is the two-pass control.
+	 * r451, TaishanPi 4M, three reps interleaved, text identical: 164-token
+	 * prompt Qwen3-0.6B 356-369 -> 334-351 ms, Llama-3.2-1B 514-519 ->
+	 * 497-499, Qwen3-1.7B 739-744 -> 712-713.
+	 * fys is the call's Y of each member at its first row, set by the
+	 * batched entry points for the round they run; NULL otherwise.
+	 */
+	int fuse_deq;
+	float *fys[NPU3588_GROUP_MAX];
+	int fuse_now;
+	/*
 	 * CHARSIU_NPU3588_FUSE=1: weights packed into slabs in pack order, and a
 	 * decode group whose members' shares lie back to back on every core (q,
 	 * k, v; gate, up: llama.c packs them in that order) runs as ONE pass of
@@ -878,6 +893,7 @@ struct npu3588 *npu3588_open(void)
 	r->kdiag = charsiu_env_flag("CHARSIU_NPU3588_KDIAG", 0);
 	r->hostpool = charsiu_env_flag("CHARSIU_NPU3588_HOST_POOL", 1);
 	r88_neon = charsiu_env_flag("CHARSIU_NPU3588_NEON", 1);
+	r->fuse_deq = charsiu_env_flag("CHARSIU_NPU3588_FUSE_DEQ", 1);
 	r->attn = charsiu_env_flag("CHARSIU_NPU3588_ATTN", 0);
 	r->fuse = charsiu_env_flag("CHARSIU_NPU3588_FUSE", 0);
 	/*
@@ -1561,12 +1577,36 @@ struct sum_seg {
 	int32_t *acc;            /* the member's m x np sums */
 	unsigned c0;             /* the core's first channel */
 	uint64_t first;          /* the first item of this segment */
+	float *y;                /* fused: the member's Y at row 0, else NULL */
 };
 
 struct sum_ctx {
 	struct sum_seg seg[NPU3588_CORES_MAX * NPU3588_GROUP_MAX];
 	unsigned nseg, m, mp;
+	const float *d1;         /* fused: each row's activation scale */
 };
+
+#if defined(__aarch64__)
+/*
+ * Four outputs: y = (float)((0.0 + (double)dot * scale) * ad), in double, the
+ * scalar loop's operations in its order (SCVTF is exact for an int32, FCVTN
+ * rounds to nearest like the cast), so the bits are the scalar loop's, the
+ * sign of a zero included.
+ */
+static inline void deq4(int32x4_t d, const float *scale, float ad, float *y)
+{
+	const float64x2_t z = vdupq_n_f64(0.0), a = vdupq_n_f64((double)ad);
+	float32x4_t sc = vld1q_f32(scale);
+	float64x2_t lo = vmulq_f64(vaddq_f64(z, vmulq_f64(
+			vcvtq_f64_s64(vmovl_s32(vget_low_s32(d))),
+			vcvt_f64_f32(vget_low_f32(sc)))), a);
+	float64x2_t hi = vmulq_f64(vaddq_f64(z, vmulq_f64(
+			vcvtq_f64_s64(vmovl_high_s32(d)),
+			vcvt_high_f64_f32(sc))), a);
+
+	vst1q_f32(y, vcvt_high_f32_f64(vcvt_f32_f64(lo), hi));
+}
+#endif
 
 static void sum_items(void *v, uint64_t i0, uint64_t n)
 {
@@ -1587,6 +1627,46 @@ static void sum_items(void *v, uint64_t i0, uint64_t n)
 		grp = (unsigned)(it - g->first);
 		o0 = g->c0 + grp * 4;
 		lanes = e->n - o0 < 4 ? e->n - o0 : 4;
+		if (g->y) {
+			/*
+			 * FUSED: each row's four sums into the dequant at once,
+			 * dequant_row's expression for those outputs (deq_span,
+			 * or its scalar tail), straight into Y.
+			 */
+			const float *sc = e->t->scale;
+
+			for (unsigned y = 0; y < x->m; y++) {
+				const int32_t *at = g->raw + ((size_t)grp * x->mp + y) * 4;
+				int32_t v4[4];
+				float *yr = g->y + (size_t)y * e->n;
+
+#if defined(__aarch64__)
+				if (lanes == 4 && r88_neon) {
+					int32x4_t v = vld1q_s32(at);
+
+					for (unsigned s = 1; s < e->ks; s++)
+						v = vaddq_s32(v, vld1q_s32(at + g->slice_words * s));
+					deq4(v, sc + o0, x->d1[y], yr + o0);
+					continue;
+				}
+#endif
+				for (unsigned l = 0; l < lanes; l++) {
+					int64_t sum = 0;
+
+					for (unsigned s = 0; s < e->ks; s++)
+						sum += at[g->slice_words * s + l];
+					v4[l] = (int32_t)sum;
+				}
+				for (unsigned l = 0; l < lanes; l++) {
+					double acc = 0.0;
+					double part = (double)v4[l];
+
+					acc += part * sc[o0 + l];
+					yr[o0 + l] = (float)(acc * x->d1[y]);
+				}
+			}
+			continue;
+		}
 #if defined(__aarch64__)
 		/*
 		 * Four lanes at once: int32 addition wraps, so the vector sum is
@@ -2285,6 +2365,7 @@ static int run_job_on(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 		}
 		sc.nseg = 0;
 		sc.m = m;
+		sc.d1 = r->d1;
 		/* the diagonal's pixel s of kernel s * cn + j: see diag_ok */
 		sc.mp = diag ? e0->ks : mp;
 		for (unsigned c = 0; c < r->ncores; c++) {
@@ -2304,6 +2385,7 @@ static int run_job_on(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 				g->acc = r->acc + r->accoff[i];
 				g->c0 = e->c0[c];
 				g->first = items;
+				g->y = r->fuse_now ? r->fys[i] : NULL;
 				items += (end - e->c0[c] + 3) / 4;
 				sc.nseg++;
 			}
@@ -2344,20 +2426,8 @@ static unsigned deq_span(const int32_t *dot, const float *scale, float ad, float
 #if defined(__aarch64__)
 	if (!r88_neon)
 		return o;
-	const float64x2_t z = vdupq_n_f64(0.0), a = vdupq_n_f64((double)ad);
-
-	for (; o + 4 <= o1; o += 4) {
-		int32x4_t d = vld1q_s32(dot + o);
-		float32x4_t sc = vld1q_f32(scale + o);
-		float64x2_t lo = vmulq_f64(vaddq_f64(z, vmulq_f64(
-				vcvtq_f64_s64(vmovl_s32(vget_low_s32(d))),
-				vcvt_f64_f32(vget_low_f32(sc)))), a);
-		float64x2_t hi = vmulq_f64(vaddq_f64(z, vmulq_f64(
-				vcvtq_f64_s64(vmovl_high_s32(d)),
-				vcvt_high_f64_f32(sc))), a);
-
-		vst1q_f32(y + o, vcvt_high_f32_f64(vcvt_f32_f64(lo), hi));
-	}
+	for (; o + 4 <= o1; o += 4)
+		deq4(vld1q_s32(dot + o), scale + o, ad, y + o);
 #else
 	(void)dot; (void)scale; (void)ad; (void)y; (void)o1;
 #endif
@@ -2605,11 +2675,16 @@ int npu3588_matmul(struct npu3588 *r, const struct npu_tensor *t,
 		float *yr = Y + (size_t)r0 * e->n;
 
 		q1_rows(r, X, e->k, stride, r0, mc);
+		r->fuse_now = r->fuse_deq && npu_out8_mode() <= 0;
+		r->fys[0] = yr;
 		if (run_job(r, &e, 1, r->q1, stride, mc, 1)) {
+			r->fuse_now = 0;
 			r->refused++;
 			return -1;
 		}
-		deq_rows(r, &e, 1, &yr, mc);
+		if (!r->fuse_now)
+			deq_rows(r, &e, 1, &yr, mc);
+		r->fuse_now = 0;
 		r->rows += mc;
 	}
 	r->calls++;
@@ -2638,13 +2713,17 @@ unsigned npu3588_matmul_group(struct npu3588 *r, const struct npu_tensor *const 
 		float *yr[NPU3588_GROUP_MAX];
 
 		q1_rows(r, X, es[0]->k, stride, r0, mc);
+		for (unsigned j = 0; j < ne; j++)
+			yr[j] = r->fys[j] = Ys[idx[j]] + (size_t)r0 * es[j]->n;
+		r->fuse_now = r->fuse_deq && npu_out8_mode() <= 0;
 		if (run_job(r, es, ne, r->q1, stride, mc, 1)) {
+			r->fuse_now = 0;
 			r->refused += ne;
 			return 0;
 		}
-		for (unsigned j = 0; j < ne; j++)
-			yr[j] = Ys[idx[j]] + (size_t)r0 * es[j]->n;
-		deq_rows(r, es, ne, yr, mc);
+		if (!r->fuse_now)
+			deq_rows(r, es, ne, yr, mc);
+		r->fuse_now = 0;
 		r->rows += (unsigned long)mc * ne;
 	}
 	for (unsigned j = 0; j < ne; j++)
