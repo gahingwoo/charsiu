@@ -105,7 +105,11 @@ charsiu $VERSION, an open LLM runtime for the RK3576 and RK3588 NPUs
   $SELF bench                 tokens per second on this board
   $SELF doctor [--paste]      what works and what does not
   $SELF serve [--port N]      an OpenAI and Anthropic compatible endpoint
-  $SELF update [dev|stable]   fetch the latest charsiu and reinstall it
+  $SELF update [release|stable|dev]
+                              fetch the latest charsiu and reinstall it; a
+                              channel switches to it and stays (release: tagged
+                              releases only; stable: the stable branch; dev:
+                              the development branch with the board probes)
                               dev adds the hardware probes and tracks the
                               branch the work happens on
   $SELF update --auto         the same with no questions and no demo (-y);

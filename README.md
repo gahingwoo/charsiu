@@ -39,9 +39,12 @@ Then take the Q8_0 file of your model where it helps: on an RK3588 every
 model, on an RK3576 Qwen3-0.6B (`charsiu pull qwen3-0.6b-q8`): the same
 speed and lower perplexity, for more memory.
 
-`stable` is the runtime; `dev` adds RK3588, the board probes, the test corpora
-and `charsiu_ppl`. An install from the installer switches with `charsiu update
-dev` or `charsiu update stable`; a package updates through apt.
+Three channels: `release` is the newest tagged release (vX.Y.Z), `stable` the
+stable branch between releases, and `dev` adds RK3588, the board probes, the
+test corpora and `charsiu_ppl`. A fresh install takes `release` once there is a
+release newer than v0.2.0 (v0.2.0 predates the channel), and `stable` until
+then. An install from the installer switches with `charsiu update release`,
+`charsiu update stable` or `charsiu update dev`; a package updates through apt.
 
 ## Use
 

@@ -11,16 +11,18 @@
 #                                   nothing otherwise; reads only the cache
 #   charsiu-update-check --refresh  ask now (what --kick runs), silently
 #
-# WHAT IT SENDS. One HTTPS GET to GitHub's API for the head commit of the
-# configured channel's branch, with curl's or wget's own User-Agent and
-# nothing else: no install id, no board, no version. The answer is the
-# branch's commit hash.
+# WHAT IT SENDS. One HTTPS GET to GitHub's API, with curl's or wget's own
+# User-Agent and nothing else: no install id, no board, no version. On the
+# stable and dev channels it asks for the head commit of the channel's branch;
+# on release, for the tag list, of which the highest vX.Y.Z is the answer.
 #
 # WHAT IT COMPARES. The installed commit is the one the installer wrote to
 # /opt/charsiu/COMMIT (git describe, or the 12 characters a tarball install
-# recorded). A tree built with local edits ("-dirty"), an install that could
-# not name its commit, and a source checkout run in place are not asked
-# about: there is nothing honest to compare them with.
+# recorded). On a branch the commit is compared; on release the version the
+# describe names (v0.2.0 for v0.2.0 itself and for a tree past it), and only
+# a higher release is news. A tree built with local edits ("-dirty"), an
+# install that could not name its commit, and a source checkout run in place
+# are not asked about: there is nothing honest to compare them with.
 #
 # IT NEVER DELAYS AND NEVER COMPLAINS. --kick forks and returns; --refresh
 # writes nothing on any failure (offline, rate limited, no curl), so the old
@@ -30,8 +32,8 @@
 #
 # The cache is ~/.charsiu/update-check:
 #   checked <epoch seconds>
-#   channel <stable|dev>
-#   remote  <40 hex>
+#   channel <release|stable|dev>
+#   remote  <40 hex, or vX.Y.Z on release>
 set -u
 
 CHARSIU_HERE=$(dirname "$0")
@@ -53,9 +55,24 @@ NOW=${CHARSIU_NOW:-$(date +%s)}
 case "$(ini_get update check)" in no|0|false|off) exit 0 ;; esac
 CHANNEL=$(ini_get update channel); : "${CHANNEL:=stable}"
 case "$CHANNEL" in *[!A-Za-z0-9._-]*|"") exit 0 ;; esac
+# a library from before the release channel cannot answer for it
+[ "$CHANNEL" = release ] && ! command -v release_max >/dev/null 2>&1 && exit 0
 
-# installed: the installed commit's hash prefix, or nothing to compare.
+# commit_file: the installed COMMIT file, or nothing.
+commit_file() {
+	for _f in ${CHARSIU_COMMIT_FILE:+"$CHARSIU_COMMIT_FILE"} \
+		  "$CHARSIU_HERE/../../opt/charsiu/COMMIT" "$CHARSIU_SYS_LIB/COMMIT"; do
+		[ -r "$_f" ] && { echo "$_f"; return 0; }
+	done
+}
+
+# installed: on release the installed release (vX.Y.Z); on a branch the
+# installed commit's hash prefix; or nothing to compare.
 installed() {
+	if [ "$CHANNEL" = release ]; then
+		_cf=$(commit_file); [ -n "$_cf" ] && installed_release "$_cf"
+		return 0
+	fi
 	for _f in ${CHARSIU_COMMIT_FILE:+"$CHARSIU_COMMIT_FILE"} \
 		  "$CHARSIU_HERE/../../opt/charsiu/COMMIT" "$CHARSIU_SYS_LIB/COMMIT"; do
 		[ -r "$_f" ] || continue
@@ -73,6 +90,20 @@ cache_get() { [ -r "$CACHE" ] && awk -v k="$1" '$1 == k { print $2; exit }' "$CA
 
 refresh() {
 	[ -n "$(installed)" ] || return 0
+	if [ "$CHANNEL" = release ]; then
+		case "$(command -v curl || command -v wget)" in
+		*curl) _j=$(curl -fsSL --max-time 15 "$API/tags?per_page=100" 2>/dev/null) || return 0 ;;
+		*wget) _j=$(wget -qO- -T 15 "$API/tags?per_page=100" 2>/dev/null) || return 0 ;;
+		*) return 0 ;;
+		esac
+		_r=$(printf '%s\n' "$_j" | tr ',{' '\n\n' | sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\(v[^"]*\)".*/\1/p' | release_max)
+		[ -n "$_r" ] || return 0
+		mkdir -p "$CHARSIU_HOME" 2>/dev/null || return 0
+		printf 'checked %s\nchannel %s\nremote %s\n' "$NOW" "$CHANNEL" "$_r" \
+			> "$CACHE.$$" 2>/dev/null && mv "$CACHE.$$" "$CACHE" 2>/dev/null
+		rm -f "$CACHE.$$" 2>/dev/null
+		return 0
+	fi
 	case "$(command -v curl || command -v wget)" in
 	*curl) _r=$(curl -fsSL --max-time 15 -H 'Accept: application/vnd.github.sha' \
 			"$API/commits/$CHANNEL" 2>/dev/null) || return 0 ;;
@@ -102,12 +133,17 @@ notice() {
 	[ "$(cache_get channel)" = "$CHANNEL" ] || return 0
 	_r=$(cache_get remote)
 	[ -n "$_r" ] || return 0
-	case "$_r" in "$_l"*) return 0 ;; esac
+	if [ "$CHANNEL" = release ]; then
+		release_newer "$_r" "$_l" || return 0
+	else
+		case "$_r" in "$_l"*) return 0 ;; esac
+	fi
+	_what=$CHANNEL; [ "$CHANNEL" = release ] && _what="$_r, installed $_l"
 	if command -v dpkg-query >/dev/null 2>&1 \
 	   && dpkg-query -W -f='${Status}' charsiu 2>/dev/null | grep -q 'install ok installed'; then
-		echo "a newer charsiu is available ($CHANNEL): update the charsiu package with apt"
+		echo "a newer charsiu is available ($_what): update the charsiu package with apt"
 	else
-		echo "a newer charsiu is available ($CHANNEL): charsiu update"
+		echo "a newer charsiu is available ($_what): charsiu update"
 	fi
 }
 

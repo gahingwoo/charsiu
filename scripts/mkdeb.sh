@@ -1,7 +1,10 @@
 #!/bin/sh
 # Build charsiu_<version>_arm64.deb from this tree.
 #
-#   sh scripts/mkdeb.sh [stable|dev]      (default stable; output in build/deb/)
+#   sh scripts/mkdeb.sh [release|stable|dev]   (default stable; output in build/deb/)
+#
+# release packages a tagged release and refuses a tree that is not exactly on
+# a vX.Y.Z tag. A .deb is updated with apt whichever it was built from.
 #
 # THE PACKAGE IS WHAT THE INSTALLER INSTALLS. The file list lives in one place,
 # charsiu-install.sh, and drifted twice when it lived in two (see the probe
@@ -18,7 +21,7 @@ set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 CHANNEL=${1:-stable}
-case "$CHANNEL" in stable|dev) ;; *) echo "usage: $0 [stable|dev]" >&2; exit 2 ;; esac
+case "$CHANNEL" in release|stable|dev) ;; *) echo "usage: $0 [release|stable|dev]" >&2; exit 2 ;; esac
 command -v dpkg-deb >/dev/null || { echo "mkdeb: dpkg-deb is needed" >&2; exit 1; }
 
 cd "$ROOT"
@@ -28,6 +31,10 @@ cd "$ROOT"
 commit=$(git describe --always --dirty --abbrev=12 2>/dev/null \
 	|| cat .charsiu-commit 2>/dev/null || echo unknown)
 tag=$(git describe --tags --exact-match --match 'v[0-9]*' 2>/dev/null || true)
+if [ "$CHANNEL" = release ] && ! printf '%s\n' "$tag" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+	echo "mkdeb: release packages a tagged release, and this tree is not on a vX.Y.Z tag (${commit})" >&2
+	exit 2
+fi
 if [ -n "$tag" ]; then
 	VER=${tag#v}
 else

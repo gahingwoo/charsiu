@@ -33,9 +33,10 @@ if command -v dpkg-query >/dev/null 2>&1 \
 	exit 1
 fi
 
-# TWO CHANNELS, BECAUSE THIS TREE IS A LABORATORY AND A PRODUCT AT ONCE.
+# THREE CHANNELS, BECAUSE THIS TREE IS A LABORATORY AND A PRODUCT AT ONCE.
 #
-# `stable` is what somebody who wants to run a model should get: the runtime,
+# `release` is the newest tagged release (vX.Y.Z), installed from the tag:
+# what changes only when a version is cut. `stable` is what somebody who wants to run a model should get: the runtime,
 # and the other modalities with it -- charsiu_vision, charsiu_clip and
 # charsiu_whisper are read only and touch no NPU register the decode path does
 # not. `dev` adds the PROBES -- npu_gemm_test, charsiu_matmul, bench_batch,
@@ -46,6 +47,7 @@ fi
 # Installing dev on somebody's board without them asking is how a tool stops
 # being trusted. The channel is remembered, so `charsiu update` after
 # `charsiu update dev` stays on dev, and `charsiu update stable` goes back.
+# charsiu-lib.sh says what each channel is, in one place.
 #
 # --auto (or -y): NO QUESTIONS. An update on a board that has already run a
 # model asks exactly one thing on a good day, "ask it something, to see it
@@ -61,7 +63,7 @@ _n=$#
 while [ "$_n" -gt 0 ]; do
 	_a=$1; shift; _n=$((_n - 1))
 	case "$_a" in
-	dev|stable) CHANNEL=$_a ;;
+	dev|stable|release) CHANNEL=$_a ;;
 	--auto|-y)  AUTO=1 ;;
 	*)          set -- "$@" "$_a" ;;
 	esac
@@ -89,14 +91,21 @@ else
 	CHANNEL=$(ini_get update channel 2>/dev/null || echo "")
 	: "${CHANNEL:=stable}"
 fi
-# ONE PLACE WHERE A CHANNEL BECOMES A BRANCH. The installer has the same
+# ONE PLACE WHERE A CHANNEL BECOMES A REF. The installer has the same
 # mapping in its bootstrap, and the two drifting apart means `charsiu update`
 # and a fresh install land on different code while both say the same word.
+# A release is a tag, so it is asked for (one request) before anything moves.
 case "$CHANNEL" in
-dev)    REF=${CHARSIU_DEV_REF:-dev} ;;
-stable) REF=stable ;;
-*)      echo "charsiu update: no channel called $CHANNEL. Try stable or dev." >&2
-	exit 1 ;;
+dev)     REF=${CHARSIU_DEV_REF:-dev} ;;
+stable)  REF=stable ;;
+release) REF=$(newest_release)
+	 if [ -z "$REF" ]; then
+		echo "charsiu update: no release found (offline, or none tagged yet). Nothing was changed." >&2
+		echo "  charsiu update stable  takes the stable branch instead" >&2
+		exit 1
+	 fi ;;
+*)       echo "charsiu update: no channel called $CHANNEL. Try release, stable or dev." >&2
+	 exit 1 ;;
 esac
 
 if [ -z "$AUTO" ]; then
@@ -117,10 +126,19 @@ if [ -d "$SRC/.git" ] && command -v git >/dev/null 2>&1; then
 	# FETCH FIRST, then move to the channel's ref. A plain `git pull`
 	# would follow whatever branch the tree happens to be on, which is how
 	# somebody who asked for stable stays on dev without being told.
-	( cd "$SRC" && git fetch --quiet origin "$REF" ) || {
+	#
+	# A TAG IS FETCHED INTO ITS OWN NAME, so `git describe` in the
+	# installer reads "v0.3.0" and COMMIT says which release this is; the
+	# working branch is called release, whatever the tag.
+	if [ "$CHANNEL" = release ]; then
+		_fr="+refs/tags/$REF:refs/tags/$REF"; _br=release; _at="refs/tags/$REF^{commit}"
+	else
+		_fr=$REF; _br=$REF; _at=FETCH_HEAD
+	fi
+	( cd "$SRC" && git fetch --quiet origin "$_fr" ) || {
 		echo "charsiu update: could not fetch $REF. Nothing was changed." >&2
 		exit 1; }
-	if ! ( cd "$SRC" && git checkout --quiet -B "$REF" FETCH_HEAD ); then
+	if ! ( cd "$SRC" && git checkout --quiet -B "$_br" "$_at" ); then
 		echo "charsiu update: $SRC will not move to $REF." >&2
 		echo "  It has local changes. Sort those out, or delete it" >&2
 		echo "  and install again." >&2
@@ -130,15 +148,37 @@ else
 	# no git, or a tarball checkout: take a fresh tarball over the top
 	echo "  fetching a fresh tarball"
 	T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+	_kind=heads; [ "$CHANNEL" = release ] && _kind=tags
+	_url="${CHARSIU_SRC_REPO:-https://github.com/gahingwoo/charsiu}/archive/refs/$_kind/$REF.tar.gz"
 	if command -v curl >/dev/null 2>&1; then
-		curl -fsSL "${CHARSIU_SRC_REPO:-https://github.com/gahingwoo/charsiu}/archive/refs/heads/$REF.tar.gz" -o "$T/s.tgz"
+		curl -fsSL "$_url" -o "$T/s.tgz"
 	else
-		wget -qO "$T/s.tgz" "${CHARSIU_SRC_REPO:-https://github.com/gahingwoo/charsiu}/archive/refs/heads/$REF.tar.gz"
+		wget -qO "$T/s.tgz" "$_url"
 	fi || { echo "charsiu update: the download failed. Nothing was changed." >&2; exit 1; }
 	tar -xzf "$T/s.tgz" -C "$SRC" --strip-components=1
+	# a tarball has no .git: the tag is the name the installer records
+	if [ "$CHANNEL" = release ]; then printf '%s\n' "$REF" > "$SRC/.charsiu-commit"
+	else rm -f "$SRC/.charsiu-commit"; fi
 fi
 
 now=$(cd "$SRC" && git rev-parse --short HEAD 2>/dev/null || echo "")
+[ "$CHANNEL" = release ] && echo "  release $REF"
+
+# A RELEASE FROM BEFORE THE RELEASE CHANNEL installs a charsiu update that
+# knows only stable and dev, so the next plain `charsiu update` there says
+# "no channel called release". Say it now, with the way on. The test is on
+# the tree (does its library know newest_release), so it retires itself.
+if [ "$CHANNEL" = release ] && ! grep -q '^newest_release()' "$SRC/scripts/charsiu-lib.sh" 2>/dev/null; then
+	echo "  note: $REF predates the release channel. Its own charsiu update knows" >&2
+	echo "  only stable and dev: run  charsiu update release  again for the next" >&2
+	echo "  release from a newer charsiu, or  charsiu update stable" >&2
+fi
+# AN RK3588 ON A TREE WITHOUT ITS NPU PATH runs on the CPU and the older
+# installer there does not say so.
+if [ "$(charsiu_soc)" = rk3588 ] && [ ! -f "$SRC/src/npu3588.c" ]; then
+	echo "  note: this $CHANNEL tree has no RK3588 NPU path, so charsiu will run on" >&2
+	echo "  the CPU on this board; charsiu update dev has it" >&2
+fi
 if [ -n "$was" ] && [ "$was" = "$now" ]; then
 	echo "  already up to date ($now)"
 else

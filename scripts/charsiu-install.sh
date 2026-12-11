@@ -12,17 +12,21 @@
 #   sh charsiu-install.sh --uninstall  remove what this installed
 #   sh charsiu-install.sh --dev        the probes too, and track dev
 #   sh charsiu-install.sh --stable     stable, even on an RK3588
+#   sh charsiu-install.sh --release    the newest tagged release (vX.Y.Z)
 #   sh charsiu-install.sh --yes        every question answers yes (-y)
 #   sh charsiu-install.sh --no-model   do not offer to fetch a model
 #   sh charsiu-install.sh --no-demo    do not offer the one-sentence run at the end
 #   CHARSIU_PLAIN=1 ...                no full-screen dialogs
 #
-# TWO CHANNELS. stable is the runtime and is what a fresh install gets. dev
-# adds npu_gemm_test, charsiu_matmul and bench_batch, which exist to ask the
-# hardware questions and have wedged the block doing it, and tracks the branch
-# the work happens on. `charsiu update dev` switches later; nothing here needs
-# reinstalling to change channel. On an RK3588, when the stable source has no
-# RK3588 NPU path, a fresh install offers dev instead.
+# THREE CHANNELS (--release, --stable, --dev, or --channel NAME). release is
+# the newest tagged release, vX.Y.Z, built from the tag. stable is the head of
+# the stable branch. dev adds npu_gemm_test, charsiu_matmul and bench_batch,
+# which exist to ask the hardware questions and have wedged the block doing
+# it, and tracks the branch the work happens on. A fresh install with no
+# channel named takes release when there is a release that knows the release
+# channel (after v0.2.0), and stable otherwise. `charsiu update NAME` switches
+# later; nothing here needs reinstalling to change channel. On an RK3588, when
+# the source has no RK3588 NPU path, a fresh install offers dev instead.
 #
 # RK3576 NPU SUPPORT IS NOT UPSTREAM, SO NO STOCK KERNEL CAN RUN THIS.
 #
@@ -63,8 +67,8 @@ _BOOT_DRY=0; _BOOT_NOTTY=0; _BOOT_YES=0
 # --help needs no terminal and no source; it used to stop at the terminal
 # check below and print the curl lines instead.
 for _a in "$@"; do case "$_a" in -h|--help)
-	if [ -r "$0" ]; then sed -n '4,25p' "$0" | sed 's/^# \{0,1\}//'
-	else echo "usage: sh charsiu-install.sh [--dry-run] [--yes] [--dev|--stable] [--kernel|--no-kernel] [--uninstall]"; fi
+	if [ -r "$0" ]; then sed -n '4,29p' "$0" | sed 's/^# \{0,1\}//'
+	else echo "usage: sh charsiu-install.sh [--dry-run] [--yes] [--release|--stable|--dev] [--kernel|--no-kernel] [--uninstall]"; fi
 	exit 0 ;;
 esac; done
 for _a in "$@"; do case "$_a" in --dry-run|-n) _BOOT_DRY=1 ;; esac; done
@@ -78,13 +82,15 @@ if [ "$_BOOT_YES" = 1 ]; then CTUI_ASSUME=yes; export CTUI_ASSUME; fi
 # THE CHANNEL HAS TO BE KNOWN BEFORE THE SOURCE IS FETCHED, because it
 # decides which ref to fetch. The full argument parsing happens much later, in
 # the tree this is about to download.
-_BOOT_REF=stable; _BOOT_CHOSEN=0; _prev=""
+_BOOT_CH=stable; _BOOT_CHOSEN=0; _prev=""
 for _a in "$@"; do
 	case "$_prev:$_a" in
-	--channel:dev) _BOOT_REF=${CHARSIU_DEV_REF:-dev}; _BOOT_CHOSEN=1 ;;
-	--channel:*)   _BOOT_REF=stable; _BOOT_CHOSEN=1 ;;
-	*:--dev)       _BOOT_REF=${CHARSIU_DEV_REF:-dev}; _BOOT_CHOSEN=1 ;;
-	*:--stable)    _BOOT_REF=stable; _BOOT_CHOSEN=1 ;;
+	--channel:dev)     _BOOT_CH=dev; _BOOT_CHOSEN=1 ;;
+	--channel:release) _BOOT_CH=release; _BOOT_CHOSEN=1 ;;
+	--channel:*)       _BOOT_CH=stable; _BOOT_CHOSEN=1 ;;
+	*:--dev)           _BOOT_CH=dev; _BOOT_CHOSEN=1 ;;
+	*:--stable)        _BOOT_CH=stable; _BOOT_CHOSEN=1 ;;
+	*:--release)       _BOOT_CH=release; _BOOT_CHOSEN=1 ;;
 	esac
 	_prev=$_a
 done
@@ -214,9 +220,67 @@ Continue?" || { echo "  stopped."; exit 1; }
 	if [ "$(id -u)" -ne 0 ] && ! mkdir -p "$(dirname "$DIR")" 2>/dev/null; then
 		_sudo=$(command -v sudo || true)
 	fi
+	# THE CHANNEL BECOMES A REF HERE, as in charsiu-update. A release is
+	# the highest vX.Y.Z tag; these two are copies of charsiu-lib.sh's
+	# release_max and newest_release, because that file is not on the
+	# machine yet.
+	_boot_release_max() {
+		awk '{ t = $NF; sub(/^refs\/tags\//, "", t); sub(/\^\{\}$/, "", t) }
+		     t ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ {
+			split(substr(t, 2), p, ".")
+			k = sprintf("%09d.%09d.%09d", p[1], p[2], p[3])
+			if (best == "" || k > best) { best = k; bt = t }
+		     }
+		     END { if (bt != "") print bt }'
+	}
+	_boot_newest_release() {
+		if command -v git >/dev/null 2>&1; then
+			git ls-remote --tags --refs "$CHARSIU_SRC_REPO" 'v*' 2>/dev/null | _boot_release_max
+			return 0
+		fi
+		case "$CHARSIU_SRC_REPO" in
+		https://github.com/*)
+			_sl=${CHARSIU_SRC_REPO#https://github.com/}; _sl=${_sl%.git}
+			curl -fsSL --max-time 15 "https://api.github.com/repos/$_sl/tags?per_page=100" 2>/dev/null \
+			| tr ',{' '\n\n' | sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\(v[^"]*\)".*/\1/p' | _boot_release_max ;;
+		esac
+		return 0
+	}
+	_BOOT_ADD=""; _BOOT_TAG=""
+	# one request, and only when the answer is needed
+	if [ "$_BOOT_CHOSEN" = 0 ] || [ "$_BOOT_CH" = release ]; then
+		_BOOT_TAG=$(_boot_newest_release)
+	fi
+	if [ "$_BOOT_CHOSEN" = 0 ]; then
+		# THE DEFAULT IS release WHEN THERE IS ONE THAT KNOWS IT. v0.2.0
+		# and older were tagged before the release channel existed: their
+		# `charsiu update` answers "no channel called release", so a fresh
+		# install from one would be stuck there. Until a newer tag exists
+		# a fresh install takes stable, as it always did.
+		case "$(printf '%s\nv0.2.0\n' "$_BOOT_TAG" | _boot_release_max)" in
+		v0.2.0|"") ;;
+		*) _BOOT_CH=release; _BOOT_ADD=--release ;;
+		esac
+	fi
+	case "$_BOOT_CH" in
+	dev)     _BOOT_REF=${CHARSIU_DEV_REF:-dev} ;;
+	release) _BOOT_REF=$_BOOT_TAG
+		 [ -n "$_BOOT_REF" ] || { echo "  no release found at $CHARSIU_SRC_REPO (offline, or none tagged); --stable takes the stable branch" >&2; exit 1; } ;;
+	*)       _BOOT_REF=stable ;;
+	esac
+	printf '  channel %s (%s)\n' "$_BOOT_CH" "$_BOOT_REF"
+
 	# A FUNCTION BECAUSE AN RK3588 MAY NEED A SECOND FETCH, of dev, once the
 	# first one shows the stable tree has no NPU path for it. See below.
 	_boot_fetch() {
+		# a tag is fetched into its own name, so the installer's `git
+		# describe` reads it, and checked out on a branch called release
+		if [ "$_BOOT_CH" = release ]; then
+			_bfr="+refs/tags/$_BOOT_REF:refs/tags/$_BOOT_REF"; _bbr=release
+			_bat="refs/tags/$_BOOT_REF^{commit}"; _bkind=tags
+		else
+			_bfr=$_BOOT_REF; _bbr=$_BOOT_REF; _bat=FETCH_HEAD; _bkind=heads
+		fi
 		if [ -d "$DIR/.git" ]; then
 			printf '  updating %s (%s)\n' "$DIR" "$_BOOT_REF"
 			# fetch and move to the ref rather than pull, or a tree that
@@ -229,14 +293,14 @@ Continue?" || { echo "  stopped."; exit 1; }
 			# and every existing checkout hit exactly that: a silent build of
 			# a stale tree. An install that cannot reach the code it was
 			# asked for has to say so.
-			if ! $_sudo git -C "$DIR" fetch --quiet origin "$_BOOT_REF"; then
+			if ! $_sudo git -C "$DIR" fetch --quiet origin "$_bfr"; then
 				echo "  cannot fetch $_BOOT_REF from $CHARSIU_SRC_REPO." >&2
 				echo "  If this tree predates 2026-08-28 it is on the old" >&2
 				echo "  branch name; the development branch is 'dev' now." >&2
 				echo "  Delete $DIR and install again." >&2
 				exit 1
 			fi
-			$_sudo git -C "$DIR" checkout --quiet -B "$_BOOT_REF" FETCH_HEAD \
+			$_sudo git -C "$DIR" checkout --quiet -B "$_bbr" "$_bat" \
 				|| { echo "  $DIR will not move to $_BOOT_REF." >&2; exit 1; }
 		elif command -v git >/dev/null 2>&1; then
 			$_sudo mkdir -p "$(dirname "$DIR")"
@@ -258,17 +322,21 @@ Continue?" || { echo "  stopped."; exit 1; }
 			# the Makefile. If the question cannot be answered, fetch the
 			# branch as before and stay "unknown".
 			_sha=""
-			case "$CHARSIU_SRC_REPO" in
-			https://github.com/*)
+			case "$_BOOT_CH:$CHARSIU_SRC_REPO" in
+			release:*) ;;   # the tag names itself; written below
+			*:https://github.com/*)
 				_slug=${CHARSIU_SRC_REPO#https://github.com/}; _slug=${_slug%.git}
 				_sha=$(curl -fsSL -H 'Accept: application/vnd.github.sha' \
 					"https://api.github.com/repos/$_slug/commits/$_BOOT_REF" 2>/dev/null \
 					| grep -E '^[0-9a-f]{40}$' || true) ;;
 			esac
-			curl -fsSL "$CHARSIU_SRC_REPO/archive/${_sha:-refs/heads/$_BOOT_REF}.tar.gz" \
+			curl -fsSL "$CHARSIU_SRC_REPO/archive/${_sha:-refs/$_bkind/$_BOOT_REF}.tar.gz" \
 			 | $_sudo tar -xz -C "$DIR" --strip-components=1 \
 				|| { echo "  download failed" >&2; exit 1; }
-			if [ -n "$_sha" ]; then
+			if [ "$_BOOT_CH" = release ]; then
+				printf '%s\n' "$_BOOT_REF" | $_sudo tee "$DIR/.charsiu-commit" >/dev/null
+				printf '  release %s\n' "$_BOOT_REF"
+			elif [ -n "$_sha" ]; then
 				printf '%s\n' "$_sha" | cut -c1-12 | $_sudo tee "$DIR/.charsiu-commit" >/dev/null
 				printf '  commit %s\n' "$(cut -c1-12 "$DIR/.charsiu-commit")"
 			fi
@@ -276,10 +344,9 @@ Continue?" || { echo "  stopped."; exit 1; }
 	}
 	_boot_fetch
 
-	_BOOT_ADD=""
 	if [ "$_BOOT_SOC" = rk3588 ] && [ "$_BOOT_CHOSEN" = 0 ] && \
-	   [ "$_BOOT_REF" = stable ] && [ ! -f "$DIR/src/npu3588.c" ]; then
-		_q="This board is an RK3588. The stable channel has no RK3588 NPU
+	   [ "$_BOOT_CH" != dev ] && [ ! -f "$DIR/src/npu3588.c" ]; then
+		_q="This board is an RK3588. The $_BOOT_CH channel has no RK3588 NPU
 path yet, so charsiu from it would run on the CPU only.
 
 The dev channel has it (int8 on all three NPU cores). dev also
@@ -291,16 +358,25 @@ Install from dev?"
 			_ok=0
 		elif _boot_yesno "$_q"; then _ok=0; else _ok=1; fi
 		if [ "$_ok" = 0 ]; then
-			_BOOT_REF=${CHARSIU_DEV_REF:-dev}; _BOOT_ADD=--dev
+			_BOOT_CH=dev; _BOOT_REF=${CHARSIU_DEV_REF:-dev}; _BOOT_ADD=--dev
 			_boot_fetch
 		else
-			printf '  staying on stable: charsiu will run on the CPU on this board\n'
+			printf '  staying on %s: charsiu will run on the CPU on this board\n' "$_BOOT_CH"
 		fi
 	fi
 	[ -f "$DIR/scripts/charsiu-install.sh" ] \
 		|| { echo "  $DIR does not look like charsiu" >&2; exit 1; }
 	printf '  handing over to %s\n\n' "$DIR/scripts/charsiu-install.sh"
-	exec sh "$DIR/scripts/charsiu-install.sh" "$@" ${_BOOT_ADD:+"$_BOOT_ADD"}
+	# --release IS SPELLED --channel release FOR THE TREE BEING HANDED TO:
+	# an installer from v0.2.0 or older knows --channel NAME and not
+	# --release, and would stop at "unknown option".
+	_n=$#
+	while [ "$_n" -gt 0 ]; do
+		_a=$1; shift; _n=$((_n - 1))
+		case "$_a" in --release) set -- "$@" --channel release ;; *) set -- "$@" "$_a" ;; esac
+	done
+	case "$_BOOT_ADD" in --release) set -- "$@" --channel release ;; ?*) set -- "$@" "$_BOOT_ADD" ;; esac
+	exec sh "$DIR/scripts/charsiu-install.sh" "$@"
 fi
 unset _boot_src
 
@@ -382,12 +458,14 @@ while [ $# -gt 0 ]; do
 	# too, so an older charsiu-update that passes --auto straight through
 	# is not told "unknown option" by the tree it just fetched.
 	--auto)      CTUI_ASSUME=yes; export CTUI_ASSUME; DEMO=0; shift ;;
-	# stable installs the runtime; dev adds the probes. See INSTALL_BINS.
+	# release and stable install the runtime; dev adds the probes. See
+	# INSTALL_BINS. Which one is written to config.ini for charsiu update.
 	--channel)   CHANNEL="$2"; shift 2 ;;
 	--dev)       CHANNEL=dev; shift ;;
 	--stable)    CHANNEL=stable; shift ;;
+	--release)   CHANNEL=release; shift ;;
 	--uninstall) UNINSTALL=1; shift ;;
-	-h|--help)   sed -n '4,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+	-h|--help)   sed -n '4,29p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 	*)           echo "unknown option: $1" >&2; exit 2 ;;
 	esac
 done
@@ -1871,7 +1949,11 @@ ui_msg "Done.
 
   charsiu --image photo.jpg \"what is in this picture?\"
 
-  channel $CHANNEL$([ "$CHANNEL" = stable ] && echo "      charsiu update dev  adds the hardware probes" || echo "         charsiu update stable  goes back to the runtime alone")$([ "$CHANNEL" = dev ] && echo "
+  channel $(case "$CHANNEL" in
+	release) echo "release     charsiu update stable  follows the stable branch" ;;
+	stable)  echo "stable      charsiu update dev  adds the hardware probes" ;;
+	*)       echo "$CHANNEL         charsiu update stable  goes back to the runtime alone" ;;
+	esac)$([ "$CHANNEL" = dev ] && echo "
   probes  $NPROBE tools in $BIN")
 
   config  ${CONFDISP:-$ETC/config.ini}"

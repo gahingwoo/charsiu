@@ -96,6 +96,38 @@ o=$(printf 'q\n' | fd charsiu-config 2>&1)
 case "$o" in *"New: a newer charsiu is available (stable)"*) ok "the home screen shows it" ;;
 *) bad "home did not show it" ;; esac
 
+# THE RELEASE CHANNEL: the tag list, the highest vX.Y.Z, compared as a version
+printf '[update]\nchannel = release\n' > "$T/home/.charsiu/config.ini"
+rm -f "$T/home/.charsiu/update-check"
+# GitHub's answer is one line of compact JSON; v0.10.0 is newer than v0.9.0,
+# whatever order the list is in, and an -rc is not a release
+echo '[{"name":"v0.9.0","zipball_url":"x"},{"name":"v0.10.0","commit":{"sha":"a"}},{"name":"v1.0.0-rc1"}]' > "$T/api/tags"
+echo "v0.10.0" > "$T/COMMIT"
+uc --refresh
+grep -q '^remote v0.10.0$' "$T/home/.charsiu/update-check" && ok "release: the highest vX.Y.Z is the answer" \
+	|| bad "release cache: $(cat "$T/home/.charsiu/update-check" 2>/dev/null)"
+o=$(uc --notice); [ -z "$o" ] && ok "release: the installed release is the newest: silent" || bad "release said: $o"
+echo "v0.10.0-7-g98b403af8de0" > "$T/COMMIT"
+o=$(uc --notice); [ -z "$o" ] && ok "release: a tree past the newest tag is not told to go back" || bad "said: $o"
+echo "v0.9.0" > "$T/COMMIT"
+o=$(uc --notice)
+case "$o" in "a newer charsiu is available (v0.10.0, installed v0.9.0): charsiu update") ok "release: a newer release, named" ;;
+*) bad "release notice: '$o'" ;; esac
+echo "v0.9.0-dirty" > "$T/COMMIT"
+o=$(uc --notice); [ -z "$o" ] && ok "release: a dirty tree gets no notice" || bad "dirty said: $o"
+echo "98b403af8de0" > "$T/COMMIT"
+o=$(uc --notice); [ -z "$o" ] && ok "release: a branch install has no release to compare" || bad "hash said: $o"
+# offline keeps the last answer, silently
+echo "v0.9.0" > "$T/COMMIT"
+rm -f "$T/api/tags"
+o=$(uc --refresh 2>&1); rc=$?
+[ "$rc" = 0 ] && [ -z "$o" ] && grep -q '^remote v0.10.0$' "$T/home/.charsiu/update-check" \
+	&& ok "release: offline is silent and keeps the answer" || bad "release offline rc=$rc out=$o"
+# a branch's cached commit is not a release's answer
+printf 'checked 1000000\nchannel stable\nremote %s\n' "$NEW" > "$T/home/.charsiu/update-check"
+o=$(uc --notice); [ -z "$o" ] && ok "release: a stable answer is not shown on release" || bad "mixed: $o"
+printf '[update]\nchannel = stable\n' > "$T/home/.charsiu/config.ini"
+
 [ "$fail" = 0 ] && { echo "update_check: all passed"; exit 0; }
 echo "update_check: $fail failed"
 exit 1

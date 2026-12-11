@@ -61,6 +61,67 @@ ini_get() {
 	' "$_f" 2>/dev/null || true
 }
 
+# --- update channels ------------------------------------------------------
+#
+# THREE CHANNELS, and only one place says what each is (this one; the
+# installer's bootstrap has a copy of release_max and newest_release because
+# it runs before this file exists on the machine):
+#   release  the newest tagged release, vX.Y.Z, installed from the tag
+#   stable   the head of the stable branch
+#   dev      the head of the dev branch, with the board probes
+#
+# A RELEASE IS A TAG OF THE FORM vX.Y.Z, nothing else: no -rc, no suffix.
+# The newest is the highest version, compared as numbers (v0.10.0 is newer
+# than v0.9.0), not the tag made last and not the one GitHub lists first.
+
+# release_max: read tag names (or refs/tags/NAME lines) on stdin, print the
+# highest vX.Y.Z, or nothing.
+release_max() {
+	awk '{ t = $NF; sub(/^refs\/tags\//, "", t); sub(/\^\{\}$/, "", t) }
+	     t ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ {
+		split(substr(t, 2), p, ".")
+		k = sprintf("%09d.%09d.%09d", p[1], p[2], p[3])
+		if (best == "" || k > best) { best = k; bt = t }
+	     }
+	     END { if (bt != "") print bt }'
+}
+
+# release_newer A B: true when release tag A is a higher version than B.
+release_newer() {
+	[ "$(printf '%s\n%s\n' "$1" "$2" | release_max)" = "$1" ] && [ "$1" != "$2" ]
+}
+
+# newest_release: the newest release tag of CHARSIU_SRC_REPO, or nothing
+# (offline, no git and no curl, or no release yet). One request: git
+# ls-remote when there is git, else GitHub's tag list. Nothing is sent but
+# the request itself.
+newest_release() {
+	_rr=${CHARSIU_SRC_REPO:-https://github.com/gahingwoo/charsiu}
+	if command -v git >/dev/null 2>&1; then
+		git ls-remote --tags --refs "$_rr" 'v*' 2>/dev/null | release_max
+		return 0
+	fi
+	case "$_rr" in
+	https://github.com/*)
+		_sl=${_rr#https://github.com/}; _sl=${_sl%.git}
+		_api=${CHARSIU_UPDATE_API:-https://api.github.com/repos/$_sl}
+		{ curl -fsSL --max-time 15 "$_api/tags?per_page=100" 2>/dev/null \
+		  || wget -qO- -T 15 "$_api/tags?per_page=100" 2>/dev/null; } \
+		| tr ',{' '\n\n' | sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\(v[^"]*\)".*/\1/p' | release_max ;;
+	esac
+	return 0
+}
+
+# installed_release FILE: the release a COMMIT file's `git describe` names
+# (v0.2.0 for v0.2.0 itself and for v0.2.0-5-gabc, a tree past it), or
+# nothing for a dirty or unknown tree.
+installed_release() {
+	[ -r "$1" ] || return 0
+	_ir=$(head -1 "$1")
+	case "$_ir" in *-dirty|unknown|"") return 0 ;; esac
+	printf '%s\n' "$_ir" | sed -n 's/^\(v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)\(-[0-9][0-9]*-g[0-9a-f]*\)\{0,1\}$/\1/p'
+}
+
 # --- finding what was installed -------------------------------------------
 #
 # FIVE PLACES, IN THIS ORDER, AND EVERY COMMAND USES THE SAME FIVE. From

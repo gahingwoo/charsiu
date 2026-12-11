@@ -560,6 +560,7 @@ test: $(BUILD)/pack_int4 $(BUILD)/reuse_key $(BUILD)/argmax_fused $(BUILD)/sampl
 	sh ./tests/get_models.sh
 	./tests/tui_plain.sh
 	./tests/update_check.sh
+	./tests/update_channels.sh
 	./tests/host_checks.sh
 	./tests/doctor_fake_root.sh
 #

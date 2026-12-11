@@ -475,8 +475,13 @@ if [ -f "$CONF" ]; then
 	# from a stable one are not the same report.
 	_ch=$(ini_get update channel); : "${_ch:=stable}"
 	case "$_ch" in
-	dev) info "channel dev: the hardware probes are installed" ;;
-	*)   ok "channel $_ch" ;;
+	dev)     info "channel dev (the development branch): the hardware probes are installed" ;;
+	stable)  ok "channel stable (the stable branch)" ;;
+	release) _rv=""
+		 [ -n "$RUNB" ] && [ -r "$(dirname "$RUNB")/COMMIT" ] && _rv=$(installed_release "$(dirname "$RUNB")/COMMIT" 2>/dev/null)
+		 ok "channel release (tagged releases only)${_rv:+, $_rv installed}" ;;
+	*)       warn "channel $_ch is not one charsiu update knows"
+		 fix "charsiu update release, charsiu update stable or charsiu update dev" ;;
 	esac
 else
 	bad "no config at $CONF"

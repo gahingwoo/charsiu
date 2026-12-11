@@ -265,8 +265,10 @@ The next screen downloads one." "Continue"
 		printf '  Some things to try:\n'
 		printf '    %swhat can you do?%s\n' "$T_D" "$T_0"
 		printf '    %sexplain what an NPU is, in two sentences%s\n' "$T_D" "$T_0"
-		printf '    %swrite a haiku about a circuit board%s\n' "$T_D" "$T_0"
-		printf '  /quit comes back to the menu.\n\n'
+		printf '    %swrite a haiku about a circuit board%s\n\n' "$T_D" "$T_0"
+		# no "/quit" line here: charsiu_run prints its own key line
+		# (/new, /quit, Ctrl-C) once the model is loaded, and the two
+		# said it twice; /quit there comes back to this menu.
 	} >&2
 	rc=0
 	CHARSIU_CONFIG="$CONF" CHARSIU_MODEL="$m" "$R" || rc=$?
@@ -426,6 +428,7 @@ Same from a shell: charsiu config set npu.enable no" \
 			NPU      "$nd" \
 			Conversation "remembers about $(ctx_words "$ctx") words ($ctx tokens)" \
 			Start    "typing charsiu opens $( [ "$st" = chat ] && echo "a chat" || echo "this menu")" \
+			Updates  "from $(ini_get update channel | grep . || echo stable): $(channel_line "$(ini_get update channel | grep . || echo stable)")" \
 			Advanced "threads, cores, NPU slicing, timings: for developers") || return 0
 		s_last=$sel
 		case "$sel" in
@@ -433,6 +436,7 @@ Same from a shell: charsiu config set npu.enable no" \
 		NPU)      set_npu ;;
 		Conversation) set_memory ;;
 		Start)    set_start ;;
+		Updates)  set_channel ;;
 		Advanced) page_advanced ;;
 		esac
 	done
@@ -728,15 +732,59 @@ page_update() {
   curl -fsSL $SELFURL -o install.sh && sh install.sh"
 		return 0
 	fi
-	ch=$(ini_get update channel); : "${ch:=stable}"
-	ui_ask -t "Update" "Download the newest charsiu ($ch) and reinstall it.
-Models, settings and the kernel are left as they are.
+	# A PACKAGE IS UPDATED BY apt, whatever the channel says; charsiu-update
+	# would refuse, after the screen had been cleared for it.
+	if command -v dpkg-query >/dev/null 2>&1 \
+	   && dpkg-query -W -f='${Status}' charsiu 2>/dev/null | grep -q 'install ok installed'; then
+		ui_say -t "Update" "charsiu was installed as a package, so apt updates it:
 
-Same from a shell: charsiu update" "Update" "Back" || return 0
-	ui_clear
-	# IT REPLACES THE SCRIPTS THIS MENU IS RUNNING FROM, so hand over with
-	# exec rather than returning into a file that is no longer on disk.
-	exec "$U"
+  sudo apt update && sudo apt install --only-upgrade charsiu"
+		return 0
+	fi
+	u_last=""
+	while :; do
+		ch=$(ini_get update channel); : "${ch:=stable}"
+		sel=$(ui_pick -t "Update" -d "${u_last:-Update}" -o Choose -b Back \
+"Download the newest charsiu and reinstall it. Models, settings
+and the kernel are left as they are.
+
+Same from a shell: charsiu update" \
+			Update  "now, from $ch: $(channel_line "$ch")" \
+			Channel "$ch: where updates come from") || return 0
+		u_last=$sel
+		case "$sel" in
+		Update)
+			ui_clear
+			# IT REPLACES THE SCRIPTS THIS MENU IS RUNNING FROM, so
+			# hand over with exec rather than returning into a file
+			# that is no longer on disk.
+			exec "$U" ;;
+		Channel) set_channel ;;
+		esac
+	done
+}
+
+# channel_line NAME: the one plain line a channel gets, here and in Settings.
+channel_line() {
+	case "$1" in
+	release) echo "tagged releases only; changes when a version is cut" ;;
+	stable)  echo "the stable branch; fixes as they are merged" ;;
+	dev)     echo "the development branch, with the board probes" ;;
+	*)       echo "not a channel charsiu update knows" ;;
+	esac
+}
+
+set_channel() {
+	c=$(ini_get update channel); : "${c:=stable}"
+	v=$(ui_pick -t "Updates come from" -d "$c" -o Choose -b Back \
+"Where charsiu update takes charsiu from. Choosing one changes
+nothing until the next update; Update on the home screen runs it.
+
+Same from a shell: charsiu update release (or stable, or dev)" \
+		release "$(channel_line release)" \
+		stable  "$(channel_line stable)" \
+		dev     "$(channel_line dev)") || return 0
+	ini_set update channel "$v"
 }
 
 page_about() {

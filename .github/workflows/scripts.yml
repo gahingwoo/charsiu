@@ -42,3 +42,5 @@ jobs:
         run: sh tests/tui_plain.sh
       - name: the update notice
         run: sh tests/update_check.sh
+      - name: the release, stable and dev channels
+        run: sh tests/update_channels.sh

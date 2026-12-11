@@ -116,7 +116,9 @@ for SH in $SHELLS; do
 	o=$(printf '\nq\n' | run "$SH" charsiu-config 2>&1)
 	case "$o" in *"RUNNER model=$T/home/.charsiu/models/Tiny-Q4_0.gguf"*) ok "Enter on home starts a chat with the model" ;;
 	*) bad "Enter on home did not chat: $o" ;; esac
-	case "$o" in *"/quit comes back"*) ok "the chat frame says how to come back" ;; *) bad "no way back is named" ;; esac
+	# charsiu_run prints the key line (/new, /quit, Ctrl-C) itself; the frame
+	# printing one too showed /quit twice
+	case "$o" in *"/quit"*) bad "the chat frame repeats charsiu_run's /quit line" ;; *) ok "the chat frame leaves the key line to charsiu_run" ;; esac
 
 	# 5. Settings > Conversation length > 1024, written to the file
 	printf '3\n3\n2\nq\nq\n' | run "$SH" charsiu-config >/dev/null 2>&1
@@ -125,6 +127,14 @@ for SH in $SHELLS; do
 	printf '3\n2\n2\nq\nq\n' | run "$SH" charsiu-config >/dev/null 2>&1
 	o=$(run "$SH" charsiu-config get npu.enable </dev/null)
 	[ "$o" = no ] && ok "NPU off is saved as no" || bad "npu.enable is $o"
+	# Settings > Updates: a list of the three channels, one line each
+	o=$(printf '3\n5\nq\nq\nq\n' | run "$SH" charsiu-config 2>&1)
+	case "$o" in *"tagged releases only"*"the stable branch"*"the development branch"*) ok "Updates lists release, stable and dev in plain words" ;;
+	*) bad "the channel list is not three plain lines" ;; esac
+	printf '3\n5\n1\nq\nq\n' | run "$SH" charsiu-config >/dev/null 2>&1
+	o=$(run "$SH" charsiu-config get update.channel </dev/null)
+	[ "$o" = release ] && ok "the release channel chosen on screen is saved" || bad "update.channel is $o"
+	printf '3\n5\n2\nq\nq\n' | run "$SH" charsiu-config >/dev/null 2>&1
 
 	# 6. Models: a whisper file is described, not chosen
 	: > "$T/home/.charsiu/models/ggml-whisper-tiny.gguf"
