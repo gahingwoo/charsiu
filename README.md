@@ -20,7 +20,7 @@ runs under Windows on Arm through
 |---|---|---|
 | RK3576 on Armbian (ArmSoM CM5-IO, Radxa ROCK 4D) | Armbian edge | `sudo apt install charsiu && charsiu pull` |
 | Other RK3576 boards | one with the RK3576 `rocket` series; the installer says how to get Armbian's edge kernel | the installer |
-| RK3588 (TaishanPi 4M) | mainline `rocket`; full speed needs Igor Paunovic's NPU DVFS series | the installer with `--dev` |
+| RK3588 (TaishanPi 4M) | mainline `rocket`; full speed needs Igor Paunovic's NPU DVFS series and the IOMMU-attach patch (see "RK3588 against llama.cpp") | the installer with `--dev` |
 
 ```
 curl -fsSL https://raw.githubusercontent.com/gahingwoo/charsiu/stable/scripts/charsiu-install.sh | sh
@@ -111,7 +111,8 @@ logits of charsiu's own CPU w8a8 path on one, two and three cores
 CPU governor `performance`, llama.cpp on 4 threads on the four A76
 (`taskset -c 4-7`). NPU: three cores, Igor Paunovic's rocket DVFS plus a
 rocket patch that keeps the IOMMU domain attached between jobs (not in any
-kernel yet; without it decode is about 8% slower), the NPU interrupts moved
+kernel yet; without it Qwen3-0.6B decodes about 8% slower, Llama-3.2-1B
+2.4% and Qwen3-1.7B 3.4%, r447), the NPU interrupts moved
 to an A76 (`/proc/irq/N/smp_affinity`; they sit on cpu0, an A55, by default,
 which costs about 3% of decode, r446), charsiu holding the NPU clock at 1 GHz
 while it runs (below). The NPU rows are charsiu as a user runs it, no
@@ -133,9 +134,11 @@ accepts 6% of its drafts and loses about 1% (r472, `taskset -c 4-7`).
 Against Rockchip's own runtime (a citation from its benchmark.md, not run
 here: Qwen3-0.6B w8a8, 32.9 tok/s decode, 128 tokens in 199 ms) charsiu's
 0.6B decode is about 5% ahead (34.7 tok/s), and its 164-token prompt (1.60
-ms a token) at about 97% of the vendor's rate per token (r468). At the
-vendor's own size it is still behind: 127 tokens take 215-220 ms, one chunk
-that the prompt pipeline does not split (r475).
+ms a token) at about 97% of the vendor's rate per token (r468; 1.57 ms a
+token in r476). At the vendor's own size it is level: 127 tokens take 201-204
+ms (198-200 in a second check), 99% of the vendor's rate per token, now that
+the prompt pipeline splits a one-job chunk and each call's buffers are sized
+to it, both on by default (r476).
 
 The RK3588 requantises every gguf to int8, one scale a row, so a Q4_0 file is
 rounded twice. From the Q8_0 file of the same model the int8 is better and the
@@ -149,14 +152,13 @@ Mainline pins the RK3588 NPU at 200 MHz; the NPU rows need Igor Paunovic's
 rocket DVFS series, posted but not merged. Under its `simple_ondemand`
 governor a prompt starts at 200 MHz, so charsiu raises the NPU's devfreq
 `min_freq` to the maximum while it holds the NPU and puts it back at exit
-(a third off the 0.6B prompt, r447). That file is root's: the installer and the
-.deb ship `etc/udev/61-charsiu-npu-devfreq.rules` to give it to the `render`
-group. Weights are packed for the NPU at load (about 0.7 s for 0.6B, 1.4 s
+(a third off the 0.6B prompt, r447). That file is root's: the installer and a `.deb` built from `dev` (the release
+`.deb` is RK3576 only) install `etc/udev/61-charsiu-npu-devfreq.rules` to give it to the `render` group. Weights are packed for the NPU at load (about 0.7 s for 0.6B, 1.4 s
 for 1B, 2.1 s for 1.7B, r468). int4 and AWQ stay on the CPU there.
 
 ## Quality (RK3576)
 
-Perplexity on 300 tokens of long.txt. The NPU's int4 costs quality against llama.cpp's q4_0
+Perplexity on long.txt (300 tokens in the logged runs, r461 and r473). The NPU's int4 costs quality against llama.cpp's q4_0
 on the CPU; almost half of the loss is in the first two layers, which
 `CHARSIU_NPU_INT8_LAYERS=0-1` keeps in int8 for 1-6% more prompt time and
 4-10% less decode. It is off by default because it changes the text.
