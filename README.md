@@ -47,7 +47,7 @@ dev` or `charsiu update stable`; a package updates through apt.
 
 | Command | Does |
 |---|---|
-| `charsiu` | a conversation, or the guided setup on a new board |
+| `charsiu` | a conversation, or the guided setup on a new board; in one, `/new` starts over, `/quit` leaves and Ctrl-C stops a reply |
 | `charsiu "what is a bandgap"` | ask once |
 | `charsiu --image FILE "..."` | ask about a picture |
 | `charsiu pull`, `list`, `rm`, `show`, `ps`, `bench`, `doctor` | manage models and the board |
