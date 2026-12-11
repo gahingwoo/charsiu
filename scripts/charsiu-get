@@ -358,9 +358,10 @@ ZOOEOF
 	set -- "$@" "skip" "decide later; charsiu-get lists them all"
 	sel=$(ui_menu "Which model?
 
-charsiu re-quantises whatever it loads, so a smaller file is a faster
-first run rather than a worse one. The 135M model talks in 92 MB.
-The 1B one is what every board measurement uses." "$@") || return 0
+charsiu re-quantises whatever it loads, and a Q4_0 file gets rounded
+twice: the q8 rows give the NPU better weights at the same speed, for a
+longer download and more memory (on an RK3588 every model; on an RK3576
+the 0.6B). The 135M model talks in 92 MB." "$@") || return 0
 	[ "$sel" = skip ] || [ -z "$sel" ] && return 0
 	row=$(zoo | grep "^$sel|")
 	pull_row "$row" || return 1
