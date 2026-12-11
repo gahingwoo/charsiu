@@ -192,12 +192,16 @@ INHERITED=""
 # NO NPU DEVICE, NO NPU SETTINGS. With no /dev/accel the runtime cannot open
 # the NPU and runs on the CPU, but it still honoured the int4 settings below
 # and emulated them there: on the desk that was 4-5 tok/s where the plain CPU
-# path did 16-28, and Qwen3-0.6B came out as one word repeated. A board whose
-# rocket driver did not load is the case a user meets.
+# path did 16-28. (Qwen3-0.6B from its Q4_0 file also came out as one word
+# repeated; that is the int4 accuracy on that file, which the RK3576 NPU
+# shows too, not a fault of the emulation: see small_q4_rk3576.) A board
+# whose rocket driver did not load is the case a user meets.
+# CHARSIU_ACCEL_DEV is the same override charsiu-doctor and the installer read.
 case "$NPU" in
 yes|1|true|on)
 	if [ -z "${CHARSIU_NPU+x}" ] \
-	   && ! ls "${CHARSIU_SOC_ROOT:-}"/dev/accel/accel* >/dev/null 2>&1; then
+	   && if [ -n "${CHARSIU_ACCEL_DEV:-}" ]; then [ ! -e "$CHARSIU_ACCEL_DEV" ]
+	      else ! ls "${CHARSIU_SOC_ROOT:-}"/dev/accel/accel* >/dev/null 2>&1; fi; then
 		[ "$SHOW" = 0 ] && echo "charsiu: no NPU device here" \
 			"(/dev/accel), so this runs on the CPU;" \
 			"\`charsiu doctor\` says why" >&2

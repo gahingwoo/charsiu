@@ -936,7 +936,10 @@ int main(int argc, char **argv)
 				       "loaded]\n");
 				continue;
 			}
-			if (line[0] == '/' && !strchr(line, ' ')) {
+			/* a word after the slash, like /help; a path such
+			 * as /usr/lib is a message and goes to the model */
+			if (line[0] == '/' && !strchr(line, ' ') &&
+			    !strchr(line + 1, '/')) {
 				printf("[%s is not a command here: /new starts "
 				       "over, /quit leaves]\n", line);
 				continue;
