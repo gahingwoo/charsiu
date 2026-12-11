@@ -10744,6 +10744,13 @@ static void kv_put_row(struct llama_state *s, const struct llama_model *m,
  * npu3588_group_end). LAG 1 puts B's attention against A's gate+up and A's
  * against B's down, the two largest rounds; LAG 2 swaps the pairs.
  *
+ * ON BY DEFAULT on the RK3588 (only s->r88 asks). r463 and r465, TaishanPi
+ * 4M, no taskset, LAG 1, text identical in every arm and charsiu_ppl fnv64
+ * 03c746f55ef4530c either way: 164-token prompts 292 -> 262 ms (Qwen3-0.6B),
+ * 412 -> 354 (Llama-3.2-1B), 595 -> 515 (Qwen3-1.7B); 325 tokens -6..-8%;
+ * a 120-token prompt (one job) and decode unchanged. LAG 2 and 0 were slower
+ * than 1. CHARSIU_PREFILL_PIPE=0 is the control.
+ *
  * NOTHING HERE CHANGES A NUMBER. Each round is the round the unsplit loop
  * makes for those rows (one job: the halves are no wider than a job), every
  * row is quantised alone, and the int32 sums are exact; the CPU stages are the
@@ -10758,7 +10765,7 @@ static int prefill_pipe(void)
 	static int v = -1;
 
 	if (v < 0)
-		v = charsiu_env_flag("CHARSIU_PREFILL_PIPE", 0);
+		v = charsiu_env_flag("CHARSIU_PREFILL_PIPE", 1);   /* r463, r465 */
 	return v;
 }
 
