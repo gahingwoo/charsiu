@@ -20,13 +20,31 @@ done
 command -v ini_get >/dev/null 2>&1 \
 	|| { echo "$(basename "$0"): charsiu-lib.sh not found" >&2; exit 1; }
 
+# No name: the file a bare `charsiu` would run, which is not always the
+# config string (a bare name, or a config naming a file that is gone while
+# one model is on disk).
+CUR=$(active_model)
 M="${1:-}"
-[ -n "$M" ] || M=$(current_model)
-[ -n "$M" ] || { echo "charsiu show: no model set and none named" >&2; exit 2; }
+[ -n "$M" ] || M=$CUR
+[ -n "$M" ] || { echo "charsiu show: no model set and none named (charsiu list)" >&2; exit 2; }
+_asked=$M
 M=$(resolve_model "$M")
-[ -n "$M" ] || { echo "charsiu show: no such model: ${1:-$(current_model)}" >&2; exit 2; }
+[ -n "$M" ] || { echo "charsiu show: no such model: $_asked (charsiu list)" >&2; exit 2; }
 
-R=$(find_bin charsiu_run);   [ -n "$R" ] && "$R" "$M" --info 2>/dev/null
+# HOW BIG, AND WHETHER IT IS THE ONE IN USE: `charsiu show` with no name
+# printed a model card without saying it was the active model.
+R=$(find_bin charsiu_run)
+if [ -n "$R" ]; then "$R" "$M" --info 2>/dev/null || echo "file        $M"
+else echo "file        $M"; fi
+echo "size        $(( $(file_bytes "$M") / 1048576 )) MB"
+if [ "$M" = "$CUR" ]; then
+	echo "in use      yes, a bare \`charsiu\` runs this one"
+elif [ -n "$CUR" ]; then
+	echo "in use      no; charsiu runs ${CUR##*/} (charsiu run ${M##*/} for this one)"
+else
+	echo "in use      no model is set (charsiu run ${M##*/} for this one)"
+fi
+
 C=$(find_bin charsiu_check)
 if [ -n "$C" ]; then
 	echo
