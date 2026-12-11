@@ -76,6 +76,14 @@ here: Qwen3-0.6B w8a8, 32.9 tok/s decode, 128 tokens in 199 ms) charsiu's
 0.6B decode is at about 96%, and its prompt (1.80 ms a token) at about 86%
 of the vendor's rate per token.
 
+The RK3588 requantises every gguf to int8, one scale a row, so a Q4_0 file is
+rounded twice. From the Q8_0 file of the same model the int8 is better and the
+speed is the same (TaishanPi 4M, perplexity on long.txt / a held-out passage,
+300 tokens, 200 for 1.7B): Qwen3-0.6B 45.1 / 79.3 -> 37.2 / 61.4,
+Llama-3.2-1B 20.3 / 38.8 -> 18.1 / 34.4, Qwen3-1.7B 22.6 / 54.9 -> 21.2 /
+49.1, for 0.3 to 0.75 GB more memory. `charsiu pull qwen3-0.6b-q8`,
+`llama3.2-1b-q8`, `qwen3-1.7b-q8`.
+
 Mainline pins the RK3588 NPU at 200 MHz; the NPU rows need Igor Paunovic's
 rocket DVFS series, posted but not merged. Under its `simple_ondemand`
 governor a prompt starts at 200 MHz, so charsiu raises the NPU's devfreq
