@@ -142,6 +142,26 @@ ui_input() {
 	fi
 }
 
+# ctui_fit WIDTH tag desc ...: sets FIT_ROOM, the room a description has
+# beside the widest tag; ctui_cut cuts one to it.
+# A row wider than the box is drawn over its right border by newt -- the
+# model wizard's notes did that at 80 columns -- so cut it here, with "..",
+# rather than leave the box looking broken.
+ctui_fit() {
+	_fw=$1; shift
+	_ft=0
+	_fk=1
+	for _fx in "$@"; do
+		if [ "$_fk" = 1 ]; then [ ${#_fx} -gt "$_ft" ] && _ft=${#_fx}; _fk=0; else _fk=1; fi
+	done
+	FIT_ROOM=$((_fw - _ft - 12))
+	[ "$FIT_ROOM" -ge 10 ] || FIT_ROOM=10
+}
+ctui_cut() {   # ctui_cut TEXT -> TEXT cut to $FIT_ROOM
+	if [ ${#1} -le "$FIT_ROOM" ]; then printf '%s' "$1"
+	else printf '%s..' "$(printf '%s' "$1" | cut -c1-$((FIT_ROOM - 2)))"; fi
+}
+
 # ui_menu TEXT  tag1 desc1  tag2 desc2 ...   the chosen tag on stdout
 ui_menu() {
 	text="$1"; shift
@@ -164,6 +184,13 @@ ui_menu() {
 		_mlh=$((_mh - _ml - 7))
 		[ "$_mlh" -ge 3 ] || _mlh=3
 		[ "$_mlh" -le "$n" ] || _mlh=$n
+		ctui_fit "$_mw" "$@"
+		_mi=0
+		while [ "$_mi" -lt "$n" ]; do
+			_mt=$1; _md=$2; shift 2
+			set -- "$@" "$_mt" "$(ctui_cut "$_md")"
+			_mi=$((_mi + 1))
+		done
 		# same trap as ui_input: capture, then decide. And the button says
 		# what it does: <Ok> on a list of downloads reads as "fine", not as
 		# "fetch this one".
@@ -294,6 +321,13 @@ ui_pick() {
 		_plh=$((_ph - _pl - 7))
 		[ "$_plh" -ge 3 ] || _plh=3
 		[ "$_plh" -le "$_pn" ] || _plh=$_pn
+		ctui_fit "$_pw" "$@"
+		_pi=0
+		while [ "$_pi" -lt "$_pn" ]; do
+			_ptg=$1; _pds=$2; shift 2
+			set -- "$@" "$_ptg" "$(ctui_cut "$_pds")"
+			_pi=$((_pi + 1))
+		done
 		set -- --title "$_pt" --ok-button "$_po" --cancel-button "$_pb" \
 			${CTUI_BACKTITLE:+--backtitle "$CTUI_BACKTITLE"} \
 			${_pd:+--default-item "$_pd"} \
