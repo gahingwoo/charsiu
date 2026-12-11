@@ -2963,6 +2963,71 @@ static void r88_stage_all(struct llama_state *s)
 		"packs on first use\n", on, seen, dt, dq, dt - dq);
 }
 
+/*
+ * EVERY PROJECTION STAGED BEFORE THE FIRST PROMPT'S FIRST JOB, on the RK3576.
+ *
+ * Lazily, each tensor was quantised the first time the prompt reached it, so
+ * the prompt's NPU jobs were separated by the time it took to quantise the
+ * next tensor. rocket runtime suspends a core 50 ms after its last job
+ * (pm_runtime autosuspend), and the job after a longer gap pays the resume --
+ * the core reset, the PC state init and the IOMMU attach -- inside the prompt
+ * clock, which subtracts only the staging itself. The built-in quantiser takes
+ * about 21 ms a tensor on the board, so few gaps passed 50 ms. A quantiser
+ * that takes longer passes it on every tensor: GPTQ's sidecar (r469, 9.6 s of
+ * staging) and ACLIP's search (r473, 78 s) both left decode where it was and
+ * made the prompt 25% and 48% slower, with the same codes/scales layout and
+ * the same jobs.
+ *
+ * So at the start of the first batched chunk every projection is staged in the
+ * order the chunk would have asked for it -- q k v o gate up down a layer,
+ * then the head -- with the chunk's width already set, so the buffers the
+ * prewarm builds are the ones it would have built. The head is staged with the
+ * prewarm off, as it was: the lazy path reaches it after the chunk's scope has
+ * closed. Same tensors, same order, same bits; only the gaps move out of the
+ * prompt. CHARSIU_NPU_EAGER=0 is the lazy control.
+ */
+static void rk3576_stage_all(struct llama_state *s)
+{
+	const struct llama_model *m = s->m;
+	unsigned keep_m = charsiu_pool_prewarm_m;
+
+	if (s->staged_all || !s->pool.dev || s->r88 || !npu_mode())
+		return;
+	s->staged_all = 1;
+	if (!charsiu_env_flag("CHARSIU_NPU_EAGER", 1))
+		return;
+	for (unsigned l = 0; l <= m->n_layer; l++) {
+		const struct gguf_tensor *list[9];
+		unsigned nl = 0;
+
+		if (l < m->n_layer) {
+			const struct llama_layer *L = &m->layers[l];
+
+			list[nl++] = L->wq;
+			list[nl++] = L->wk;
+			list[nl++] = L->wv;
+			list[nl++] = L->wo;
+			list[nl++] = L->gate;
+			list[nl++] = L->up;
+			list[nl++] = L->down;
+			list[nl++] = L->pl_inp_gate;
+			list[nl++] = L->pl_proj;
+		} else {
+			charsiu_pool_prewarm_m = 0;
+			list[nl++] = m->output;
+			list[nl++] = m->pl_model_proj;
+		}
+		for (unsigned i = 0; i < nl; i++) {
+			const struct gguf_tensor *w = list[i];
+
+			if (!w || w->type == GGML_F32 || w->type == GGML_F16)
+				continue;
+			(void)npu_get(s, w);
+		}
+	}
+	charsiu_pool_prewarm_m = keep_m;
+}
+
 static void matvec_pair(struct llama_state *s, const float *x,
 			const struct gguf_tensor *wa, float *ya,
 			const struct gguf_tensor *wb, float *yb,
@@ -12013,6 +12078,7 @@ int llama_prefill_batch_keep(struct llama_state *s,
 	if (keep < 1 || keep > n)
 		return -1;
 	llama_prefill_scope(n);
+	rk3576_stage_all(s);
 	rc = batch_layers(s, m, toks, n, pos0);
 	/* a split asked for and not taken (a refusal) is not the next chunk's */
 	s->pipe_h = 0;
