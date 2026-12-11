@@ -342,6 +342,25 @@ if [ "$BENCH" = 1 ]; then
 	exit 0
 fi
 
+# A CONVERSATION SAMPLES. Greedy decoding loops: on a TaishanPi 3M,
+# Qwen3-0.6B int4 answered "Hi" with "introducing myself" sixteen times,
+# and Qwen3's own model card says not to decode it greedily for exactly
+# that reason (it recommends temperature 0.7, top_p 0.8 without thinking).
+# So a chat turn -- interactive or a one-shot question, which both carry
+# the chat template -- samples at [run] temperature / top_p (0.7 / 0.8)
+# unless the command names --temp. --temp 0 is greedy again, and only
+# greedy speculates, so it is also the fast mode. A completion (-p
+# without the chat template) and every script stay greedy.
+_chat=0
+[ "$INTERACTIVE" = 1 ] && _chat=1
+case " $* " in *" --chat "*) _chat=1 ;; esac
+case " $* " in *" --temp "*) _chat=0 ;; esac
+if [ "$_chat" = 1 ]; then
+	TEMP=$(ini_get run temperature); : "${TEMP:=0.7}"
+	TOPP=$(ini_get run top_p);       : "${TOPP:=0.8}"
+	set -- "$@" --temp "$TEMP" --top-p "$TOPP"
+fi
+
 if [ "$SHOW" = 1 ]; then
 	printf 'env%s \\\n  %s %s -c %s -t %s' "$E" "$RUN" "$MODEL" "$CTX" "$THREADS"
 	[ $# -gt 0 ] && printf ' %s' "$@"
