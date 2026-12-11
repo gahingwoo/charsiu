@@ -49,6 +49,9 @@
  * default stays 1.
  */
 #define _POSIX_C_SOURCE 200809L
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -59,6 +62,16 @@
 #include "charsiu_llm.h"
 #include "charsiu_rk3588.h"
 #include "charsiu_npu3588.h"
+
+/*
+ * CHARSIU_NPU3588_NEON=0: the scalar slice sums and dequant, for an A/B. The
+ * vector arms give the same bits (sum_items, deq_span; npu3588_host runs
+ * both). r449, TaishanPi 4M, three reps interleaved, text identical: Qwen3-0.6B
+ * 164-token prompt 381-384 -> 353-359 ms and decode 30.2-30.3 -> 31.9 tok/s;
+ * Llama-3.2-1B 554-556 -> 517-522 ms, 19.6 -> 20.2; Qwen3-1.7B 790-794 ->
+ * 742-747 ms, 13.2 -> 13.75.
+ */
+static int r88_neon = 1;
 
 /* the most fds the backend opens; CHARSIU_NPU3588_CORES picks 1 .. this */
 #define NPU3588_CORES_MAX 3
@@ -222,6 +235,9 @@ struct npu3588 {
 	 */
 	int prof;
 	double pt[6];
+	/* PROF: the out prep that ends every wait, by out size (<64 KiB, <1 MiB, more) */
+	double osync[3];
+	unsigned long nosync[3];
 	/*
 	 * CHARSIU_NPU3588_LAYOUT: how a BATCHED call's padded M lies on the
 	 * input cube (decode is always w = 1, h = 1 or 4). LAY_H is w = 1 and M on
@@ -629,6 +645,15 @@ static int hw_wait(struct npu3588 *r, struct r88_core *c, const char **why)
 		if (!done && charsiu_bo_prep(c->dev, &c->flag, WAIT_NS))
 			return -1;
 	}
+	if (r->prof) {
+		double t0 = now_ms();
+		int rc = charsiu_bo_prep(c->dev, &c->out, WAIT_NS);
+		unsigned b = c->out.size < (64u << 10) ? 0 : c->out.size < (1u << 20) ? 1 : 2;
+
+		r->osync[b] += now_ms() - t0;
+		r->nosync[b]++;
+		return rc;
+	}
 	return charsiu_bo_prep(c->dev, &c->out, WAIT_NS);
 }
 
@@ -827,6 +852,7 @@ struct npu3588 *npu3588_open(void)
 	 */
 	r->kdiag = charsiu_env_flag("CHARSIU_NPU3588_KDIAG", 0);
 	r->hostpool = charsiu_env_flag("CHARSIU_NPU3588_HOST_POOL", 1);
+	r88_neon = charsiu_env_flag("CHARSIU_NPU3588_NEON", 1);
 	r->fuse = charsiu_env_flag("CHARSIU_NPU3588_FUSE", 0);
 	/*
 	 * Batched calls of up to 8 rows (speculation's passes, a prompt's
@@ -985,6 +1011,13 @@ void npu3588_report(const struct npu3588 *r)
 			r->pt[0] * 1e3 / r->calls, r->pt[1] * 1e3 / r->calls,
 			r->pt[2] * 1e3 / r->calls, r->pt[3] * 1e3 / r->calls,
 			r->pt[4] * 1e3 / r->calls, r->pt[5] * 1e3 / r->calls, r->calls);
+	if (r->prof)
+		for (unsigned b = 0; b < 3; b++)
+			if (r->nosync[b])
+				fprintf(stderr, "charsiu: rk3588 NPU out prep at the end of a wait, "
+					"out %s: %lu, %.1f us each, %.1f ms in all\n",
+					b == 0 ? "< 64 KiB" : b == 1 ? "< 1 MiB" : ">= 1 MiB",
+					r->nosync[b], r->osync[b] * 1e3 / r->nosync[b], r->osync[b]);
 	if (r->prof) {
 		/* the wait by tensor shape (n x k), summed over tensors of that shape */
 		struct { unsigned n, k; double w; unsigned long c, t; } sh[32];
@@ -1516,6 +1549,23 @@ static void sum_items(void *v, uint64_t i0, uint64_t n)
 		grp = (unsigned)(it - g->first);
 		o0 = g->c0 + grp * 4;
 		lanes = e->n - o0 < 4 ? e->n - o0 : 4;
+#if defined(__aarch64__)
+		/*
+		 * Four lanes at once: int32 addition wraps, so the vector sum is
+		 * bit for bit the int64 sum cast to int32 the loop below takes.
+		 */
+		if (lanes == 4 && r88_neon) {
+			for (unsigned y = 0; y < x->m; y++) {
+				const int32_t *at = g->raw + ((size_t)grp * x->mp + y) * 4;
+				int32x4_t v = vld1q_s32(at);
+
+				for (unsigned s = 1; s < e->ks; s++)
+					v = vaddq_s32(v, vld1q_s32(at + g->slice_words * s));
+				vst1q_s32(acc + (size_t)y * e->np + o0, v);
+			}
+			continue;
+		}
+#endif
 		for (unsigned y = 0; y < x->m; y++) {
 			const int32_t *at = g->raw + ((size_t)grp * x->mp + y) * 4;
 
@@ -2243,11 +2293,44 @@ static int run_job_on(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
  * expression: acc starts at 0.0 and takes part * scale, y is acc * ad in
  * double, then float.
  */
+/*
+ * Outputs o0 .. o1 - 1 of one row: y = (float)((0.0 + (double)dot * scale) * ad).
+ * The vector arm does the same double operations in the same order (SCVTF is
+ * exact for an int32, FCVTN rounds to nearest like the cast), so every output
+ * has the bits the scalar loop gives it, the sign of a zero included.
+ */
+static unsigned deq_span(const int32_t *dot, const float *scale, float ad, float *y,
+			 unsigned o0, unsigned o1)
+{
+	unsigned o = o0;
+#if defined(__aarch64__)
+	if (!r88_neon)
+		return o;
+	const float64x2_t z = vdupq_n_f64(0.0), a = vdupq_n_f64((double)ad);
+
+	for (; o + 4 <= o1; o += 4) {
+		int32x4_t d = vld1q_s32(dot + o);
+		float32x4_t sc = vld1q_f32(scale + o);
+		float64x2_t lo = vmulq_f64(vaddq_f64(z, vmulq_f64(
+				vcvtq_f64_s64(vmovl_s32(vget_low_s32(d))),
+				vcvt_f64_f32(vget_low_f32(sc)))), a);
+		float64x2_t hi = vmulq_f64(vaddq_f64(z, vmulq_f64(
+				vcvtq_f64_s64(vmovl_high_s32(d)),
+				vcvt_high_f64_f32(sc))), a);
+
+		vst1q_f32(y + o, vcvt_high_f32_f64(vcvt_f32_f64(lo), hi));
+	}
+#else
+	(void)dot; (void)scale; (void)ad; (void)y; (void)o1;
+#endif
+	return o;
+}
+
 static void dequant_row(const struct r88_ent *e, const int32_t *dot, float ad, float *y)
 {
 	const struct npu_tensor *t = e->t;
 
-	for (unsigned o = 0; o < e->n; o++) {
+	for (unsigned o = deq_span(dot, t->scale, ad, y, 0, e->n); o < e->n; o++) {
 		double acc = 0.0;
 		double part = (double)dot[o];
 
@@ -2277,7 +2360,8 @@ static void deq1_items(void *v, uint64_t i0, uint64_t n)
 
 	if (o1 > c->e->n)
 		o1 = c->e->n;
-	for (uint64_t o = o0; o < o1; o++) {
+	for (uint64_t o = deq_span(c->dot, t->scale, c->ad, c->y, (unsigned)o0, (unsigned)o1);
+	     o < o1; o++) {
 		double acc = 0.0;
 		double part = (double)c->dot[o];
 
