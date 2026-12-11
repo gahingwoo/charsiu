@@ -1310,9 +1310,11 @@ int llama_prefill_chunk_cap(const struct llama_model *m);
  * whether the chunks are cut even (CHARSIU_PREFILL_EVEN): on the RK3588
  * backend the rows of one NPU job (128) and even, since every chunk is
  * another pass over every weight and a small last chunk is a whole pass for
- * a few rows; 80 and greedy everywhere else, as measured on the RK3576.
+ * a few rows; on the RK3576 160 cut even for n_embd >= 1024 (r471), 80
+ * and greedy below that and on the CPU.
  */
-int llama_prefill_chunk_default(const struct llama_state *s, int *even);
+int llama_prefill_chunk_default(const struct llama_state *s,
+				const struct llama_model *m, int *even);
 
 /*
  * THE PROMPT PIPELINE (CHARSIU_PREFILL_PIPE=1, RK3588 backend only): a chunk

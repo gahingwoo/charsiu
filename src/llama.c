@@ -11929,12 +11929,30 @@ int llama_prefill_chunk_cap(const struct llama_model *m)
  * length (2 jobs for its 160 rows, and a 4 or 8 row tail). The rows of a job
  * are npu3588_rows_a_job, NPU3588_MMAX or fewer for a wide K slice.
  */
-int llama_prefill_chunk_default(const struct llama_state *s, int *even)
+/*
+ * AND ON THE RK3576, 160 CUT EVEN FOR A MODEL OF n_embd 1024 OR MORE. r471,
+ * TaishanPi 3M, text identical in every arm: against 80 greedy, prompts of
+ * ~164 / 256 / 323 tokens took Qwen3-0.6B 730-757 / 1946 / 2297-2318 ms to
+ * 674-700 / 1641-1648 / 2010-2012, Llama-3.2-1B 1043-1057 / 1837-1892 /
+ * 2308-2342 to 975-979 / 1695-1738 / 2056-2206, Qwen3-1.7B 1595-1605 /
+ * 3162-3261 / 3735-3744 to 1469-1499 / 2921-2993 / 3479-3579; 128 tokens
+ * (one chunk either way) the same. Even at 80 alone was slower. The width
+ * law and the ceiling still clamp it (prefill_width, the cap). Below 1024
+ * the old 80 stays: SmolLM2-135M (576) lost badly at 160 (the note in
+ * tools/charsiu_run.c) and nothing since has measured a small model.
+ */
+int llama_prefill_chunk_default(const struct llama_state *s,
+				const struct llama_model *m, int *even)
 {
 	if (s && s->r88) {
 		if (even)
 			*even = charsiu_env_flag("CHARSIU_PREFILL_EVEN", 1);
 		return (int)npu3588_rows_a_job(s->r88);
+	}
+	if (s && s->pool.dev && m && m->n_embd >= 1024) {
+		if (even)
+			*even = charsiu_env_flag("CHARSIU_PREFILL_EVEN", 1);
+		return 160;
 	}
 	if (even)
 		*even = charsiu_env_flag("CHARSIU_PREFILL_EVEN", 0);

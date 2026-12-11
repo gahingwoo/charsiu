@@ -1091,6 +1091,11 @@ int main(int argc, char **argv)
 		 * not been found, and a rule that helps one model and cripples
 		 * another is not a rule.
 		 *
+		 * SUPERSEDED for n_embd >= 1024 on the NPU backends: see
+		 * llama_prefill_chunk_default (r456 on the RK3588, r471 on the
+		 * RK3576, cut even, text identical). What follows is the
+		 * history, and still the rule below 1024.
+		 *
 		 * 80 stays the default. CHARSIU_PREFILL_CHUNK=160 is worth
 		 * about 9% on Qwen3 at every length measured and is a
 		 * deployment's call until the SmolLM2 case is explained.
@@ -1109,7 +1114,7 @@ int main(int argc, char **argv)
 		 */
 		const char *ec = getenv("CHARSIU_PREFILL_CHUNK");
 		int even = 0;
-		int cdef = llama_prefill_chunk_default(st, &even);
+		int cdef = llama_prefill_chunk_default(st, &m, &even);
 		int chunk = ec ? atoi(ec) : cdef;
 		int cap = llama_prefill_chunk_cap(&m);
 
