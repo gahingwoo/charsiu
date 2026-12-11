@@ -2579,8 +2579,9 @@ static void qos_hold(struct charsiu_npu *g, int say)
 			close(fd);
 		if (say)
 			fprintf(stderr, "charsiu: could not hold "
-				"/dev/cpu_dma_latency (%s), so decode runs 6%% "
-				"(TaishanPi 3M) to 19%% (CM5) slower. The "
+				"/dev/cpu_dma_latency (%s), so deep idle stays "
+				"allowed, which cost 6%% (TaishanPi 3M) to 19%% "
+				"(CM5) of decode where measured. The "
 				"60-charsiu-cpu-dma-latency udev rule from "
 				"charsiu-install.sh gives it to group render; "
 				"check this user is in render and run: sudo "
@@ -2971,8 +2972,20 @@ void charsiu_npu_report(const struct charsiu_npu *g)
 	 * reading and a conversation's noise; a device that stopped answering
 	 * said so when it happened, which is the one thing here a user needs.
 	 */
-	if (!g || !charsiu_diag())
+	if (!g)
 		return;
+	/*
+	 * EXCEPT THE TENSORS LINE, which prints in quiet mode too: the
+	 * runner's progress filter reads "charsiu NPU: N tensors," to catch a
+	 * bar that reached 100% with weights left on the CPU, and the runner
+	 * sets CHARSIU_DIAG=0 for every one-shot question.
+	 */
+	if (!charsiu_diag()) {
+		fprintf(stderr, "charsiu NPU: %u tensors, %lu slices, %lu "
+			"submits%s\n", g->n_ent, g->slices, g->submits,
+			g->dead ? "  (RETIRED: it stopped answering)" : "");
+		return;
+	}
 	/*
 	 * SAY WHICH WEIGHT WIDTH THIS WAS. A tokens-per-second number is not
 	 * comparable without it -- int4 moves half the bytes of int8 and this
@@ -5448,14 +5461,16 @@ int charsiu_npu_matvec(struct charsiu_npu *g, int id,
 				g->outprep_b += e->out[d].size;
 				g->outprep_n++;
 			}
-		}
-		/* and what the same slots would need at their own widths */
+		/* and what the same slots would need at their own widths,
+		 * counted on the same calls as outprep_b: an early-done call
+		 * adds to neither, or the excess line compared two sets */
 		for (i = 0; i < e->count; i++) {
 			const struct npu_slot *s_ = &g->slot[e->first + i];
 
 			if (sent & (1u << s_->di))
 				g->outneed_b += (uint64_t)slice_n(g, e->n_npu,
 						 s_->n0 / g->nmax) * 4u;
+		}
 		}
 		g->fence_us += now_us() - t1;
 		t1 = now_us();

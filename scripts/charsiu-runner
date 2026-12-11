@@ -299,7 +299,14 @@ stage_filter() {
 	# `{ print; fflush() }`, and a second apart with `-Winteractive`. So the
 	# flag is what does the work; the fflush() calls stay for awks that
 	# honour them and have no such flag.
-	$CHARSIU_AWK '''
+	#
+	# QUIET (CHARSIU_DIAG=0, what a one-shot question gets) keeps the
+	# tensors line to itself unless it says something is short: the
+	# runtime prints it in quiet mode so this filter can check it.
+	_q=0
+	case " $E " in *" CHARSIU_DIAG=0 "*) _q=1 ;; esac
+	[ "${CHARSIU_DIAG-}" = 0 ] && _q=1
+	$CHARSIU_AWK -v quiet="$_q" '''
 	/staging [0-9]+$/ {
 		match($0, /staging [0-9]+$/); tot = substr($0, RSTART + 8) + 0
 		printf "  staging %d NPU tensors\n", tot; fflush(); next
@@ -335,6 +342,7 @@ stage_filter() {
 	# missing was the output head -- 44% of that token, on the CPU, with a
 	# 100% bar over it. The runtime says the real count when it is done.
 	/^charsiu NPU: [0-9]+ tensors,/ {
+		if (quiet && !(tot > 0 && $3 + 0 < tot) && $0 !~ /RETIRED/) next
 		if (bar) { printf "\n"; bar = 0 }
 		print; fflush()
 		if (tot > 0 && $3 + 0 < tot)

@@ -154,9 +154,11 @@ static int open_any_accel(void)
 				"group (usually render: sudo usermod -aG render "
 				"$USER) and log in again\n", strerror(first));
 		else if (first == ENOENT)
-			fprintf(stderr, "charsiu: no /dev/accel/accel0, so the NPU "
-				"driver is not loaded; charsiu doctor says what "
-				"is missing\n");
+			/* not "the driver is not loaded": a board booted
+			 * on Rockchip's rknpu has a driver and no node */
+			fprintf(stderr, "charsiu: no /dev/accel node (rocket "
+				"driver not bound), so the NPU is not used; "
+				"charsiu doctor says what is missing\n");
 		else if (first)
 			fprintf(stderr, "charsiu: /dev/accel/accel0: %s\n",
 				strerror(first));
