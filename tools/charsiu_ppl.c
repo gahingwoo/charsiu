@@ -137,6 +137,7 @@ int main(int argc, char **argv)
 	char *text = NULL;
 	size_t tlen = 0, cap = 0;
 	int n_ctx = 512, want = 0, n = 0, i, scored = 0, batch = 0, top1 = 0, verify = 0;
+	int prefix = 0;
 	double nll = 0.0;
 	uint64_t fnv = FNV_INIT;
 	const char *path = NULL, *tfile = NULL;
@@ -163,6 +164,13 @@ int main(int argc, char **argv)
 		 * accuracy comparison their runtime admits. */
 		else if (!strcmp(argv[i], "--top1"))
 			top1 = 1;
+		/* --prefix P: the first P tokens as ONE prompt (the runner's
+		 * llama_prefill_batch, so the prompt path's arithmetic), then
+		 * the token loop for the rest. Scores the P-1..n-2 predictions
+		 * only: what a decode after a prompt computes, which is the
+		 * question CHARSIU_NPU3588_DECODE_CPU changes the answer to. */
+		else if (!strcmp(argv[i], "--prefix") && i + 1 < argc)
+			prefix = atoi(argv[++i]);
 		else if (!path)
 			path = argv[i];
 		else
@@ -170,7 +178,7 @@ int main(int argc, char **argv)
 	}
 	if (!path || !tfile) {
 		fprintf(stderr, "usage: charsiu_ppl MODEL.gguf TEXT [-c ctx]"
-			" [-n tokens] [--batch | --verify] [--top1]\n"
+			" [-n tokens] [--batch | --verify | --prefix P] [--top1]\n"
 			"  --top1  print \"prefix_len argmax_id actual_id\" a line,"
 			" so a runtime that\n"
 			"          cannot be asked for logits can be scored against"
@@ -291,8 +299,22 @@ int main(int argc, char **argv)
 		return 0;
 	}
 
-	for (i = 0; i + 1 < n; i++) {
-		const float *lg = llama_forward(st, ids[i], i);
+	i = 0;
+	if (prefix > 0) {
+		if (batch || prefix >= n - 1) {
+			fprintf(stderr, "--prefix %d: needs the token loop and "
+				"fewer than %d tokens\n", prefix, n - 1);
+			return 2;
+		}
+		if (llama_prefill_batch(st, &m, ids, prefix, 0)) {
+			fprintf(stderr, "--prefix: the prompt pass failed\n");
+			return 1;
+		}
+		i = prefix - 1;
+	}
+	for (; i + 1 < n; i++) {
+		const float *lg = prefix > 0 && i == prefix - 1
+				? st->logits : llama_forward(st, ids[i], i);
 		float mx = lg[0], sum = 0.0f;
 		uint32_t j, am = 0;
 
@@ -317,8 +339,9 @@ int main(int argc, char **argv)
 	fprintf(stderr, "\r%*s\r", 40, "");
 	fprintf(stderr, "charsiu_ppl: logits fnv64 %016llx  nll %a\n",
 		(unsigned long long)fnv, nll);
-	printf("ppl %.4f  over %d scored positions of %d tokens  (%s)\n",
-	       exp(nll / scored), scored, n, path);
+	printf("ppl %.4f  over %d scored positions of %d tokens  (%s%s)\n",
+	       exp(nll / scored), scored, n, path,
+	       prefix > 0 ? ", after a batched prompt prefix" : "");
 	llama_state_free(st);
 	tokenizer_free(tk);
 	llama_free(&m);

@@ -2750,6 +2750,38 @@ static int npu_mode(void)
 }
 
 /*
+ * RK3588 DECODE ON THE CPU, THE PROMPT ON THE NPU (CHARSIU_NPU3588_DECODE_CPU=1,
+ * default 0 until a board round prices it).
+ *
+ * The RK3588 NPU has no int4, so every decode token streams the weights as
+ * int8 -- 596 MB a token for Qwen3-0.6B -- while the gguf's own q4_0 is 335
+ * MB. Decode is bandwidth bound on both sides (~19-21 GB/s, r445: llama.cpp
+ * q4_0 on the four A76 decodes 0.6B at 56 tok/s, Llama-1B 30, 1.7B 19.3,
+ * against the NPU's 31.5 / 20.1 / 13.8), so the half-size stream on the CPU
+ * is the faster one IF the CPU kernel is fast enough to reach the wall, which
+ * is what the SDOT kernels in gguf.c are for.
+ *
+ * THIS IS AN ACCURACY CHANGE, NOT A SPEED KNOB: outside a prompt every
+ * projection takes the gguf path (q4_0 weights as stored, activations in
+ * blocks of 32, like llama.cpp) instead of the NPU's format (int8 weights,
+ * one scale a row, the activation under ONE scale). The prompt's cache is
+ * still the NPU's. Scored on the desk simulator, decode positions only
+ * (charsiu_ppl --prefix, long.txt), it is the better of the two formats:
+ * Qwen3-0.6B-Q4_0 -n 512 --prefix 128 45.19 -> 44.13, Llama-3.2-1B-Q4_0-pure
+ * -n 320 --prefix 64 18.86 -> 18.39. The text is not the NPU arm's text.
+ */
+static int r88_decode_cpu(const struct llama_state *s)
+{
+	static int v = -1;
+
+	if (!s->r88 || g_pstat_prompt)
+		return 0;
+	if (v < 0)
+		v = charsiu_env_flag("CHARSIU_NPU3588_DECODE_CPU", 0);
+	return v;
+}
+
+/*
  * THE BODY OF THIS MOVED TO src/npupool.c, so that a graph which is not the
  * language model can stage a weight the same way. What is left is the shape the
  * rest of this file calls it in.
@@ -2980,7 +3012,8 @@ static void matvec_pair(struct llama_state *s, const float *x,
 	 * whole round -- goes through matvec_again on its own, which is the
 	 * per tensor path this replaces. CHARSIU_NPU_NOGROUP is the control.
 	 */
-	if (s->r88 && !group_off() && npu_mode() && s->act.npu_ok) {
+	if (s->r88 && !group_off() && npu_mode() && s->act.npu_ok &&
+	    !r88_decode_cpu(s)) {
 		const struct npu_tensor *gt[3];
 		float *gy[3];
 		unsigned idx[3], ng = 0, done = 0;
@@ -3030,7 +3063,8 @@ static void matvec_again(struct llama_state *s, const struct gguf_tensor *w,
 	const struct npu_tensor *nt = NULL;
 
 	/* f32 and f16 stay where they are: the NPU takes int8 operands */
-	if (npu_mode() && a->npu_ok && w->type != GGML_F32 && w->type != GGML_F16)
+	if (npu_mode() && a->npu_ok && w->type != GGML_F32 &&
+	    w->type != GGML_F16 && !r88_decode_cpu(s))
 		nt = npu_get(s, w);
 
 	/* the hardware path is one submit and does not fan out */
@@ -9987,8 +10021,9 @@ static int r88_rows(struct llama_state *s, const struct gguf_tensor *w,
 {
 	const struct npu_tensor *nt;
 
+	/* a verify row must compute what the single step computes */
 	if (!s->r88 || !npu_mode() || !s->act.q1 || n < 1 ||
-	    w->type == GGML_F32 || w->type == GGML_F16)
+	    w->type == GGML_F32 || w->type == GGML_F16 || r88_decode_cpu(s))
 		return 0;
 	nt = npu_get(s, w);
 	/* the rows are k apart and the answers nout apart: both the tensor's */
@@ -10016,7 +10051,8 @@ static int r88_rows_group(struct llama_state *s,
 	float *gy[NPU3588_GROUP_MAX];
 	unsigned idx[NPU3588_GROUP_MAX], ng = 0, got, done = 0;
 
-	if (!npu_mode() || !s->act.q1 || nt > NPU3588_GROUP_MAX)
+	if (!npu_mode() || !s->act.q1 || nt > NPU3588_GROUP_MAX ||
+	    r88_decode_cpu(s))
 		return 0;
 	for (unsigned i = 0; i < nt; i++) {
 		const struct gguf_tensor *w = ws[i];

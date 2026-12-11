@@ -404,8 +404,11 @@ $(BUILD)/row_f32_neon: tests/row_f32_neon.c $(LLM) | $(BUILD)
 # npu_tensor_build's int8 vector quantiser against its scalar loop
 $(BUILD)/quant8_neon: tests/quant8_neon.c $(LLM) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ -lm -lpthread
+
 # charsiu_act_blocks (the CPU path's blocks of 32) against its scalar loop.
 $(BUILD)/act_blocks_neon: tests/act_blocks_neon.c $(LLM) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ -lm -lpthread
+
 # The SDOT q4_0/q8_0 matvec against the scalar expression, bit for bit; also
 # `--bench R K N` for the kernel A/B (CHARSIU_CPU_SDOT=0 and =1).
 $(BUILD)/sdot_exact: tests/sdot_exact.c $(LLM) | $(BUILD)
