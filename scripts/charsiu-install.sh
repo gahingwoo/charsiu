@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Jiaxing Hu <gahing@gahingwoo.com>
 # SPDX-License-Identifier: GPL-2.0
 #
-# charsiu-install.sh: set up charsiu on a Rockchip RK3576 board.
+# charsiu-install.sh: set up charsiu on a Rockchip RK3576 or RK3588 board.
 #
 #   sh charsiu-install.sh              the wizard
 #   sh charsiu-install.sh --kernel     only offer the kernel step
@@ -11,7 +11,9 @@
 #   sh charsiu-install.sh --prefix DIR stage instead of installing
 #   sh charsiu-install.sh --uninstall  remove what this installed
 #   sh charsiu-install.sh --dev        the probes too, and track dev
+#   sh charsiu-install.sh --stable     stable, even on an RK3588
 #   sh charsiu-install.sh --yes        every question answers yes (-y)
+#   sh charsiu-install.sh --no-model   do not offer to fetch a model
 #   sh charsiu-install.sh --no-demo    do not offer the one-sentence run at the end
 #   CHARSIU_PLAIN=1 ...                no full-screen dialogs
 #
@@ -19,7 +21,8 @@
 # adds npu_gemm_test, charsiu_matmul and bench_batch, which exist to ask the
 # hardware questions and have wedged the block doing it, and tracks the branch
 # the work happens on. `charsiu update dev` switches later; nothing here needs
-# reinstalling to change channel.
+# reinstalling to change channel. On an RK3588, when the stable source has no
+# RK3588 NPU path, a fresh install offers dev instead.
 #
 # RK3576 NPU SUPPORT IS NOT UPSTREAM, SO NO STOCK KERNEL CAN RUN THIS.
 #
@@ -57,6 +60,13 @@ set -eu
 #
 # Read before the terminal check, which branches on it.
 _BOOT_DRY=0; _BOOT_NOTTY=0; _BOOT_YES=0
+# --help needs no terminal and no source; it used to stop at the terminal
+# check below and print the curl lines instead.
+for _a in "$@"; do case "$_a" in -h|--help)
+	if [ -r "$0" ]; then sed -n '4,25p' "$0" | sed 's/^# \{0,1\}//'
+	else echo "usage: sh charsiu-install.sh [--dry-run] [--yes] [--dev|--stable] [--kernel|--no-kernel] [--uninstall]"; fi
+	exit 0 ;;
+esac; done
 for _a in "$@"; do case "$_a" in --dry-run|-n) _BOOT_DRY=1 ;; esac; done
 # --yes AND --auto ARE CONSENT GIVEN UP FRONT, and the questions this stage
 # asks (fetch the source, install whiptail) come before the argument parsing
@@ -68,11 +78,29 @@ if [ "$_BOOT_YES" = 1 ]; then CTUI_ASSUME=yes; export CTUI_ASSUME; fi
 # THE CHANNEL HAS TO BE KNOWN BEFORE THE SOURCE IS FETCHED, because it
 # decides which ref to fetch. The full argument parsing happens much later, in
 # the tree this is about to download.
-_BOOT_REF=stable
-for _a in "$@"; do case "$_a" in
-	--dev) _BOOT_REF=${CHARSIU_DEV_REF:-dev} ;;
-	--stable) _BOOT_REF=stable ;;
-esac; done
+_BOOT_REF=stable; _BOOT_CHOSEN=0; _prev=""
+for _a in "$@"; do
+	case "$_prev:$_a" in
+	--channel:dev) _BOOT_REF=${CHARSIU_DEV_REF:-dev}; _BOOT_CHOSEN=1 ;;
+	--channel:*)   _BOOT_REF=stable; _BOOT_CHOSEN=1 ;;
+	*:--dev)       _BOOT_REF=${CHARSIU_DEV_REF:-dev}; _BOOT_CHOSEN=1 ;;
+	*:--stable)    _BOOT_REF=stable; _BOOT_CHOSEN=1 ;;
+	esac
+	_prev=$_a
+done
+# AN RK3588 ON A CHANNEL WITHOUT ITS NPU PATH RUNS ON THE CPU AND SAYS
+# NOTHING. The RK3588 backend reached dev first; a stable tree without
+# src/npu3588.c installs cleanly there and never touches the NPU. Read the
+# chip here, test the fetched tree for the file below, and offer dev. The test
+# is on the tree, not on a list of channels, so it retires itself the day
+# stable carries the backend. CHARSIU_SOC overrides, as everywhere else.
+_BOOT_SOC=${CHARSIU_SOC:-}
+if [ -z "$_BOOT_SOC" ] && [ -r "${CHARSIU_SOC_ROOT:-}/proc/device-tree/compatible" ]; then
+	case "$(tr '\0' ' ' < "${CHARSIU_SOC_ROOT:-}/proc/device-tree/compatible")" in
+	*rockchip,rk3588*) _BOOT_SOC=rk3588 ;;
+	*rockchip,rk3576*) _BOOT_SOC=rk3576 ;;
+	esac
+fi
 
 CHARSIU_SRC_REPO="${CHARSIU_SRC_REPO:-https://github.com/gahingwoo/charsiu}"
 CHARSIU_SELF_URL="https://raw.githubusercontent.com/gahingwoo/charsiu/stable/scripts/charsiu-install.sh"
@@ -186,64 +214,93 @@ Continue?" || { echo "  stopped."; exit 1; }
 	if [ "$(id -u)" -ne 0 ] && ! mkdir -p "$(dirname "$DIR")" 2>/dev/null; then
 		_sudo=$(command -v sudo || true)
 	fi
-	if [ -d "$DIR/.git" ]; then
-		printf '  updating %s (%s)\n' "$DIR" "$_BOOT_REF"
-		# fetch and move to the ref rather than pull, or a tree that
-		# is on one branch stays there however stable was asked for.
-		#
-		# AND A FAILED FETCH USED TO BE SWALLOWED BY `|| true`, so a
-		# ref that does not exist meant building whatever was already in
-		# the directory and saying "updating" while doing it. The
-		# development branch was renamed from main to dev on 2026-08-28
-		# and every existing checkout hit exactly that: a silent build of
-		# a stale tree. An install that cannot reach the code it was
-		# asked for has to say so.
-		if ! $_sudo git -C "$DIR" fetch --quiet origin "$_BOOT_REF"; then
-			echo "  cannot fetch $_BOOT_REF from $CHARSIU_SRC_REPO." >&2
-			echo "  If this tree predates 2026-08-28 it is on the old" >&2
-			echo "  branch name; the development branch is 'dev' now." >&2
-			echo "  Delete $DIR and install again." >&2
-			exit 1
+	# A FUNCTION BECAUSE AN RK3588 MAY NEED A SECOND FETCH, of dev, once the
+	# first one shows the stable tree has no NPU path for it. See below.
+	_boot_fetch() {
+		if [ -d "$DIR/.git" ]; then
+			printf '  updating %s (%s)\n' "$DIR" "$_BOOT_REF"
+			# fetch and move to the ref rather than pull, or a tree that
+			# is on one branch stays there however stable was asked for.
+			#
+			# AND A FAILED FETCH USED TO BE SWALLOWED BY `|| true`, so a
+			# ref that does not exist meant building whatever was already in
+			# the directory and saying "updating" while doing it. The
+			# development branch was renamed from main to dev on 2026-08-28
+			# and every existing checkout hit exactly that: a silent build of
+			# a stale tree. An install that cannot reach the code it was
+			# asked for has to say so.
+			if ! $_sudo git -C "$DIR" fetch --quiet origin "$_BOOT_REF"; then
+				echo "  cannot fetch $_BOOT_REF from $CHARSIU_SRC_REPO." >&2
+				echo "  If this tree predates 2026-08-28 it is on the old" >&2
+				echo "  branch name; the development branch is 'dev' now." >&2
+				echo "  Delete $DIR and install again." >&2
+				exit 1
+			fi
+			$_sudo git -C "$DIR" checkout --quiet -B "$_BOOT_REF" FETCH_HEAD \
+				|| { echo "  $DIR will not move to $_BOOT_REF." >&2; exit 1; }
+		elif command -v git >/dev/null 2>&1; then
+			$_sudo mkdir -p "$(dirname "$DIR")"
+			$_sudo git clone --depth 1 --quiet --branch "$_BOOT_REF" \
+				"$CHARSIU_SRC_REPO" "$DIR" \
+				|| { echo "  clone failed: $CHARSIU_SRC_REPO ($_BOOT_REF)" >&2; exit 1; }
+		else
+			# no git is a normal state on a minimal rootfs, and a tarball
+			# needs neither git nor a key.
+			printf '  git is not installed; taking a tarball instead\n'
+			$_sudo mkdir -p "$DIR"
+			# a commit written down by an earlier tarball is not this one's
+			$_sudo rm -f "$DIR/.charsiu-commit"
+			# A TARBALL HAS NO .git, SO NOTHING IN IT KNOWS WHICH COMMIT IT IS.
+			# A fresh Armbian minimal has no git, every install there was
+			# stamped "unknown", and board_regress.sh compared two "unknown"
+			# arms as the same commit (2026-11-01, ROCK 4D). Ask GitHub which
+			# commit the branch is, fetch THAT commit, and write it down for
+			# the Makefile. If the question cannot be answered, fetch the
+			# branch as before and stay "unknown".
+			_sha=""
+			case "$CHARSIU_SRC_REPO" in
+			https://github.com/*)
+				_slug=${CHARSIU_SRC_REPO#https://github.com/}; _slug=${_slug%.git}
+				_sha=$(curl -fsSL -H 'Accept: application/vnd.github.sha' \
+					"https://api.github.com/repos/$_slug/commits/$_BOOT_REF" 2>/dev/null \
+					| grep -E '^[0-9a-f]{40}$' || true) ;;
+			esac
+			curl -fsSL "$CHARSIU_SRC_REPO/archive/${_sha:-refs/heads/$_BOOT_REF}.tar.gz" \
+			 | $_sudo tar -xz -C "$DIR" --strip-components=1 \
+				|| { echo "  download failed" >&2; exit 1; }
+			if [ -n "$_sha" ]; then
+				printf '%s\n' "$_sha" | cut -c1-12 | $_sudo tee "$DIR/.charsiu-commit" >/dev/null
+				printf '  commit %s\n' "$(cut -c1-12 "$DIR/.charsiu-commit")"
+			fi
 		fi
-		$_sudo git -C "$DIR" checkout --quiet -B "$_BOOT_REF" FETCH_HEAD \
-			|| { echo "  $DIR will not move to $_BOOT_REF." >&2; exit 1; }
-	elif command -v git >/dev/null 2>&1; then
-		$_sudo mkdir -p "$(dirname "$DIR")"
-		$_sudo git clone --depth 1 --quiet --branch "$_BOOT_REF" \
-			"$CHARSIU_SRC_REPO" "$DIR" \
-			|| { echo "  clone failed: $CHARSIU_SRC_REPO ($_BOOT_REF)" >&2; exit 1; }
-	else
-		# no git is a normal state on a minimal rootfs, and a tarball
-		# needs neither git nor a key.
-		printf '  git is not installed; taking a tarball instead\n'
-		$_sudo mkdir -p "$DIR"
-		# A TARBALL HAS NO .git, SO NOTHING IN IT KNOWS WHICH COMMIT IT IS.
-		# A fresh Armbian minimal has no git, every install there was
-		# stamped "unknown", and board_regress.sh compared two "unknown"
-		# arms as the same commit (2026-11-01, ROCK 4D). Ask GitHub which
-		# commit the branch is, fetch THAT commit, and write it down for
-		# the Makefile. If the question cannot be answered, fetch the
-		# branch as before and stay "unknown".
-		_sha=""
-		case "$CHARSIU_SRC_REPO" in
-		https://github.com/*)
-			_slug=${CHARSIU_SRC_REPO#https://github.com/}; _slug=${_slug%.git}
-			_sha=$(curl -fsSL -H 'Accept: application/vnd.github.sha' \
-				"https://api.github.com/repos/$_slug/commits/$_BOOT_REF" 2>/dev/null \
-				| grep -E '^[0-9a-f]{40}$' || true) ;;
-		esac
-		curl -fsSL "$CHARSIU_SRC_REPO/archive/${_sha:-refs/heads/$_BOOT_REF}.tar.gz" \
-		 | $_sudo tar -xz -C "$DIR" --strip-components=1 \
-			|| { echo "  download failed" >&2; exit 1; }
-		if [ -n "$_sha" ]; then
-			printf '%s\n' "$_sha" | cut -c1-12 | $_sudo tee "$DIR/.charsiu-commit" >/dev/null
-			printf '  commit %s\n' "$(cut -c1-12 "$DIR/.charsiu-commit")"
+	}
+	_boot_fetch
+
+	_BOOT_ADD=""
+	if [ "$_BOOT_SOC" = rk3588 ] && [ "$_BOOT_CHOSEN" = 0 ] && \
+	   [ "$_BOOT_REF" = stable ] && [ ! -f "$DIR/src/npu3588.c" ]; then
+		_q="This board is an RK3588. The stable channel has no RK3588 NPU
+path yet, so charsiu from it would run on the CPU only.
+
+The dev channel has it (int8 on all three NPU cores). dev also
+installs the hardware probes; 'charsiu update stable' switches back.
+
+Install from dev?"
+		if [ "$_BOOT_NOTTY" = 1 ]; then
+			printf '\n%s\n\n  [Y/n] yes (no terminal)\n' "$_q"
+			_ok=0
+		elif _boot_yesno "$_q"; then _ok=0; else _ok=1; fi
+		if [ "$_ok" = 0 ]; then
+			_BOOT_REF=${CHARSIU_DEV_REF:-dev}; _BOOT_ADD=--dev
+			_boot_fetch
+		else
+			printf '  staying on stable: charsiu will run on the CPU on this board\n'
 		fi
 	fi
 	[ -f "$DIR/scripts/charsiu-install.sh" ] \
 		|| { echo "  $DIR does not look like charsiu" >&2; exit 1; }
 	printf '  handing over to %s\n\n' "$DIR/scripts/charsiu-install.sh"
-	exec sh "$DIR/scripts/charsiu-install.sh" "$@"
+	exec sh "$DIR/scripts/charsiu-install.sh" "$@" ${_BOOT_ADD:+"$_BOOT_ADD"}
 fi
 unset _boot_src
 
@@ -330,7 +387,7 @@ while [ $# -gt 0 ]; do
 	--dev)       CHANNEL=dev; shift ;;
 	--stable)    CHANNEL=stable; shift ;;
 	--uninstall) UNINSTALL=1; shift ;;
-	-h|--help)   sed -n '4,28p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+	-h|--help)   sed -n '4,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 	*)           echo "unknown option: $1" >&2; exit 2 ;;
 	esac
 done
@@ -349,6 +406,15 @@ for t in ${CHARSIU_LIB:+"$CHARSIU_LIB/charsiu-tui.sh"} \
 done
 command -v ui_msg >/dev/null 2>&1 || { echo "charsiu-tui.sh not found" >&2; exit 1; }
 CTUI_TITLE="charsiu setup"
+# charsiu_soc, the same reading of the chip the runner and the doctor make.
+for t in ${CHARSIU_LIB:+"$CHARSIU_LIB/charsiu-lib.sh"} \
+	 "$(dirname "$0")/charsiu-lib.sh" \
+	 "$SRC/scripts/charsiu-lib.sh" \
+	 /opt/charsiu/charsiu-lib.sh; do
+	[ -r "$t" ] && { . "$t"; break; }
+done
+SOC=$(charsiu_soc 2>/dev/null || true)
+case "$SOC" in rk3576) SOCNAME=RK3576 ;; rk3588) SOCNAME=RK3588 ;; *) SOCNAME="" ;; esac
 
 # --prefix / gives //opt/charsiu without this. Harmless to the kernel and
 # ugly in a dry run's summary, which is the one place people read these paths.
@@ -515,7 +581,12 @@ entry in the boot menu instead, then remove it by hand." defaultno || exit 0
 	for f in "$BIN"/*; do
 		[ -f "$f" ] && as_root rm -f "$f"
 	done
-	ui_msg "Removed. Models and config kept."
+	# the two udev rules too, which outlived every uninstall before this
+	for f in 60-charsiu-cpu-dma-latency.rules 61-charsiu-npu-devfreq.rules; do
+		[ -f "$PREFIX/usr/lib/udev/rules.d/$f" ] && as_root rm -f "$PREFIX/usr/lib/udev/rules.d/$f"
+	done
+	ui_msg "Removed. Models and config kept, and so is membership of the
+render group."
 	exit 0
 fi
 
@@ -539,8 +610,10 @@ what the installer SEES on this machine."
 fi
 
 if [ "$DOKERNEL" != only ]; then
-	ui_msg "charsiu, an open LLM runtime for the RK3576 NPU
-
+	ui_msg "charsiu, an open LLM runtime for the RK3576 and RK3588 NPUs
+${SOCNAME:+
+This board: $SOCNAME
+}
 This will:
   * check whether this kernel can drive the NPU, and offer one if not
   * build and install charsiu
@@ -582,7 +655,7 @@ be worse than doing nothing.
 
 Install Armbian's edge kernel for rockchip64 by hand instead
 (linux-image-edge-rockchip64 and linux-dtb-edge-rockchip64 from
-beta.armbian.com), which carries the RK3576 NPU series."
+beta.armbian.com), which has the NPU driver."
 		return 1
 	fi
 
@@ -1048,6 +1121,90 @@ Reboot, then run this again to finish the userspace."
 	return 0
 }
 
+# WHY THERE IS NO NPU, ONE CAUSE AND ONE COMMAND. "$ACCEL is missing" alone
+# sent people to replace a kernel when the driver was only blacklisted (the
+# TaishanPi 4M had exactly that in /etc/modprobe.d for a week), or not loaded.
+# Checked in the order the boot gets there: which driver, is the NPU in the
+# device tree, is it switched on, is rocket built, loaded, bound. Sets
+# NPU_WHY (a sentence), NPU_FIX (a command) and NPU_KIND: kernel (the kernel
+# or its dtb has to change), load (modprobe) or bind. CHARSIU_SOC_ROOT is the
+# same test hook charsiu_soc takes.
+SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+npu_why() {
+	_r="${CHARSIU_SOC_ROOT:-}"
+	NPU_KIND=kernel; NPU_FIX="sh $SELF --kernel"
+	if [ -d "$_r/sys/module/rknpu" ]; then
+		NPU_WHY="this kernel runs Rockchip's vendor NPU driver (rknpu).
+charsiu needs the mainline rocket driver instead, which Armbian's
+edge kernel has."
+		return 0
+	fi
+	_on=0; _off=0
+	for _c in $(find "$_r/proc/device-tree" -name compatible -type f \
+			-exec grep -l -a 'rknn-core' {} + 2>/dev/null); do
+		_st=okay
+		[ -r "${_c%/compatible}/status" ] && _st=$(tr -d '\0' < "${_c%/compatible}/status")
+		case "$_st" in okay|ok) _on=$((_on + 1)) ;; *) _off=$((_off + 1)) ;; esac
+	done
+	if [ $((_on + _off)) = 0 ]; then
+		NPU_WHY="the device tree this board booted has no NPU node, so no
+driver can find the NPU. A newer kernel's dtb for this board has one."
+		return 0
+	fi
+	if [ "$_on" = 0 ]; then
+		NPU_WHY="the device tree has the NPU ($_off core(s)) but leaves it
+disabled. A dtb that switches it on for this board is needed."
+		return 0
+	fi
+	_kr=$(uname -r)
+	if [ ! -d "$_r/sys/module/rocket" ] && \
+	   ! grep -qs '/rocket\.ko' "$_r/lib/modules/$_kr/modules.builtin"; then
+		if grep -qs '/rocket\.ko' "$_r/lib/modules/$_kr/modules.dep"; then
+			_bl=$(grep -lsE '^[[:space:]]*blacklist[[:space:]]+rocket[[:space:]]*$' \
+				"$_r"/etc/modprobe.d/*.conf "$_r"/lib/modprobe.d/*.conf \
+				"$_r"/usr/lib/modprobe.d/*.conf 2>/dev/null | head -1)
+			# `modprobe rocket` loads a blacklisted module too: a
+			# blacklist only stops the load at boot. So one command
+			# either way, and the file named for the boot after.
+			NPU_KIND=load
+			NPU_FIX="sudo modprobe rocket"
+			if [ -n "$_bl" ]; then
+				NPU_WHY="the rocket driver is blacklisted in ${_bl#"$_r"}, so it
+is not loaded at boot. Delete that line for the next boot."
+			else
+				NPU_WHY="the rocket driver is built for this kernel but not loaded."
+			fi
+			return 0
+		fi
+		NPU_WHY="this kernel ($_kr) was built without the rocket driver
+(CONFIG_DRM_ACCEL_ROCKET)."
+		return 0
+	fi
+	if [ "${SOC:-}" = rk3576 ]; then
+		# on an RK3576 this is the expected case on any kernel without the
+		# series: mainline rocket does not know the chip's compatible
+		NPU_WHY="rocket is loaded and the NPU is in the device tree, but
+the driver did not take it. On an RK3576 that means this kernel's
+rocket has no RK3576 support."
+		return 0
+	fi
+	NPU_KIND=bind
+	NPU_WHY="rocket is loaded and the NPU is in the device tree, but the
+driver did not take it. The kernel log says why."
+	NPU_FIX="sudo dmesg | grep -i -e rocket -e npu"
+}
+
+# where a kernel with NPU support comes from, per chip
+case "$SOC" in
+rk3576) KERNEL_NOTE="RK3576 NPU support is not upstream yet. Armbian's edge kernel carries
+it for the boards whose support is merged there (armbian/build#11162
+ArmSoM CM5, #11163 Radxa ROCK 4D)." ;;
+rk3588) KERNEL_NOTE="The RK3588 NPU driver (rocket) is mainline, and Armbian's edge kernel
+has it." ;;
+*)      KERNEL_NOTE="Armbian's edge kernel has the rocket NPU driver (RK3588) and carries
+the RK3576 series for the boards whose support is merged there." ;;
+esac
+
 if [ "$NPU_OK" = 1 ] && [ "$DOKERNEL" = only ] && [ -n "${CHARSIU_KERNEL_TAG:-}" ]; then
 	# a kernel that already works is being REPLACED on purpose, by tag
 	ui_ok "$ACCEL is here; CHARSIU_KERNEL_TAG=$CHARSIU_KERNEL_TAG asks for a specific kernel anyway"
@@ -1056,50 +1213,90 @@ if [ "$NPU_OK" = 1 ] && [ "$DOKERNEL" = only ] && [ -n "${CHARSIU_KERNEL_TAG:-}"
 elif [ "$NPU_OK" = 1 ]; then
 	ui_ok "$ACCEL is here, so this kernel already drives the NPU"
 	[ "$DOKERNEL" = only ] && { ui_msg "Nothing to do: the NPU already works."; exit 0; }
-elif [ "$DOKERNEL" = no ]; then
-	ui_warn "no NPU and --no-kernel was given; charsiu will fall back to the CPU"
-elif [ "$DOKERNEL" = ask ] && [ -f /etc/armbian-release ]; then
-	# ON ARMBIAN THE KERNEL IS ARMBIAN'S. Its edge kernel carries the NPU
-	# series for the boards whose pull requests are in, and replacing the
-	# distribution's kernel with ours is a step to take on purpose, not one
-	# to be offered on the way to installing a userspace program.
-	ui_warn "$ACCEL is missing: this Armbian kernel does not drive the NPU yet"
-	ui_info "Armbian's edge kernel carries the RK3576 NPU series once the board's
-  pull request is in (armbian/build#11162 ArmSoM CM5, #11163 Radxa ROCK 4D).
-  Update with apt, or run the installer with --kernel to take the newest
-  edge kernel from beta.armbian.com. charsiu will run on the CPU until then."
-elif [ "$DOKERNEL" = ask ] && [ "${CTUI_ASSUME:-}" = yes ]; then
-	# --yes AND --auto ANSWER QUESTIONS; THEY DO NOT REPLACE A KERNEL. Swapping
-	# what the board boots is the one step here that can leave it not booting,
-	# and it was being taken unattended because --yes answered this dialog too.
-	ui_warn "$ACCEL is missing, so this kernel cannot drive the NPU"
-	ui_info "--yes does not replace a kernel; run the installer with --kernel to
-  fetch Armbian's edge kernel. charsiu will run on the CPU until then."
 else
-	HAVE_DT=no
-	[ -d /proc/device-tree ] && grep -rlq 'rknn-core' /proc/device-tree 2>/dev/null && HAVE_DT=yes
-	if [ "$HAVE_DT" = yes ]; then
-		WHY="The device tree HAS an rknn-core node, so the dtb is fine and
-the running kernel simply has no driver bound to it."
-	else
-		WHY="There is no rknn-core node in the device tree either, so this
-dtb does not describe the NPU at all."
+	npu_why
+	# A DRIVER THAT IS THERE BUT NOT LOADED IS ONE COMMAND, not a kernel.
+	if [ "$NPU_KIND" = load ]; then
+		ui_warn "$ACCEL is missing: $(printf '%s' "$NPU_WHY" | tr '\n' ' ')"
+		if [ "$DRY" = 1 ]; then
+			as_root modprobe rocket
+		elif [ "$DOKERNEL" != no ] && ui_yesno "No NPU device yet: $NPU_WHY
+
+Load it now?
+
+  sudo modprobe rocket"; then
+			as_root modprobe rocket 2>/dev/null || true
+			command -v udevadm >/dev/null 2>&1 && udevadm settle 2>/dev/null || sleep 1
+			if [ -e "$ACCEL" ]; then
+				NPU_OK=1
+				ui_ok "rocket loaded and $ACCEL is here"
+			else
+				npu_why
+			fi
+		fi
 	fi
-	ui_yesno "$ACCEL is missing, so this kernel cannot drive the NPU.
+	if [ "$NPU_OK" = 1 ]; then
+		:
+	elif [ "$NPU_KIND" != kernel ]; then
+		[ "$NPU_KIND" = load ] || ui_warn "$ACCEL is missing: $(printf '%s' "$NPU_WHY" | tr '\n' ' ')"
+		ui_info "to fix it:  $NPU_FIX"
+		ui_info "charsiu runs on the CPU until then"
+		[ "$DOKERNEL" = only ] && exit 1
+	elif [ "$DOKERNEL" = no ]; then
+		ui_warn "$ACCEL is missing: $(printf '%s' "$NPU_WHY" | tr '\n' ' ')"
+		ui_info "--no-kernel was given; charsiu runs on the CPU"
+	elif [ "$DOKERNEL" = ask ] && [ -f "${CHARSIU_SOC_ROOT:-}/etc/armbian-release" ]; then
+		# ON ARMBIAN THE KERNEL IS ARMBIAN'S, and replacing the
+		# distribution's kernel is a step to take on purpose, not one to
+		# be offered on the way to installing a userspace program.
+		ui_warn "$ACCEL is missing: $(printf '%s' "$NPU_WHY" | tr '\n' ' ')"
+		ui_info "$KERNEL_NOTE"
+		ui_info "to fix it:  $NPU_FIX   (Armbian's newest edge kernel; the current one is kept)"
+		ui_info "charsiu runs on the CPU until then"
+	elif [ "$DOKERNEL" = ask ] && [ "${CTUI_ASSUME:-}" = yes ]; then
+		# --yes AND --auto ANSWER QUESTIONS; THEY DO NOT REPLACE A KERNEL.
+		# Swapping what the board boots is the one step here that can
+		# leave it not booting, and it was being taken unattended because
+		# --yes answered this dialog too.
+		ui_warn "$ACCEL is missing: $(printf '%s' "$NPU_WHY" | tr '\n' ' ')"
+		ui_info "--yes does not replace a kernel. To fix it:  $NPU_FIX"
+		ui_info "charsiu runs on the CPU until then"
+	else
+		ui_yesno "$ACCEL is missing, so charsiu cannot use the NPU:
+$NPU_WHY
 
-$WHY
-
-RK3576 NPU support is not upstream yet: the patches are still under
-review on the kernel lists. Armbian's edge kernel carries them, for
-the boards whose support is merged there (ROCK 4D, ArmSoM CM5-IO).
+$KERNEL_NOTE
 
 Fetch Armbian's edge kernel and install it here?
 The kernel now on this board is kept either way; whether it stays
 SELECTABLE at boot depends on how this board boots, and the next
 screen says which it is." \
-	&& { install_kernel && exit 0; }
-	[ "$DOKERNEL" = only ] && exit 0
-	ui_warn "continuing without the NPU; charsiu will run on the CPU"
+		&& { install_kernel && exit 0; }
+		[ "$DOKERNEL" = only ] && exit 0
+		ui_warn "continuing without the NPU; charsiu will run on the CPU"
+	fi
+fi
+
+# THE RK3588 HALF OF "DOES THE NPU WORK". Two things decide its speed that
+# /dev/accel says nothing about.
+if [ "$SOC" = rk3588 ] && [ ! -f "$SRC/src/npu3588.c" ]; then
+	# a stable tree from before the RK3588 backend reached it: see the
+	# bootstrap, which offers dev when it fetches; this is the run from a
+	# tree already on disk
+	ui_warn "this source ($CHANNEL) has no RK3588 NPU path, so charsiu will run on the CPU here"
+	ui_info "to fix it, after this install:  charsiu update dev"
+fi
+if [ "$SOC" = rk3588 ] && [ "$NPU_OK" = 1 ]; then
+	# MAINLINE PINS THE RK3588 NPU AT 200 MHz. Igor Paunovic's rocket DVFS
+	# series adds the devfreq device charsiu raises while it runs; without it
+	# everything still works, slower, and nothing else would say why.
+	if [ -d "${CHARSIU_SOC_ROOT:-}/sys/class/devfreq/fdab0000.npu" ]; then
+		ui_ok "the NPU clock scales (DVFS), and charsiu raises it while it runs"
+	else
+		ui_warn "this kernel has no NPU DVFS, so the NPU stays at 200 MHz and charsiu runs slower than it can"
+		ui_info "the fix is a kernel with Igor Paunovic's rocket DVFS series (not merged yet;
+  armbian/build#11800 carries it for Armbian). No command fixes it on this kernel."
+	fi
 fi
 
 # ---------------------------------------------------------------------------
@@ -1420,6 +1617,82 @@ if [ -z "$PREFIX" ] && command -v udevadm >/dev/null 2>&1; then
 	as_root udevadm trigger --sysname-match=cpu_dma_latency 2>/dev/null || true
 	as_root udevadm trigger --subsystem-match=devfreq 2>/dev/null || true
 fi
+# A RULE THAT IS INSTALLED IS NOT A RULE THAT TOOK, AND A DEVICE THAT EXISTS
+# IS NOT ONE THIS USER CAN OPEN. /dev/accel is root and group render (systemd's
+# default rule, 0660), and so are the two nodes the rules above hand over. A
+# user outside render got the CPU with nothing on the install screen saying
+# why. Read back what the rules did, and check the membership that all three
+# depend on. RELOGIN: the membership is in /etc/group but not in this session.
+RELOGIN=0
+if [ -z "$PREFIX" ]; then
+	_rg=$(getent group render 2>/dev/null || grep '^render:' /etc/group 2>/dev/null || true)
+	if [ -z "$_rg" ]; then
+		ui_warn "this system has no render group, so the NPU device and charsiu's udev rules have no group to give access to"
+		ui_info "to fix it:  sudo groupadd -r render && sudo udevadm trigger"
+	else
+		if [ "$DRY" = 0 ] && command -v udevadm >/dev/null 2>&1; then
+			udevadm settle 2>/dev/null || true
+		fi
+		# read back in a dry run too: it says what the board has NOW
+		if [ -e /dev/cpu_dma_latency ]; then
+			_dg=$(stat -c %G /dev/cpu_dma_latency 2>/dev/null || echo "")
+			if [ "$_dg" = render ]; then
+				ui_ok "/dev/cpu_dma_latency is group render, so charsiu can keep the CPUs out of deep idle"
+			elif [ "$DRY" = 1 ]; then
+				ui_info "/dev/cpu_dma_latency is group ${_dg:-unknown} now; the rule above gives it to render"
+			else
+				ui_warn "/dev/cpu_dma_latency is still group ${_dg:-unknown}: deep idle stays allowed, which cost 6-19% of decode where measured"
+				ui_info "to fix it:  sudo udevadm trigger --sysname-match=cpu_dma_latency"
+			fi
+		fi
+		_mf="${CHARSIU_SOC_ROOT:-}/sys/class/devfreq/fdab0000.npu/min_freq"
+		if [ "$SOC" = rk3588 ] && [ -e "$_mf" ]; then
+			_mg=$(stat -c %G "$_mf" 2>/dev/null || echo "")
+			if [ "$_mg" = render ]; then
+				ui_ok "the NPU's min_freq is group render, so charsiu can hold the NPU clock up while it runs"
+			elif [ "$DRY" = 1 ]; then
+				ui_info "the NPU's min_freq is group ${_mg:-unknown} now; the rule above gives it to render"
+			else
+				ui_warn "the NPU's min_freq is still group ${_mg:-unknown}: charsiu cannot hold the NPU clock up, which takes a prompt about a third faster"
+				ui_info "to fix it:  sudo udevadm trigger --subsystem-match=devfreq"
+			fi
+		fi
+		if [ "$OWNER" != root ] && id "$OWNER" >/dev/null 2>&1; then
+			case " $(id -nG "$OWNER" 2>/dev/null) " in
+			*" render "*)
+				ui_ok "$OWNER is in the render group, which can open the NPU"
+				if [ "$(id -un)" = "$OWNER" ]; then
+					case " $(id -nG) " in *" render "*) ;; *)
+						RELOGIN=1
+						ui_info "but not yet in this login session: log out and back in" ;;
+					esac
+				fi ;;
+			*)
+				if [ "$DRY" = 1 ]; then
+					ui_info "$OWNER is not in the render group, which opens the NPU"
+					as_root usermod -aG render "$OWNER"
+				elif ui_yesno "$OWNER is not in the render group. Only root and that
+group can open the NPU, so charsiu would run on the CPU for $OWNER.
+
+Add $OWNER to it now?
+
+  sudo usermod -aG render $OWNER
+
+It takes effect at the next login."; then
+					if as_root usermod -aG render "$OWNER"; then
+						RELOGIN=1
+						ui_ok "added $OWNER to render; log out and back in for it to take effect"
+					else
+						ui_warn "usermod failed. To fix it:  sudo usermod -aG render $OWNER"
+					fi
+				else
+					ui_warn "$OWNER is not in render, so charsiu runs on the CPU for $OWNER"
+					ui_info "to fix it:  sudo usermod -aG render $OWNER   (then log in again)"
+				fi ;;
+			esac
+		fi
+	fi
+fi
 # THE CONFIG A USER OWNS HAS TO BE WRITABLE BY THAT USER. /etc/charsiu is
 # root's, so charsiu-get could not record the model it had just downloaded and
 # every later run went looking for the placeholder in the shipped template. The
@@ -1433,6 +1706,10 @@ if [ "$DRY" = 0 ] && [ -z "$PREFIX" ] && [ "$(id -u)" -ne 0 ]; then
 			"$SRC/etc/config.ini" > "$UCONF"
 		ui_ok "your config is $UCONF, and your models are $MODELS"
 	fi
+	CONFDISP="$UCONF"
+elif [ "$DRY" = 1 ] && [ -z "$PREFIX" ] && [ "$(id -u)" -ne 0 ]; then
+	UCONF="${CHARSIU_HOME:-$HOME/.charsiu}/config.ini"
+	[ -f "$UCONF" ] || would "write $UCONF, with [model] path under $MODELS"
 	CONFDISP="$UCONF"
 else
 	CONFDISP="$ETC/config.ini"
@@ -1482,6 +1759,9 @@ if [ "$DEMO" = 0 ]; then
 	: # an update on a board that has already talked does not need proving
 elif [ "$DRY" = 1 ]; then
 	would "charsiu -p 'The capital of France is' -n 32   (one sentence, to prove it works)"
+elif [ "$NPU_OK" = 1 ] && { [ ! -r "$ACCEL" ] || [ ! -w "$ACCEL" ]; }; then
+	# it would run, on the CPU, and look like the NPU being slow
+	ui_info "no demo: this login session cannot open $ACCEL yet (log out and back in)"
 elif [ -n "$(ls "$MODELS"/*.gguf 2>/dev/null || true)" ] && [ "$NPU_OK" = 1 ]; then
 	if ui_yesno "Ask it something, to see it work?
 
@@ -1508,23 +1788,57 @@ fi
 
 # The closing screen still named the old scripts one by one, from before the
 # front door existed. Say the commands a user will actually type.
+#
+# AND SAY WHETHER IT WILL USE THE NPU, which is the question the install was
+# for. Everything that went wrong above scrolled past between two dialogs; the
+# last screen is the one that is read. One line each, with the command.
+if [ "$SOC" = rk3588 ] && [ ! -f "$SRC/src/npu3588.c" ]; then
+	NPULINE="CPU only: this channel has no RK3588 NPU path
+          fix: charsiu update dev"
+elif [ "$NPU_OK" = 1 ] && [ "$RELOGIN" = 1 ]; then
+	NPULINE="ready after you log out and back in (render group)"
+elif [ "$NPU_OK" = 1 ] && [ -r "$ACCEL" ] && [ -w "$ACCEL" ]; then
+	NPULINE="ready${SOCNAME:+ ($SOCNAME)}"
+	[ "$SOC" = rk3588 ] && [ ! -d "${CHARSIU_SOC_ROOT:-}/sys/class/devfreq/fdab0000.npu" ] && \
+		NPULINE="ready (RK3588), at 200 MHz: this kernel has no NPU DVFS"
+elif [ "$NPU_OK" = 1 ]; then
+	NPULINE="CPU only: $(id -un) cannot open $ACCEL
+          fix: sudo usermod -aG render $(id -un), then log in again"
+else
+	NPULINE="CPU only: no $ACCEL
+          fix: ${NPU_FIX:-see charsiu doctor}"
+fi
+if [ -n "$(ls "$MODELS"/*.gguf 2>/dev/null || true)" ]; then
+	MODLINE="$MODELS"
+else
+	MODLINE="none yet
+          fix: charsiu pull"
+fi
+# THE PROBES BY COUNT. Named one by one they were sixty words in a dialog
+# meant to be read at a glance.
+NPROBE=0; for _p in $PROBE_BINS $PROBE_SCRIPTS; do NPROBE=$((NPROBE + 1)); done
+# BACKTICKS IN A DOUBLE-QUOTED STRING RUN THE COMMAND. This screen said
+# `charsiu pull` in backquotes and so ran the model wizard a second time while
+# building its own text. Plain quotes below.
 ui_msg "Done.
+
+  NPU     $NPULINE
+  model   $MODLINE
 
   charsiu             a conversation
   charsiu \"...\"       ask once and exit
   charsiu list        what is here
   charsiu pull        fetch another model
   charsiu doctor      what works and what does not
-  charsiu serve       an OpenAI compatible endpoint on :11434
+  charsiu serve       an OpenAI and Anthropic compatible endpoint on :11434
 
-  This build can also SEE. `charsiu pull` lists the models that take a
-  picture, and they are two files -- it fetches both:
+  This build can also SEE. 'charsiu pull' lists the models that take a
+  picture, and they are two files; it fetches both:
 
   charsiu --image photo.jpg \"what is in this picture?\"
 
   channel $CHANNEL$([ "$CHANNEL" = stable ] && echo "      charsiu update dev  adds the hardware probes" || echo "         charsiu update stable  goes back to the runtime alone")$([ "$CHANNEL" = dev ] && echo "
-  probes  $BIN: $PROBE_BINS $PROBE_SCRIPTS")
+  probes  $NPROBE tools in $BIN")
 
-  config  ${CONFDISP:-$ETC/config.ini}
-  models  $MODELS"
+  config  ${CONFDISP:-$ETC/config.ini}"
 }
