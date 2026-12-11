@@ -19,6 +19,18 @@
  *       K a multiple of the slice; ONE task a core over every slice, the
  *       input ks pixels (pixel s = slice s), the diagonal summed. The pack is
  *       the same per-slice pack as without it.
+ *   --mblock MB  M in row blocks of MB (the last one the rest), every block
+ *       its own input and output in ONE job a core, as a prompt longer than
+ *       NPU3588_MMAX would be; each block's in slack raised so all of them
+ *       get the first one's bank split (rk3588_mm.weight_reuse)
+ *   --order O  the task order of a blocked job: block (every tile of block
+ *       0, then block 1, ...), tile (each tile over every block), snake
+ *       (tile, the blocks back and forth so each task shares one operand
+ *       with the one before)
+ *   --reuse R  none, d (DATA_REUSE), w (WEIGHT_REUSE) or dw: the bit is
+ *       set on a task whose operand is the one its predecessor left;
+ *       wrong sets WEIGHT_REUSE on every task after the first, which the
+ *       simulator must refuse (tests/rk3588_gemm_bench_sim.sh)
  *   --queue Q every timed run submits the same job Q times on every core
  *       before it waits (the last one's output): one job's cost when the
  *       next is already queued, against submit+wait's one at a time. A tiny
@@ -66,6 +78,7 @@
 
 #define CORES_MAX   3
 #define SLICES_MAX  64u
+#define BLOCKS_MAX  8u
 #define TASK_WORDS  128
 #define TASK_BYTES  (TASK_WORDS * 8)
 #define IN_MARGIN   4096
@@ -224,6 +237,8 @@ static int dev_wait(struct core *c, const char **why)
 		*why = "no job";
 		return -1;
 	}
+	struct rk3588_sim_cbuf cb = { 0 };
+
 	for (unsigned i = 0; i < job->task_count; i++) {
 		const struct charsiu_task *t = &job->tasks[i];
 		struct simbo *b = sim_find(c, t->regcmd, (size_t)t->regcmd_count * 8);
@@ -232,6 +247,9 @@ static int dev_wait(struct core *c, const char **why)
 			*why = "a register stream outside every buffer";
 			return -1;
 		}
+		if (rk3588_sim_reuse((const uint64_t *)((uint8_t *)b->map + (t->regcmd - b->iova)),
+				     t->regcmd_count, &cb, why))
+			return -1;
 		if (rk3588_sim_task((const uint64_t *)((uint8_t *)b->map + (t->regcmd - b->iova)),
 				    t->regcmd_count, sim_resolve, &sj, why))
 			return -1;
@@ -344,17 +362,20 @@ static void usage(void)
 {
 	fprintf(stderr, "usage: rk3588_gemm_bench [--k K] [--n N] [--m M] [--layout h|w|wh|whN|WxH]\n"
 		"                         [--cores 1-3] [--reps R] [--slack S] [--kslice KS]\n"
-		"                         [--stream NT] [--kdiag 0|1] [--queue Q]\n");
+		"                         [--stream NT] [--kdiag 0|1] [--queue Q]\n"
+		"                         [--mblock MB] [--order block|tile|snake]\n"
+		"                         [--reuse none|d|w|dw|wrong]\n");
 }
 
 int main(int argc, char **argv)
 {
 	unsigned k = 1024, n = 1024, m = 64, ncores = 1, reps = 50, slack = 1, snt = 0;
-	unsigned kdiag = 0, queue = 1;
-	const char *lay = "h";
+	unsigned kdiag = 0, queue = 1, mblock = 0, nb, bw[BLOCKS_MAX], bh[BLOCKS_MAX];
+	unsigned bslack[BLOCKS_MAX][SLICES_MAX], reused = 0, emitted = 0;
+	const char *lay = "h", *order = "block", *reuse = "none";
 	unsigned w, h, mp, np, ks, kp[SLICES_MAX];
 	struct core cores[CORES_MAX];
-	size_t inoff[SLICES_MAX], in_need = 0;
+	size_t inoff[BLOCKS_MAX][SLICES_MAX], in_need = 0, bmp[BLOCKS_MAX];
 	int8_t *A, *B;
 	int32_t *C, *R;
 	double *t_sw, *t_fo, *t_pi, *t_fi;
@@ -384,6 +405,9 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "--stream")) snt = (unsigned)atoi(v);
 		else if (!strcmp(argv[i], "--kdiag")) kdiag = (unsigned)atoi(v);
 		else if (!strcmp(argv[i], "--queue")) queue = (unsigned)atoi(v);
+		else if (!strcmp(argv[i], "--mblock")) mblock = (unsigned)atoi(v);
+		else if (!strcmp(argv[i], "--order")) order = v;
+		else if (!strcmp(argv[i], "--reuse")) reuse = v;
 		else {
 			usage();
 			return 2;
@@ -397,6 +421,28 @@ int main(int argc, char **argv)
 		usage();
 		return 2;
 	}
+	if (!mblock || mblock >= m)
+		mblock = m;
+	nb = (m + mblock - 1) / mblock;
+	if (nb > BLOCKS_MAX || (nb > 1 && kdiag) ||
+	    (strcmp(order, "block") && strcmp(order, "tile") && strcmp(order, "snake")) ||
+	    (strcmp(reuse, "none") && strcmp(reuse, "d") && strcmp(reuse, "w") &&
+	     strcmp(reuse, "dw") && strcmp(reuse, "wrong"))) {
+		usage();
+		return 2;
+	}
+	for (unsigned b = 0; b < nb; b++) {
+		unsigned rows = m - b * mblock < mblock ? m - b * mblock : mblock;
+
+		if (parse_layout(lay, rows, &bw[b], &bh[b])) {
+			usage();
+			return 2;
+		}
+		bmp[b] = (size_t)bw[b] * bh[b];
+	}
+	/* block 0's layout is the one printed; it is the largest */
+	w = bw[0];
+	h = bh[0];
 	mp = w * h;
 	np = ALIGN_UP(n, 32u);
 	ks = (k + kslice_g - 1) / kslice_g;
@@ -409,14 +455,20 @@ int main(int argc, char **argv)
 		fprintf(stderr, "K %u is more than %u slices\n", k, SLICES_MAX);
 		return 2;
 	}
-	for (unsigned s = 0; s < ks; s++) {
-		struct rk3588_mm mm = { .w = w, .h = h, .n = np, .out_i32 = 1, .in_slack = slack };
-
+	for (unsigned s = 0; s < ks; s++)
 		kp[s] = ALIGN_UP(slice_kw(k, s), 32u);
-		mm.k = kp[s];
-		inoff[s] = in_need;
-		in_need += ALIGN_UP(rk3588_input_bytes(&mm), 256);
-	}
+	for (unsigned b = 0; b < nb; b++)
+		for (unsigned s = 0; s < ks; s++) {
+			struct rk3588_mm mm = { .w = bw[b], .h = bh[b], .k = kp[s], .n = np,
+						.out_i32 = 1, .in_slack = slack };
+			size_t b0 = ((size_t)w * h * kp[s] + 32767) / 32768;
+			size_t bb = ((size_t)bw[b] * bh[b] * kp[s] + 32767) / 32768;
+
+			/* the same data banks as block 0, so the weight banks are the same */
+			bslack[b][s] = slack + (unsigned)(b0 - bb);
+			inoff[b][s] = in_need;
+			in_need += ALIGN_UP(rk3588_input_bytes(&mm), 256);
+		}
 
 	A = malloc((size_t)m * k);
 	B = malloc((size_t)n * k);
@@ -476,10 +528,14 @@ int main(int argc, char **argv)
 				       "no tile fits the CBUF\n", k, n, m, lay, w, h, ncores);
 				return 1;
 			}
-			nk += (co->cn + nt - 1) / nt;
+			nk += (co->cn + nt - 1) / nt * nb;
 			wbytes += (size_t)co->cn * kp[s];
 		}
-		out_need = kdiag ? (size_t)ks * ks * co->cn * 4 : (size_t)mp * co->cn * 4 * ks;
+		out_need = 0;
+		for (unsigned b = 0; b < nb; b++)
+			out_need += bmp[b] * co->cn * 4 * ks;
+		if (kdiag)
+			out_need = (size_t)ks * ks * co->cn * 4;
 		if (kdiag && in_need < (size_t)2 * ks * kslice_g)
 			in_need = (size_t)2 * ks * kslice_g;
 		co->tasks = calloc(nk, sizeof(*co->tasks));
@@ -548,16 +604,18 @@ int main(int argc, char **argv)
 				rk3588_pack_input(&im, D, co->in.map);
 				free(D);
 			}
-			for (unsigned s = 0; s < ks && !kdiag; s++) {
-				unsigned kw = slice_kw(k, s);
-				struct rk3588_mm im = { .w = w, .h = h, .k = kp[s], .n = np,
+			for (unsigned bs = 0; bs < nb * ks && !kdiag; bs++) {
+				unsigned b = bs / ks, s = bs % ks;
+				unsigned kw = slice_kw(k, s), y0 = b * mblock;
+				unsigned rows = m - y0 < mblock ? m - y0 : mblock;
+				struct rk3588_mm im = { .w = bw[b], .h = bh[b], .k = kp[s], .n = np,
 							.out_i32 = 1, .in_slack = slack };
 
-				for (unsigned y = 0; y < mp; y++) {
+				for (unsigned y = 0; y < bmp[b]; y++) {
 					uint8_t *a8 = Ab + (size_t)y * kp[s];
 
-					if (y < m) {
-						const int8_t *q = A + (size_t)y * k + s * kslice_g;
+					if (y < rows) {
+						const int8_t *q = A + (size_t)(y0 + y) * k + s * kslice_g;
 
 						for (unsigned i = 0; i < kw; i++)
 							a8[i] = (uint8_t)(q[i] + 0x80);
@@ -566,7 +624,7 @@ int main(int argc, char **argv)
 						memset(a8, 0x80, kp[s]);
 					}
 				}
-				rk3588_pack_input(&im, Ab, (uint8_t *)co->in.map + inoff[s]);
+				rk3588_pack_input(&im, Ab, (uint8_t *)co->in.map + inoff[b][s]);
 			}
 			dev_fini(co, &co->in);
 			free(Ab);
@@ -577,13 +635,27 @@ int main(int argc, char **argv)
 			return 1;
 		memset(co->reg.map, 0, co->reg.size);
 		{
-			size_t woff = 0, out_slice = (size_t)mp * co->cn * 4;
+			size_t woff = 0, boff[BLOCKS_MAX], o = 0;
+			int dr = strchr(reuse, 'd') != NULL, wr = strchr(reuse, 'w') != NULL;
+			int wrong = !strcmp(reuse, "wrong");
+			struct rk3588_mm last = { 0 };
+			int have_last = 0;
 
+			for (unsigned b = 0; b < nb; b++) {
+				boff[b] = o;
+				o += bmp[b] * co->cn * 4 * ks;
+			}
+			/*
+			 * One pass over (block, slice, tile) in the asked order:
+			 * block-major is two jobs' tasks back to back; tile and
+			 * snake put a tile's blocks next to each other.
+			 */
+			for (unsigned pass = 0; pass < (order[0] == 'b' ? nb : 1); pass++, woff = 0)
 			for (unsigned s = 0; s < (kdiag ? 1 : ks); s++) {
 				struct rk3588_mm mm = { .w = w, .h = h, .k = kp[s], .n = co->cn,
 							.out_i32 = 1, .in_slack = slack,
 							.stream = snt != 0 };
-				unsigned nt;
+				unsigned nt, ti = 0;
 
 				if (kdiag) {
 					mm.w = 1;
@@ -591,10 +663,11 @@ int main(int argc, char **argv)
 					mm.n = ks * co->cn;
 				}
 				nt = tile_width(&mm, snt);
-				mm.input_addr = (uint32_t)(co->in.dma_address + (kdiag ? 0 : inoff[s]));
-				mm.weight_addr = (uint32_t)(co->wt.dma_address + woff);
-				mm.output_addr = (uint32_t)(co->out.dma_address + out_slice * s);
-				for (unsigned n0 = 0; n0 < mm.n; n0 += nt) {
+				for (unsigned n0 = 0; n0 < mm.n; n0 += nt, ti++)
+				for (unsigned bi = 0; bi < (order[0] == 'b' ? 1 : nb); bi++) {
+					unsigned b = order[0] == 'b' ? pass :
+						     order[0] == 's' && (ti & 1) ? nb - 1 - bi : bi;
+					struct rk3588_mm bm = mm;
 					struct rk3588_tile tile = {
 						.n0 = n0,
 						.n = mm.n - n0 < nt ? mm.n - n0 : nt,
@@ -603,7 +676,34 @@ int main(int argc, char **argv)
 					struct rk3588_mm sub;
 					size_t nw;
 
-					rk3588_tile_mm(&mm, &tile, &sub);
+					if (!kdiag) {
+						bm.w = bw[b];
+						bm.h = bh[b];
+						bm.in_slack = bslack[b][s];
+					}
+					bm.input_addr = (uint32_t)(co->in.dma_address +
+								   (kdiag ? 0 : inoff[b][s]));
+					bm.weight_addr = (uint32_t)(co->wt.dma_address + woff);
+					bm.output_addr = (uint32_t)(co->out.dma_address + boff[b] +
+								    bmp[b] * co->cn * 4 * s);
+					rk3588_tile_mm(&bm, &tile, &sub);
+					sub.data_reuse = dr && have_last &&
+						sub.input_addr == last.input_addr && sub.k == last.k &&
+						sub.w == last.w && sub.h == last.h &&
+						sub.in_slack == last.in_slack && sub.stream == last.stream;
+					sub.weight_reuse = wr && have_last && !sub.stream &&
+						sub.weight_addr == last.weight_addr && sub.k == last.k &&
+						sub.n == last.n && !last.stream &&
+						(((size_t)sub.w * sub.h * sub.k + 32767) / 32768 + sub.in_slack ==
+						 ((size_t)last.w * last.h * last.k + 32767) / 32768 + last.in_slack);
+					if (wrong) {
+						sub.data_reuse = 0;
+						sub.weight_reuse = have_last;
+					}
+					last = sub;
+					have_last = 1;
+					reused += sub.data_reuse + sub.weight_reuse;
+					emitted++;
 					nw = rk3588_emit_matmul(&sub, (uint64_t *)((uint8_t *)co->reg.map +
 							       (size_t)co->ntask * TASK_BYTES), TASK_WORDS);
 					if (!nw) {
@@ -652,6 +752,7 @@ int main(int argc, char **argv)
 		struct core *co = &cores[c];
 		const char *why = NULL;
 		int32_t *T;
+		size_t bo = 0;
 
 		if (!co->cn)
 			continue;
@@ -673,14 +774,19 @@ int main(int argc, char **argv)
 				for (unsigned o = 0; o < co->cn && co->c0 + o < n; o++)
 					C[co->c0 + o] += T[(size_t)s * ks * co->cn + (size_t)s * co->cn + o];
 		}
-		for (unsigned s = 0; s < ks && !kdiag; s++) {
-			struct rk3588_mm um = { .w = w, .h = h, .k = kp[s], .n = co->cn, .out_i32 = 1 };
+		for (unsigned bs = 0; bs < nb * ks && !kdiag; bs++) {
+			unsigned b = bs / ks, s = bs % ks, y0 = b * mblock;
+			unsigned rows = m - y0 < mblock ? m - y0 : mblock;
+			struct rk3588_mm um = { .w = bw[b], .h = bh[b], .k = kp[s], .n = co->cn,
+						.out_i32 = 1 };
 
 			rk3588_unpack_output_i32(&um, (const int32_t *)((const uint8_t *)co->out.map +
-						 (size_t)mp * co->cn * 4 * s), T);
-			for (unsigned y = 0; y < m; y++)
+						 bo + bmp[b] * co->cn * 4 * s), T);
+			for (unsigned y = 0; y < rows; y++)
 				for (unsigned o = 0; o < co->cn && co->c0 + o < n; o++)
-					C[(size_t)y * n + co->c0 + o] += T[(size_t)y * co->cn + o];
+					C[(size_t)(y0 + y) * n + co->c0 + o] += T[(size_t)y * co->cn + o];
+			if (s == ks - 1)
+				bo += bmp[b] * co->cn * 4 * ks;
 		}
 		free(T);
 		dev_fini(co, &co->out);
@@ -780,11 +886,13 @@ int main(int argc, char **argv)
 			gbs *= queue;
 		}
 		printf("bench K=%u N=%u M=%u layout=%s w=%u h=%u cores=%u kslice=%u stream=%u "
-		       "kdiag=%u queue=%u tasks=%s PASS submit+wait med %.0f min %.0f us "
+		       "kdiag=%u queue=%u mblock=%u order=%s reuse=%s reused=%u/%u "
+		       "tasks=%s PASS submit+wait med %.0f min %.0f us "
 		       "(%.1f us a job), %.1f GMAC/s, weights "
 		       "%.2f GB/s, %.1f us a task; "
 		       "fini out %.0f; prep in+reg %.0f; fini in+reg %.0f us (med of %u)%s\n",
-		       k, n, m, lay, w, h, ncores, kslice_g, snt, kdiag, queue, tl, sw.med, sw.min,
+		       k, n, m, lay, w, h, ncores, kslice_g, snt, kdiag, queue, mblock, order, reuse,
+		       reused, emitted, tl, sw.med, sw.min,
 		       sw.med / queue, gmac, gbs,
 		       sw.med * ncores / (double)tasks_all / queue, fo.med, pi.med, fi.med, reps,
 #ifdef CHARSIU_RK3588_SIM

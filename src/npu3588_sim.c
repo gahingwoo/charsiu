@@ -86,8 +86,8 @@ static int32_t dot8(const int8_t *a, const int8_t *b, unsigned n)
  * computes on the desk but would not run on the chip fails here too.
  * CNA_CBUF_CON0 is DATA_BANK [3:0], WEIGHT_BANK [7:4], DATA_REUSE bit 12,
  * WEIGHT_REUSE bit 13 (registers.xml); there are 12 banks of 32 KiB.
- *   - the two splits are all twelve banks, and neither reuse bit is set
- *     (every task here fetches both operands);
+ *   - the two splits are all twelve banks (whether a reuse bit may be set
+ *     is rk3588_sim_reuse's question, which sees the task before);
  *   - the input's banks hold its w * h * K bytes plus one bank of slack
  *     (rocket-userspace's int8 resonance fix, which every int32 task takes);
  *   - the weights either fit their banks whole, Mesa's count with its extra
@@ -108,8 +108,8 @@ static int cbuf_refuses(uint32_t con0, uint32_t wsize1, unsigned w, unsigned h,
 
 	if (atom < 2)
 		atom = 2;
-	if (db + wb != 12 || (con0 & (1u << 13))) {
-		*why = "CNA_CBUF_CON0 is not a 12-bank split without weight reuse";
+	if (db + wb != 12) {
+		*why = "CNA_CBUF_CON0 is not a 12-bank split";
 		return -1;
 	}
 	if (wsize1 != k) {
@@ -262,19 +262,44 @@ static int sim_task_f16(const uint64_t *words, size_t n, rk3588_sim_resolve res,
 }
 
 /*
- * What a task leaves in the data banks, for DATA_REUSE: the input address,
- * CNA_DATA_SIZE0 and 1, the data bank count. key[4] is 1 when the task
- * itself asks to reuse what is there. 0 on success.
+ * What the CBUF holds between the tasks of one job, for the two reuse bits
+ * of CNA_CBUF_CON0. A task with DATA_REUSE (bit 12) does not fetch its input:
+ * legal only when the previous task on this core, in this job, read the same
+ * input (CNA_FEATURE_DATA_ADDR, CNA_DATA_SIZE0 and 1) into the same number of
+ * data banks. One with WEIGHT_REUSE (bit 13) does not fetch its weights:
+ * legal only when the previous task read the same weights (CNA_DCOMP_ADDR0,
+ * CNA_WEIGHT_SIZE0, 1 and 2) into the same weight banks, and held them whole;
+ * a streamed cube leaves only its tail behind. The first task of a job
+ * reuses nothing. 0, or -1 with the reason in *why.
  */
-int rk3588_sim_input_key(const uint64_t *words, size_t n, uint32_t key[5])
+int rk3588_sim_reuse(const uint64_t *words, size_t n, struct rk3588_sim_cbuf *st,
+		     const char **why)
 {
-	uint32_t con0 = 0;
+	uint32_t in[4], wt[5], con0 = 0;
+	int whole;
 
-	if (!reg_last(words, n, 0x1070, &key[0]) || !reg_last(words, n, 0x1020, &key[1]) ||
-	    !reg_last(words, n, 0x1024, &key[2]) || !reg_last(words, n, 0x1040, &con0))
+	if (!reg_last(words, n, 0x1070, &in[0]) || !reg_last(words, n, 0x1020, &in[1]) ||
+	    !reg_last(words, n, 0x1024, &in[2]) || !reg_last(words, n, 0x1040, &con0) ||
+	    !reg_last(words, n, 0x1110, &wt[0]) || !reg_last(words, n, 0x1030, &wt[1]) ||
+	    !reg_last(words, n, 0x1034, &wt[2]) || !reg_last(words, n, 0x1038, &wt[3]))
+		return 0;       /* not a matmul this check knows; rk3588_sim_task says why */
+	in[3] = con0 & 0xf;
+	wt[4] = (con0 >> 4) & 0xf;
+	if ((con0 & (1u << 12)) && (!st->have || memcmp(st->in, in, sizeof(in)))) {
+		*why = "DATA_REUSE on an input the previous task did not leave";
 		return -1;
-	key[3] = con0 & 0xf;
-	key[4] = (con0 >> 12) & 1;
+	}
+	if ((con0 & (1u << 13)) &&
+	    (!st->have || !st->wt_whole || memcmp(st->wt, wt, sizeof(wt)))) {
+		*why = "WEIGHT_REUSE on weights the previous task did not leave whole";
+		return -1;
+	}
+	/* Mesa's count: the weight bytes in banks, and one more */
+	whole = (wt[1] + 32767) / 32768 + 1 <= wt[4];
+	memcpy(st->in, in, sizeof(in));
+	memcpy(st->wt, wt, sizeof(wt));
+	st->wt_whole = whole;
+	st->have = 1;
 	return 0;
 }
 

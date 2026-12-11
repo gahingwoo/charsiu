@@ -107,6 +107,15 @@ struct rk3588_mm {
 	 * (cna_desc.data_reuse); ggml-rocket reports +7% from it.
 	 */
 	unsigned data_reuse;
+
+	/*
+	 * weight_reuse: CNA_CBUF_CON0 WEIGHT_REUSE (bit 13). The weights'
+	 * twin: legal only when the previous task on this core read the same
+	 * weights (address, bytes, kernels) into the same weight banks and held
+	 * them whole, not streamed. Two tasks that differ only in their input
+	 * get the same split by in_slack.
+	 */
+	unsigned weight_reuse;
 };
 
 #define RK3588_STREAM_NMAX 4096u
