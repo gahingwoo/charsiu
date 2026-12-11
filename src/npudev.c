@@ -2568,7 +2568,7 @@ static void qos_hold(struct charsiu_npu *g, int say)
 	fd = open("/dev/cpu_dma_latency", O_RDWR | O_CLOEXEC);
 	if (fd >= 0 && write(fd, &us, sizeof(us)) == (ssize_t)sizeof(us)) {
 		g->qos_fd = fd;
-		if (say)
+		if (say && charsiu_diag())
 			fprintf(stderr, "charsiu NPU: holding the CPUs out of idle "
 				"states deeper than %d us while the NPU is open "
 				"(CHARSIU_NPU_IDLE=1 to allow them)\n", (int)us);
@@ -2578,12 +2578,13 @@ static void qos_hold(struct charsiu_npu *g, int say)
 		if (fd >= 0)
 			close(fd);
 		if (say)
-			fprintf(stderr, "charsiu NPU: could not hold "
-				"/dev/cpu_dma_latency (%s); deep idle stays "
-				"allowed, which cost 6%% (TaishanPi 3M) to 19%% "
-				"(CM5) of decode where measured; "
-				"60-charsiu-cpu-dma-latency.rules gives it to "
-				"the render group\n",
+			fprintf(stderr, "charsiu: could not hold "
+				"/dev/cpu_dma_latency (%s), so decode runs 6%% "
+				"(TaishanPi 3M) to 19%% (CM5) slower. The "
+				"60-charsiu-cpu-dma-latency udev rule from "
+				"charsiu-install.sh gives it to group render; "
+				"check this user is in render and run: sudo "
+				"udevadm trigger --sysname-match=cpu_dma_latency\n",
 				strerror(err));
 	}
 }
@@ -2965,7 +2966,12 @@ static void ed_report(void);
 
 void charsiu_npu_report(const struct charsiu_npu *g)
 {
-	if (!g)
+	/*
+	 * FORTY LINES OF ACCOUNTING AFTER "/quit". This is a board log's
+	 * reading and a conversation's noise; a device that stopped answering
+	 * said so when it happened, which is the one thing here a user needs.
+	 */
+	if (!g || !charsiu_diag())
 		return;
 	/*
 	 * SAY WHICH WEIGHT WIDTH THIS WAS. A tokens-per-second number is not
@@ -3209,7 +3215,22 @@ void charsiu_npu_report(const struct charsiu_npu *g)
 				" with no range\n",
 				g->infini_b / 1e6, g->infini_n,
 				g->inneed_b / 1e6);
-		if (g->outprep_n)
+		/*
+		 * ONLY WHEN THERE IS AN EXCESS TO NAME. A call the early-done
+		 * wait ends skips the invalidate but still counts the slots it
+		 * wrote (r458: 122 preps against 381 MB written), and the unsigned
+		 * difference printed "18446744073333.5 MB is out_stride" and a
+		 * cost of 1.3e12 ms -- a priced hint for a saving that is not
+		 * there.
+		 */
+		if (g->outprep_n && g->outprep_b <= g->outneed_b)
+			fprintf(stderr, "charsiu NPU: the output invalidate was"
+				" charged on %.1f MB over %lu preps, no more than"
+				" the %.1f MB of slots written, so there is no"
+				" out_stride excess to price\n",
+				g->outprep_b / 1e6, g->outprep_n,
+				g->outneed_b / 1e6);
+		else if (g->outprep_n)
 			fprintf(stderr, "charsiu NPU: the output invalidate was"
 				" charged on %.1f MB over %lu preps; the slots"
 				" actually written are %.1f MB, so %.1f MB is"

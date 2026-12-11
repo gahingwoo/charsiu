@@ -540,7 +540,11 @@ int charsiu_m_axis_wide_for(int w4);
  * mode turns them off; a one-shot run, which is what a board log is, keeps them.
  *
  * It does NOT silence errors, the model banner, or the staging progress. Those
- * are things a person waiting is entitled to see.
+ * are things a person waiting is entitled to see. The NPU accounting printed
+ * when a run ends is commentary too, and goes with it.
+ *
+ * CHARSIU_DIAG=0 turns the commentary off and CHARSIU_DIAG=1 on, over either
+ * default; the front door sets 0 for a one-shot question.
  */
 void charsiu_diag_quiet(int on);
 int charsiu_diag(void);

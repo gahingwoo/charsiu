@@ -2958,9 +2958,14 @@ static void r88_stage_all(struct llama_state *s)
 	dq = charsiu_pool_stage_ms - q0;
 	dt = now_ms() - t0;
 	charsiu_pool_stage_ms += dt - dq;
-	fprintf(stderr, "charsiu: rk3588 NPU staged at load: %u of %u tensors packed "
-		"in %.0f ms (quantise %.0f, pack %.0f); CHARSIU_NPU3588_EAGER=0 "
-		"packs on first use\n", on, seen, dt, dq, dt - dq);
+	if (charsiu_diag())
+		fprintf(stderr, "charsiu: rk3588 NPU staged at load: %u of %u tensors packed "
+			"in %.0f ms (quantise %.0f, pack %.0f); CHARSIU_NPU3588_EAGER=0 "
+			"packs on first use\n", on, seen, dt, dq, dt - dq);
+	else if (on < seen)
+		fprintf(stderr, "charsiu: %u of %u weight tensors stay on the CPU "
+			"(correct, slower; CHARSIU_DIAG=1 says why)\n",
+			seen - on, seen);
 }
 
 static void matvec_pair(struct llama_state *s, const float *x,
@@ -3735,7 +3740,10 @@ int llama_load(struct llama_model *m, const char *path)
 	    strcmp(arch, "qwen3") && strcmp(arch, "gemma3") &&
 	    strcmp(arch, "gemma4") &&
 	    strcmp(arch, "phi3") && strcmp(arch, "smollm3")) {
-		fprintf(stderr, "llama: architecture %s is not supported\n", arch);
+		/* no list here: a third copy of it is one more to drift
+		 * (tests/arch_list.sh holds the two that exist together) */
+		fprintf(stderr, "llama: architecture %s is not supported; "
+			"charsiu pull lists models that run\n", arch);
 		goto fail;
 	}
 
@@ -4772,7 +4780,8 @@ void llama_state_free(struct llama_state *s)
 		 * calls. It self-suppresses when no prompt took the batched
 		 * path, so a decode-only run prints nothing new.
 		 */
-		charsiu_pool_report_batch(&s->pool, stderr);
+		if (charsiu_diag())
+			charsiu_pool_report_batch(&s->pool, stderr);
 	}
 	charsiu_npu_close(s->pool.dev);
 	if (s->r88) {

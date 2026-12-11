@@ -407,6 +407,26 @@ static size_t scale_table_bytes(const struct charsiu_matmul *mm)
  */
 static int diag_on = 1;
 
+/*
+ * CHARSIU_DIAG=0 or 1 OVERRIDES BOTH DEFAULTS. A one-shot run through the
+ * front door is somebody asking a question, not a board round, and it got the
+ * whole commentary plus forty lines of NPU accounting after the answer; a
+ * conversation had no way to ask for them back. Unset keeps the defaults, so
+ * every board script that calls charsiu_run directly reads what it always did.
+ */
+static int diag_env(void)
+{
+	static int v = -2;
+
+	if (v == -2) {
+		const char *e = getenv("CHARSIU_DIAG");
+
+		/* charsiu_env_flag's reading: "0" is off, anything else on */
+		v = (e && *e) ? (*e != '0') : -1;
+	}
+	return v;
+}
+
 void charsiu_diag_quiet(int on)
 {
 	diag_on = !on;
@@ -414,7 +434,9 @@ void charsiu_diag_quiet(int on)
 
 int charsiu_diag(void)
 {
-	return diag_on;
+	int e = diag_env();
+
+	return e >= 0 ? e : diag_on;
 }
 
 /*

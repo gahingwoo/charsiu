@@ -25,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "charsiu.h"
 #include "charsiu_llm.h"
 
 #if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
@@ -381,8 +382,9 @@ static void wcache_setup(unsigned bits, uint64_t grp)
 	if (wc.f) {
 		if (fread(&h, sizeof(h), 1, wc.f) == 1 &&
 		    !memcmp(&h, &want, sizeof(h))) {
-			fprintf(stderr, "charsiu: weight cache %s, reading\n",
-				path);
+			if (charsiu_diag())
+				fprintf(stderr, "charsiu: weight cache %s, "
+					"reading\n", path);
 			return;
 		}
 		fclose(wc.f);
@@ -402,7 +404,8 @@ static void wcache_setup(unsigned bits, uint64_t grp)
 		return;
 	}
 	wc.writing = 1;
-	fprintf(stderr, "charsiu: weight cache %s, writing\n", path);
+	if (charsiu_diag())
+		fprintf(stderr, "charsiu: weight cache %s, writing\n", path);
 }
 
 /* one record's payload size: q goes to the file exactly as it is held */
