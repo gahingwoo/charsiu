@@ -180,6 +180,7 @@ int npu3588_attn(struct npu3588 *r, const struct npu3588_attn_job *a);
  * the reason in *why for a stream it cannot or will not execute.
  */
 typedef void *(*rk3588_sim_resolve)(void *ctx, uint32_t iova, size_t len, int write);
+int rk3588_sim_input_key(const uint64_t *words, size_t n, uint32_t key[5]);
 int rk3588_sim_task(const uint64_t *words, size_t n, rk3588_sim_resolve res,
 		    void *ctx, const char **why);
 

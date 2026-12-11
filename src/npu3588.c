@@ -352,6 +352,19 @@ struct npu3588 {
 	 * batched entry points for the round they run; NULL otherwise.
 	 */
 	int fuse_deq;
+	/*
+	 * CHARSIU_NPU3588_DATA_REUSE=1 (default): a task whose input is the
+	 * one the previous task of its job on that core read (the next N tile
+	 * of the same slice, or the next member when every member is one
+	 * slice) sets DATA_REUSE and the CNA does not fetch it again. The
+	 * simulator refuses the bit on any other task. r452, TaishanPi 4M,
+	 * three reps interleaved, text and ppl hashes identical, no job
+	 * failed, 10712 of 16802 tasks reusing: 164-token prompt Qwen3-0.6B
+	 * 336-339 -> 321-325 ms, Llama-3.2-1B 495-497 -> 470-473, Qwen3-1.7B
+	 * 713-715 -> 679-683; decode unchanged. =0 fetches every input.
+	 */
+	int data_reuse;
+	unsigned long reuse_tasks, emitted_tasks;
 	float *fys[NPU3588_GROUP_MAX];
 	int fuse_now;
 	/*
@@ -638,13 +651,32 @@ static int hw_wait(struct npu3588 *r, struct r88_core *c, const char **why)
 			*why = "a wait with no job submitted";
 			return -1;
 		}
+		uint32_t prev[5] = { 0 };
+		int have_prev = 0;
+
 		for (unsigned i = 0; i < job->task_count; i++) {
 			const struct charsiu_task *t = &job->tasks[i];
 			struct simbo *b = sim_find(c, t->regcmd, (size_t)t->regcmd_count * 8);
+			uint32_t key[5];
 
 			if (!b) {
 				*why = "a task's register stream is outside every buffer";
 				return -1;
+			}
+			/*
+			 * DATA_REUSE is legal only on what the previous task of
+			 * THIS job on this core left: same input, cube and banks.
+			 * The first task of a job never reuses.
+			 */
+			if (rk3588_sim_input_key((const uint64_t *)((uint8_t *)b->map +
+								    (t->regcmd - b->iova)),
+						 t->regcmd_count, key) == 0) {
+				if (key[4] && (!have_prev || memcmp(prev, key, 4 * sizeof(key[0])))) {
+					*why = "DATA_REUSE on an input the previous task did not leave";
+					return -1;
+				}
+				memcpy(prev, key, sizeof(prev));
+				have_prev = 1;
 			}
 			if (rk3588_sim_task((const uint64_t *)((uint8_t *)b->map +
 							       (t->regcmd - b->iova)),
@@ -894,6 +926,7 @@ struct npu3588 *npu3588_open(void)
 	r->hostpool = charsiu_env_flag("CHARSIU_NPU3588_HOST_POOL", 1);
 	r88_neon = charsiu_env_flag("CHARSIU_NPU3588_NEON", 1);
 	r->fuse_deq = charsiu_env_flag("CHARSIU_NPU3588_FUSE_DEQ", 1);
+	r->data_reuse = charsiu_env_flag("CHARSIU_NPU3588_DATA_REUSE", 1);
 	r->attn = charsiu_env_flag("CHARSIU_NPU3588_ATTN", 0);
 	r->fuse = charsiu_env_flag("CHARSIU_NPU3588_FUSE", 0);
 	/*
@@ -1053,6 +1086,9 @@ void npu3588_report(const struct npu3588 *r)
 		"at load (%.0f ms), %lu on first use (%.0f ms)\n", r->packed, r->pack_ms,
 		r->packed_open, r->pack_open_ms, r->packed - r->packed_open,
 		r->pack_ms > r->pack_open_ms ? r->pack_ms - r->pack_open_ms : 0.0);
+	if (r->data_reuse)
+		fprintf(stderr, "charsiu: rk3588 NPU DATA_REUSE on %lu of %lu tasks emitted\n",
+			r->reuse_tasks, r->emitted_tasks);
 	if (r->attn)
 		fprintf(stderr, "charsiu: rk3588 NPU fp16 attention: %lu layer calls, %lu rows, "
 			"%.1f ms, %lu refused to the CPU; ms kv pack %.1f, kv copy %.1f, q pack %.1f, "
@@ -2139,6 +2175,9 @@ static int run_job_on(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 		}
 		unsigned fall = 0;
 		int fdone = 0;
+		/* what this core's previous task read: input address, k, w, h, banks */
+		struct rk3588_mm last = { 0 };
+		int have_last = 0;
 
 		for (unsigned i = 0; i < ne; i++)
 			fall += es[i]->cn[c];
@@ -2177,6 +2216,15 @@ static int run_job_on(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 					size_t nw;
 
 					rk3588_tile_mm(&mm, &tile, &sub);
+					sub.data_reuse = r->data_reuse && have_last &&
+						sub.input_addr == last.input_addr &&
+						sub.k == last.k && sub.w == last.w && sub.h == last.h &&
+						sub.in_slack == last.in_slack && sub.stream == last.stream &&
+						sub.out_i32 == last.out_i32;
+					last = sub;
+					have_last = 1;
+					r->reuse_tasks += sub.data_reuse;
+					r->emitted_tasks++;
 					nw = rk3588_emit_matmul(&sub,
 								(uint64_t *)(rbase +
 									     (size_t)k->ntask * TASK_BYTES),
