@@ -651,33 +651,21 @@ static int hw_wait(struct npu3588 *r, struct r88_core *c, const char **why)
 			*why = "a wait with no job submitted";
 			return -1;
 		}
-		uint32_t prev[5] = { 0 };
-		int have_prev = 0;
+		struct rk3588_sim_cbuf cb = { 0 };
 
 		for (unsigned i = 0; i < job->task_count; i++) {
 			const struct charsiu_task *t = &job->tasks[i];
 			struct simbo *b = sim_find(c, t->regcmd, (size_t)t->regcmd_count * 8);
-			uint32_t key[5];
 
 			if (!b) {
 				*why = "a task's register stream is outside every buffer";
 				return -1;
 			}
-			/*
-			 * DATA_REUSE is legal only on what the previous task of
-			 * THIS job on this core left: same input, cube and banks.
-			 * The first task of a job never reuses.
-			 */
-			if (rk3588_sim_input_key((const uint64_t *)((uint8_t *)b->map +
-								    (t->regcmd - b->iova)),
-						 t->regcmd_count, key) == 0) {
-				if (key[4] && (!have_prev || memcmp(prev, key, 4 * sizeof(key[0])))) {
-					*why = "DATA_REUSE on an input the previous task did not leave";
-					return -1;
-				}
-				memcpy(prev, key, sizeof(prev));
-				have_prev = 1;
-			}
+			/* a reuse bit only on what the previous task of THIS job left */
+			if (rk3588_sim_reuse((const uint64_t *)((uint8_t *)b->map +
+								(t->regcmd - b->iova)),
+					     t->regcmd_count, &cb, why))
+				return -1;
 			if (rk3588_sim_task((const uint64_t *)((uint8_t *)b->map +
 							       (t->regcmd - b->iova)),
 					    t->regcmd_count, sim_resolve, &sj, why))

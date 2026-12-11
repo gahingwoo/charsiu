@@ -32,6 +32,14 @@ run() {   # want-exit, then the bench's arguments
 	echo "  ok   exit $rc: $*"
 }
 echo "rk3588_gemm_bench under the simulator"
+# a prompt past NPU3588_MMAX in one job: the blocks' tasks in every order,
+# each reuse bit only where the operand is the one the task before left
+for o in "block none" "block d" "tile w" "snake dw" "snake w"; do
+	set -- $o
+	run 0 --k 3072 --n 1024 --m 164 --mblock 128 --cores 3 --order "$1" --reuse "$2"
+done
+# and a reuse bit where it is not legal must not pass
+run 1 --k 1024 --n 1024 --m 164 --mblock 128 --cores 1 --order block --reuse wrong
 for c in 1 3; do
 	for l in h w wh wh8 16x4; do
 		run 0 --k 1024 --n 1024 --m 64 --layout "$l" --cores "$c"

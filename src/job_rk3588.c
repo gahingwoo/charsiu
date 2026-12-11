@@ -482,6 +482,8 @@ size_t rk3588_emit_matmul(const struct rk3588_mm *mm, uint64_t *out, size_t max)
 	con0 = ((RK3588_CBUF_BANKS - in_banks) << 4) | in_banks;
 	if (mm->data_reuse)
 		con0 |= 1u << 12;               /* DATA_REUSE: see struct rk3588_mm */
+	if (mm->weight_reuse)
+		con0 |= 1u << 13;               /* WEIGHT_REUSE: see struct rk3588_mm */
 
 	if (i32) {
 		/*
