@@ -1637,7 +1637,8 @@ if [ -z "$PREFIX" ]; then
 		fi
 		# read back in a dry run too: it says what the board has NOW
 		if [ -e /dev/cpu_dma_latency ]; then
-			_dg=$(stat -c %G /dev/cpu_dma_latency 2>/dev/null || echo "")
+			# ls, not stat -c: busybox's stat can be built without -c
+			_dg=$(ls -lL /dev/cpu_dma_latency 2>/dev/null | awk '{print $4}')
 			if [ "$_dg" = render ]; then
 				ui_ok "/dev/cpu_dma_latency is group render, so charsiu can keep the CPUs out of deep idle"
 			elif [ "$DRY" = 1 ]; then
@@ -1649,7 +1650,7 @@ if [ -z "$PREFIX" ]; then
 		fi
 		_mf="${CHARSIU_SOC_ROOT:-}/sys/class/devfreq/fdab0000.npu/min_freq"
 		if [ "$SOC" = rk3588 ] && [ -e "$_mf" ]; then
-			_mg=$(stat -c %G "$_mf" 2>/dev/null || echo "")
+			_mg=$(ls -lL "$_mf" 2>/dev/null | awk '{print $4}')
 			if [ "$_mg" = render ]; then
 				ui_ok "the NPU's min_freq is group render, so charsiu can hold the NPU clock up while it runs"
 			elif [ "$DRY" = 1 ]; then
