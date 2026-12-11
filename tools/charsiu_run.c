@@ -27,6 +27,7 @@
 #include "charsiu.h"
 #include "charsiu_llm.h"
 #include "charsiu_vision.h"
+#include "chatcmd.h"
 
 /*
  * CTRL-C IN A CONVERSATION STOPS THE REPLY, NOT THE PROGRAM. Killing the
@@ -429,8 +430,9 @@ static void usage(void)
 "                 line on stdout.\n"
 "  -i, --interactive  a conversation: the model and the NPU tensors stay\n"
 "                 staged, so every turn after the first costs a token and\n"
-"                 not the twenty seconds staging takes. /new starts\n"
-"                 over, /quit leaves, Ctrl-C stops a reply\n"
+"                 not the twenty seconds staging takes. / opens the\n"
+"                 commands (/help lists them), Ctrl-C stops a reply;\n"
+"                 CHARSIU_PLAIN=1 reads plain lines on a terminal too\n"
 "  --hold-secs N  after generating, stay alive N seconds with the model\n"
 "                 still mapped and the NPU still open, so an idle session\n"
 "                 can be measured from outside\n"
@@ -647,6 +649,8 @@ int main(int argc, char **argv)
 		usage();
 		return 2;
 	}
+	/* --mmproj as given: the tower /image opens later, if one was named */
+	const char *mmproj_given = mmproj;
 	if (nthreads > 0) {
 		char buf[32];
 
@@ -872,7 +876,39 @@ int main(int argc, char **argv)
 	 * the system message and closing the last reply on this.
 	 */
 	int conv = 0, rebuild = 0, n_gen_turn = n_gen;
-	char line[4096];
+	/*
+	 * THE PIPE READS 4096 A LINE, AS IT ALWAYS HAS: a longer line arrives
+	 * as several turns there, and the board harness's text depends on
+	 * nothing else changing. The editor takes a longer paste whole.
+	 */
+	enum { LINE_PLAIN = 4096 };
+	static char line[32768];
+	/*
+	 * THE SLASH COMMANDS AND THE LINE EDITOR. The editor only when both
+	 * ends are a terminal that takes escapes (lineedit.c); anything else
+	 * reads with fgets exactly as before. The commands work either way.
+	 */
+	struct chat cc;
+	int fancy = interactive && le_usable();
+
+	memset(&cc, 0, sizeof(cc));
+	if (interactive) {
+		cc.st = st;
+		cc.m = &m;
+		cc.conv = &conv;
+		cc.sys = &sys;
+		cc.temp = &temp;
+		cc.top_p = &top_p;
+		cc.path = path;
+		cc.argc = argc;
+		cc.argv = argv;
+		cc.vis = &vis;
+		cc.have_vision = &have_vision;
+		cc.img_embd = &img_embd;
+		cc.img_tok = &img_tok;
+		cc.img_pending = img_embd != NULL;
+		chat_setup(&cc, mmproj_given);
+	}
 
 	if (interactive) {
 		struct sigaction sa;
@@ -882,8 +918,11 @@ int main(int argc, char **argv)
 		sigemptyset(&sa.sa_mask);
 		sigaction(SIGINT, &sa, NULL);   /* no SA_RESTART: ^C ends fgets */
 		if (isatty(0))
-			fputs("Type a message. /new starts over, /quit or Ctrl-D "
-			      "leaves, Ctrl-C stops a reply.\n", stderr);
+			fputs(fancy ?
+			      "Type a message, or / for the commands. Ctrl-C "
+			      "stops a reply, Ctrl-D leaves.\n" :
+			      "Type a message; /help lists the commands. Ctrl-C "
+			      "stops a reply, Ctrl-D leaves.\n", stderr);
 	}
 
 	for (turn = 0; ; turn++) {
@@ -893,33 +932,36 @@ int main(int argc, char **argv)
 		if (rebuild) {
 			rebuild = 0;
 		} else if (turn > 0 || !prompt_given) {
-			fputs("\n> ", stdout);
-			fflush(stdout);
 			stop_reply = 0;
-			if (!fgets(line, sizeof(line), stdin)) {
+			if (fancy) {
 				fputs("\n", stdout);
-				break;
+				/* Ctrl-C or Ctrl-D on an empty line: leave */
+				if (le_readline("> ", line, sizeof(line),
+						chat_complete, &cc) < 0)
+					break;
+				le_history_add(line);
+			} else {
+				fputs("\n> ", stdout);
+				fflush(stdout);
+				if (!fgets(line, LINE_PLAIN, stdin)) {
+					fputs("\n", stdout);
+					break;
+				}
+				line[strcspn(line, "\n")] = 0;
 			}
-			line[strcspn(line, "\n")] = 0;
 			if (!*line)
 				continue;
-			if (!strcmp(line, "/quit") || !strcmp(line, "/exit") ||
-			    !strcmp(line, "/bye"))
-				break;
-			if (!strcmp(line, "/new") || !strcmp(line, "/clear")) {
-				llama_cache_truncate(st, 0);
-				conv = 0;
-				printf("[a new conversation; the model stays "
-				       "loaded]\n");
-				continue;
-			}
-			if (line[0] == '/' && !strchr(line, ' ')) {
-				printf("[%s is not a command here: /new starts "
-				       "over, /quit leaves]\n", line);
-				continue;
+			if (line[0] == '/') {
+				int r = chat_command(&cc, line, sizeof(line));
+
+				fflush(stdout);
+				if (r == CHAT_QUIT)
+					break;
+				if (r == CHAT_DONE)
+					continue;
 			}
 		} else {
-			snprintf(line, sizeof(line), "%s", prompt);
+			snprintf(line, LINE_PLAIN, "%s", prompt);
 		}
 
 		/*
@@ -929,7 +971,8 @@ int main(int argc, char **argv)
 		 * feeding it, so <|eot_id|> is not in the cache yet and the
 		 * next turn has to supply it.
 		 */
-		size_t need = strlen(line) + strlen(sys) + 512;
+		size_t need = strlen(line) + strlen(sys) + 512 +
+			      (cc.replay ? chat_history_need(&cc) : 0);
 		if (need > turnbuf_n) {
 			free(turnbuf);
 			turnbuf = malloc(need);
@@ -941,13 +984,39 @@ int main(int argc, char **argv)
 
 		/* turn two onwards has to close the reply the model just gave:
 		 * generation stops AT the end marker without emitting it. */
-		if (conv > 0)
+		if (conv > 0) {
 			k = chat_close(turnbuf, turnbuf_n, fmt);
-		else
+		} else {
 			k = chat_turn(turnbuf, turnbuf_n, fmt, "system", sys);
-		k += chat_turn(turnbuf + k, turnbuf_n - k, fmt, "user", line);
+			/* /load: the saved turns go in ahead of this one */
+			if (cc.replay)
+				k += chat_history_render(&cc, turnbuf + k,
+							 turnbuf_n - k, fmt);
+		}
+		/*
+		 * A PICTURE FROM /image GOES IN THE USER'S OWN TURN, where the
+		 * templates that take one put it. --image on the first turn
+		 * keeps its rule below: the marker if the prompt has one, the
+		 * front of the prompt if not.
+		 */
+		if (cc.img_pending && (conv > 0 || cc.img_slash)) {
+			size_t un = strlen(line) + 16;
+			char *u = malloc(un);
+
+			if (!u)
+				break;
+			snprintf(u, un, "<image>\n%s", line);
+			k += chat_turn(turnbuf + k, turnbuf_n - k, fmt, "user", u);
+			free(u);
+		} else {
+			k += chat_turn(turnbuf + k, turnbuf_n - k, fmt, "user",
+				       line);
+		}
 		chat_open(turnbuf + k, turnbuf_n - k, fmt, "assistant");
 		feed = turnbuf;
+		/* where this turn starts, for /retry once it runs */
+		cc.next_pos0 = st->pos;
+		cc.next_conv0 = conv;
 	}
 
 	/* add_bos only once: a second one mid-conversation is a new document */
@@ -961,7 +1030,10 @@ int main(int argc, char **argv)
 	 * seen puts it -- and it says so rather than doing it quietly.
 	 */
 	n_img_at = -1;
-	if (img_embd && turn == 0) {
+	if (img_embd && (interactive ? cc.img_pending : turn == 0)) {
+		/* a BOS only at the start of a conversation */
+		int bos = interactive && conv > 0 ? 0 : add_bos;
+
 		const char *mk = strstr(feed, "<image>");
 
 		if (mk) {
@@ -971,7 +1043,7 @@ int main(int argc, char **argv)
 				return 1;
 			memcpy(head, feed, (size_t)(mk - feed));
 			head[mk - feed] = 0;
-			n_img_at = tokenizer_encode(m.tk, head, add_bos, ids,
+			n_img_at = tokenizer_encode(m.tk, head, bos, ids,
 						    max_ids);
 			free(head);
 			if (n_img_at < 0)
@@ -983,9 +1055,9 @@ int main(int argc, char **argv)
 							 max_ids - n_img_at);
 		}
 		if (n_img_at < 0) {
-			n_ids = tokenizer_encode(m.tk, feed, add_bos, ids,
+			n_ids = tokenizer_encode(m.tk, feed, bos, ids,
 						 max_ids);
-			n_img_at = add_bos && n_ids > 0 ? 1 : 0;
+			n_img_at = bos && n_ids > 0 ? 1 : 0;
 			if (charsiu_diag())
 				fprintf(stderr, "charsiu: no <image> in the "
 					"prompt, so the picture goes first\n");
@@ -994,6 +1066,15 @@ int main(int argc, char **argv)
 		n_ids = tokenizer_encode(m.tk, feed,
 					 (interactive ? conv : turn) == 0
 					 ? add_bos : 0, ids, max_ids);
+	}
+	/* a loaded conversation too long to tokenize: drop it, keep going */
+	if (n_ids < 0 && interactive && cc.replay) {
+		printf("[the loaded conversation is too long; this message "
+		       "starts a new one]\n");
+		chat_log_clear(&cc);
+		rebuild = 1;
+		turn--;
+		continue;
 	}
 	if (n_ids < 0) {
 		fprintf(stderr, "charsiu_run: the prompt did not tokenize\n");
@@ -1046,6 +1127,16 @@ int main(int argc, char **argv)
 				       "loaded]\n", st->n_ctx);
 				llama_cache_truncate(st, 0);
 				conv = 0;
+				chat_log_clear(&cc);
+				rebuild = 1;
+				turn--;
+				continue;
+			}
+			if (interactive && cc.replay) {
+				printf("[the loaded conversation does not fit "
+				       "in the %d token context; this message "
+				       "starts a new one]\n", st->n_ctx);
+				chat_log_clear(&cc);
 				rebuild = 1;
 				turn--;
 				continue;
@@ -1059,6 +1150,28 @@ int main(int argc, char **argv)
 			fprintf(stderr, "charsiu_run: the prompt is longer than the context\n");
 			return 1;
 		}
+	}
+
+	/*
+	 * THE TURN RUNS FROM HERE, so this is where it enters the record:
+	 * the user's words as typed (no template, no picture marker), where it
+	 * started for /retry, and whether a picture went with it.
+	 */
+	if (interactive) {
+		cc.pos0 = cc.next_pos0;
+		cc.conv0 = cc.next_conv0;
+		cc.last_img = n_img_at >= 0;
+		cc.last_img_slash = cc.img_slash;
+		cc.img_pending = 0;
+		cc.img_slash = 0;
+		cc.replay = 0;
+		cc.last_ok = 0;
+		chat_log_push(&cc, "user", line);
+		free(cc.last_user);
+		cc.last_user = strdup(line);
+		cc.nreply = 0;
+		if (cc.reply)
+			cc.reply[0] = 0;
 	}
 
 	/*
@@ -1737,6 +1850,8 @@ int main(int argc, char **argv)
 			/* it never closed -- print what was held and carry on */
 			in_header = 0;
 			fwrite(held, 1, (size_t)heldn, stdout);
+			if (interactive)
+				chat_reply_add(&cc, held, heldn);
 			nheld = heldn = 0;
 		}
 		/*
@@ -1751,6 +1866,9 @@ int main(int argc, char **argv)
 		if (show_special || !tokenizer_is_control(m.tk, tok)) {
 			fwrite(s, 1, (size_t)len, stdout);
 			fflush(stdout);
+			/* the reply as text, for /save and /retry */
+			if (interactive)
+				chat_reply_add(&cc, s, len);
 		}
 		produced++;
 		/* counted in PRODUCED tokens, not iterations: a control
@@ -1863,6 +1981,17 @@ next:
 			printf("\n[%d tok, %.1f tok/s, %d/%d context]\n",
 			       produced, produced * 1000.0 / (t_gen ? t_gen : 1),
 			       st->pos, st->n_ctx);
+			/* /stats, and the reply into the record */
+			cc.s_ok = 1;
+			cc.s_gen_tok = produced;
+			cc.s_gen_ms = t_gen;
+			cc.s_prompt_tok = n_ids +
+				(int)(n_img_at >= 0 ? img_tok : 0);
+			cc.s_prompt_ms = t_prompt;
+			cc.s_stopped = stop_reply != 0;
+			chat_log_push(&cc, "assistant",
+				      cc.reply ? cc.reply : "");
+			cc.last_ok = 1;
 			stop_reply = 0;
 		}
 		else {

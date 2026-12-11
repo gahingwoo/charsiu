@@ -171,7 +171,7 @@ $(BUILD)/charsiu_whisper: tools/charsiu_whisper.c src/whisper.c $(LLM) | $(BUILD
 	$(CC) $(CFLAGS) -o $@ $^ -lm -lpthread
 
 # the CPU decode loop: the oracle every NPU version is diffed against
-$(BUILD)/charsiu_run: tools/charsiu_run.c src/vision.c src/image.c $(LLM) | $(BUILD)
+$(BUILD)/charsiu_run: tools/charsiu_run.c tools/chatcmd.c tools/lineedit.c src/vision.c src/image.c $(LLM) | $(BUILD)
 	$(CC) $(CFLAGS) -Ithird_party -o $@ $^ -lm -lpthread
 
 $(BUILD)/charsiu_ppl: tools/charsiu_ppl.c $(LLM) | $(BUILD)
@@ -196,7 +196,7 @@ $(BUILD)/npu_rowpure.aarch64: tools/npu_rowpure.c $(LLM) | $(BUILD)
 # fluent text", has not linked since vision landed and therefore has not run.
 # `make test` builds it now, which is the only thing that keeps a list honest.
 #
-$(BUILD)/charsiu_run_scalar: tools/charsiu_run.c src/vision.c src/image.c $(LLM) | $(BUILD)
+$(BUILD)/charsiu_run_scalar: tools/charsiu_run.c tools/chatcmd.c tools/lineedit.c src/vision.c src/image.c $(LLM) | $(BUILD)
 	$(CC) $(CFLAGS) -Ithird_party -DCHARSIU_NO_NEON -o $@ $^ -lm -lpthread
 
 #
@@ -206,7 +206,7 @@ $(BUILD)/charsiu_run_scalar: tools/charsiu_run.c src/vision.c src/image.c $(LLM)
 # because nothing builds it by default. A target that is never built is a
 # target that is already broken.
 #
-$(BUILD)/charsiu_run.aarch64: tools/charsiu_run.c src/vision.c src/image.c $(LLM) | $(BUILD)
+$(BUILD)/charsiu_run.aarch64: tools/charsiu_run.c tools/chatcmd.c tools/lineedit.c src/vision.c src/image.c $(LLM) | $(BUILD)
 	$(CROSS)gcc $(CFLAGS) -Ithird_party -static -o $@ $^ -lm -lpthread
 
 # THE SHAPE PROBE, ON THE BOARD. npu_fp16_test only ever built for the host,
@@ -251,7 +251,7 @@ $(BUILD)/charsiu_ppl.aarch64: tools/charsiu_ppl.c $(LLM) | $(BUILD)
 # CHARSIU_EXACT_GELU is NOT in the invariant: that path is meant to be bit
 # identical and the regression checks it separately. An invariant that names a
 # knob it does not need hides the regression that knob exists to catch.
-$(BUILD)/charsiu_run_scalar.aarch64: tools/charsiu_run.c src/vision.c src/image.c $(LLM) | $(BUILD)
+$(BUILD)/charsiu_run_scalar.aarch64: tools/charsiu_run.c tools/chatcmd.c tools/lineedit.c src/vision.c src/image.c $(LLM) | $(BUILD)
 	$(CROSS)gcc $(CFLAGS) -Ithird_party -DCHARSIU_NO_NEON -static -o $@ $^ -lm -lpthread
 
 board: $(BUILD)/charsiu_probe.aarch64 $(BUILD)/charsiu_matmul.aarch64 \
@@ -432,7 +432,7 @@ $(BUILD)/charsiu_ppl_r88sim: tools/charsiu_ppl.c src/npu3588_sim.c $(LLM) | $(BU
 
 # charsiu_run on the simulator, by hand: the text of a run (speculation on the
 # rk3588 backend, CHARSIU_NPU3588_SPEC) against the same binary's plain run.
-$(BUILD)/charsiu_run_r88sim: tools/charsiu_run.c src/vision.c src/image.c src/npu3588_sim.c $(LLM) | $(BUILD)
+$(BUILD)/charsiu_run_r88sim: tools/charsiu_run.c tools/chatcmd.c tools/lineedit.c src/vision.c src/image.c src/npu3588_sim.c $(LLM) | $(BUILD)
 	$(CC) $(CFLAGS) -Ithird_party -DCHARSIU_RK3588_SIM -o $@ $^ -lm -lpthread
 
 # NO $(LLM). This one links nothing: it is the two arms of one loop lifted
