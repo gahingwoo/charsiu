@@ -45,6 +45,13 @@ static void on_sigint(int sig)
 	stop_reply = 1;
 }
 
+static const char *slash_base(const char *p)
+{
+	const char *s = strrchr(p, '/');
+
+	return s ? s + 1 : p;
+}
+
 static double now_ms(void)
 {
 	struct timespec ts;
@@ -719,6 +726,19 @@ int main(int argc, char **argv)
 				 path, slash ? slash + 1 : path);
 			mmproj = guess;
 		}
+		/*
+		 * A TEXT MODEL IS THE COMMON CASE, NOT A BROKEN FILE. Asked
+		 * about a picture, Qwen3 answered "mmproj-Qwen3...gguf will
+		 * not open as a gguf" and a vision-tower table of zeros.
+		 */
+		if (mmproj == guess && access(guess, R_OK)) {
+			fprintf(stderr, "charsiu: %s does not see pictures: "
+				"there is no %s beside it.\n"
+				"  charsiu pull marks the models that do as SEES "
+				"PICTURES; --mmproj FILE names a tower by hand\n",
+				slash_base(path), slash_base(guess));
+			return 1;
+		}
 		if (charsiu_vision_open(&vis, mmproj)) {
 			fprintf(stderr, "charsiu_run: %s\n",
 				charsiu_vision_why_not(&vis));
@@ -881,9 +901,11 @@ int main(int argc, char **argv)
 		sa.sa_handler = on_sigint;
 		sigemptyset(&sa.sa_mask);
 		sigaction(SIGINT, &sa, NULL);   /* no SA_RESTART: ^C ends fgets */
+		/* stdout, the stream the prompt is on: stderr goes through
+		 * the runner's progress filter and landed after the "> " */
 		if (isatty(0))
 			fputs("Type a message. /new starts over, /quit or Ctrl-D "
-			      "leaves, Ctrl-C stops a reply.\n", stderr);
+			      "leaves, Ctrl-C stops a reply.\n", stdout);
 	}
 
 	for (turn = 0; ; turn++) {
