@@ -875,7 +875,7 @@ Ready. Start a chat and try:
     what can you do?
     explain what an NPU is, in two sentences
 
-Later, type  charsiu  to come back to this menu." "Start chatting" "Menu"
+Afterwards, type  charsiu  for the menu: models, settings, doctor." "Start chatting" "Menu"
 			return
 		fi
 		# a step that is still to do after its own screen ran was declined
@@ -907,7 +907,10 @@ home() {
 			chat_d="no model yet: start with Models"
 			def=Models
 		fi
-		sel=$(ui_pick -t "charsiu $(version)" -d "${h_last:-$def}" -o Select -b Exit \
+		# the version is in the back title on a full screen; plain text has
+		# no back title, so there it heads the menu
+		ht=charsiu; [ "$CTUI" = whiptail ] || ht="charsiu $(version)"
+		sel=$(ui_pick -t "$ht" -d "${h_last:-$def}" -o Select -b Exit \
 "Board    $(board_line)
 Model    $mline
 Runs on  $(runs_on)" \
