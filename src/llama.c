@@ -9657,6 +9657,55 @@ static void rope_rows(void *ctx, uint64_t r0, uint64_t nr)
 /* the CPU attention time inside verify passes, for CHARSIU_SPEC_TRACE */
 static double verify_attn_ms;
 
+/*
+ * THE RK3588'S fp16 ATTENTION (CHARSIU_NPU3588_ATTN=1), after the RK3576's
+ * arm has said no. The same contract as attn_npu_layer: 0 with j->out
+ * written, -1 leaves it to the CPU arm, which is always safe because the
+ * float cache it reads is written either way. Window layers stay on the CPU.
+ */
+static int attn_npu3588(struct attn_block_job *j)
+{
+	struct llama_state *s = j->s;
+	struct npu3588_attn_job a;
+
+	if (!s->r88 || !npu3588_attn_on(s->r88) || j->swa || j->n <= 0)
+		return -1;
+	memset(&a, 0, sizeof(a));
+	a.m = (unsigned)j->n;
+	a.n_head = j->n_head;
+	a.nkv = j->nkv;
+	a.hd = j->hd;
+	a.pos0 = j->pos0;
+	a.scale = j->scale;
+	a.q = j->q;
+	a.qstride = (size_t)j->n_head * j->hd;
+	a.out = j->out;
+	a.ostride = (size_t)j->n_head * j->hd;
+	if (kv_posmajor()) {
+		size_t b = (size_t)j->l * s->n_ctx * j->kvdim;
+
+		a.k = s->kcache + b;
+		a.v = s->vcache + b;
+		a.kvt = j->kvdim;
+		a.kvh = j->hd;
+	} else {
+		size_t b = (size_t)j->l * j->nkv * s->n_ctx * j->hdmax;
+
+		a.k = s->kcache + b;
+		a.v = s->vcache + b;
+		a.kvt = j->hdmax;
+		a.kvh = (size_t)s->n_ctx * j->hdmax;
+	}
+	return npu3588_attn(s->r88, &a);
+}
+
+static int attn_npu_any(struct attn_block_job *j)
+{
+	if (!attn_npu_layer(j))
+		return 0;
+	return attn_npu3588(j);
+}
+
 static int attn_block(struct attn_block_job *j)
 {
 	int R = attn_block_rows(), n = j->n;
@@ -9693,7 +9742,7 @@ static int attn_block(struct attn_block_job *j)
 		size_t cells = (size_t)n * j->n_head * j->hd;
 		float *mine = malloc(cells * sizeof(float));
 
-		if (mine && !attn_npu_layer(j)) {
+		if (mine && !attn_npu_any(j)) {
 			double worst = 0, ref = 0;
 			size_t i;
 
@@ -9720,7 +9769,7 @@ static int attn_block(struct attn_block_job *j)
 			return 0;
 		}
 		free(mine);
-	} else if (!attn_npu_layer(j)) {
+	} else if (!attn_npu_any(j)) {
 		/* falling back is always safe: the float cache is written
 		 * either way and the CPU arm reads only it */
 		return 0;

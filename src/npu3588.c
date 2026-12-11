@@ -53,6 +53,7 @@
 #include <arm_neon.h>
 #endif
 #include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -192,6 +193,11 @@ struct r88_core {
 	unsigned nslab;
 	/* CHARSIU_NPU3588_FLAG_WAIT: a page the job also writes, polled instead of out */
 	struct charsiu_bo flag;
+	/* CHARSIU_NPU3588_ATTN: the fp16 attention's buffers, [0] scores, [1] values */
+	struct charsiu_bo ain[2], aw[2], aout[2], areg[2];
+	struct charsiu_task atask[2][64];
+	struct charsiu_joblist ajob[2];
+	uint32_t ains[2][2], aouts[2][1];
 	int use_reg;                         /* this call emitted into reg */
 #ifdef CHARSIU_RK3588_SIM
 	/* this fd's buffers and its own IOVA and handle spaces */
@@ -307,6 +313,25 @@ struct npu3588 {
 	 * task a slice. See diag_ok.
 	 */
 	int kdiag;
+	/*
+	 * CHARSIU_NPU3588_ATTN=1: a prompt chunk's attention on the NPU in
+	 * fp16 (npu3588_attn). OFF BY DEFAULT, AND MEASURED TO STAY OFF (r450,
+	 * TaishanPi 4M, three reps interleaved): SLOWER on all three models
+	 * (Qwen3-0.6B 164-token prompt 353-357 -> 468-472 ms; Llama-3.2-1B
+	 * 519-550 -> 576-578; Qwen3-1.7B 744-757 -> 860-865), and Qwen3-0.6B's
+	 * ppl on long.txt (-n 256 --batch) 40.02 -> 43.00, where Llama-3.2-1B
+	 * goes 17.26 -> 17.42 and Qwen3-1.7B 20.02 -> 19.92. Of its 173 ms on
+	 * the 0.6B prompt (CPU attention: ~77 ms), the k/v pack is 74 and the
+	 * copy to the cores 26 -- removable with a mirror kept across chunks --
+	 * but the rest (two rounds 37, softmax 20, q pack 7, unpack 9) is
+	 * already the CPU's whole cost. The layer checks equal the
+	 * simulator's to the digit, so the silicon computes what is asked.
+	 */
+	int attn;
+	unsigned long attn_calls, attn_rows, attn_refused;
+	double attn_ms;
+	/* PROF: kv pack, kv copy to the cores, q pack, scores round, softmax, values round, unpack */
+	double attn_pt[7];
 	/*
 	 * CHARSIU_NPU3588_HOST_POOL=1: a decode call with at least
 	 * HOST_POOL_ITEMS groups of four channels (the head) sums its slices and
@@ -853,6 +878,7 @@ struct npu3588 *npu3588_open(void)
 	r->kdiag = charsiu_env_flag("CHARSIU_NPU3588_KDIAG", 0);
 	r->hostpool = charsiu_env_flag("CHARSIU_NPU3588_HOST_POOL", 1);
 	r88_neon = charsiu_env_flag("CHARSIU_NPU3588_NEON", 1);
+	r->attn = charsiu_env_flag("CHARSIU_NPU3588_ATTN", 0);
 	r->fuse = charsiu_env_flag("CHARSIU_NPU3588_FUSE", 0);
 	/*
 	 * Batched calls of up to 8 rows (speculation's passes, a prompt's
@@ -950,6 +976,12 @@ void npu3588_close(struct npu3588 *r)
 		hw_free(r, k, &k->in);
 		hw_free(r, k, &k->out);
 		hw_free(r, k, &k->reg);
+		for (unsigned p = 0; p < 2; p++) {
+			hw_free(r, k, &k->ain[p]);
+			hw_free(r, k, &k->aw[p]);
+			hw_free(r, k, &k->aout[p]);
+			hw_free(r, k, &k->areg[p]);
+		}
 		for (unsigned a = 0; a < SCR_ALT; a++) {
 			hw_free(r, k, &k->alt[a].in);
 			hw_free(r, k, &k->alt[a].out);
@@ -1005,6 +1037,12 @@ void npu3588_report(const struct npu3588 *r)
 		"at load (%.0f ms), %lu on first use (%.0f ms)\n", r->packed, r->pack_ms,
 		r->packed_open, r->pack_open_ms, r->packed - r->packed_open,
 		r->pack_ms > r->pack_open_ms ? r->pack_ms - r->pack_open_ms : 0.0);
+	if (r->attn)
+		fprintf(stderr, "charsiu: rk3588 NPU fp16 attention: %lu layer calls, %lu rows, "
+			"%.1f ms, %lu refused to the CPU; ms kv pack %.1f, kv copy %.1f, q pack %.1f, "
+			"scores %.1f, softmax %.1f, values %.1f, unpack %.1f\n", r->attn_calls,
+			r->attn_rows, r->attn_ms, r->attn_refused, r->attn_pt[0], r->attn_pt[1],
+			r->attn_pt[2], r->attn_pt[3], r->attn_pt[4], r->attn_pt[5], r->attn_pt[6]);
 	if (r->prof && r->calls)
 		fprintf(stderr, "charsiu: rk3588 NPU per call, us: prep %.1f, input+streams %.1f, "
 			"fini %.1f, submit %.1f, wait %.1f, sums+fini %.1f (%lu calls)\n",
@@ -2678,4 +2716,391 @@ void npu3588_count_tokens(struct npu3588 *r, unsigned long n)
 {
 	if (r)
 		r->tokens += n;
+}
+
+/* ---- attention in fp16 (CHARSIU_NPU3588_ATTN) ----------------------------- */
+
+/*
+ * ONE LAYER OF A CHUNK'S ATTENTION ON THE NPU, IN fp16, THE WAY THE VENDOR
+ * RUNS IT. Two rounds a row block, each one job a core over its share of the
+ * heads (core c takes heads [c H / ncores, (c + 1) H / ncores)):
+ *
+ *   scores   head h: X = its q rows (Mp x hd), W = its kv head's keys (N =
+ *            Tp positions, K = hd), Y = Mp x Tp fp32
+ *   softmax  on the CPU pool, in place over [0, pos] of each row, scaled
+ *            first, into fp16 probabilities laid out as the next input
+ *   values   head h: X = those probabilities (Mp x Tp), W = its kv head's
+ *            values transposed (N = hd, K = Tp), Y = Mp x hd fp32 -> out
+ *
+ * Tp is T = pos0 + m rounded up to 32 (the values' K), Mp the rows rounded up
+ * to 4 (the fp16 arm's M; rocket-userspace: height 1 mis-computes). The
+ * probabilities past a row's position are written as zero, so the padded
+ * keys and values meet only zeros. Keys and values are packed from the float
+ * cache once a call, the same bytes for every core.
+ *
+ * NOT BIT EXACT AGAINST THE CPU, AND NOT MEANT TO BE: the CPU carries the
+ * whole of attention in fp32, this rounds q, k, v and the probabilities to
+ * fp16. Tokens may differ where two logits are close; the measure is the ppl
+ * on a fixed corpus, not the text hash. A shape that does not fit the CBUF
+ * (both fp16 rules, rk3588_f16_fits) at four rows a block is refused and the
+ * caller runs the CPU arm; so is a window layer.
+ */
+
+#define ATTN_HMAX 64
+
+static uint16_t a_f2h(float f)
+{
+	__fp16 h = (__fp16)f;
+	uint16_t u;
+
+	memcpy(&u, &h, sizeof(u));
+	return u;
+}
+
+static void a_f2h_n(const float *src, uint16_t *dst, unsigned n)
+{
+	unsigned i = 0;
+#if defined(__aarch64__)
+	for (; i + 4 <= n; i += 4)
+		vst1_u16(dst + i, vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(src + i))));
+#endif
+	for (; i < n; i++)
+		dst[i] = a_f2h(src[i]);
+}
+
+static int a_fits(unsigned h, unsigned k, unsigned n)
+{
+	struct rk3588_mm t = { .w = 1, .h = h, .k = k, .n = n, .f16 = 1 };
+
+	return rk3588_f16_fits(&t);
+}
+
+struct a_core {
+	unsigned h0, h1;                 /* its heads */
+};
+
+struct a_ctx {
+	struct npu3588 *r;
+	const struct npu3588_attn_job *a;
+	struct a_core ac[NPU3588_CORES_MAX];
+	unsigned Mp, Tp, rb, mb, gqa;
+	const uint16_t *kpack, *vpack;  /* every kv head, packed once */
+};
+
+static unsigned a_core_of(const struct a_ctx *x, unsigned h)
+{
+	for (unsigned c = 0; c < x->r->ncores; c++)
+		if (h >= x->ac[c].h0 && h < x->ac[c].h1)
+			return c;
+	return 0;
+}
+
+/* q rows of one head into the C2 = 8 cube, rows past mb zero */
+static void a_pack_q(void *v, uint64_t i0, uint64_t n)
+{
+	const struct a_ctx *x = v;
+	const struct npu3588_attn_job *a = x->a;
+	unsigned hd = a->hd, Mp = x->Mp;
+	float row[512];
+
+	for (uint64_t h = i0; h < i0 + n; h++) {
+		unsigned c = a_core_of(x, (unsigned)h), j = (unsigned)h - x->ac[c].h0;
+		uint16_t *dst = (uint16_t *)x->r->core[c].ain[0].map + (size_t)j * Mp * hd;
+
+		for (unsigned y = 0; y < Mp; y++) {
+			uint16_t hrow[512];
+
+			if (y < x->mb) {
+				memcpy(row, a->q + (size_t)(x->rb + y) * a->qstride + (size_t)h * hd,
+				       hd * sizeof(float));
+				a_f2h_n(row, hrow, hd);
+			} else {
+				memset(hrow, 0, hd * 2);
+			}
+			for (unsigned cc = 0; cc < hd; cc++)
+				dst[((size_t)(cc / 8) * Mp + y) * 8 + cc % 8] = hrow[cc];
+		}
+	}
+}
+
+/* one (head, row) of the softmax: fp32 scores in, fp16 probabilities out */
+static void a_soft(void *v, uint64_t i0, uint64_t n)
+{
+	const struct a_ctx *x = v;
+	const struct npu3588_attn_job *a = x->a;
+	unsigned Mp = x->Mp, Tp = x->Tp;
+	float e[4096];
+
+	for (uint64_t it = i0; it < i0 + n; it++) {
+		unsigned h = (unsigned)(it / Mp), y = (unsigned)(it % Mp);
+		unsigned c = a_core_of(x, h), j = h - x->ac[c].h0;
+		const float *S = (const float *)x->r->core[c].aout[0].map + (size_t)j * Mp * Tp;
+		uint16_t *P = (uint16_t *)x->r->core[c].ain[1].map + (size_t)j * Mp * Tp;
+		int pos = a->pos0 + (int)(x->rb + y);
+		float mx = -3.0e38f, sum = 0.0f, inv;
+
+		if (y >= x->mb) {
+			for (unsigned t = 0; t < Tp; t++)
+				P[((size_t)(t / 8) * Mp + y) * 8 + t % 8] = 0;
+			continue;
+		}
+		/* score (y, t) is at ((t / 4) * Mp + y) * 4 + t % 4 */
+		for (int t = 0; t <= pos; t++) {
+			e[t] = S[((size_t)(t / 4) * Mp + y) * 4 + t % 4] * a->scale;
+			if (e[t] > mx)
+				mx = e[t];
+		}
+		for (int t = 0; t <= pos; t++) {
+			e[t] = expf(e[t] - mx);
+			sum += e[t];
+		}
+		inv = 1.0f / sum;
+		for (unsigned t = 0; t < Tp; t++)
+			P[((size_t)(t / 8) * Mp + y) * 8 + t % 8] =
+				(int)t <= pos ? a_f2h(e[t] * inv) : 0;
+	}
+}
+
+/* one head's output rows back into out */
+static void a_unpack(void *v, uint64_t i0, uint64_t n)
+{
+	const struct a_ctx *x = v;
+	const struct npu3588_attn_job *a = x->a;
+	unsigned Mp = x->Mp, hd = a->hd;
+
+	for (uint64_t h = i0; h < i0 + n; h++) {
+		unsigned c = a_core_of(x, (unsigned)h), j = (unsigned)h - x->ac[c].h0;
+		const float *O = (const float *)x->r->core[c].aout[1].map + (size_t)j * Mp * hd;
+
+		for (unsigned y = 0; y < x->mb; y++) {
+			float *dst = a->out + (size_t)(x->rb + y) * a->ostride + (size_t)h * hd;
+
+			for (unsigned d = 0; d < hd; d++)
+				dst[d] = O[((size_t)(d / 4) * Mp + y) * 4 + d % 4];
+		}
+	}
+}
+
+/* phase p's job on every busy core: emit, submit; 0 on success */
+static int a_submit(struct a_ctx *x, unsigned p, const char **why)
+{
+	struct npu3588 *r = x->r;
+	const struct npu3588_attn_job *a = x->a;
+	unsigned Mp = x->Mp, Tp = x->Tp, hd = a->hd;
+
+	for (unsigned c = 0; c < r->ncores; c++) {
+		struct r88_core *k = &r->core[c];
+		unsigned nh = x->ac[c].h1 - x->ac[c].h0;
+
+		if (!nh)
+			continue;
+		for (unsigned j = 0; j < nh; j++) {
+			unsigned h = x->ac[c].h0 + j, g = h / x->gqa;
+			struct rk3588_mm mm = { .w = 1, .h = Mp, .f16 = 1 };
+			size_t nw;
+
+			if (p == 0) {
+				mm.k = hd; mm.n = Tp;
+				mm.input_addr = (uint32_t)(k->ain[0].dma_address + (size_t)j * Mp * hd * 2);
+				mm.weight_addr = (uint32_t)(k->aw[0].dma_address + (size_t)g * Tp * hd * 2);
+				mm.output_addr = (uint32_t)(k->aout[0].dma_address + (size_t)j * Mp * Tp * 4);
+			} else {
+				mm.k = Tp; mm.n = hd;
+				mm.input_addr = (uint32_t)(k->ain[1].dma_address + (size_t)j * Mp * Tp * 2);
+				mm.weight_addr = (uint32_t)(k->aw[1].dma_address + (size_t)g * hd * Tp * 2);
+				mm.output_addr = (uint32_t)(k->aout[1].dma_address + (size_t)j * Mp * hd * 4);
+			}
+			nw = rk3588_emit_matmul(&mm, (uint64_t *)((uint8_t *)k->areg[p].map +
+								   (size_t)j * TASK_BYTES), TASK_WORDS);
+			if (!nw) {
+				*why = "the fp16 emitter refused an attention shape";
+				return -1;
+			}
+			k->atask[p][j].regcmd = (uint32_t)(k->areg[p].dma_address + (size_t)j * TASK_BYTES);
+			k->atask[p][j].regcmd_count = (uint32_t)nw;
+		}
+		hw_fini(r, k, &k->areg[p]);
+		hw_fini(r, k, &k->ain[p]);
+		k->ains[p][0] = k->ain[p].handle;
+		k->ains[p][1] = k->aw[p].handle;
+		k->aouts[p][0] = k->aout[p].handle;
+		k->ajob[p] = (struct charsiu_joblist){
+			.tasks = k->atask[p], .task_count = nh,
+			.in_handles = k->ains[p], .in_count = 2,
+			.out_handles = k->aouts[p], .out_count = 1,
+		};
+		if (hw_submit(r, k, &k->ajob[p], why))
+			return -1;
+	}
+	return 0;
+}
+
+/* phase p's outputs: wait, and CPU ownership; inputs back to the CPU */
+static int a_wait(struct a_ctx *x, unsigned p, const char **why)
+{
+	struct npu3588 *r = x->r;
+	int bad = 0;
+
+	for (unsigned c = 0; c < r->ncores; c++) {
+		struct r88_core *k = &r->core[c];
+
+		if (x->ac[c].h1 == x->ac[c].h0)
+			continue;
+#ifdef CHARSIU_RK3588_SIM
+		if (r->sim) {
+			if (hw_wait(r, k, why))
+				bad = 1;
+		} else
+#endif
+		if (charsiu_bo_prep(k->dev, &k->aout[p], WAIT_NS)) {
+			*why = "the wait for an attention output timed out";
+			bad = 1;
+		}
+		/* the next writes to in and reg are the CPU's */
+		hw_prep(r, k, &k->ain[p], WAIT_NS);
+		hw_prep(r, k, &k->areg[p], WAIT_NS);
+	}
+	return bad ? -1 : 0;
+}
+
+static int a_grow(struct npu3588 *r, struct r88_core *k, struct charsiu_bo *bo, size_t need)
+{
+	int fresh = !bo->handle || bo->size < need;
+
+	if (grow(r, k, bo, need))
+		return -1;
+	/* a new buffer starts device side: take it for the CPU */
+	if (fresh)
+		hw_prep(r, k, bo, WAIT_NS);
+	return 0;
+}
+
+int npu3588_attn_on(const struct npu3588 *r)
+{
+	return r && !r->dead && r->attn;
+}
+
+int npu3588_attn(struct npu3588 *r, const struct npu3588_attn_job *a)
+{
+	struct a_ctx x = { 0 };
+	unsigned H, hd, T, Tp, Mp, nkv, gqa;
+	uint16_t *kp = NULL, *vp = NULL;
+	const char *why = NULL;
+	double t0 = now_ms();
+	int rc = -1;
+
+	if (!npu3588_attn_on(r) || !a || !a->m)
+		return -1;
+	H = a->n_head; hd = a->hd; nkv = a->nkv;
+	T = (unsigned)a->pos0 + a->m;
+	Tp = ALIGN_UP(T, 32u);
+	gqa = nkv ? H / nkv : 0;
+	if (!gqa || H % nkv || hd % 32 || hd > 512 || Tp > 4096 || H > ATTN_HMAX * r->ncores) {
+		r->attn_refused++;
+		return -1;
+	}
+	/* the largest row block both rounds take, a multiple of 4 */
+	Mp = ALIGN_UP(a->m, 4u);
+	while (Mp > 4 && !(a_fits(Mp, hd, Tp) && a_fits(Mp, Tp, hd)))
+		Mp -= 4;
+	if (!a_fits(Mp, hd, Tp) || !a_fits(Mp, Tp, hd)) {
+		r->attn_refused++;
+		return -1;
+	}
+	x.r = r; x.a = a; x.Tp = Tp; x.Mp = Mp; x.gqa = gqa;
+	for (unsigned c = 0; c < r->ncores; c++) {
+		x.ac[c].h0 = c * H / r->ncores;
+		x.ac[c].h1 = (c + 1) * H / r->ncores;
+		if (x.ac[c].h1 - x.ac[c].h0 > ATTN_HMAX) {
+			r->attn_refused++;
+			return -1;
+		}
+	}
+
+	/* keys (N = Tp, K = hd) and values transposed (N = hd, K = Tp), every kv head */
+	double tp = now_ms();
+#define APT(i) do { double t_ = now_ms(); r->attn_pt[i] += t_ - tp; tp = t_; } while (0)
+
+	kp = calloc((size_t)nkv * Tp * hd, 2);
+	vp = calloc((size_t)nkv * hd * Tp, 2);
+	if (!kp || !vp)
+		goto out;
+	for (unsigned g = 0; g < nkv; g++) {
+		struct rk3588_mm km = { .w = 1, .h = 4, .k = hd, .n = Tp, .f16 = 1 };
+		struct rk3588_mm vm = { .w = 1, .h = 4, .k = Tp, .n = hd, .f16 = 1 };
+		uint16_t *K = calloc((size_t)Tp * hd, 2), *V = calloc((size_t)hd * Tp, 2);
+
+		if (!K || !V) {
+			free(K); free(V);
+			goto out;
+		}
+		for (unsigned t = 0; t < T; t++) {
+			const float *kr = a->k + (size_t)t * a->kvt + (size_t)g * a->kvh;
+			const float *vr = a->v + (size_t)t * a->kvt + (size_t)g * a->kvh;
+
+			a_f2h_n(kr, K + (size_t)t * hd, hd);
+			for (unsigned d = 0; d < hd; d++)
+				V[(size_t)d * Tp + t] = a_f2h(vr[d]);
+		}
+		rk3588_pack_weights_f16(&km, K, kp + (size_t)g * Tp * hd);
+		rk3588_pack_weights_f16(&vm, V, vp + (size_t)g * hd * Tp);
+		free(K); free(V);
+	}
+	APT(0);
+	for (unsigned c = 0; c < r->ncores; c++) {
+		struct r88_core *k = &r->core[c];
+		size_t nh = x.ac[c].h1 - x.ac[c].h0;
+
+		if (!nh)
+			continue;
+		if (a_grow(r, k, &k->ain[0], nh * Mp * hd * 2) ||
+		    a_grow(r, k, &k->aw[0], (size_t)nkv * Tp * hd * 2) ||
+		    a_grow(r, k, &k->aout[0], nh * Mp * Tp * 4) ||
+		    a_grow(r, k, &k->areg[0], nh * TASK_BYTES) ||
+		    a_grow(r, k, &k->ain[1], nh * Mp * Tp * 2) ||
+		    a_grow(r, k, &k->aw[1], (size_t)nkv * hd * Tp * 2) ||
+		    a_grow(r, k, &k->aout[1], nh * Mp * hd * 4) ||
+		    a_grow(r, k, &k->areg[1], nh * TASK_BYTES))
+			goto out;
+		hw_prep(r, k, &k->aw[0], WAIT_NS);
+		memcpy(k->aw[0].map, kp, (size_t)nkv * Tp * hd * 2);
+		hw_fini(r, k, &k->aw[0]);
+		hw_prep(r, k, &k->aw[1], WAIT_NS);
+		memcpy(k->aw[1].map, vp, (size_t)nkv * hd * Tp * 2);
+		hw_fini(r, k, &k->aw[1]);
+	}
+
+	for (unsigned rb = 0; rb < a->m; rb += Mp) {
+		x.rb = rb;
+		x.mb = a->m - rb < Mp ? a->m - rb : Mp;
+		APT(1);
+		charsiu_parallel_for(a_pack_q, &x, H);
+		APT(2);
+		if (a_submit(&x, 0, &why) || a_wait(&x, 0, &why))
+			goto fail;
+		APT(3);
+		charsiu_parallel_for(a_soft, &x, (uint64_t)H * Mp);
+		APT(4);
+		if (a_submit(&x, 1, &why) || a_wait(&x, 1, &why))
+			goto fail;
+		APT(5);
+		charsiu_parallel_for(a_unpack, &x, H);
+		APT(6);
+	}
+	r->attn_calls++;
+	r->attn_rows += a->m;
+	r->attn_ms += now_ms() - t0;
+	rc = 0;
+	goto out;
+fail:
+	/* the same rule as a projection's: a failed job turns the NPU off */
+	r->dead = 1;
+	fprintf(stderr, "charsiu: rk3588 NPU fp16 attention failed (%s); the NPU is off for "
+		"the rest of this run, everything is on the CPU\n", why ? why : "?");
+out:
+	if (rc)
+		r->attn_refused++;
+	free(kp);
+	free(vp);
+	return rc;
 }
