@@ -18,6 +18,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <signal.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -26,6 +27,23 @@
 #include "charsiu.h"
 #include "charsiu_llm.h"
 #include "charsiu_vision.h"
+
+/*
+ * CTRL-C IN A CONVERSATION STOPS THE REPLY, NOT THE PROGRAM. Killing the
+ * process threw away the staged NPU tensors along with an answer nobody
+ * wanted to finish reading, and the next question paid the staging again.
+ * The first ^C asks the generation loop to stop at the next token; a second
+ * one before it has, or one at the prompt, leaves.
+ */
+static volatile sig_atomic_t stop_reply;
+
+static void on_sigint(int sig)
+{
+	(void)sig;
+	if (stop_reply)
+		_exit(130);
+	stop_reply = 1;
+}
 
 static double now_ms(void)
 {
@@ -386,7 +404,8 @@ static void usage(void)
 "  -f FILE       read the prompt from a file\n"
 "  --chat        wrap the prompt in the chat template the file asks for\n"
 "  --sys TEXT    the system message, with --chat\n"
-"  -n N          how many tokens to generate (default 64)\n"
+"  -n N          how many tokens to generate (default 64; in a\n"
+"                 conversation, until the reply ends or the context does)\n"
 "  -c N          context, in tokens (default: the model's training context)\n"
 "  -t N          threads (default: one per online cpu)\n"
 "  --temp T      sample at temperature T instead of greedy\n"
@@ -410,7 +429,8 @@ static void usage(void)
 "                 line on stdout.\n"
 "  -i, --interactive  a conversation: the model and the NPU tensors stay\n"
 "                 staged, so every turn after the first costs a token and\n"
-"                 not the twenty seconds staging takes\n"
+"                 not the twenty seconds staging takes. /new starts\n"
+"                 over, /quit leaves, Ctrl-C stops a reply\n"
 "  --hold-secs N  after generating, stay alive N seconds with the model\n"
 "                 still mapped and the NPU still open, so an idle session\n"
 "                 can be measured from outside\n"
@@ -483,6 +503,7 @@ int main(int argc, char **argv)
 	 */
 	const char *sys = NULL;
 	int n_gen = 64, n_ctx = 0, nthreads = 0, chat = 0, quiet = 0;
+	int n_gen_set = 0;
 	const char *image = NULL, *mmproj = NULL;
 	struct charsiu_vision vis;
 	float *img_embd = NULL;
@@ -574,7 +595,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(a, "-f")) promptfile = NEXT();
 		else if (!strcmp(a, "--sys")) sys = NEXT();
 		else if (!strcmp(a, "--chat")) chat = 1;
-		else if (!strcmp(a, "-n")) n_gen = atoi(NEXT());
+		else if (!strcmp(a, "-n")) { n_gen = atoi(NEXT()); n_gen_set = 1; }
 		else if (!strcmp(a, "-c")) n_ctx = atoi(NEXT());
 		else if (!strcmp(a, "-t")) nthreads = atoi(NEXT());
 		else if (!strcmp(a, "--temp")) temp = (float)atof(NEXT());
@@ -844,16 +865,37 @@ int main(int argc, char **argv)
 
 	char *turnbuf = NULL;
 	size_t turnbuf_n = 0;
+	/*
+	 * TURNS IN THIS CONVERSATION, which is not the loop counter: an empty
+	 * line, /new and a context that filled up all go round the loop
+	 * without adding a turn, and the template decides between opening with
+	 * the system message and closing the last reply on this.
+	 */
+	int conv = 0, rebuild = 0, n_gen_turn = n_gen;
+	char line[4096];
+
+	if (interactive) {
+		struct sigaction sa;
+
+		memset(&sa, 0, sizeof(sa));
+		sa.sa_handler = on_sigint;
+		sigemptyset(&sa.sa_mask);
+		sigaction(SIGINT, &sa, NULL);   /* no SA_RESTART: ^C ends fgets */
+		if (isatty(0))
+			fputs("Type a message. /new starts over, /quit or Ctrl-D "
+			      "leaves, Ctrl-C stops a reply.\n", stderr);
+	}
 
 	for (turn = 0; ; turn++) {
 	const char *feed = prompt;
 
 	if (interactive) {
-		char line[4096];
-
-		if (turn > 0 || !prompt_given) {
+		if (rebuild) {
+			rebuild = 0;
+		} else if (turn > 0 || !prompt_given) {
 			fputs("\n> ", stdout);
 			fflush(stdout);
+			stop_reply = 0;
 			if (!fgets(line, sizeof(line), stdin)) {
 				fputs("\n", stdout);
 				break;
@@ -861,8 +903,21 @@ int main(int argc, char **argv)
 			line[strcspn(line, "\n")] = 0;
 			if (!*line)
 				continue;
-			if (!strcmp(line, "/quit") || !strcmp(line, "/exit"))
+			if (!strcmp(line, "/quit") || !strcmp(line, "/exit") ||
+			    !strcmp(line, "/bye"))
 				break;
+			if (!strcmp(line, "/new") || !strcmp(line, "/clear")) {
+				llama_cache_truncate(st, 0);
+				conv = 0;
+				printf("[a new conversation; the model stays "
+				       "loaded]\n");
+				continue;
+			}
+			if (line[0] == '/' && !strchr(line, ' ')) {
+				printf("[%s is not a command here: /new starts "
+				       "over, /quit leaves]\n", line);
+				continue;
+			}
 		} else {
 			snprintf(line, sizeof(line), "%s", prompt);
 		}
@@ -886,7 +941,7 @@ int main(int argc, char **argv)
 
 		/* turn two onwards has to close the reply the model just gave:
 		 * generation stops AT the end marker without emitting it. */
-		if (turn > 0)
+		if (conv > 0)
 			k = chat_close(turnbuf, turnbuf_n, fmt);
 		else
 			k = chat_turn(turnbuf, turnbuf_n, fmt, "system", sys);
@@ -937,7 +992,8 @@ int main(int argc, char **argv)
 		}
 	} else {
 		n_ids = tokenizer_encode(m.tk, feed,
-					 turn == 0 ? add_bos : 0, ids, max_ids);
+					 (interactive ? conv : turn) == 0
+					 ? add_bos : 0, ids, max_ids);
 	}
 	if (n_ids < 0) {
 		fprintf(stderr, "charsiu_run: the prompt did not tokenize\n");
@@ -963,16 +1019,46 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	/* what is LEFT, not what the context is: turn five starts at st->pos */
-	if (st->pos + n_ids + (int)(n_img_at >= 0 ? img_tok : 0) + n_gen >=
-	    st->n_ctx) {
-		if (interactive) {
-			printf("\n[the %d token context is full -- /quit and start again]\n",
-			       st->n_ctx);
-			break;
+	/*
+	 * WHAT IS LEFT, not what the context is: turn five starts at st->pos.
+	 *
+	 * A CONVERSATION REPLIES UNTIL IT IS DONE. With the one-shot default
+	 * of 64 every answer stopped mid-word, so without -n a turn may use
+	 * whatever context is left, and it needs room for at least a short
+	 * reply to be worth starting.
+	 *
+	 * AND A FULL CONTEXT STARTS OVER RATHER THAN ENDING THE PROGRAM. It
+	 * used to print "/quit and start again" and quit, which threw away the
+	 * staged tensors as well as the history. The history has to go -- there
+	 * is no room for it -- but the model stays.
+	 */
+	{
+		int used = st->pos + n_ids +
+			   (int)(n_img_at >= 0 ? img_tok : 0);
+		int want = interactive && !n_gen_set ? 16 : n_gen;
+
+		n_gen_turn = interactive && !n_gen_set
+			   ? st->n_ctx - used - 1 : n_gen;
+		if (used + want >= st->n_ctx) {
+			if (interactive && conv > 0) {
+				printf("[the %d token context is full; starting "
+				       "a new conversation, the model stays "
+				       "loaded]\n", st->n_ctx);
+				llama_cache_truncate(st, 0);
+				conv = 0;
+				rebuild = 1;
+				turn--;
+				continue;
+			}
+			if (interactive) {
+				printf("[that is longer than the %d token "
+				       "context; charsiu -c N or [run] context "
+				       "in config.ini makes room]\n", st->n_ctx);
+				continue;
+			}
+			fprintf(stderr, "charsiu_run: the prompt is longer than the context\n");
+			return 1;
 		}
-		fprintf(stderr, "charsiu_run: the prompt is longer than the context\n");
-		return 1;
 	}
 
 	/*
@@ -1601,7 +1687,9 @@ int main(int argc, char **argv)
 	int gen_pos0 = st->pos;
 	int32_t last_tok = -1;
 
-	for (i = 0; i < n_gen; i++) {
+	for (i = 0; i < n_gen_turn; i++) {
+		if (stop_reply)
+			break;
 		int32_t tok = ipend < npend ? pend[ipend++]
 			    : temp > 0.0f
 			    ? llama_sample(logits, m.n_vocab, temp, top_p, &seed)
@@ -1667,7 +1755,7 @@ int main(int argc, char **argv)
 		produced++;
 		/* counted in PRODUCED tokens, not iterations: a control
 		 * token that is not printed still costs a forward pass. */
-		if (!t_half && produced * 2 >= n_gen) {
+		if (!t_half && produced * 2 >= n_gen_turn) {
 			t_half = now_ms();
 			/*
 			 * AND THE STAGE TABLE FOR THIS HALF, while it still
@@ -1705,7 +1793,7 @@ int main(int argc, char **argv)
 				llama_stages_reset();
 				fprintf(stderr, "--- and the last %d, whose"
 					" table is at the end ---\n",
-					n_gen - produced);
+					n_gen_turn - produced);
 			}
 		}
 next:
@@ -1766,10 +1854,17 @@ next:
 			fclose(pf);
 		}
 
-		if (interactive)
+		if (interactive) {
+			if (stop_reply)
+				printf("\n[stopped]");
+			else if (!n_gen_set && produced >= n_gen_turn)
+				printf("\n[the context is full; the next message "
+				       "starts a new conversation]");
 			printf("\n[%d tok, %.1f tok/s, %d/%d context]\n",
 			       produced, produced * 1000.0 / (t_gen ? t_gen : 1),
 			       st->pos, st->n_ctx);
+			stop_reply = 0;
+		}
 		else {
 		/*
 		 * STAGING IS NOT PREFILL, AND IT LANDS INSIDE IT. The NPU
@@ -1840,7 +1935,9 @@ next:
 			printf("]\n");
 		}
 		if (spec_on) {
-			llama_spec_report(&spec, stdout);
+			/* a board log wants it; a conversation does not */
+			if (!interactive || charsiu_diag())
+				llama_spec_report(&spec, stdout);
 			llama_spec_free(&spec);
 			spec_on = 0;
 		}
@@ -1870,6 +1967,7 @@ next:
 		fflush(stdout);
 		continue;
 	}
+	conv++;
 	}   /* the turn loop */
 	free(turnbuf);
 
