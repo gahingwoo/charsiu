@@ -368,6 +368,11 @@ struct npu3588 {
 	float *fys[NPU3588_GROUP_MAX];
 	int fuse_now;
 	/*
+	 * The one row's activation scale when a DECODE call fuses (the head
+	 * under HOST_POOL, see npu3588_matvec); a batched call reads d1.
+	 */
+	float dec_d1;
+	/*
 	 * CHARSIU_NPU3588_FUSE=1: weights packed into slabs in pack order, and a
 	 * decode group whose members' shares lie back to back on every core (q,
 	 * k, v; gate, up: llama.c packs them in that order) runs as ONE pass of
@@ -2401,7 +2406,7 @@ static int run_job_on(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 		}
 		sc.nseg = 0;
 		sc.m = m;
-		sc.d1 = r->d1;
+		sc.d1 = batched ? r->d1 : &r->dec_d1;
 		/* the diagonal's pixel s of kernel s * cn + j: see diag_ok */
 		sc.mp = diag ? e0->ks : mp;
 		for (unsigned c = 0; c < r->ncores; c++) {
@@ -2526,17 +2531,35 @@ int npu3588_matvec(struct npu3588 *r, const struct npu_tensor *t,
 		r->refused++;
 		return -1;
 	}
+	/*
+	 * THE HEAD'S SUMS AND DEQUANT AS ONE PASS (CHARSIU_NPU3588_FUSE_DEQ,
+	 * as a batched call has them). A call as wide as the head already sums
+	 * on the pool (HOST_POOL), and at one K slice that "sum" is a copy of
+	 * the output into acc, which a second pool pass then read back to
+	 * dequantise. Fused, each group of four goes from the output through
+	 * deq_span's expression straight into y: the same operations in the
+	 * same order, so the same bits, one pool dispatch and one 600 KB copy
+	 * fewer a token on Qwen3. A narrow call keeps its two serial passes.
+	 */
+	r->fuse_now = r->fuse_deq && r->hostpool && e->n >= HOST_POOL_ITEMS * 4 &&
+		      npu_out8_mode() <= 0;
+	r->fys[0] = y;
+	r->dec_d1 = a->d1;
 	if (run_job(r, &e, 1, a->q1, 0, 1, 0)) {
+		r->fuse_now = 0;
 		r->refused++;
 		return -1;
 	}
-	if (r->hostpool && e->n >= HOST_POOL_ITEMS * 4) {
+	if (r->fuse_now) {
+		/* y is written */
+	} else if (r->hostpool && e->n >= HOST_POOL_ITEMS * 4) {
 		struct deq1_ctx dc = { e, r->acc, a->d1, y };
 
 		charsiu_parallel_for(deq1_items, &dc, (e->n + DEQ1_CHUNK - 1) / DEQ1_CHUNK);
 	} else {
 		dequant_row(e, r->acc, a->d1, y);
 	}
+	r->fuse_now = 0;
 	r->calls++;
 	r->rows++;
 	return 0;
