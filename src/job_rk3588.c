@@ -135,6 +135,40 @@ void rk3588_pack_weights(const struct rk3588_mm *mm, const uint8_t *B, uint8_t *
 				}
 }
 
+/*
+ * One group of 32 output channels of one K slice, straight from the int8
+ * codes (q, rows `stride` apart; NULL when nrows is 0). For the shape
+ * npu3588.c's ent_pack hands rk3588_pack_weights -- n = 32, k = kp, a multiple of
+ * 32, B = q + 0x80 with 0x80 in the padding -- that packer reduces to
+ *
+ *   out[(i1 * 32 + o) * 32 + i2] = B[o * kp + i1 * 32 + i2] - 0x80
+ *
+ * every branch of it the B one, and B - 0x80 is the code itself: the byte is
+ * q[row][k0 + i1 * 32 + i2], and 0 for a padded column (kw .. kp) or a padded
+ * row (n .. np). So a group is kp / 32 blocks of 32 rows by 32 bytes, each a
+ * memcpy, and every byte of the group's 32 * kp is written: nothing needs the
+ * buffer zeroed first. tests/rk3588_pack_group.c holds this to the reference
+ * packer byte for byte over ragged K, ragged N and both core splits.
+ */
+void rk3588_pack_group(const int8_t *q, size_t stride, unsigned nrows,
+		       unsigned k0, unsigned kw, unsigned kp, uint8_t *dst)
+{
+	for (unsigned i1 = 0; i1 < kp / 32; i1++) {
+		unsigned c = i1 * 32;
+		unsigned take = c >= kw ? 0 : kw - c < 32 ? kw - c : 32;
+
+		for (unsigned o = 0; o < 32; o++, dst += 32) {
+			if (o < nrows && take == 32) {
+				memcpy(dst, q + (size_t)o * stride + k0 + c, 32);
+				continue;
+			}
+			memset(dst, 0, 32);
+			if (o < nrows && take)
+				memcpy(dst, q + (size_t)o * stride + k0 + c, take);
+		}
+	}
+}
+
 /* rkt_fill_biases with truncate_bits = 0 */
 void rk3588_fill_bias(const struct rk3588_mm *mm, const uint8_t *B,
 		      const int32_t *bias, int32_t *out)

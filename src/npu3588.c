@@ -1387,34 +1387,101 @@ static void ent_split(const struct npu3588 *r, struct r88_ent *e)
 	ent_split_cpu(r, e);
 }
 
+/* the items of one tensor's pack: (core, slice, group of 32), all cores */
+struct wpack_ctx {
+	const struct r88_ent *e;
+	const int8_t *q;
+	unsigned ncores;
+	uint64_t first[NPU3588_CORES_MAX + 1];   /* item index where core c starts */
+	int ref;                                 /* CHARSIU_NPU3588_PACK_REF */
+};
+
+static void wpack_items(void *v, uint64_t i0, uint64_t n)
+{
+	const struct wpack_ctx *p = v;
+	const struct r88_ent *e = p->e;
+	uint8_t *B = NULL;
+
+	for (uint64_t it = i0; it < i0 + n; it++) {
+		unsigned c = 0, gpc, s, g, row0, nrows, k0, kw, kp;
+		uint8_t *dst;
+
+		while (it >= p->first[c + 1])
+			c++;
+		gpc = e->cn[c] / 32;
+		s = (unsigned)((it - p->first[c]) / gpc);
+		g = (unsigned)((it - p->first[c]) % gpc) * 32;
+		k0 = slice_k0(e, s);
+		kw = slice_kw(e, s);
+		kp = slice_kp(e, s);
+		row0 = e->c0[c] + g;
+		nrows = row0 >= e->n ? 0 : e->n - row0 < 32 ? e->n - row0 : 32;
+		dst = (uint8_t *)e->w[c].map + slice_woff(e, c, s) + (size_t)g * kp;
+		if (!p->ref) {
+			rk3588_pack_group(nrows ? p->q + (size_t)row0 * e->k : NULL,
+					  e->k, nrows, k0, kw, kp, dst);
+			continue;
+		}
+		/* the control: the reference packer, a group at a time, as before */
+		{
+			struct rk3588_mm mm = { .w = 1, .h = 4, .k = kp, .n = 32, .out_i32 = 1 };
+
+			if (!B && !(B = malloc((size_t)32 * e->kslice)))
+				abort();
+			for (unsigned o = 0; o < 32; o++) {
+				uint8_t *b = B + (size_t)o * kp;
+
+				if (o < nrows) {
+					const int8_t *q = p->q + (size_t)(row0 + o) * e->k + k0;
+
+					for (unsigned i = 0; i < kw; i++)
+						b[i] = (uint8_t)(q[i] + 0x80);
+					memset(b + kw, 0x80, kp - kw);
+				} else {
+					memset(b, 0x80, kp);
+				}
+			}
+			rk3588_pack_weights(&mm, B, dst);
+		}
+	}
+	free(B);
+}
+
 /*
  * Pack once, a core's share on that core's fd. Slice s holds columns
  * k0 .. k0 + kw of the core's rows, zero padded to kp and N padded to np with
  * zero rows, in rocket-userspace's tile layout. A group of 32 output channels
  * is 32 * kp contiguous bytes there, so a tile of any multiple of 32 channels
  * at local channel n0 is the range starting n0 * kp: which tile width a call
- * picks does not move a byte. rk3588_pack_weights is the packer the layout
- * test holds to rocket-userspace's positions, run a group of 32 at a time so
- * the staging copy is 32 rows and not the tensor.
+ * picks does not move a byte. rk3588_pack_group writes a group; the groups of
+ * every core and slice fan out over the host pool, each to its own bytes.
+ * CHARSIU_NPU3588_PACK_REF=1 is the control: rk3588_pack_weights, the packer
+ * the layout test holds to rocket-userspace's positions, over a memset buffer.
  */
 static int ent_pack(struct npu3588 *r, struct r88_ent *e)
 {
 	const struct npu_tensor *t = e->t;
-	uint8_t *B;
+	struct wpack_ctx wp;
+	static int ref = -1;
 
+	if (ref < 0)
+		ref = charsiu_env_flag("CHARSIU_NPU3588_PACK_REF", 0);
 	e->n = (unsigned)t->n;
 	e->k = (unsigned)t->k;
 	e->np = ALIGN_UP(e->n, 32u);
 	e->kslice = r->kslice;
 	e->ks = (e->k + e->kslice - 1) / e->kslice;
 	ent_split(r, e);
-	B = malloc((size_t)32 * e->kslice);
-	if (!B)
-		return -1;
+	memset(&wp, 0, sizeof(wp));
+	wp.e = e;
+	wp.q = t->q;
+	wp.ncores = r->ncores;
+	wp.ref = ref;
 	for (unsigned c = 0; c < r->ncores; c++) {
 		struct r88_core *core = &r->core[c];
 		size_t total = 0;
 
+		wp.first[c + 1] = wp.first[c] + (uint64_t)(e->cn[c] / 32) * e->ks;
 		if (!e->cn[c])
 			continue;
 		for (unsigned s = 0; s < e->ks; s++)
@@ -1456,38 +1523,16 @@ static int ent_pack(struct npu3588 *r, struct r88_ent *e)
 			if (hw_prep(r, core, &e->w[c], WAIT_NS))
 				goto fail;
 		}
-		memset(e->w[c].map, 0, e->w[c].size);
-		for (unsigned s = 0; s < e->ks; s++) {
-			unsigned k0 = slice_k0(e, s), kw = slice_kw(e, s), kp = slice_kp(e, s);
-			uint8_t *dst = (uint8_t *)e->w[c].map + slice_woff(e, c, s);
-			struct rk3588_mm mm = { .w = 1, .h = 4, .k = kp, .n = 32, .out_i32 = 1 };
-
-			for (unsigned g = 0; g < e->cn[c]; g += 32) {
-				for (unsigned o = 0; o < 32; o++) {
-					uint8_t *b = B + (size_t)o * kp;
-					unsigned row = e->c0[c] + g + o;
-
-					if (row < e->n) {
-						const int8_t *q = t->q + (size_t)row * e->k + k0;
-
-						for (unsigned i = 0; i < kw; i++)
-							b[i] = (uint8_t)(q[i] + 0x80);
-						memset(b + kw, 0x80, kp - kw);
-					} else {
-						memset(b, 0x80, kp);
-					}
-				}
-				rk3588_pack_weights(&mm, B, dst + (size_t)g * kp);
-			}
-		}
-		if (!e->sub[c])
-			hw_fini(r, core, &e->w[c]);
+		if (ref)
+			memset(e->w[c].map, 0, e->w[c].size);
 	}
-	free(B);
+	charsiu_parallel_for(wpack_items, &wp, wp.first[r->ncores]);
+	for (unsigned c = 0; c < r->ncores; c++)
+		if (e->cn[c] && !e->sub[c])
+			hw_fini(r, &r->core[c], &e->w[c]);
 	r->packed++;
 	return 0;
 fail:
-	free(B);
 	for (unsigned c = 0; c < r->ncores; c++) {
 		if (e->sub[c])
 			memset(&e->w[c], 0, sizeof(e->w[c]));

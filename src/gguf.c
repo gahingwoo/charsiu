@@ -2013,6 +2013,16 @@ void gguf_matvec(const struct gguf_tensor *w, const struct charsiu_act *a,
 	}
 }
 
+/* CHARSIU_ROW_F32_SCALAR=1: gguf_row_f32's scalar loops, the control */
+static int row_f32_scalar(void)
+{
+	static int v = -1;
+
+	if (v < 0)
+		v = charsiu_env_flag("CHARSIU_ROW_F32_SCALAR", 0);
+	return v;
+}
+
 void gguf_row_f32(const struct gguf_tensor *w, uint64_t row, float *dst)
 {
 	uint64_t nc = w->ne[0];
@@ -2036,9 +2046,37 @@ void gguf_row_f32(const struct gguf_tensor *w, uint64_t row, float *dst)
 			dst[i] = bf16_to_float(r[i]);
 		break;
 	}
+	/*
+	 * Q8_0 and Q4_0 are the formats staging dequantises a whole model of
+	 * (npu_tensor_build, a row at a time), and the scalar loops were not
+	 * vectorised by the compiler. The NEON forms compute the same products:
+	 * a small integer converts to float exactly, and d * that is the one
+	 * rounding either way. tests/row_f32_neon.c holds them to the scalar
+	 * loops (CHARSIU_ROW_F32_SCALAR=1) bit for bit.
+	 */
 	case GGML_Q8_0: {
 		const struct block_q8_0 *b = (const void *)(base + row * nc / 32 * 34);
 
+#if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
+		if (!row_f32_scalar()) {
+			for (uint64_t i = 0; i < nc / 32; i++) {
+				float32x4_t d = vdupq_n_f32(half_to_float(b[i].d));
+				float *o = dst + i * 32;
+
+				for (unsigned h = 0; h < 2; h++) {
+					int8x16_t q = vld1q_s8(b[i].qs + h * 16);
+					int16x8_t lo = vmovl_s8(vget_low_s8(q));
+					int16x8_t hi = vmovl_s8(vget_high_s8(q));
+
+					vst1q_f32(o + h * 16 + 0, vmulq_f32(d, vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo)))));
+					vst1q_f32(o + h * 16 + 4, vmulq_f32(d, vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo)))));
+					vst1q_f32(o + h * 16 + 8, vmulq_f32(d, vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi)))));
+					vst1q_f32(o + h * 16 + 12, vmulq_f32(d, vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi)))));
+				}
+			}
+			break;
+		}
+#endif
 		for (uint64_t i = 0; i < nc / 32; i++) {
 			float d = half_to_float(b[i].d);
 
@@ -2050,6 +2088,32 @@ void gguf_row_f32(const struct gguf_tensor *w, uint64_t row, float *dst)
 	case GGML_Q4_0: {
 		const struct block_q4_0 *b = (const void *)(base + row * nc / 32 * 18);
 
+#if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
+		if (!row_f32_scalar()) {
+			const int8x16_t eight = vdupq_n_s8(8);
+
+			for (uint64_t i = 0; i < nc / 32; i++) {
+				float32x4_t d = vdupq_n_f32(half_to_float(b[i].d));
+				uint8x16_t q = vld1q_u8(b[i].qs);
+				int8x16_t nib[2] = {
+					vsubq_s8(vreinterpretq_s8_u8(vandq_u8(q, vdupq_n_u8(0x0f))), eight),
+					vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(q, 4)), eight),
+				};
+				float *o = dst + i * 32;
+
+				for (unsigned h = 0; h < 2; h++) {
+					int16x8_t lo = vmovl_s8(vget_low_s8(nib[h]));
+					int16x8_t hi = vmovl_s8(vget_high_s8(nib[h]));
+
+					vst1q_f32(o + h * 16 + 0, vmulq_f32(d, vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo)))));
+					vst1q_f32(o + h * 16 + 4, vmulq_f32(d, vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo)))));
+					vst1q_f32(o + h * 16 + 8, vmulq_f32(d, vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi)))));
+					vst1q_f32(o + h * 16 + 12, vmulq_f32(d, vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi)))));
+				}
+			}
+			break;
+		}
+#endif
 		for (uint64_t i = 0; i < nc / 32; i++) {
 			float d = half_to_float(b[i].d);
 

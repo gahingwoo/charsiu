@@ -528,6 +528,10 @@ static void quant_rows(void *vc, uint64_t r0, uint64_t nr)
 	const int pk = c->pk;
 	double se = 0.0, sw = 0.0;
 	float *row = malloc((size_t)k * sizeof(float));
+#if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
+	const int fast8 = bits == 8 && ngrp == 1 && !pk && !rms && qmax == 127.0f &&
+			  !charsiu_env_flag("CHARSIU_QUANT8_SCALAR", 0);
+#endif
 
 	if (!row)
 		return;
@@ -539,6 +543,61 @@ static void quant_rows(void *vc, uint64_t r0, uint64_t nr)
 		if (t->kscale)
 			for (uint64_t i = 0; i < k; i++)
 				row[i] /= t->kscale[i];
+#if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
+		/*
+		 * EIGHT BITS, ONE SCALE A ROW, NO DIAGNOSTIC: the RK3588's every
+		 * tensor, and the bulk of its staging. The same arithmetic as the
+		 * loop below, four lanes at a time: the largest |w| (a max, so the
+		 * order it is taken in cannot change it), d = amax / 127, the
+		 * product w * (1 / d) rounded to nearest, ties to even, which is
+		 * what lrintf does in the default rounding mode and what FCVTNS
+		 * does always, clamped to +-127. tests/quant8_neon.c holds the
+		 * codes, scales and sums to the scalar loop's (CHARSIU_NO_NEON).
+		 */
+		if (fast8) {
+			float32x4_t am = vdupq_n_f32(0.0f);
+			int32x4_t vs = vdupq_n_s32(0);
+			float amax = 0.0f, d, id;
+			uint64_t i = 0;
+
+			for (; i + 4 <= k; i += 4)
+				am = vmaxq_f32(am, vabsq_f32(vld1q_f32(row + i)));
+			amax = vmaxvq_f32(am);
+			for (; i < k; i++)
+				if (fabsf(row[i]) > amax)
+					amax = fabsf(row[i]);
+			d = amax / qmax;
+			id = d != 0.0f ? 1.0f / d : 0.0f;
+			t->scale[r] = d;
+			{
+				const float32x4_t vid = vdupq_n_f32(id);
+				const int32x4_t hi = vdupq_n_s32(127), lo = vdupq_n_s32(-127);
+
+				for (i = 0; i + 8 <= k; i += 8) {
+					int32x4_t a = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(row + i), vid));
+					int32x4_t b = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(row + i + 4), vid));
+					int16x8_t h;
+
+					a = vmaxq_s32(vminq_s32(a, hi), lo);
+					b = vmaxq_s32(vminq_s32(b, hi), lo);
+					vs = vaddq_s32(vs, vaddq_s32(a, b));
+					h = vcombine_s16(vmovn_s32(a), vmovn_s32(b));
+					vst1_s8(dst + i, vmovn_s16(h));
+				}
+				sum = vaddvq_s32(vs);
+				for (; i < k; i++) {
+					int v = (int)lrintf(row[i] * id);
+
+					if (v > 127) v = 127;
+					if (v < -127) v = -127;
+					dst[i] = (int8_t)v;
+					sum += v;
+				}
+			}
+			t->wsum[r] = sum;
+			continue;
+		}
+#endif
 		for (uint64_t g = 0; g < ngrp; g++) {
 		uint64_t lo = g * grp, hi = lo + grp < k ? lo + grp : k;
 		float amax = 0.0f, vmax = 0.0f, d, id;
