@@ -500,6 +500,7 @@ test: $(BUILD)/pack_int4 $(BUILD)/reuse_key $(BUILD)/argmax_fused $(BUILD)/overl
 	./$(BUILD)/act_q1_neon
 	./$(BUILD)/npu3588_host
 	CHARSIU_NPU3588_NEON=0 ./$(BUILD)/npu3588_host
+	CHARSIU_NPU3588_FUSE_DEQ=0 ./$(BUILD)/npu3588_host
 	./tests/rk3588_gemm_bench_sim.sh ./$(BUILD)/rk3588_gemm_bench_sim
 	./tests/corpus_fixed.sh
 	./tests/probe_list.sh
