@@ -589,8 +589,9 @@ int main(int argc, char **argv)
 		else {
 			fprintf(stderr,
 "usage: charsiu_serve MODEL.gguf [--port N] [--host A] [-c CTX] [-t THREADS] [--name NAME]\n"
-"  POST /v1/chat/completions   (stream:true supported)\n"
-"  GET  /v1/models\n");
+"  POST /v1/chat/completions   OpenAI (stream:true supported)\n"
+"  POST /v1/messages           Anthropic (stream:true supported)\n"
+"  GET  /v1/models   GET /health\n");
 			return 2;
 		}
 	}

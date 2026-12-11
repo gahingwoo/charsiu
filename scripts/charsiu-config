@@ -328,7 +328,9 @@ charsiu-config: pick a model, threads, context, and the NPU switches.
   charsiu-config --setup-once the same, but only if it has never been run
   charsiu-config --help       this
 
-  CHARSIU_CONFIG      the file to edit (default /etc/charsiu/config.ini)
+  CHARSIU_CONFIG      the file to edit (default ~/.charsiu/config.ini; when
+                      only /etc/charsiu/config.ini exists, root edits it and
+                      anyone else edits a copy in ~/.charsiu)
   CHARSIU_MODELS_DIR  where to look for models
   CHARSIU_PLAIN=1     no full-screen dialogs, plain text instead
 USAGE
