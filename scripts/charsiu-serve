@@ -31,8 +31,9 @@ for a in "$@"; do
 	case "$a" in
 	-h|--help)
 		echo "usage: charsiu serve [--port N] [--host ADDR] [-c CTX] [--name NAME]"
-		echo "  the model, context and threads come from config.ini; -c here"
-		echo "  overrides the context, CHARSIU_MODEL=FILE serves another file."
+		echo "  the model and context come from config.ini; -c here overrides"
+		echo "  the context, CHARSIU_MODEL=FILE serves another file, and"
+		echo "  CHARSIU_THREADS sets the CPU threads (every CPU without it)."
 		echo "  What the engine takes:"
 		echo
 		exec "$BIN" --help ;;

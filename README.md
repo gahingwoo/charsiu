@@ -67,7 +67,9 @@ then. An install from the installer switches with `charsiu update release`,
 reads `messages`, `system`, `stream`, `max_tokens`, `temperature`, `top_p`,
 `seed` and `stop`, and ignores the rest; `charsiu serve --help` has the list.
 It feeds the prompt one token at a time and does not speculate, so a long
-prompt, and decode on the RK3588, are slower than in `charsiu`.
+prompt is slower than in `charsiu`, and so can decode on the RK3588, where
+speculation gives `charsiu` up to 2.4x on Qwen3-0.6B and about 1.3x on
+Llama-3.2-1B, and nothing on Qwen3-1.7B (r472).
 
 It loads llama, qwen2, qwen3, gemma3, gemma4 and phi3 gguf files (smollm3 loads
 but has never been run), llama.cpp `mmproj` files for vision and whisper.cpp

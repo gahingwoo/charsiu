@@ -544,6 +544,14 @@ static void count_tokens(FILE *f, const char *body, size_t blen)
 		return;
 	}
 	rc = build_prompt(body, body + blen, PROMPT, PROMPT_MAX, &plen);
+	/* the same refusal /v1/messages gives the same body: a count of 0
+	 * for a request the server would not answer said it was fine */
+	if (rc == P_NO_MESSAGES || rc == P_EMPTY) {
+		send_err(f, "400 Bad Request", 1, "invalid_request_error", NULL,
+			 rc == P_NO_MESSAGES ? "the request has no messages array"
+					     : "messages has no text in it");
+		return;
+	}
 	if (rc == P_OK)
 		n = tokenizer_encode(M.tk, PROMPT, 1, IDS, IDS_MAX);
 	if (rc == P_TOO_LONG || n < 0) {
