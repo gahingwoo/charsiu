@@ -70,6 +70,16 @@ glibc=$(find "$PKG" -type f -perm -u+x -exec sh -c \
 [ -n "$glibc" ] || { echo "mkdeb: no GLIBC version found in the binaries" >&2; exit 1; }
 
 size=$(du -sk "$PKG" | cut -f1)
+# WHICH CHIPS, FROM THE TREE, not from a sentence written once: the RK3588
+# backend is on dev before stable, and a stable package that named it would
+# install on an RK3588 and run on the CPU.
+if [ -f src/npu3588.c ]; then
+	CHIPS="RK3576 and RK3588 NPUs"
+	KNEED="a kernel with the rocket NPU driver (mainline for RK3588; for\n RK3576, Armbian's edge kernel carries the series)"
+else
+	CHIPS="RK3576 NPU"
+	KNEED="a kernel with RK3576 NPU support (Armbian's edge kernel carries\n the series)"
+fi
 cat > "$PKG/DEBIAN/control" <<EOF
 Package: charsiu
 Version: $VER
@@ -81,10 +91,11 @@ Recommends: curl | wget, whiptail
 Section: utils
 Priority: optional
 Homepage: https://github.com/gahingwoo/charsiu
-Description: open LLM runtime for the Rockchip RK3576 NPU
- Runs GGUF language models on the RK3576 NPU through the mainline rocket
- driver (/dev/accel), with no vendor runtime in the path. It needs a kernel
- with RK3576 NPU support. Models are not included; fetch one with
+Description: open LLM runtime for the Rockchip $CHIPS
+ Runs GGUF language models on the Rockchip $CHIPS through the
+ mainline rocket driver (/dev/accel), with no vendor runtime in the path.
+ It needs $(printf "$KNEED"),
+ and the user in group render. Models are not included; fetch one with
  "charsiu pull".
  .
  Built from commit $commit, channel $CHANNEL.
@@ -92,6 +103,11 @@ EOF
 printf '/etc/charsiu/config.ini\n' > "$PKG/DEBIAN/conffiles"
 # A .deb does not run the installer, so apply the udev rules it ships now
 # rather than at the next boot.
+#
+# AND SAY WHO CANNOT OPEN THE NPU. /dev/accel is root and group render; a
+# package cannot know which user it is for and has no business adding anyone
+# to a group, but under `sudo apt install` SUDO_USER is that user, and a line
+# here is the difference between the NPU and a silent CPU run.
 cat > "$PKG/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e
@@ -99,6 +115,13 @@ if [ "$1" = configure ] && command -v udevadm >/dev/null 2>&1; then
 	udevadm control --reload || true
 	udevadm trigger --sysname-match=cpu_dma_latency || true
 	udevadm trigger --subsystem-match=devfreq || true
+fi
+if [ "$1" = configure ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+	case " $(id -nG "$SUDO_USER" 2>/dev/null) " in
+	*" render "*) ;;
+	*) echo "charsiu: $SUDO_USER is not in group render, so charsiu runs on the CPU for $SUDO_USER." >&2
+	   echo "charsiu: to fix it:  sudo usermod -aG render $SUDO_USER   (then log in again)" >&2 ;;
+	esac
 fi
 EOF
 chmod 0755 "$PKG/DEBIAN/postinst"

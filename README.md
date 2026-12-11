@@ -125,7 +125,11 @@ curl -fsSL https://raw.githubusercontent.com/gahingwoo/charsiu/stable/scripts/ch
 ```
 
 It builds charsiu, checks the kernel can drive the NPU, fetches a model and
-asks it something (`--dry-run` changes nothing).
+asks it something (`--dry-run` changes nothing). Anything that keeps charsiu
+off the NPU (no driver, a blacklisted module, a user outside the `render`
+group, an RK3588 kernel without NPU DVFS) is named with the command that fixes
+it. On an RK3588 it offers the `dev` channel while `stable` has no RK3588 NPU
+path.
 
 | System | How |
 |---|---|
