@@ -1186,7 +1186,21 @@ static void pool_start(int nthreads)
 		 * on an A53. Caller narrow, pool wide is the column that won
 		 * both.
 		 */
-		if ((!pspec || !*pspec) && g_cpus_autopinned &&
+		/*
+		 * EXCEPT ON THE RK3588, where decode is NOT one thread's
+		 * work: the host pool takes every call's slice sums and
+		 * dequant, so a worker on an A55 holds each token. r456,
+		 * TaishanPi 4M, Qwen3-0.6B, -t 4, no taskset: 29.0-29.5
+		 * tok/s with the workers on all eight CPUs, 31.6-31.8 under
+		 * taskset -c 4-7, prompt 294-296 ms either way. There the
+		 * workers keep the caller's fast cluster and a prompt widens
+		 * them to the process mask (pool_prefill), as before.
+		 * CHARSIU_POOL_FAST=0 hands them the whole machine back.
+		 */
+		int keep_fast = charsiu_env_flag("CHARSIU_POOL_FAST",
+				charsiu_soc(NULL, 0) == CHARSIU_SOC_RK3588);
+
+		if ((!pspec || !*pspec) && g_cpus_autopinned && !keep_fast &&
 		    CPU_COUNT(&g_cpus_inherited) > 0) {
 			for (long i = 0; i < g_pool.nw; i++)
 				bad |= pthread_setaffinity_np(
