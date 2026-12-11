@@ -1133,6 +1133,8 @@ SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 npu_why() {
 	_r="${CHARSIU_SOC_ROOT:-}"
 	NPU_KIND=kernel; NPU_FIX="sh $SELF --kernel"
+	# a rehearsal's tree is deleted on the way out; name one that stays
+	[ -n "${CHARSIU_DRY_SRC:-}" ] && NPU_FIX="curl -fsSL $CHARSIU_SELF_URL | sh -s -- --kernel"
 	if [ -d "$_r/sys/module/rknpu" ]; then
 		NPU_WHY="this kernel runs Rockchip's vendor NPU driver (rknpu).
 charsiu needs the mainline rocket driver instead, which Armbian's
