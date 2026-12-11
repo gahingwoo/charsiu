@@ -896,7 +896,13 @@ $("step_${next}_why")" "Continue" "Later" || return 1
 # ---------------------------------------------------------------------------
 home() {
 	h_last=""
+	# a newer release, asked about at most once a day, in the background;
+	# the line appears from the cache, so the first screen never waits
+	UC=$(find_bin charsiu-update-check)
+	[ -n "$UC" ] && "$UC" --kick
 	while :; do
+		news=""
+		[ -n "$UC" ] && news=$("$UC" --notice)
 		m=$(active)
 		if [ -n "$m" ]; then
 			mline="$(stem "$m") ($(human_mb "$(size_mb "$m")"))"
@@ -913,13 +919,15 @@ home() {
 		sel=$(ui_pick -t "$ht" -d "${h_last:-$def}" -o Select -b Exit \
 "Board    $(board_line)
 Model    $mline
-Runs on  $(runs_on)" \
+Runs on  $(runs_on)${news:+
+
+New: $news}" \
 			Chat     "$chat_d" \
 			Models   "choose, download or remove a model" \
 			Settings "NPU, conversation length, advanced" \
 			Doctor   "check this board and fix problems" \
 			API      "let other programs use the model" \
-			Update   "get the newest charsiu" \
+			Update   "$( [ -n "$news" ] && echo "a newer charsiu is out: get it" || echo "get the newest charsiu")" \
 			About    "what this is, where files are, commands") || return 0
 		h_last=$sel
 		case "$sel" in

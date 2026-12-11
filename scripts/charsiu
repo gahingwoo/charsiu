@@ -64,6 +64,19 @@ SYSMODELS=$CHARSIU_SYS_MODELS
 have_model() { [ -n "$(all_models | head -1)" ]; }
 configured() { m=$(ini_get model path); [ -n "$m" ] && [ -f "$m" ]; }
 
+# update_notice: one line on stderr when a newer charsiu is known, for a
+# person at a terminal only. Scripts, pipes and `charsiu serve` never see it,
+# and the check itself runs in the background at most once a day.
+update_notice() {
+	[ -t 0 ] && [ -t 2 ] || return 0
+	_uc=$(find_bin charsiu-update-check)
+	[ -n "$_uc" ] || return 0
+	"$_uc" --kick
+	_un=$("$_uc" --notice)
+	[ -n "$_un" ] && echo "charsiu: $_un" >&2
+	return 0
+}
+
 usage() {
 cat <<USAGE
 charsiu $VERSION, an open LLM runtime for the RK3576 NPU
@@ -110,7 +123,7 @@ case "${1:-}" in
 -V|--version)    echo "charsiu $VERSION"; exit 0 ;;
 setup)           _b=$(need_bin charsiu-config) || exit; exec "$_b" --setup ;;
 config)          shift; _b=$(need_bin charsiu-config) || exit; exec "$_b" "$@" ;;
-chat)            shift; _b=$(need_bin charsiu-runner) || exit; exec "$_b" "$@" ;;
+chat)            shift; update_notice; _b=$(need_bin charsiu-runner) || exit; exec "$_b" "$@" ;;
 update)          shift; _b=$(need_bin charsiu-update) || exit; exec "$_b" "$@" ;;
 doctor)          shift; _b=$(need_bin charsiu-doctor) || exit; exec "$_b" "$@" ;;
 pull)            shift
@@ -145,7 +158,7 @@ fi
 # does not change that decision, only how the screen is drawn.
 if [ $# -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then
 	case "$(ini_get ui start)" in
-	chat) ;;
+	chat) update_notice ;;
 	*) _b=$(need_bin charsiu-config) || exit; exec "$_b" ;;
 	esac
 fi

@@ -1,0 +1,124 @@
+#!/bin/sh
+# Copyright (c) 2026 Jiaxing Hu <gahing@gahingwoo.com>
+# SPDX-License-Identifier: GPL-2.0
+#
+# charsiu-update-check: is there a newer charsiu than the one installed?
+# Not meant to be run by hand; the home screen and the front door call it.
+#
+#   charsiu-update-check --kick     if the answer is over a day old, ask again
+#                                   in the background, and return at once
+#   charsiu-update-check --notice   one line if a newer charsiu is known,
+#                                   nothing otherwise; reads only the cache
+#   charsiu-update-check --refresh  ask now (what --kick runs), silently
+#
+# WHAT IT SENDS. One HTTPS GET to GitHub's API for the head commit of the
+# configured channel's branch, with curl's or wget's own User-Agent and
+# nothing else: no install id, no board, no version. The answer is the
+# branch's commit hash.
+#
+# WHAT IT COMPARES. The installed commit is the one the installer wrote to
+# /opt/charsiu/COMMIT (git describe, or the 12 characters a tarball install
+# recorded). A tree built with local edits ("-dirty"), an install that could
+# not name its commit, and a source checkout run in place are not asked
+# about: there is nothing honest to compare them with.
+#
+# IT NEVER DELAYS AND NEVER COMPLAINS. --kick forks and returns; --refresh
+# writes nothing on any failure (offline, rate limited, no curl), so the old
+# answer stands until a real one replaces it; --notice reads a small file.
+#
+# [update] check = no in config.ini turns all of it off.
+#
+# The cache is ~/.charsiu/update-check:
+#   checked <epoch seconds>
+#   channel <stable|dev>
+#   remote  <40 hex>
+set -u
+
+CHARSIU_HERE=$(dirname "$0")
+for _l in ${CHARSIU_LIB:+"$CHARSIU_LIB/charsiu-lib.sh"} \
+	  "$CHARSIU_HERE/charsiu-lib.sh" \
+	  "$CHARSIU_HERE/../scripts/charsiu-lib.sh" \
+	  "$CHARSIU_HERE/../../opt/charsiu/charsiu-lib.sh" \
+	  /opt/charsiu/charsiu-lib.sh; do
+	[ -r "$_l" ] && { . "$_l"; break; }
+done
+command -v ini_get >/dev/null 2>&1 || exit 0
+
+CONF=$(charsiu_conf)
+CACHE="$CHARSIU_HOME/update-check"
+API="${CHARSIU_UPDATE_API:-https://api.github.com/repos/gahingwoo/charsiu}"
+DAY=${CHARSIU_UPDATE_EVERY:-86400}
+NOW=${CHARSIU_NOW:-$(date +%s)}
+
+case "$(ini_get update check)" in no|0|false|off) exit 0 ;; esac
+CHANNEL=$(ini_get update channel); : "${CHANNEL:=stable}"
+case "$CHANNEL" in *[!A-Za-z0-9._-]*|"") exit 0 ;; esac
+
+# installed: the installed commit's hash prefix, or nothing to compare.
+installed() {
+	for _f in ${CHARSIU_COMMIT_FILE:+"$CHARSIU_COMMIT_FILE"} \
+		  "$CHARSIU_HERE/../../opt/charsiu/COMMIT" "$CHARSIU_SYS_LIB/COMMIT"; do
+		[ -r "$_f" ] || continue
+		_c=$(head -1 "$_f")
+		case "$_c" in *-dirty|unknown|"") return 0 ;; esac
+		# git describe: v0.2.0-119-g98b403af8de0 -> 98b403af8de0
+		case "$_c" in *-g[0-9a-f]*) _c=${_c##*-g} ;; esac
+		case "$_c" in *[!0-9a-f]*) return 0 ;; esac
+		[ ${#_c} -ge 7 ] && echo "$_c"
+		return 0
+	done
+}
+
+cache_get() { [ -r "$CACHE" ] && awk -v k="$1" '$1 == k { print $2; exit }' "$CACHE"; }
+
+refresh() {
+	[ -n "$(installed)" ] || return 0
+	case "$(command -v curl || command -v wget)" in
+	*curl) _r=$(curl -fsSL --max-time 15 -H 'Accept: application/vnd.github.sha' \
+			"$API/commits/$CHANNEL" 2>/dev/null) || return 0 ;;
+	*wget) _r=$(wget -qO- -T 15 --header='Accept: application/vnd.github.sha' \
+			"$API/commits/$CHANNEL" 2>/dev/null) || return 0 ;;
+	*) return 0 ;;
+	esac
+	_r=$(printf '%s\n' "$_r" | head -1)
+	case "$_r" in *[!0-9a-f]*|"") return 0 ;; esac
+	[ ${#_r} = 40 ] || return 0
+	mkdir -p "$CHARSIU_HOME" 2>/dev/null || return 0
+	printf 'checked %s\nchannel %s\nremote %s\n' "$NOW" "$CHANNEL" "$_r" \
+		> "$CACHE.$$" 2>/dev/null && mv "$CACHE.$$" "$CACHE" 2>/dev/null
+	rm -f "$CACHE.$$" 2>/dev/null
+	return 0
+}
+
+stale() {
+	_t=$(cache_get checked)
+	case "$_t" in ''|*[!0-9]*) return 0 ;; esac
+	[ "$(cache_get channel)" = "$CHANNEL" ] || return 0
+	[ $((NOW - _t)) -ge "$DAY" ]
+}
+
+notice() {
+	_l=$(installed); [ -n "$_l" ] || return 0
+	[ "$(cache_get channel)" = "$CHANNEL" ] || return 0
+	_r=$(cache_get remote)
+	[ -n "$_r" ] || return 0
+	case "$_r" in "$_l"*) return 0 ;; esac
+	if command -v dpkg-query >/dev/null 2>&1 \
+	   && dpkg-query -W -f='${Status}' charsiu 2>/dev/null | grep -q 'install ok installed'; then
+		echo "a newer charsiu is available ($CHANNEL): update the charsiu package with apt"
+	else
+		echo "a newer charsiu is available ($CHANNEL): charsiu update"
+	fi
+}
+
+case "${1:-}" in
+--notice)  notice ;;
+--refresh) refresh ;;
+--kick)
+	stale || exit 0
+	# detached, every descriptor closed, so a caller capturing our output
+	# does not wait for the network
+	( refresh ) </dev/null >/dev/null 2>&1 &
+	;;
+esac
+exit 0
