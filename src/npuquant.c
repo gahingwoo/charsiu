@@ -122,28 +122,73 @@ static int w4_env(void)
 }
 
 /*
- * "0-2", or "4": is this tensor's block inside that range?
+ * "0-2", or "4", or a comma list of those ("1,3-4,27"): is this tensor's
+ * block inside one of the ranges?
  *
  * UNSET OR EMPTY MEANS NO, NOT YES. Two knobs read this and both would be
  * dangerous if an unparseable range quietly meant "everything": one of them
- * decides a tensor's WIDTH.
+ * decides a tensor's WIDTH. A list item that does not parse ends the list
+ * there, so it can only ever select fewer layers, never more.
  *
  * A tensor with no "blk.<n>." in its name is not a layer and is never in range.
  */
 static int layer_in_range(const char *spec, const char *name)
 {
 	const char *b = name ? strstr(name, "blk.") : NULL;
+	const char *p = spec;
 	char *end;
 	long lo, hi, ln;
 
 	if (!spec || !*spec || !b)
 		return 0;
-	lo = strtol(spec, &end, 10);
-	if (end == spec)
-		return 0;
-	hi = *end == '-' ? strtol(end + 1, NULL, 10) : lo;
 	ln = strtol(b + 4, NULL, 10);
-	return ln >= lo && ln <= hi;
+	for (;;) {
+		lo = strtol(p, &end, 10);
+		if (end == p)
+			return 0;
+		hi = lo;
+		if (*end == '-') {
+			p = end + 1;
+			hi = strtol(p, &end, 10);
+			if (end == p)
+				return 0;
+		}
+		if (ln >= lo && ln <= hi)
+			return 1;
+		if (*end != ',')
+			return 0;
+		p = end + 1;
+	}
+}
+
+/*
+ * CHARSIU_NPU_INT8_ONLY narrows CHARSIU_NPU_INT8_LAYERS to the tensors whose
+ * name contains one of a comma list of substrings ("attn_v,ffn_down"), so a
+ * budget can be spent on projections rather than on whole blocks. Unset or
+ * empty: every tensor in range, which is what INT8_LAYERS always meant.
+ */
+static int name_in_list(const char *list, const char *name)
+{
+	const char *p = list;
+
+	if (!list || !*list)
+		return 1;
+	while (*p) {
+		const char *c = strchr(p, ',');
+		size_t n = c ? (size_t)(c - p) : strlen(p);
+		char buf[64];
+
+		if (n > 0 && n < sizeof(buf)) {
+			memcpy(buf, p, n);
+			buf[n] = 0;
+			if (strstr(name, buf))
+				return 1;
+		}
+		if (!c)
+			break;
+		p = c + 1;
+	}
+	return 0;
 }
 
 int npu_q_packed(void)
@@ -1385,7 +1430,8 @@ int npu_tensor_build(struct npu_tensor *t, const struct gguf_tensor *w)
 	 * so it costs a byte a code throughout, which is what all int8 costs.
 	 */
 	if (bits == 4 && layer_in_range(getenv("CHARSIU_NPU_INT8_LAYERS"),
-					w->name))
+					w->name) &&
+	    name_in_list(getenv("CHARSIU_NPU_INT8_ONLY"), w->name))
 		bits = 8;
 	uint64_t grp = getenv("CHARSIU_NPU_W4_GROUP")
 		? (uint64_t)atoi(getenv("CHARSIU_NPU_W4_GROUP")) : k;
@@ -2565,7 +2611,15 @@ void npu_matvec(const struct npu_tensor *t, const struct charsiu_act *a,
 		 * at all, since spreading an eight bit activation's range is
 		 * what destroyed it here.
 		 */
-		if (charsiu_env_flag("CHARSIU_NPU_A16", 0)) {
+		/*
+		 * CHARSIU_NPU_A16_W4 (desk only) is A16 for the four bit
+		 * tensors and the plain eight bit activation for the rest,
+		 * which is what the board computes under INT8_LAYERS: its int4
+		 * device reads a 16 bit activation and the second, eight bit
+		 * device runs exact8 on charsiu_act_q1's codes.
+		 */
+		if (charsiu_env_flag("CHARSIU_NPU_A16", 0) ||
+		    (pk && charsiu_env_flag("CHARSIU_NPU_A16_W4", 0))) {
 			for (uint64_t g = 0; g < ngrp; g++) {
 				uint64_t lo = g * grp;
 				uint64_t len = lo + grp < t->k ? grp : t->k - lo;
