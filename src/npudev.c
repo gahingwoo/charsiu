@@ -2580,7 +2580,10 @@ static void qos_hold(struct charsiu_npu *g, int say)
 		if (say)
 			fprintf(stderr, "charsiu NPU: could not hold "
 				"/dev/cpu_dma_latency (%s); deep idle stays "
-				"allowed, which costs about a quarter of decode\n",
+				"allowed, which cost 6%% (TaishanPi 3M) to 19%% "
+				"(CM5) of decode where measured; "
+				"60-charsiu-cpu-dma-latency.rules gives it to "
+				"the render group\n",
 				strerror(err));
 	}
 }
@@ -5561,15 +5564,25 @@ gathered:
 					g->slow_worst_n = (unsigned)e->t->n;
 				}
 			}
+			/*
+			 * SUSTAINED, NOT ONE CALL. r458 (TaishanPi 3M): this
+			 * printed on 20 of 72 runs from 0-75 slow submits of
+			 * about 45k, while the runs averaged 9-10 GB/s; a
+			 * 1 MB tensor trips the floor on a 0.3 ms CPU hiccup.
+			 * Now it speaks once at least 16 submits, and one in
+			 * 200 of them, have come in under the floor.
+			 */
 			if (!g->slowed && gbs < g->min_gbs &&
-			    g->submits > g->n_ent * 2) {
+			    g->submits > g->n_ent * 2 && g->slow_n >= 16 &&
+			    g->slow_n * 200 >= g->submits) {
 				g->slowed = 1;
 				fprintf(stderr,
-					"charsiu: the NPU is SLOW, %.2f GB/s at "
-					"K=%u N=%u -- correct but degraded, and "
-					"nothing is being retired\n",
-					gbs, (unsigned)e->t->k,
-					(unsigned)e->t->n);
+					"charsiu: the NPU is SLOW, %lu of %lu "
+					"submits under %.1f GB/s, the last %.2f "
+					"at K=%u N=%u -- correct but degraded, "
+					"and nothing is being retired\n",
+					g->slow_n, g->submits, g->min_gbs, gbs,
+					(unsigned)e->t->k, (unsigned)e->t->n);
 			}
 		}
 	}
