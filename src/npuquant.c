@@ -163,6 +163,72 @@ static int layer_in_range(const char *spec, const char *name)
 }
 
 /*
+ * CHARSIU_NPU_INT8_LAYERS, the whole spec: a comma list of items, each a
+ * block range with an optional ":name+name" that narrows that item to the
+ * tensors whose name contains one of those substrings.
+ *
+ *   "0-1"                      every tensor of blocks 0 and 1, as always
+ *   "0-6:ffn_down,14-27:attn"  down in 0-6, all four attention matrices in
+ *                              14-27
+ *
+ * Without a ':' anywhere this is exactly layer_in_range's answer, so every
+ * spec written before it means what it meant. An item that does not parse
+ * ends the list there: it can only select fewer tensors, never more.
+ */
+static int int8_spec_match(const char *spec, const char *name)
+{
+	const char *b = name ? strstr(name, "blk.") : NULL;
+	const char *p = spec;
+	char *end;
+	long lo, hi, ln;
+
+	if (!spec || !*spec || !b)
+		return 0;
+	ln = strtol(b + 4, NULL, 10);
+	for (;;) {
+		int in;
+
+		lo = strtol(p, &end, 10);
+		if (end == p)
+			return 0;
+		hi = lo;
+		if (*end == '-') {
+			p = end + 1;
+			hi = strtol(p, &end, 10);
+			if (end == p)
+				return 0;
+		}
+		in = ln >= lo && ln <= hi;
+		p = end;
+		if (*p == ':') {
+			int hit = 0;
+
+			p++;
+			while (*p && *p != ',') {
+				size_t n = strcspn(p, "+,");
+				char buf[64];
+
+				if (n > 0 && n < sizeof(buf)) {
+					memcpy(buf, p, n);
+					buf[n] = 0;
+					if (strstr(name, buf))
+						hit = 1;
+				}
+				p += n;
+				if (*p == '+')
+					p++;
+			}
+			in = in && hit;
+		}
+		if (in)
+			return 1;
+		if (*p != ',')
+			return 0;
+		p++;
+	}
+}
+
+/*
  * CHARSIU_NPU_INT8_ONLY narrows CHARSIU_NPU_INT8_LAYERS to the tensors whose
  * name contains one of a comma list of substrings ("attn_v,ffn_down"), so a
  * budget can be spent on projections rather than on whole blocks. Unset or
@@ -1368,8 +1434,8 @@ int npu_tensor_build(struct npu_tensor *t, const struct gguf_tensor *w)
 	 * CHARSIU_NPU_W4_ONLY expresses the same mix but unpacks EVERY tensor,
 	 * so it costs a byte a code throughout, which is what all int8 costs.
 	 */
-	if (bits == 4 && layer_in_range(getenv("CHARSIU_NPU_INT8_LAYERS"),
-					w->name) &&
+	if (bits == 4 && int8_spec_match(getenv("CHARSIU_NPU_INT8_LAYERS"),
+					 w->name) &&
 	    name_in_list(getenv("CHARSIU_NPU_INT8_ONLY"), w->name))
 		bits = 8;
 	uint64_t grp = getenv("CHARSIU_NPU_W4_GROUP")
