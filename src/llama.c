@@ -11468,6 +11468,25 @@ int llama_prefill_chunk_cap(const struct llama_model *m)
 	return cap < 2 ? 2 : (int)cap;
 }
 
+/*
+ * r456, TaishanPi 4M, Qwen3-0.6B / Llama-3.2-1B / Qwen3-1.7B, text the same
+ * in every arm: chunks of 128 against 80 take 164 tokens from 80+80+4 to
+ * 128+36, -3.5%, -5.6%, -6%; 325 tokens -4% and -7%; 160 loses at every
+ * length (2 jobs for its 160 rows, and a 4 or 8 row tail). The rows of a job
+ * are npu3588_rows_a_job, NPU3588_MMAX or fewer for a wide K slice.
+ */
+int llama_prefill_chunk_default(const struct llama_state *s, int *even)
+{
+	if (s && s->r88) {
+		if (even)
+			*even = charsiu_env_flag("CHARSIU_PREFILL_EVEN", 1);
+		return (int)npu3588_rows_a_job(s->r88);
+	}
+	if (even)
+		*even = charsiu_env_flag("CHARSIU_PREFILL_EVEN", 0);
+	return 80;
+}
+
 void llama_prefill_hint(struct llama_state *s, int total)
 {
 	if (s)

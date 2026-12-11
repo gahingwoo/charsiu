@@ -208,11 +208,25 @@ static int prefill_pad_width(int rem, int lim)
  * in *ran and the pad rows it carried added to *pad.
  */
 static int prefill_chunk(struct llama_state *st, const struct llama_model *m,
-			 const int32_t *ids, int rem, int chunk, int *ran,
-			 int *pad)
+			 const int32_t *ids, int rem, int chunk, int even,
+			 int *ran, int *pad)
 {
 	int w = rem <= chunk ? prefill_pad_width(rem, chunk) : 0;
 	int c;
+
+	/*
+	 * EVEN: the same number of chunks, ceil(rem / chunk), cut alike and
+	 * rounded up to a multiple of four, so the last one is not a whole
+	 * pass over the weights for a handful of rows (164 at 128 runs
+	 * 84 + 80, not 128 + 36; 520 runs 5 x 104, not 4 x 128 + 8).
+	 */
+	if (even && rem > chunk) {
+		int k = (rem + chunk - 1) / chunk;
+		int t = (((rem + k - 1) / k) + 3) & ~3;
+
+		if (t < chunk)
+			chunk = t;
+	}
 
 	/* the pad rows are written to the cache, so they must fit in it */
 	if (w && st->pos + w <= st->n_ctx) {
@@ -1051,7 +1065,9 @@ int main(int argc, char **argv)
 		 * against the clock and nobody diffed the text.
 		 */
 		const char *ec = getenv("CHARSIU_PREFILL_CHUNK");
-		int chunk = ec ? atoi(ec) : 80;
+		int even = 0;
+		int cdef = llama_prefill_chunk_default(st, &even);
+		int chunk = ec ? atoi(ec) : cdef;
 		int cap = llama_prefill_chunk_cap(&m);
 
 		/* the cliff, not a preference: above this the projection is
@@ -1255,7 +1271,7 @@ int main(int argc, char **argv)
 			{
 				int ran = 0;
 				int c = prefill_chunk(st, &m, ids, n_ids, chunk,
-						      &ran, &npad);
+						      even, &ran, &npad);
 
 				if (c > 0) {
 					done = c;
@@ -1264,7 +1280,7 @@ int main(int argc, char **argv)
 						c = prefill_chunk(st, &m,
 							ids + done,
 							n_ids - done, chunk,
-							&ran, &npad);
+							even, &ran, &npad);
 						if (c <= 0)
 							break;
 						done += c;
