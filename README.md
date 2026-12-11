@@ -101,6 +101,13 @@ on the CPU; almost half of the loss is in the first two layers, which
 | Llama-3.2-1B | 18.0 | 33.3 | 22.6 |
 | Qwen3-1.7B | 21.3 | 36.8 | 34.9 |
 
+These are from Q4_0 files, which the NPU rounds a second time. For Qwen3-0.6B
+the file matters: from `Qwen3-0.6B-Q8_0.gguf` (`charsiu pull qwen3-0.6b-q8`)
+the same int4 scores 59.5 instead of 81.5 on long.txt and 99.9 instead of
+136.2 on a held-out passage (TaishanPi 3M, 300 tokens), at the same decode
+and prompt speed, for 280 MB more memory. For Llama-3.2-1B and Qwen3-1.7B a
+Q8_0 file moves it by under 6%, either way.
+
 ## Install
 
 ```
