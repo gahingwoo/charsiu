@@ -127,7 +127,8 @@ static int open_any_accel(void)
 {
 	const char *e = getenv("CHARSIU_ACCEL");
 	char path[64];
-	int fd;
+	int fd, first = 0;
+	static int said;
 
 	if (e && *e)
 		return open(e, O_RDWR | O_CLOEXEC);
@@ -136,6 +137,29 @@ static int open_any_accel(void)
 		fd = open(path, O_RDWR | O_CLOEXEC);
 		if (fd >= 0)
 			return fd;
+		if (!i)
+			first = errno;
+	}
+	/*
+	 * SAY WHY, ONCE, IN THE WORDS OF THE FIX. The caller only says "no
+	 * NPU", and the two causes a user hits have different fixes: a
+	 * device that is there and is not theirs, and a device that is not
+	 * there at all. accel0's errno is the one that tells them apart; the
+	 * other fifteen are ENOENT on every board.
+	 */
+	if (!said++) {
+		if (first == EACCES || first == EPERM)
+			fprintf(stderr, "charsiu: this user cannot open "
+				"/dev/accel/accel0 (%s); add it to that file's "
+				"group (usually render: sudo usermod -aG render "
+				"$USER) and log in again\n", strerror(first));
+		else if (first == ENOENT)
+			fprintf(stderr, "charsiu: no /dev/accel/accel0, so the NPU "
+				"driver is not loaded; charsiu doctor says what "
+				"is missing\n");
+		else if (first)
+			fprintf(stderr, "charsiu: /dev/accel/accel0: %s\n",
+				strerror(first));
 	}
 	return -1;
 }

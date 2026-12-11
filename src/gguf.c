@@ -445,7 +445,9 @@ int gguf_open(struct gguf *g, const char *path)
 	off = (uint64_t)(c.p - g->map);
 	off = (off + g->alignment - 1) / g->alignment * g->alignment;
 	if (off > g->map_size) {
-		fprintf(stderr, "gguf: data offset past the end of the file\n");
+		fprintf(stderr, "gguf: %s ends before its data starts -- the "
+			"file is cut short, most likely an interrupted "
+			"download; fetch it again\n", path);
 		goto fail;
 	}
 	g->data = g->map + off;
@@ -454,7 +456,9 @@ int gguf_open(struct gguf *g, const char *path)
 		struct gguf_tensor *t = &g->t[i];
 
 		if (t->offset + t->nbytes > g->map_size - off) {
-			fprintf(stderr, "gguf: %s runs past the end of the file\n", t->name);
+			fprintf(stderr, "gguf: %s runs past the end of %s -- the "
+				"file is cut short, most likely an interrupted "
+				"download; fetch it again\n", t->name, path);
 			goto fail;
 		}
 		t->data = g->data + t->offset;
