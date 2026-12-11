@@ -41,7 +41,9 @@ the RK3576 and gives the same text as with it off.
 
 On a TaishanPi 4M (Armbian edge 7.3.8, 2026-12-11) the NPU gives exactly the
 logits of charsiu's own CPU w8a8 path on one, two and three cores
-(`CHARSIU_NPU3588_CORES`; the front door uses three).
+(`CHARSIU_NPU3588_CORES`; the front door uses three, and speculates by
+default: on Qwen3-0.6B an explain prompt decodes at about 86 tok/s, a story
+at about 83, code at about 57, with the same text as without it).
 
 | Model (Q4_0 file) | Arm | Decode tok/s | 164-token prompt |
 |---|---|---:|---:|
