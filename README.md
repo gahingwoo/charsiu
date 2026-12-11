@@ -47,13 +47,13 @@ logits of charsiu's own CPU w8a8 path on one, two and three cores
 |---|---|---:|---:|
 | Qwen3-0.6B | llama.cpp, CPU, Q4_0 | **56.1** | 0.56 s |
 | | charsiu, CPU, w8a8 | 20.6 | 3.3 s |
-| | charsiu, NPU, w8a8 | 31.5 | **0.30 s** |
+| | charsiu, NPU, w8a8 | 34.7 | **0.26 s** |
 | Llama-3.2-1B | llama.cpp, CPU, Q4_0 | **30.0** | 1.02 s |
 | | charsiu, CPU, w8a8 | 15.4 | 7.5 s |
-| | charsiu, NPU, w8a8 | 20.1 | **0.42 s** |
+| | charsiu, NPU, w8a8 | 21.5 | **0.35 s** |
 | Qwen3-1.7B | llama.cpp, CPU, Q4_0 | **19.3** | 1.69 s |
 | | charsiu, CPU, w8a8 | 10.8 | 10.2 s |
-| | charsiu, NPU, w8a8 | 13.8 | **0.60 s** |
+| | charsiu, NPU, w8a8 | 14.8 | **0.51 s** |
 
 CPU governor `performance`, every CPU arm 4 threads on the four A76
 (`taskset -c 4-7`). NPU: three cores, Igor Paunovic's rocket DVFS plus a
@@ -63,18 +63,18 @@ to an A76 (`/proc/irq/N/smp_affinity`; they sit on cpu0, an A55, by default,
 which costs about 3% of decode), charsiu holding the NPU clock at 1 GHz
 while it runs (below). The NPU rows are charsiu as a user runs it, no
 taskset: a 164-token prompt then 64 decoded tokens, `--spec 0`, `-t 4`,
-medians of four from one boot (2026-12-11, dev cc431fb). llama.cpp
+medians of three from one boot (2026-12-12, rk3588/llm 91f9b4c, r468). llama.cpp
 648018d: `llama-bench -p 164 -n 64 -t 4 -r 3`; the CPU rows are from
 2026-12-10.
 
-The NPU wins the prompt on every model (1.9x at 0.6B, 2.4x at 1B, 2.8x at
-1.7B). llama.cpp's CPU Q4_0 path still decodes 1.4x to 1.8x faster: the
+The NPU wins the prompt on every model (2.2x at 0.6B, 2.9x at 1B, 3.3x at
+1.7B). llama.cpp's CPU Q4_0 path still decodes 1.3x to 1.6x faster: the
 RK3588 NPU has no int4, so charsiu streams int8 weights, twice Q4_0's bytes.
 
 Against Rockchip's own runtime (a citation from its benchmark.md, not run
 here: Qwen3-0.6B w8a8, 32.9 tok/s decode, 128 tokens in 199 ms) charsiu's
-0.6B decode is at about 96%, and its prompt (1.80 ms a token) at about 86%
-of the vendor's rate per token.
+0.6B decode is about 5% ahead (34.7 tok/s), and its prompt (1.60 ms a token)
+at about 97% of the vendor's rate per token.
 
 The RK3588 requantises every gguf to int8, one scale a row, so a Q4_0 file is
 rounded twice. From the Q8_0 file of the same model the int8 is better and the
