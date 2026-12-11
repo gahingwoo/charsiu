@@ -174,7 +174,15 @@ case "$NPU" in
 yes|1|true|on)
 	env_default CHARSIU_NPU 1
 	env_default CHARSIU_NPU_QUANT 1
-	env_default CHARSIU_NPU_W4V 1
+	# THE RK3588 HAS NO INT4: its backend is w8a8 on three cores, and
+	# W4V=1 there is refused, which sent every decode to the CPU while
+	# the board numbers were taken with W4V=0 and three cores.
+	if tr -d '\0' < /proc/device-tree/compatible 2>/dev/null | grep -q 'rockchip,rk3588'; then
+		env_default CHARSIU_NPU_W4V 0
+		env_default CHARSIU_NPU3588_CORES 3
+	else
+		env_default CHARSIU_NPU_W4V 1
+	fi
 	# kslice writes BOTH, and they must match. See the note above.
 	env_default CHARSIU_NPU_KMAX "$KSLICE"
 	env_default CHARSIU_NPU_W4_GROUP "$KSLICE"
