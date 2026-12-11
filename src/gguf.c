@@ -1387,6 +1387,11 @@ void charsiu_act_free(struct charsiu_act *a)
  *
  * CHARSIU_ACT_EAGER does both up front, which is every round before 377.
  */
+#if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
+static float act_amax(const float *x, int n);
+static int act_codes(const float *x, int n, float id, int8_t *q);
+#endif
+
 void charsiu_act_blocks(struct charsiu_act *a)
 {
 	const float *x = a->f;
@@ -1398,6 +1403,36 @@ void charsiu_act_blocks(struct charsiu_act *a)
 		int base = i * 32;
 		float amax = 0.0f, sum = 0.0f, d, id;
 
+#if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
+		/*
+		 * THE BLOCK CODES WITHOUT A LIBM CALL AN ELEMENT. The loop
+		 * below is the reference and called lrintf 32 times a block;
+		 * the CPU decode's "quantising x" was 1.0 ms of a 20 ms
+		 * Qwen3-0.6B token on the desk. A whole block takes
+		 * act_amax and act_codes, the pair charsiu_act_q1 uses and
+		 * tests/act_q1_neon.c holds to the scalar loop byte for
+		 * byte: the same amax (vmaxnm skips a NaN as `av > amax`
+		 * does), x * id in float, round to nearest even. act_codes
+		 * clamps to +-127 and this loop does not, which changes
+		 * nothing: it runs only for a finite id above zero, where
+		 * every |x * id| is at most amax * id < 127.5. The sum stays
+		 * the scalar loop's, in its order, since q4_1 reads it.
+		 * tests/act_blocks_neon.c holds the two to every byte.
+		 */
+		if (base + 32 <= n) {
+			amax = act_amax(x + base, 32);
+			d = amax / 127.0f;
+			id = d != 0.0f ? 1.0f / d : 0.0f;
+			if (act_codes(x + base, 32, id, a->q + base)) {
+				for (int j = 0; j < 32; j++)
+					sum += x[base + j];
+				a->d[i] = d;
+				a->bs[i] = sum;
+				continue;
+			}
+			amax = 0.0f;
+		}
+#endif
 		for (int j = 0; j < 32; j++) {
 			float v = base + j < n ? x[base + j] : 0.0f;
 			float av = v < 0.0f ? -v : v;
