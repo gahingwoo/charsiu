@@ -559,7 +559,8 @@ static void clock_hold(struct npu3588 *r)
 			 * in group render.
 			 */
 			fprintf(stderr, "charsiu: could not raise the NPU clock (%s: %s), "
-				"so a prompt runs about a third slower. The "
+				"so a prompt runs slower (r447: 1.5x the time on Qwen3-0.6B, "
+				"13-14%% on the 1B and 1.7B). The "
 				"61-charsiu-npu-devfreq udev rule from charsiu-install.sh "
 				"lets group render raise it; check this user is in render "
 				"and run: sudo udevadm trigger --subsystem-match=devfreq\n",
