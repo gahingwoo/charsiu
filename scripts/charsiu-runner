@@ -90,11 +90,14 @@ if [ "$_bare" = 1 ] && [ "$_hasp" = 0 ]; then
 		# printed something odd. One line on stderr says which way it
 		# was read; a word with a space in it is plainly a question and
 		# says nothing.
-		case "$_p" in
-		*[!A-Za-z0-9_-]*) ;;
-		*) echo "charsiu: reading \"$_p\" as a question, not a command." \
-			"\`charsiu --help\` lists the commands." >&2 ;;
-		esac
+		# `charsiu run MODEL word` already said which part is the model.
+		if [ -z "${CHARSIU_MODEL:-}" ]; then
+			case "$_p" in
+			*[!A-Za-z0-9_-]*) ;;
+			*) echo "charsiu: reading \"$_p\" as a question, not a command." \
+				"\`charsiu --help\` lists the commands." >&2 ;;
+			esac
+		fi
 		# ASKING IS NOT COMPLETING. --help draws exactly this line:
 		# `charsiu "what is a bandgap"` asks once, `charsiu -p "..."` is
 		# print mode for a pipe. Without the chat template the question was
@@ -129,6 +132,22 @@ case " $* " in *" --info "*|*" --tokens "*|*" --logits "*) _askish=1 ;; esac
 # `charsiu run MODEL ...` names it outright; otherwise the config decides.
 MODEL="${CHARSIU_MODEL:-$(ini_get model path)}"
 [ -n "$MODEL" ] && MODEL=$(resolve_model "$MODEL")
+
+# A MODEL ASKED FOR BY NAME IS NOT A PLACEHOLDER. The fallback below is for the
+# shipped config's guess; `charsiu run x.gguf` with no x.gguf here went on to
+# run whichever single model was on disk, and said only "using the only model
+# here", which reads like an answer to the question that was asked.
+if [ -n "${CHARSIU_MODEL:-}" ] && [ -z "$MODEL" ]; then
+	echo "charsiu: no model called $CHARSIU_MODEL here" >&2
+	_n=$(all_models | wc -l)
+	if [ "$_n" -gt 0 ]; then
+		echo "  these are:" >&2
+		all_models | while IFS= read -r f; do echo "    ${f##*/}" >&2; done
+	else
+		echo "  charsiu pull fetches one" >&2
+	fi
+	exit 1
+fi
 
 # THE SHIPPED CONFIG NAMES A MODEL NOBODY HAS YET. A clean install where the
 # wizard downloaded SmolLM2 still ended at "Llama-3.2-1B-Instruct-Q8_0.gguf does
@@ -170,6 +189,22 @@ INHERITED=""
 # See env_default in charsiu-lib.sh: the config file is the default and an
 # exported CHARSIU_* is the override, which is why these are not plain
 # assignments into $E.
+# NO NPU DEVICE, NO NPU SETTINGS. With no /dev/accel the runtime cannot open
+# the NPU and runs on the CPU, but it still honoured the int4 settings below
+# and emulated them there: on the desk that was 4-5 tok/s where the plain CPU
+# path did 16-28, and Qwen3-0.6B came out as one word repeated. A board whose
+# rocket driver did not load is the case a user meets.
+case "$NPU" in
+yes|1|true|on)
+	if [ -z "${CHARSIU_NPU+x}" ] \
+	   && ! ls "${CHARSIU_SOC_ROOT:-}"/dev/accel/accel* >/dev/null 2>&1; then
+		[ "$SHOW" = 0 ] && echo "charsiu: no NPU device here" \
+			"(/dev/accel), so this runs on the CPU;" \
+			"\`charsiu doctor\` says why" >&2
+		NPU=no
+	fi ;;
+esac
+
 case "$NPU" in
 yes|1|true|on)
 	env_default CHARSIU_NPU 1
@@ -308,7 +343,10 @@ stage_filter() {
 if [ "$BENCH" = 1 ]; then
 	printf '\n  charsiu bench: %s\n' "$(basename "$MODEL")"
 	printf '  %s, %s threads, context %s\n\n' \
-	       "$(case "$NPU" in yes|1|true|on) echo "NPU int4";; *) echo "CPU";; esac)" \
+	       "$(case "$NPU" in
+		  yes|1|true|on) [ "$(charsiu_soc)" = rk3588 ] && echo "NPU w8a8" \
+				 || echo "NPU int4" ;;
+		  *) echo "CPU" ;; esac)" \
 	       "$THREADS" "$CTX"
 	# 64 tokens is what every board round measures, so the number here is
 	# comparable with the logs rather than being a new metric nobody can
@@ -356,11 +394,24 @@ fi
 
 # shellcheck disable=SC2086
 if [ -t 2 ] && [ -z "${CHARSIU_NO_PROGRESS:-}" ]; then
-	# stderr through the bar, stdout straight to the terminal. The exit
-	# status has to come from charsiu_run and not from awk, hence the
-	# explicit plumbing rather than a plain pipeline.
-	{ env $E "$RUN" "$MODEL" -c "$CTX" -t "$THREADS" "$@" 2>&1 1>&3 \
-		| stage_filter >&2; } 3>&1
-	exit $?
+	# stderr through the bar, stdout straight to the terminal.
+	#
+	# THE EXIT STATUS HAS TO COME FROM charsiu_run AND NOT FROM awk, and
+	# a pipeline's status is its last command's: a file that was not a gguf
+	# printed its error and exited 0. It goes through a file.
+	#
+	# AND ^C IS FOR charsiu_run. It reaches the whole pipeline, and the
+	# filter dying under it left charsiu_run writing into a closed pipe;
+	# in a conversation ^C stops the reply and the conversation goes on.
+	# The filter ignores it, this shell waits it out, and charsiu_run gets
+	# it as usual.
+	_rcf=$(mktemp "${TMPDIR:-/tmp}/charsiu.XXXXXX")
+	trap 'rm -f "$_rcf"' EXIT
+	trap : INT
+	{ { _r=0; env $E "$RUN" "$MODEL" -c "$CTX" -t "$THREADS" "$@" \
+		2>&1 1>&3 || _r=$?; echo "$_r" >"$_rcf"; } \
+		| (trap '' INT; stage_filter) >&2; } 3>&1
+	_r=$(cat "$_rcf" 2>/dev/null || true)
+	exit "${_r:-1}"
 fi
 exec env $E "$RUN" "$MODEL" -c "$CTX" -t "$THREADS" "$@"
