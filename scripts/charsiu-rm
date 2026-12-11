@@ -21,7 +21,7 @@ command -v ini_get >/dev/null 2>&1 \
 FORCE=0
 [ "${1:-}" = "-f" ] && { FORCE=1; shift; }
 [ $# -ge 1 ] || { echo "charsiu rm: which model? (charsiu list)" >&2; exit 2; }
-CUR=$(current_model)
+CUR=$(active_model)
 rc=0
 for a in "$@"; do
 	t=$(resolve_model "$a")
@@ -30,6 +30,7 @@ for a in "$@"; do
 		echo "charsiu rm: $a is the model in use. -f to remove it anyway." >&2
 		rc=1; continue
 	fi
-	rm -f "$t" && echo "removed $t"
+	_mb=$(( $(file_bytes "$t") / 1048576 ))
+	rm -f "$t" && echo "removed $t (${_mb} MB)"
 done
 exit $rc

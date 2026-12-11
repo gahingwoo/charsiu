@@ -169,6 +169,38 @@ resolve_model() {
 # current_model: what the config names, or empty.
 current_model() { ini_get model path; }
 
+# active_model: the file a bare `charsiu` would run, or empty.
+#
+# NOT THE SAME AS current_model. The config may name a bare file name, which
+# resolve_model finds in the model directories, or a file that is gone, in
+# which case charsiu-runner falls back to the only model on disk. `charsiu
+# list` compared the raw config string against full paths and so marked no
+# model at all on a config that said `path = Qwen3-0.6B-Q4_0.gguf`. This is
+# the runner's rule, minus CHARSIU_MODEL and minus its messages.
+active_model() {
+	_am=$(current_model)
+	[ -n "$_am" ] && _am=$(resolve_model "$_am")
+	if [ -z "$_am" ] && [ "$(all_models | wc -l)" -eq 1 ]; then
+		_am=$(all_models | head -1)
+	fi
+	echo "$_am"
+}
+
+# board_ram_mb: MemTotal in MiB, or empty. CHARSIU_RAM_MB overrides (tests).
+board_ram_mb() {
+	if [ -n "${CHARSIU_RAM_MB:-}" ]; then echo "$CHARSIU_RAM_MB"; return; fi
+	awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || true
+}
+
+# mb_human N: 92M, 1.3G. One decimal is all a download size needs.
+mb_human() {
+	if [ "$1" -ge 1024 ]; then
+		awk -v m="$1" 'BEGIN { printf "%.1fG\n", m / 1024 }'
+	else
+		echo "${1}M"
+	fi
+}
+
 # AN EXPORTED VARIABLE WINS OVER THE CONFIG FILE, and it did not.
 #
 # Callers build a list of NAME=VALUE for `env`, and an assignment there is put
