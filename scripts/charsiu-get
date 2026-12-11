@@ -144,8 +144,17 @@ BAD
 # so the smaller download wins there.
 #
 # RAM: staging builds a requantised copy of every routed tensor, so the peak
-# runs near twice the file (charsiu-doctor's rule, measured: 1260 MiB q8_0 ->
-# about 2.5 GB). Half a gigabyte is left for the system.
+# is a multiple of the file, and the multiple depends on the chip and on the
+# file. Half a gigabyte is left for the system. Measured:
+#   RK3588 Q8_0  about 2x    (1.7B 1750 MiB -> 3463-3486 MB, r466;
+#                             1B 1260 MiB -> about 2530 MB)
+#   RK3588 Q4_0  about 2.7x  (1.7B 1008 MiB -> 2748 MB, r446): int8 weights
+#                             from an int4 file are twice the file's size
+#   RK3576 Q4_0  about 1.9x  (1.7B 1008 MiB -> 1934 MB, r454)
+#   RK3576 Q8_0  NOT MEASURED past the 0.6B (768 MiB, about 1.3x: 280 MB over
+#                             its Q4_0); int4 weights from it are a third of
+#                             the file, so 1.5x is the estimate used here
+# The text says "may not fit", not "will be killed": these are estimates.
 # ---------------------------------------------------------------------------
 rec_names() {
 	case "$1" in
@@ -156,23 +165,43 @@ rec_names() {
 }
 SOC=$(charsiu_soc)
 RAM_MB=$(board_ram_mb)
+# bad_here ROW: a row that loads on this board and does not chat. On an RK3576
+# the Q4_0 file of Qwen3-0.6B loops or gives gibberish at int4, greedy or
+# sampled; its Q8_0 file answers. Never recommended there, marked in the list,
+# and a pull of it says so (charsiu-lib.sh small_q4_rk3576 is the same rule
+# for a file already on disk).
+bad_here() {
+	case "$SOC:$1" in
+	rk3576:qwen3-0.6b-q4) return 0 ;;
+	esac
+	return 1
+}
+bad_here_why="does not chat on an RK3576 (loops at int4); take qwen3-0.6b-q8"
 RAM_SPARE=512
 
-# need_mb ROW_MB: about what running it peaks at.
-need_mb() { echo $(( $1 * 2 )); }
-# too_big ROW_MB: true when this board's RAM cannot hold it. Unknown RAM fits.
+# need_mb ROW_MB NAME_OR_FILE: about what running it peaks at.
+need_mb() {
+	case "$SOC:${2:-}" in
+	rk3588:*-q4*|rk3588:*[Qq]4_*) echo $(( $1 * 11 / 4 )) ;;
+	rk3576:*-q8*|rk3576:*[Qq]8_*) echo $(( $1 * 3 / 2 )) ;;
+	*) echo $(( $1 * 2 )) ;;
+	esac
+}
+# too_big ROW_MB NAME_OR_FILE: true when this board's RAM may not hold it.
+# Unknown RAM fits.
 too_big() {
 	[ -n "$RAM_MB" ] || return 1
-	[ "$(need_mb "$1")" -gt $((RAM_MB - RAM_SPARE)) ]
+	[ "$(need_mb "$1" "${2:-}")" -gt $((RAM_MB - RAM_SPARE)) ]
 }
 # rec_fit: the recommended rows this board can hold. A q8 row that does not
-# fit falls back to its q4 sibling (a 2 GB RK3576 still gets the 0.6B).
+# fit falls back to its q4 sibling, except where the q4 does not chat.
 rec_fit() {
 	for _n in $(rec_names "$SOC"); do
 		for _c in "$_n" "${_n%-q8}-q4"; do
+			bad_here "$_c" && continue
 			_mb=$(zoo | grep "^$_c|" | cut -d'|' -f4)
 			[ -n "$_mb" ] || continue
-			too_big "$_mb" && continue
+			too_big "$_mb" "$_c" && continue
 			echo "$_c"; break
 		done
 	done
@@ -345,7 +374,8 @@ list_zoo() {
 		[ -n "$mmp" ] && mb=$((mb + mmb))
 		tag=""
 		is_rec "$n" && tag=" ${C_G}[recommended]${C_0}"
-		too_big "$mb" && tag=" ${C_Y}[needs ~$(mb_human "$(need_mb "$mb")") RAM]${C_0}"
+		too_big "$mb" "$n" && tag=" ${C_Y}[may not fit: ~$(mb_human "$(need_mb "$mb" "$n")") RAM]${C_0}"
+		bad_here "$n" && { tag=" ${C_Y}[not here]${C_0}"; note=$bad_here_why; }
 		[ -f "$MODELS_DIR/$file" ] && tag="$tag ${C_G}[have]${C_0}"
 		[ -f "$MODELS_DIR/$file.part" ] && tag="$tag ${C_Y}[partial: $(( $(file_bytes "$MODELS_DIR/$file.part") / 1048576 ))M]${C_0}"
 		printf '  %-22s %7s  %s%s\n' "$n" "$(mb_human "$mb")" "$repo" "$tag"
@@ -501,7 +531,9 @@ fetch_and_gate() {
 	_st=${_h%% *}; _tb=${_h#* }
 	case "$_st" in
 	404|410) die "nothing at $url (HTTP $_st); check the name" ;;
-	401|403) die "the server refused $url (HTTP $_st); a gated repo needs a login charsiu-get does not do" ;;
+	# huggingface.co answers 401 for a repo that does not exist as well as
+	# for a gated or private one, so a typo lands here too.
+	401|403) die "the server refused $url (HTTP $_st): no such repo, or a gated or private one, which needs a login charsiu-get does not do" ;;
 	esac
 	case "$_tb" in ''|*[!0-9]*) ;; *) [ "$_tb" -gt 0 ] && _tot=$_tb ;; esac
 	if [ -n "$_tot" ]; then
@@ -646,7 +678,8 @@ ROWEOF
 		[ -n "$mmp" ] && mb=$((mb + mmb))
 		if [ -f "$MODELS_DIR/$file" ]; then d="$(printf "%-5s" "$(mb_human "$mb")")  (already here)"
 		elif [ -f "$MODELS_DIR/$file.part" ]; then d="$(printf "%-5s" "$(mb_human "$mb")")  (partly here; resumes)"
-		elif too_big "$mb"; then d="$(printf "%-5s" "$(mb_human "$mb")")  needs ~$(mb_human "$(need_mb "$mb")") RAM, more than this board"
+		elif bad_here "$n"; then d="$(printf "%-5s" "$(mb_human "$mb")")  $bad_here_why"
+		elif too_big "$mb" "$n"; then d="$(printf "%-5s" "$(mb_human "$mb")")  may not fit: ~$(mb_human "$(need_mb "$mb" "$n")") RAM to run"
 		else d="$(printf "%-5s" "$(mb_human "$mb")")  ${note}"; fi
 		set -- "$@" "$n" "$d"
 	done <<ZOOEOF
@@ -668,9 +701,13 @@ $_why" "$@") || return 0
 	_mb=$(echo "$row" | cut -d'|' -f4)
 	_mmb=$(echo "$row" | cut -d'|' -f7)
 	[ -n "$_mmb" ] && _mb=$((_mb + _mmb))
-	if too_big "$_mb"; then
-		ui_yesno "$sel needs about $(mb_human "$(need_mb "$_mb")") of memory to run and this
-board has $(mb_human "$RAM_MB"). It will probably be killed while it loads.
+	if bad_here "$sel"; then
+		ui_yesno "$sel $bad_here_why.
+
+Download it anyway?" defaultno || return 0
+	elif too_big "$_mb" "$sel"; then
+		ui_yesno "$sel may need about $(mb_human "$(need_mb "$_mb" "$sel")") of memory to run (an
+estimate) and this board has $(mb_human "$RAM_MB"). It may not fit.
 
 Download it anyway?" defaultno || return 0
 	fi
@@ -692,8 +729,9 @@ pull_row() {
 	_mmb=$(echo "$_row"  | cut -d'|' -f7)
 
 	_all=$_mb; [ -n "$_mmb" ] && _all=$((_mb + _mmb))
-	if too_big "$_all"; then
-		warn "this model needs about $(mb_human "$(need_mb "$_all")") of memory to run and this board has $(mb_human "$RAM_MB"); it will probably be killed while it loads"
+	bad_here "$(echo "$_row" | cut -d'|' -f1)" && warn "this one $bad_here_why"
+	if too_big "$_all" "$_file"; then
+		warn "this model may need about $(mb_human "$(need_mb "$_all" "$_file")") of memory to run (an estimate) and this board has $(mb_human "$RAM_MB"); it may not fit"
 	fi
 	fetch_and_gate "$HF/$_repo/resolve/main/$_file" "$_file" "$_mb" || return 1
 	if [ -z "$_mmp" ]; then

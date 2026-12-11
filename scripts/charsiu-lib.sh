@@ -115,11 +115,14 @@ need_bin() {
 # So try stat, and fall back to ls -ln rather than to wc. ls is in every shell
 # environment there is, its fifth field is the size whatever the file is
 # called, and it never opens the file.
+# THROUGH A SYMLINK (-L): a models directory of links to a shared store is
+# common, and `charsiu list` printed 0M for every one of them because it
+# sized the link, a few bytes, and not the file.
 file_bytes() {
 	[ -f "$1" ] || { echo 0; return; }
-	_sz=$(stat -c %s "$1" 2>/dev/null) || _sz=""
+	_sz=$(stat -L -c %s "$1" 2>/dev/null) || _sz=""
 	case "$_sz" in
-	''|*[!0-9]*) _sz=$(ls -ln "$1" 2>/dev/null | awk 'NR==1 {print $5}') ;;
+	''|*[!0-9]*) _sz=$(ls -lnL "$1" 2>/dev/null | awk 'NR==1 {print $5}') ;;
 	esac
 	case "$_sz" in
 	''|*[!0-9]*) _sz=0 ;;
@@ -156,8 +159,20 @@ all_models() {
 # ALWAYS RETURNS 0. Under set -e an assignment from a failing command
 # substitution kills the caller, so a lookup that finds nothing must not be a
 # failure -- it is an empty answer.
+# A FILE FOUND FROM THE CURRENT DIRECTORY COMES BACK AS A FULL PATH. A
+# config of `path = a.gguf` read from inside the models directory resolved to
+# the bare "a.gguf", which then compared unequal to the same file listed as
+# /opt/charsiu/models/a.gguf: `charsiu list` dropped its mark, and `charsiu
+# show` said "charsiu runs a.gguf; for this one: charsiu run a.gguf".
 resolve_model() {
-	if [ -f "$1" ]; then echo "$1"; return 0; fi
+	if [ -f "$1" ]; then
+		case "$1" in
+		/*) echo "$1" ;;
+		*)  _rd=$(cd "$(dirname "$1")" 2>/dev/null && pwd) \
+			&& echo "$_rd/$(basename "$1")" || echo "$1" ;;
+		esac
+		return 0
+	fi
 	model_dirs | while IFS= read -r _d; do
 		for _c in "$_d/$1" "$_d/$1.gguf"; do
 			if [ -f "$_c" ]; then echo "$_c"; break 2; fi
@@ -237,6 +252,37 @@ charsiu_soc() {
 		esac
 	done
 	echo other
+}
+
+# small_q4_rk3576 MODEL [SOC]: true when MODEL is a Q4_0 file of a model under
+# 1B parameters and the SoC is an RK3576.
+#
+# THAT COMBINATION DOES NOT CHAT. The RK3576 runs int4, and a Q4_0 file is
+# rounded twice: Qwen3-0.6B from its Q4_0 file loops or turns to gibberish,
+# greedy and sampled alike, while the same model from its Q8_0 file answers.
+# "Under 1B" is counted from the shapes charsiu_run --info prints (embedding
+# plus every layer's attention and three FFN matrices), and the line is drawn
+# at 0.95B so a model sold as 1B (gemma3-1b, 1.00B by this count) is not in it:
+# only the 0.6B has been seen to fail. Quiet and false when charsiu_run is
+# not there to ask.
+small_q4_rk3576() {
+	_ss=${2:-$(charsiu_soc)}
+	[ "$_ss" = rk3576 ] || return 1
+	_sr=$(find_bin charsiu_run)
+	[ -n "$_sr" ] && [ -f "$1" ] || return 1
+	"$_sr" "$1" --info 2>/dev/null | awk '
+		$1 == "n_embd"  { e = $2 }
+		$1 == "n_layer" { l = $2 }
+		$1 == "n_head"  { h = $2; kv = $4; sub(/,/, "", kv); hd = $6; sub(/\)/, "", hd) }
+		$1 == "n_ff"    { f = $2 }
+		$1 == "n_vocab" { v = $2 }
+		$1 == "attn_q[0]" { t = $2 }
+		END {
+			if (!e || !l || !v || t != "q4_0") exit 1
+			if (!hd) hd = e / (h ? h : 1)
+			p = v * e + l * (e * hd * (h + 2 * kv) + h * hd * e + 3 * e * f)
+			exit !(p < 950000000)
+		}'
 }
 
 env_default() {

@@ -30,7 +30,7 @@ command -v curl >/dev/null 2>&1 || { echo "GET_MODELS SKIP: no curl"; exit 0; }
 mkdir -p "$T/www" "$T/bin" "$T/stub"
 head -c 3000000 /dev/urandom > "$T/www/m.gguf"
 WANT=$(sha256sum "$T/www/m.gguf" | cut -d' ' -f1)
-python3 -P "$HERE/tests/get_models_server.py" "$T/www" "$T/port" &
+python3 -I "$HERE/tests/get_models_server.py" "$T/www" "$T/port" &
 SRV=$!
 for _ in $(seq 50); do [ -f "$T/port" ] && break; sleep 0.1; done
 [ -f "$T/port" ] || fail "the server did not start"
@@ -156,16 +156,37 @@ sh "$HERE/scripts/charsiu-rm" big.gguf.part > "$T/l" 2>&1 || { cat "$T/l"; fail 
 [ ! -f "$M/big.gguf.part" ] || fail "rm left the partial"
 echo "ok  list marks the bare-name model and shows partials; rm keeps the one in use"
 
+# ---- a model that is a symlink is listed at its target's size, not the link's
+mkdir -p "$T/store"; head -c 3145728 /dev/zero > "$T/store/linked.gguf"
+ln -s "$T/store/linked.gguf" "$M/linked.gguf"
+sh "$HERE/scripts/charsiu-list" > "$T/l" 2>&1 || { cat "$T/l"; fail "charsiu list with a link"; }
+grep -q '^linked.gguf  *3M ' "$T/l" || { cat "$T/l"; fail "a symlinked model was not sized by its target"; }
+# and from inside the models directory a bare-name config still marks it
+( cd "$M" && sh "$HERE/scripts/charsiu-list" ) > "$T/l" 2>&1
+grep -q '^other.gguf .* \*$' "$T/l" || { cat "$T/l"; fail "list from inside the models directory lost the mark"; }
+rm -f "$M/linked.gguf"
+echo "ok  a symlinked model has its target's size; the mark holds from inside the models directory"
+
 # ---- what is recommended, by SoC and RAM
 rec() { CHARSIU_SOC=$1 CHARSIU_RAM_MB=$2 sh "$G" | grep '\[recommended\]' | awk '{print $1}' | tr '\n' ' '; }
 r=$(rec rk3588 7800); [ "$r" = "llama3.2-1b-q8 qwen3-0.6b-q8 qwen3-1.7b-q8 " ] || fail "rk3588 8 GB: $r"
 r=$(rec rk3588 3900); [ "$r" = "llama3.2-1b-q8 qwen3-0.6b-q8 qwen3-1.7b-q4 " ] || fail "rk3588 4 GB: $r"
 r=$(rec rk3576 3900); [ "$r" = "llama3.2-1b-q4 qwen3-0.6b-q8 qwen3-1.7b-q4 " ] || fail "rk3576 4 GB: $r"
-r=$(rec rk3576 1900); [ "$r" = "qwen3-0.6b-q4 " ] || fail "rk3576 2 GB: $r"
+r=$(rec rk3576 1900); [ "$r" = "qwen3-0.6b-q8 " ] || fail "rk3576 2 GB: $r"
+# THE 0.6B Q4_0 DOES NOT CHAT ON AN RK3576: never recommended there, even when
+# the q8 does not fit, and marked in the list
+r=$(rec rk3576 1500); [ "$r" = "" ] || fail "rk3576 1.5 GB recommended: $r"
+CHARSIU_SOC=rk3576 CHARSIU_RAM_MB=7800 sh "$G" | grep -q '^  qwen3-0.6b-q4 .*\[not here\]' \
+	|| fail "qwen3-0.6b-q4 was not marked on an rk3576"
+CHARSIU_SOC=rk3588 CHARSIU_RAM_MB=7800 sh "$G" | grep -q '^  qwen3-0.6b-q4 .*\[not here\]' \
+	&& fail "qwen3-0.6b-q4 was marked on an rk3588"
 r=$(rec other 16000); [ -z "$r" ] || fail "no NPU: $r"
-CHARSIU_SOC=rk3576 CHARSIU_RAM_MB=1900 sh "$G" | grep -q '^  qwen3-1.7b-q8 .*\[needs ~3.4G RAM\]' || fail "a row too big was not marked"
+CHARSIU_SOC=rk3576 CHARSIU_RAM_MB=1900 sh "$G" | grep -q '^  qwen3-1.7b-q8 .*\[may not fit: ~2.6G RAM\]' || fail "a row too big was not marked"
+# the RK3588 makes int8 from an int4 file, twice its size: about 2.7x (r446)
+CHARSIU_SOC=rk3588 CHARSIU_RAM_MB=3000 sh "$G" | grep -q '^  qwen3-1.7b-q4 .*\[may not fit: ~2.7G RAM\]' \
+	|| fail "an rk3588 q4 row was not sized at 2.75x"
 first=$(echo "" | CHARSIU_SOC=rk3588 CHARSIU_RAM_MB=7800 sh "$G" --wizard 2>&1 | sed -n 's/^ *1) \([^ ]*\) .*/\1/p')
 [ "$first" = qwen3-0.6b-q8 ] || fail "the wizard's first row on an rk3588 is $first"
-echo "ok  recommendations: q8 on rk3588, q8 0.6B and q4 else on rk3576, q4 when RAM is short"
+echo "ok  recommendations: q8 on rk3588, q8 0.6B and q4 else on rk3576, q4 when RAM is short, never the 0.6B q4 on rk3576"
 
 echo "GET_MODELS PASS"

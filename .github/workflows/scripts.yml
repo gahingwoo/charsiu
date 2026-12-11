@@ -28,3 +28,17 @@ jobs:
           echo "::warning::busybox did not install; the busybox wget leg is skipped"
       - name: A stalled download is resumed
         run: sh tests/get_stall.sh
+  ux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      # Model management, the home screen in plain mode, the update notice
+      # and the update channels: shell and a local stub server, no board,
+      # no model, nothing fetched from outside.
+      - name: charsiu pull, list, show, rm
+        run: sh tests/get_models.sh
+      - name: the home screen, setup and settings in plain mode
+        run: sh tests/tui_plain.sh
+      - name: the update notice
+        run: sh tests/update_check.sh
