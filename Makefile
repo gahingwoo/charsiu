@@ -556,6 +556,7 @@ test: $(BUILD)/pack_int4 $(BUILD)/reuse_key $(BUILD)/argmax_fused $(BUILD)/sampl
 	./tests/verify_selftest.sh
 	./tests/vattn_edges.sh $(BUILD)/vattn_bench
 	./tests/version_all.sh $(BUILD)
+	sh ./tests/get_models.sh
 	./tests/host_checks.sh
 #
 # A HOMOGLYPH IN AN IDENTIFIER IS ALWAYS A BUG. npuquant.c declared
