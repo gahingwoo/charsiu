@@ -2837,8 +2837,16 @@ int npu3588_matvec(struct npu3588 *r, const struct npu_tensor *t,
 	 * same order, so the same bits, one pool dispatch and one 600 KB copy
 	 * fewer a token on Qwen3. A narrow call keeps its two serial passes.
 	 */
+	/*
+	 * NOT WITH A CPU SHARE (CHARSIU_NPU3588_CPU_FRAC): the CPU's channels
+	 * land in acc, which only the two-pass path reads, so a fused call
+	 * would dequantise the NPU's channels and leave the CPU's as garbage.
+	 * The head shares at CPU_FRAC_HEAD, and a layer as wide as 16384..32768
+	 * (a 7B's ffn) at CPU_FRAC, whose default is not 0.
+	 */
 	r->fuse_now = r->fuse_deq && r->hostpool && e->n >= HOST_POOL_ITEMS * 4 &&
-		      npu_out8_mode() <= 0;
+		      npu_out8_mode() <= 0 &&
+		      (e->n > CPU_HEAD_N ? r->cpu_frac_head : r->cpu_frac) <= 0.0;
 	r->fys[0] = y;
 	r->dec_d1 = a->d1;
 	if (run_job(r, &e, 1, a->q1, 0, 1, 0)) {
