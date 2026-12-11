@@ -19,6 +19,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -412,6 +413,18 @@ static void restart(struct chat *c, const char *model, int ctx)
 	}
 	nv[k] = NULL;
 
+	/*
+	 * NOTHING OF THE OLD MODEL CROSSES. The NPU and the latency request are
+	 * opened close-on-exec already; the gguf's own descriptor is not, and
+	 * would stay open in the new process for nothing. Marked rather than
+	 * closed, so a failed exec leaves this conversation working.
+	 */
+	{
+		int fd;
+
+		for (fd = 3; fd < 1024; fd++)
+			fcntl(fd, F_SETFD, FD_CLOEXEC);
+	}
 	fflush(stdout);
 	fflush(stderr);
 	le_restore();
