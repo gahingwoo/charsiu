@@ -248,6 +248,31 @@ static const struct arm arms[] = {
 	  NULL, NULL, "", 32, 32, 447, MHA_MIN, REFUSE },
 	{ "CHARSIU_ATTN_NPU set empty is auto, and engages at 448",
 	  NULL, NULL, "", 32, 32, 448, MHA_MIN, ENGAGE },
+
+	/*
+	 * ---- NO NPU MEANS NO NPU, AND THE CEILING ----
+	 *
+	 * Every row above runs with CHARSIU_NPU=1, as the front door does. r487
+	 * found `auto` opening the hardware for a run with CHARSIU_NPU=0, the
+	 * CPU arm of every comparison; a row whose name starts "NPU off:" runs
+	 * with CHARSIU_NPU unset. And above CHARSIU_ATTN_NPU_MAX (1024) auto
+	 * stays on the CPU: a row whose name starts "ceiling lifted:" sets it
+	 * to 0.
+	 */
+	{ "NPU off: auto refuses a prompt past both thresholds",
+	  NULL, NULL, NULL, 32, 8, 852, GQA_MIN, REFUSE },
+	{ "NPU off: CHARSIU_ATTN_NPU=1 still engages, the probes' path",
+	  NULL, NULL, "1", 32, 8, 852, GQA_MIN, ENGAGE },
+	{ "auto engages at the ceiling, 1024",
+	  NULL, NULL, NULL, 32, 8, 1024, GQA_MIN, ENGAGE },
+	{ "auto refuses one above the ceiling, 1025",
+	  NULL, NULL, NULL, 32, 8, 1025, GQA_MIN, REFUSE },
+	{ "auto refuses r487's 1788",
+	  NULL, NULL, NULL, 32, 8, 1788, GQA_MIN, REFUSE },
+	{ "ceiling lifted: auto engages at 1788",
+	  NULL, NULL, NULL, 32, 8, 1788, GQA_MIN, ENGAGE },
+	{ "CHARSIU_ATTN_NPU=1 ignores the ceiling",
+	  NULL, NULL, "1", 32, 8, 1788, GQA_MIN, ENGAGE },
 };
 
 static void set_or_clear(const char *name, const char *v)
@@ -269,6 +294,10 @@ static int run_arm(const struct arm *a)
 	set_or_clear("CHARSIU_ATTN_NPU_MIN", a->e_min);
 	set_or_clear("CHARSIU_ATTN_NPU_MHA_MIN", a->e_mha);
 	set_or_clear("CHARSIU_ATTN_NPU", a->e_npu);
+	set_or_clear("CHARSIU_NPU",
+		     strncmp(a->what, "NPU off:", 8) ? "1" : NULL);
+	set_or_clear("CHARSIU_ATTN_NPU_MAX",
+		     strncmp(a->what, "ceiling lifted:", 15) ? NULL : "0");
 
 	memset(&m, 0, sizeof(m));
 	m.n_head = a->n_head;
