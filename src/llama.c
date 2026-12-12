@@ -3066,6 +3066,8 @@ static void rk3576_stage_all(struct llama_state *s)
 			dt - (charsiu_pool_quant_ms - q0)
 			- (charsiu_pool_add_ms - a0)
 			- (charsiu_pool_prewarm_ms - p0));
+	if (charsiu_diag())
+		charsiu_npu_stage_report(s->pool.dev, stderr);
 	charsiu_mem_report("after staging");
 }
 

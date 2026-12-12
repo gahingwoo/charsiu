@@ -842,6 +842,8 @@ int  charsiu_npu_matvec_group(struct charsiu_npu *g, const int *ids, unsigned n,
 			      const struct charsiu_act *a, float **ys);
 unsigned long charsiu_npu_submits(const struct charsiu_npu *g);
 void charsiu_npu_report(const struct charsiu_npu *g);
+/* the staging split inside charsiu_npu_add, one line (see g->st_alloc) */
+void charsiu_npu_stage_report(const struct charsiu_npu *g, FILE *out);
 void npu_report(const struct npu_tensor *t, unsigned count);
 int  npu_out8_mode(void);
 

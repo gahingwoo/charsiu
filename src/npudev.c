@@ -465,6 +465,16 @@ struct charsiu_npu {
 	float *accf;
 	uint8_t *wpack;
 	double add_us, t_first;
+	/*
+	 * WHERE "pack and upload" GOES, a slot at a time: the three buffer
+	 * objects (st_alloc), packing the codes (st_pack, from the allocations
+	 * to the weight copy), the copy into the weight buffer with its syncs
+	 * (st_copy), the coefficients (st_coef) and the register stream
+	 * (st_reg). r507: 2.9 s of 0.6B staging and 5.1 s of 1.7B's were
+	 * "pack and upload" with nothing finer. Timers only.
+	 */
+	double st_alloc, st_pack, st_copy, st_coef, st_reg;
+	unsigned long st_bos;
 	struct charsiu_task *tasks;
 	uint32_t *handles;
 	unsigned nmax, kmax, max_n;
@@ -3009,6 +3019,19 @@ static int solve3(double m[3][3], double *v, double *x)
 static void cp_report(void);
 static void ed_report(void);
 
+void charsiu_npu_stage_report(const struct charsiu_npu *g, FILE *out)
+{
+	if (!g)
+		return;
+	fprintf(out, "charsiu: rk3576 pack and upload, by part: %lu buffer "
+		"objects in %.0f ms (%.2f ms each), packing %.0f ms, the weight "
+		"copy %.0f ms, coefficients %.0f ms, register streams %.0f ms\n",
+		g->st_bos, g->st_alloc / 1e3,
+		g->st_bos ? g->st_alloc / 1e3 / (double)g->st_bos : 0.0,
+		g->st_pack / 1e3, g->st_copy / 1e3, g->st_coef / 1e3,
+		g->st_reg / 1e3);
+}
+
 void charsiu_npu_report(const struct charsiu_npu *g)
 {
 	/*
@@ -3774,6 +3797,7 @@ static int add_slice(struct charsiu_npu *g, unsigned di,
 	charsiu_note("staging a slice", (unsigned long)n, (unsigned long)k);
 	int32_t *bias = NULL, *wsum = NULL;
 	int rc = -1;
+	double st0, st1;
 
 	memset(s, 0, sizeof(*s));
 	s->n0 = n0;
@@ -3807,6 +3831,7 @@ static int add_slice(struct charsiu_npu *g, unsigned di,
 	s->job.output_scale = 1.0f;
 	s->job.acc_out = 1;
 
+	st0 = now_us();
 	if (charsiu_bo_alloc(g->dev[di], charsiu_weight_bytes(&s->job.mm) + 4096, &s->wt) ||
 	    charsiu_bo_alloc(g->dev[di], charsiu_coef_bytes(&s->job.mm) + 4096, &s->coef) ||
 	    charsiu_bo_alloc(g->dev[di], 4096, &s->regcmd)) {
@@ -3831,6 +3856,9 @@ static int add_slice(struct charsiu_npu *g, unsigned di,
 		whine(g, "a buffer would not allocate", k, n);
 		goto out;
 	}
+	st1 = now_us();
+	g->st_alloc += st1 - st0;
+	g->st_bos += 3;
 
 	/*
 	 * Gather this slice's scales into the order the sum wants. Only a
@@ -3887,9 +3915,13 @@ static int add_slice(struct charsiu_npu *g, unsigned di,
 	 * second a tensor, and int8 only escapes it because its layout is
 	 * nearly sequential. The copy afterwards is one sequential pass.
 	 */
+	st0 = now_us();
+	g->st_pack += st0 - st1;
 	charsiu_bo_prep(g->dev[di], &s->wt, 1000000000);
 	memcpy(s->wt.map, g->wpack, charsiu_weight_bytes(&s->job.mm));
 	charsiu_bo_fini(g->dev[di], &s->wt);
+	st1 = now_us();
+	g->st_copy += st1 - st0;
 
 	bias = calloc(n, sizeof(*bias));
 	wsum = calloc(n, sizeof(*wsum));
@@ -3911,10 +3943,13 @@ static int add_slice(struct charsiu_npu *g, unsigned di,
 	charsiu_build_coefs(&s->job, bias, wsum, s->coef.map);
 	charsiu_bo_fini(g->dev[di], &s->coef);
 	unsetenv("CHARSIU_NO_LIFT");
+	st0 = now_us();
+	g->st_coef += st0 - st1;
 
 	charsiu_bo_prep(g->dev[di], &s->regcmd, 1000000000);
 	s->nreg = (unsigned)charsiu_emit_job(&s->job, s->regcmd.map, 4096 / 8);
 	charsiu_bo_fini(g->dev[di], &s->regcmd);
+	g->st_reg += now_us() - st0;
 	if (!s->nreg) {
 		whine(g, "the register stream came back empty", k, n);
 		goto out;
