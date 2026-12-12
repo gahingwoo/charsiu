@@ -74,6 +74,8 @@ for M in Qwen3-0.6B-Q8_0 Qwen3-1.7B-Q8_0; do
 done
 echo "# the NPU's own rate beside the price lines, from each model's last f0 arm"
 for f in f0-*.err; do
-	[ -f "$f" ] && echo "$f: $(grep -o 'us a call = .*' "$f" | head -1)"
+	[ -f "$f" ] || continue
+	echo "$f: $(grep -o 'us a call = .*' "$f" | head -1)"
+	echo "$f: $(grep -o 'rk3576 NPU staged: .*' "$f" | head -1)"
 done
 echo CPUSHARE3576DONE

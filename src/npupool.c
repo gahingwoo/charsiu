@@ -35,6 +35,12 @@ static double now_ms(void)
 }
 
 double charsiu_pool_stage_ms;
+/*
+ * THE STAGING CLOCK SPLIT THREE WAYS, for the RK3576's line at load: the
+ * quantiser (npu_tensor_build), the device's pack and upload (charsiu_npu_add)
+ * and the prewarm. charsiu_pool_stage_ms stays the total the run line prints.
+ */
+double charsiu_pool_quant_ms, charsiu_pool_add_ms, charsiu_pool_prewarm_ms;
 unsigned charsiu_pool_prewarm_m;
 
 /*
@@ -190,16 +196,21 @@ const struct npu_tensor *charsiu_pool_get(struct charsiu_npu_pool *p,
 	t_stage = now_ms();
 	/* npu_tensor_build says why on its own way out */
 	if (npu_tensor_build(&p->t[p->n], w) < 0) {
+		charsiu_pool_quant_ms += now_ms() - t_stage;
 		charsiu_pool_stage_ms += now_ms() - t_stage;
 		return NULL;
 	}
+	charsiu_pool_quant_ms += now_ms() - t_stage;
 	p->id[p->n] = -1;
 	if (p->dev) {
 		const char *only = getenv("CHARSIU_NPU_ONLY");
 
 		if ((!only || strstr(w->name, only)) &&
 		    w->ne[1] <= (uint64_t)pool_maxn()) {
+			double t_add = now_ms();
+
 			p->id[p->n] = charsiu_npu_add(p->dev, &p->t[p->n]);
+			charsiu_pool_add_ms += now_ms() - t_add;
 			/*
 			 * THE HOST COPY GOES BACK under the budget: npudev
 			 * packed the codes into its own buffers (and the CPU
@@ -211,9 +222,13 @@ const struct npu_tensor *charsiu_pool_get(struct charsiu_npu_pool *p,
 				p->released++;
 			}
 			/* inside the staging clock; see charsiu_npu_prewarm */
-			if (p->id[p->n] >= 0 && charsiu_pool_prewarm_m)
+			if (p->id[p->n] >= 0 && charsiu_pool_prewarm_m) {
+				double t_pw = now_ms();
+
 				charsiu_npu_prewarm(p->dev, p->id[p->n],
 						    charsiu_pool_prewarm_m);
+				charsiu_pool_prewarm_ms += now_ms() - t_pw;
+			}
 		} else if (!only && w->ne[1] > (uint64_t)pool_maxn()) {
 			/*
 			 * THE ONE REFUSAL THAT COST THE MOST AND SAID THE

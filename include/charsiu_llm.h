@@ -1238,6 +1238,7 @@ void charsiu_pool_report_batch(const struct charsiu_npu_pool *p, FILE *out);
 const char *charsiu_cache_path(const char *model, char *buf, size_t max);
 
 extern double charsiu_pool_stage_ms;
+extern double charsiu_pool_quant_ms, charsiu_pool_add_ms, charsiu_pool_prewarm_ms;
 
 int charsiu_pool_init(struct charsiu_npu_pool *p, unsigned max_tensors,
 		      unsigned max_k, unsigned max_n, int want_w4);

@@ -3026,12 +3026,17 @@ static void rk3576_stage_all(struct llama_state *s)
 {
 	const struct llama_model *m = s->m;
 	unsigned keep_m = charsiu_pool_prewarm_m;
+	double t0, q0, a0, p0, dt;
 
 	if (s->staged_all || !s->pool.dev || s->r88 || !npu_mode())
 		return;
 	s->staged_all = 1;
 	if (!charsiu_env_flag("CHARSIU_NPU_EAGER", 1))
 		return;
+	t0 = now_ms();
+	q0 = charsiu_pool_quant_ms;
+	a0 = charsiu_pool_add_ms;
+	p0 = charsiu_pool_prewarm_ms;
 	for (unsigned l = 0; l <= m->n_layer; l++) {
 		const struct gguf_tensor *list[9];
 		unsigned nl = stage_list(m, l, list);
@@ -3047,6 +3052,20 @@ static void rk3576_stage_all(struct llama_state *s)
 		}
 	}
 	charsiu_pool_prewarm_m = keep_m;
+	/*
+	 * WHERE THE STAGING GOES, because the RK3588's 5.7x (r467) came from
+	 * knowing: its line split quantise from pack and the pack was the
+	 * part worth porting. Timers only; nothing staged changes.
+	 */
+	dt = now_ms() - t0;
+	if (charsiu_diag())
+		fprintf(stderr, "charsiu: rk3576 NPU staged: %.0f ms (quantise "
+			"%.0f, pack and upload %.0f, prewarm %.0f, the rest "
+			"%.0f)\n", dt, charsiu_pool_quant_ms - q0,
+			charsiu_pool_add_ms - a0, charsiu_pool_prewarm_ms - p0,
+			dt - (charsiu_pool_quant_ms - q0)
+			- (charsiu_pool_add_ms - a0)
+			- (charsiu_pool_prewarm_ms - p0));
 	charsiu_mem_report("after staging");
 }
 
