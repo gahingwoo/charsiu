@@ -7652,6 +7652,49 @@ static void attn_kv_qk_tile(const float *const *qs, unsigned M,
 #undef KVQK_1
 #undef KVQK_P
 
+/*
+ * CHARSIU_ATTN_EMU16=mask (DIAGNOSTIC, default 0, NOT EXACT when set): the
+ * prompt's CPU attention (attn_kv_units) with the roundings an fp16 NPU
+ * attention would make, one bit each, so a perplexity can name which of them
+ * costs quality: 1 the q rows, 2 the keys, 4 the values, 8 the probabilities
+ * (after the fp32 softmax). Every product and sum stays fp32, which is what
+ * the RK3588's fp16 matmul does (exact to fp32 on silicon, r450). 16 rounds
+ * the SCORES (scaled, before the softmax) to fp16, which no planned arm
+ * does; it is there to price an fp16 score output. Everything else in the
+ * kernel is as it is with the mask 0, and 0 is the same code as before.
+ */
+static int attn_emu16(void)
+{
+	static int v = -1;
+
+	if (v < 0) {
+		const char *e = getenv("CHARSIU_ATTN_EMU16");
+
+		v = e && *e ? atoi(e) & 31 : 0;
+		if (v)
+			fprintf(stderr, "charsiu: CHARSIU_ATTN_EMU16=%d: the prompt's "
+				"CPU attention rounds%s%s%s%s%s to fp16 (diagnostic)\n", v,
+				v & 1 ? " q" : "", v & 2 ? " k" : "",
+				v & 4 ? " v" : "", v & 8 ? " p" : "",
+				v & 16 ? " scores" : "");
+	}
+	return v;
+}
+
+static void emu16_round(float *x, size_t n)
+{
+	size_t i = 0;
+#if defined(__aarch64__)
+	for (; i + 4 <= n; i += 4)
+		vst1q_f32(x + i, vcvt_f32_f16(vcvt_f16_f32(vld1q_f32(x + i))));
+#endif
+	for (; i < n; i++)
+		x[i] = (float)(__fp16)x[i];
+}
+
+static __thread float *attn_emu_q;
+static __thread size_t attn_emu_qcap;
+
 /* the thread's scores scratch, kept for the next unit */
 static __thread float *attn_kv_sc;
 static __thread size_t attn_kv_cap;
@@ -7675,7 +7718,8 @@ static void attn_kv_units(void *ctx, uint64_t u0, uint64_t nu)
 	size_t qstride = (size_t)j->n_head * hd;
 	size_t need = (size_t)RB * gqa * S;
 	int timed = stage_on > 0 && !attn_block_pool();
-	int pack = attn_kv_pack(), KB = ATTN_KV_P * 4;
+	int emu = attn_emu16();
+	int pack = attn_kv_pack() || (emu & 6), KB = ATTN_KV_P * 4;
 	size_t PS = (size_t)hd + 8;
 	size_t kpneed = (size_t)(TB > KB ? TB : KB) * PS;
 	struct attn_kv_q Q[ATTN_KV_QMAX];
@@ -7686,6 +7730,15 @@ static void attn_kv_units(void *ctx, uint64_t u0, uint64_t nu)
 		attn_kv_sc = malloc(need * sizeof(float));
 		attn_kv_cap = attn_kv_sc ? need : 0;
 		if (!attn_kv_sc) {
+			__atomic_store_n(&j->kv_failed, 1, __ATOMIC_RELAXED);
+			return;
+		}
+	}
+	if ((emu & 1) && attn_emu_qcap < (size_t)ATTN_KV_QMAX * hd) {
+		free(attn_emu_q);
+		attn_emu_q = malloc((size_t)ATTN_KV_QMAX * hd * sizeof(float));
+		attn_emu_qcap = attn_emu_q ? (size_t)ATTN_KV_QMAX * hd : 0;
+		if (!attn_emu_q) {
 			__atomic_store_n(&j->kv_failed, 1, __ATOMIC_RELAXED);
 			return;
 		}
@@ -7741,6 +7794,13 @@ static void attn_kv_units(void *ctx, uint64_t u0, uint64_t nu)
 				Q[nq].out = j->out + (size_t)r * qstride + h * hd;
 				Q[nq].tlo = tlo;
 				Q[nq].pos = pos;
+				if (emu & 1) {
+					float *qe = attn_emu_q + (size_t)nq * hd;
+
+					memcpy(qe, Q[nq].q, hd * sizeof(float));
+					emu16_round(qe, hd);
+					Q[nq].q = qe;
+				}
 			}
 		}
 
@@ -7762,6 +7822,9 @@ static void attn_kv_units(void *ctx, uint64_t u0, uint64_t nu)
 				memcpy(attn_kv_kp + (size_t)c * PS,
 				       kb + (size_t)c * kstride,
 				       hd * sizeof(float));
+			if (emu & 2)
+				for (int c = 0; c <= kb1 - kb0; c++)
+					emu16_round(attn_kv_kp + (size_t)c * PS, hd);
 			kb = attn_kv_kp;
 			kst = PS;
 		}
@@ -7791,7 +7854,13 @@ static void attn_kv_units(void *ctx, uint64_t u0, uint64_t nu)
 		}
 		if (timed) { t1 = now_ms(); battn_ms[0] += t1 - t0; t0 = t1; }
 		for (a = 0; a < nq; a++) {
+			if (emu & 16)
+				emu16_round(Q[a].sr + Q[a].tlo,
+					    (size_t)(Q[a].pos + 1 - Q[a].tlo));
 			softmax(Q[a].sr + Q[a].tlo, Q[a].pos + 1 - Q[a].tlo);
+			if (emu & 8)
+				emu16_round(Q[a].sr + Q[a].tlo,
+					    (size_t)(Q[a].pos + 1 - Q[a].tlo));
 			memset(Q[a].out, 0, hd * sizeof(float));
 		}
 		if (timed) { t1 = now_ms(); battn_ms[1] += t1 - t0; t0 = t1; }
@@ -7813,6 +7882,9 @@ static void attn_kv_units(void *ctx, uint64_t u0, uint64_t nu)
 					memcpy(attn_kv_kp + (size_t)c * PS,
 					       vb + (size_t)c * kstride,
 					       hd * sizeof(float));
+				if (emu & 4)
+					for (int c = 0; c <= b1 - b0; c++)
+						emu16_round(attn_kv_kp + (size_t)c * PS, hd);
 				vb = attn_kv_kp;
 				vst = PS;
 			}
@@ -10444,13 +10516,11 @@ static double verify_attn_ms;
  * written, -1 leaves it to the CPU arm, which is always safe because the
  * float cache it reads is written either way. Window layers stay on the CPU.
  */
-static int attn_npu3588(struct attn_block_job *j)
+static void attn_npu3588_job(struct attn_block_job *j, struct npu3588_attn_job *ap)
 {
 	struct llama_state *s = j->s;
 	struct npu3588_attn_job a;
 
-	if (!s->r88 || !npu3588_attn_on(s->r88) || j->swa || j->n <= 0)
-		return -1;
 	memset(&a, 0, sizeof(a));
 	a.m = (unsigned)j->n;
 	a.n_head = j->n_head;
@@ -10477,11 +10547,44 @@ static int attn_npu3588(struct attn_block_job *j)
 		a.kvt = j->hdmax;
 		a.kvh = (size_t)s->n_ctx * j->hdmax;
 	}
+	*ap = a;
+}
+
+static int attn_npu3588(struct attn_block_job *j)
+{
+	struct llama_state *s = j->s;
+	struct npu3588_attn_job a;
+
+	if (!s->r88 || !npu3588_attn_on(s->r88) || j->swa || j->n <= 0)
+		return -1;
+	attn_npu3588_job(j, &a);
 	return npu3588_attn(s->r88, &a);
+}
+
+/*
+ * THE RK3588'S LONG-PROMPT ATTENTION (CHARSIU_NPU3588_LATTN=1, default off,
+ * not exact): a chunk whose context pos0 + n reaches
+ * CHARSIU_NPU3588_LATTN_MIN. Below it, and on a window layer, nothing here
+ * runs and the CPU arm is the same code it was. The mirror is indexed by the
+ * cache's layer (j->l), so a layer that reads an earlier layer's cache
+ * re-mirrors the same positions, which is redundant and correct.
+ */
+static int attn_lattn3588(struct attn_block_job *j)
+{
+	struct llama_state *s = j->s;
+	struct npu3588_attn_job a;
+
+	if (!s->r88 || j->swa || j->n <= 0 ||
+	    !npu3588_lattn_wants(s->r88, (unsigned)(j->pos0 + j->n)))
+		return -1;
+	attn_npu3588_job(j, &a);
+	return npu3588_lattn(s->r88, &a, j->l, s->m->n_layer, (unsigned)s->n_ctx);
 }
 
 static int attn_npu_any(struct attn_block_job *j)
 {
+	if (!attn_lattn3588(j))
+		return 0;
 	if (!attn_npu_layer(j))
 		return 0;
 	return attn_npu3588(j);
@@ -12366,6 +12469,13 @@ static int batch_layers(struct llama_state *s, const struct llama_model *m,
 	{
 		int h = pipe_split(s, m, n);
 
+		/*
+		 * A chunk the long-prompt attention takes runs unsplit: its
+		 * attention is an NPU round of its own and cannot run while a
+		 * half's projections are in flight (pend_busy refuses it).
+		 */
+		if (h && npu3588_lattn_wants(s->r88, (unsigned)(pos0 + n)))
+			h = 0;
 		if (h) {
 			struct pipe_ctx pc = {
 				s, m, n, pos0, { 0, h }, { h, n - h },
@@ -13019,6 +13129,7 @@ void llama_cache_truncate(struct llama_state *s, int pos)
 		s->pos = pos;
 	/* not attn_npu_get: an "off" mirror can still hold marks, and one
 	 * that failed half way through being built has no array yet */
+	npu3588_lattn_truncate(s->r88, pos);
 	a = s->anpu;
 	if (!a || !a->packed)
 		return;

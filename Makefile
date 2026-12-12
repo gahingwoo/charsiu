@@ -486,6 +486,10 @@ $(BUILD)/npu3588_w4_host: tests/npu3588_w4_host.c src/npu3588_sim.c $(LLM) | $(B
 $(BUILD)/charsiu_ppl_r88sim: tools/charsiu_ppl.c src/npu3588_sim.c $(LLM) | $(BUILD)
 	$(CC) $(CFLAGS) -DCHARSIU_RK3588_SIM -o $@ $^ -lm -lpthread
 
+# the long-prompt attention (CHARSIU_NPU3588_LATTN) against a double reference
+$(BUILD)/lattn_host: tests/lattn_host.c src/npu3588_sim.c $(LLM) | $(BUILD)
+	$(CC) $(CFLAGS) -DCHARSIU_RK3588_SIM -o $@ $^ -lm -lpthread
+
 # charsiu_run on the simulator, by hand: the text of a run (speculation on the
 # rk3588 backend, CHARSIU_NPU3588_SPEC) against the same binary's plain run.
 $(BUILD)/charsiu_run_r88sim: tools/charsiu_run.c tools/chatcmd.c tools/lineedit.c src/vision.c src/image.c src/npu3588_sim.c $(LLM) | $(BUILD)
@@ -544,7 +548,7 @@ $(BUILD)/tokenizer_roundtrip: tools/tokenizer_roundtrip.c $(LLM) | $(BUILD)
 $(BUILD)/charsiu_serve.aarch64: tools/charsiu_serve.c $(LLM) | $(BUILD)
 	$(CROSS)gcc $(CFLAGS) -static -o $@ $^ -lm -lpthread
 
-test: $(BUILD)/pack_int4 $(BUILD)/reuse_key $(BUILD)/argmax_fused $(BUILD)/sample_fast $(BUILD)/spec_sample $(BUILD)/overlap_guard $(BUILD)/cpu_hold $(BUILD)/pack_stride $(BUILD)/even_ks $(BUILD)/pack_f16w $(BUILD)/pack_w8 $(BUILD)/patch_waddr $(BUILD)/softmax_half $(BUILD)/pack_f16run $(BUILD)/sentinel $(BUILD)/coef_scales $(BUILD)/fp16_plan $(BUILD)/fp16_regrow $(BUILD)/fp16_regrow_fuzz $(BUILD)/pack_groups $(BUILD)/pack2 $(BUILD)/axpy8 $(BUILD)/attn_two_thresholds $(BUILD)/dattn_exact $(BUILD)/attn_tile $(BUILD)/acc_index_check $(BUILD)/vattn_bench $(BUILD)/charsiu_run_scalar $(BUILD)/soc_guard $(BUILD)/rk3588_i32_host $(BUILD)/rk3588_pack_group $(BUILD)/rk3588_f16_host $(BUILD)/npu3588_host $(BUILD)/npu3588_w4_host $(BUILD)/r88_w4_pick $(BUILD)/rk3588_gemm_bench_sim $(BUILD)/rk3588_w4_probe_sim $(BUILD)/act_q1_neon $(BUILD)/quant8_neon $(BUILD)/row_f32_neon $(BUILD)/sdot_exact $(BUILD)/act_blocks_neon $(BUILD)/lineedit_drive $(BUILD)/charsiu_run $(BUILD)/peer_gone $(BUILD)/npu_lock
+test: $(BUILD)/pack_int4 $(BUILD)/reuse_key $(BUILD)/argmax_fused $(BUILD)/sample_fast $(BUILD)/spec_sample $(BUILD)/overlap_guard $(BUILD)/cpu_hold $(BUILD)/pack_stride $(BUILD)/even_ks $(BUILD)/pack_f16w $(BUILD)/pack_w8 $(BUILD)/patch_waddr $(BUILD)/softmax_half $(BUILD)/pack_f16run $(BUILD)/sentinel $(BUILD)/coef_scales $(BUILD)/fp16_plan $(BUILD)/fp16_regrow $(BUILD)/fp16_regrow_fuzz $(BUILD)/pack_groups $(BUILD)/pack2 $(BUILD)/axpy8 $(BUILD)/attn_two_thresholds $(BUILD)/dattn_exact $(BUILD)/attn_tile $(BUILD)/acc_index_check $(BUILD)/vattn_bench $(BUILD)/charsiu_run_scalar $(BUILD)/soc_guard $(BUILD)/rk3588_i32_host $(BUILD)/rk3588_pack_group $(BUILD)/rk3588_f16_host $(BUILD)/npu3588_host $(BUILD)/lattn_host $(BUILD)/npu3588_w4_host $(BUILD)/r88_w4_pick $(BUILD)/rk3588_gemm_bench_sim $(BUILD)/rk3588_w4_probe_sim $(BUILD)/act_q1_neon $(BUILD)/quant8_neon $(BUILD)/row_f32_neon $(BUILD)/sdot_exact $(BUILD)/act_blocks_neon $(BUILD)/lineedit_drive $(BUILD)/charsiu_run $(BUILD)/peer_gone $(BUILD)/npu_lock
 #
 # THE WIDTH LAW, WHICH NOTHING RAN. tools/acc_index_check.c says of itself
 # that it ASSERTS the law rather than only printing it, and that it is the
@@ -593,6 +597,7 @@ test: $(BUILD)/pack_int4 $(BUILD)/reuse_key $(BUILD)/argmax_fused $(BUILD)/sampl
 	CHARSIU_CPU_SDOT=0 ./$(BUILD)/sdot_exact
 	./$(BUILD)/npu3588_host
 	CHARSIU_NPU3588_NEON=0 ./$(BUILD)/npu3588_host
+	./$(BUILD)/lattn_host
 	CHARSIU_NPU3588_FUSE_DEQ=0 ./$(BUILD)/npu3588_host
 	CHARSIU_NPU3588_DATA_REUSE=0 ./$(BUILD)/npu3588_host
 	CHARSIU_NPU3588_SIZED=0 ./$(BUILD)/npu3588_host

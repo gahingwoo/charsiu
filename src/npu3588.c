@@ -253,6 +253,7 @@ struct r88_core {
 };
 
 struct r88_pend;
+struct la;
 
 /*
  * The scratch a round runs in: the alternate set swapped in (or -1), and
@@ -436,6 +437,21 @@ struct npu3588 {
 	double attn_ms;
 	/* PROF: kv pack, kv copy to the cores, q pack, scores round, softmax, values round, unpack */
 	double attn_pt[7];
+	/*
+	 * CHARSIU_NPU3588_LATTN=1 (default 0, NOT EXACT): a long prompt's
+	 * attention on the NPU over a mirror kept across chunks; see
+	 * npu3588_lattn. lattn_min: the context T = pos0 + m from which a
+	 * chunk goes there (CHARSIU_NPU3588_LATTN_MIN). lattn_qk: how q . k
+	 * is carried (CHARSIU_NPU3588_LATTN_QK, 1 fp16, 2 q split, 3 q and k
+	 * split; see la_qk_cols).
+	 */
+	int lattn;
+	unsigned lattn_min, lattn_qk;
+	struct la *la;
+	unsigned long la_calls, la_rows, la_refused, la_tasks, la_filled;
+	double la_ms;
+	/* PROF: mirror, q pack, scores round, softmax, values round, sum, grow */
+	double la_pt[7];
 	/*
 	 * CHARSIU_NPU3588_HOST_POOL=1: a decode call with at least
 	 * HOST_POOL_ITEMS groups of four channels (the head) sums its slices and
@@ -1080,6 +1096,9 @@ struct npu3588 *npu3588_open(void)
 	r->fuse_deq = charsiu_env_flag("CHARSIU_NPU3588_FUSE_DEQ", 1);
 	r->data_reuse = charsiu_env_flag("CHARSIU_NPU3588_DATA_REUSE", 1);
 	r->attn = charsiu_env_flag("CHARSIU_NPU3588_ATTN", 0);
+	r->lattn = charsiu_env_flag("CHARSIU_NPU3588_LATTN", 0);
+	r->lattn_min = env_uint("CHARSIU_NPU3588_LATTN_MIN", 1024, 0, 1u << 20, 1);
+	r->lattn_qk = env_uint("CHARSIU_NPU3588_LATTN_QK", 1, 1, 3, 1);
 	r->fuse = charsiu_env_flag("CHARSIU_NPU3588_FUSE", 0);
 	/*
 	 * Batched calls of up to 8 rows (speculation's passes, a prompt's
@@ -1223,10 +1242,14 @@ void npu3588_idle(struct npu3588 *r, int idle)
 #endif
 }
 
+static void la_free(struct npu3588 *r);
+
 void npu3588_close(struct npu3588 *r)
 {
 	if (!r)
 		return;
+	/* its buffers are on the cores' fds, so before those close */
+	la_free(r);
 #ifndef CHARSIU_RK3588_SIM
 	clock_release(r);
 	cpuhold_give(&r->cpuhold);
@@ -1340,6 +1363,14 @@ void npu3588_report(const struct npu3588 *r)
 			"scores %.1f, softmax %.1f, values %.1f, unpack %.1f\n", r->attn_calls,
 			r->attn_rows, r->attn_ms, r->attn_refused, r->attn_pt[0], r->attn_pt[1],
 			r->attn_pt[2], r->attn_pt[3], r->attn_pt[4], r->attn_pt[5], r->attn_pt[6]);
+	if (r->lattn)
+		fprintf(stderr, "charsiu: rk3588 NPU long-prompt attention (LATTN_MIN %u, QK %u): "
+			"%lu layer calls, %lu rows, %lu tasks, %.1f ms, %lu refused to the CPU, "
+			"%lu positions mirrored; ms mirror %.1f, q pack %.1f, scores %.1f, "
+			"softmax %.1f, values %.1f, sum %.1f, alloc %.1f\n", r->lattn_min,
+			r->lattn_qk, r->la_calls, r->la_rows, r->la_tasks, r->la_ms,
+			r->la_refused, r->la_filled, r->la_pt[0], r->la_pt[1], r->la_pt[2],
+			r->la_pt[3], r->la_pt[4], r->la_pt[5], r->la_pt[6]);
 	if (r->prof && r->calls)
 		fprintf(stderr, "charsiu: rk3588 NPU per call, us: prep %.1f, input+streams %.1f, "
 			"fini %.1f, submit %.1f, wait %.1f, sums+fini %.1f (%lu calls)\n",
@@ -4655,4 +4686,1056 @@ out:
 	free(kp);
 	free(vp);
 	return rc;
+}
+
+/* ---- the long-prompt attention (CHARSIU_NPU3588_LATTN) --------------------- */
+
+/*
+ * A LONG PROMPT'S ATTENTION ON THE NPU, OVER A MIRROR THAT OUTLIVES THE CHUNK.
+ *
+ * At 2049 tokens the CPU's causal attention is 76.9% of the prompt (r485,
+ * TaishanPi 4M, 3.96 ms a row), and it grows as n^2 while everything else
+ * grows as n. r450's fp16 attention (npu3588_attn above) lost for two reasons
+ * this arm removes by construction and one it answers:
+ *
+ *   - it packed every kv head's keys and values from the float cache on every
+ *     call (74 ms of 173 at 164 tokens) and copied them to every core (26).
+ *     Here each position is converted ONCE, into a mirror of fp16 key blocks
+ *     that lives on the NPU's own buffers for the whole run, and each block
+ *     lives on ONE core: block (g, b) belongs to core (g + nkv b) % ncores,
+ *     and every task that reads it runs there, so nothing is copied between
+ *     cores and the work divides evenly at any block count;
+ *   - it ran at short prompts, where two rounds and a softmax are already the
+ *     CPU's whole cost. This takes a chunk only when its context T = pos0 + m
+ *     reaches CHARSIU_NPU3588_LATTN_MIN (default 1024); below that the CPU
+ *     arm runs exactly as before, the same code, not a similar one;
+ *   - its 0.6B perplexity rose (r450, +7.4% at 255 scored positions). The
+ *     desk asked which of its four roundings did it (CHARSIU_ATTN_EMU16, each
+ *     rounding alone inside the CPU arm, simulator, Qwen3-0.6B Q4_0 file,
+ *     longcat.txt, 2047 positions, CHUNK 128; exact 32.4912):
+ *         q alone +1.7%   k alone +2.2%   q and k +1.4%
+ *         v alone +1.8%   p alone +0.8%   v and p +1.9%
+ *         all four (r450's) +1.7%
+ *     Each one alone moves it as far as all four together, so it is not the
+ *     scores and not the probabilities: it is how far this w8a8 0.6B moves
+ *     for ANY perturbation of attention near fp16's size (an ulp-sized one,
+ *     CHARSIU_ATTN_PV_FMA=1, moves it +0.03%), and 255 positions read it
+ *     three times larger. The arm below, at 2047 positions: +0.8%
+ *     with q . k in fp16 (QK 1), +2.1% with it split to ~fp32 (QK 3): the
+ *     same band, the more exact one on the wrong side of it.
+ *     So the answer is to measure past 1024 positions, keep the softmax in
+ *     fp32, and offer q . k carried exactly enough to rule it out:
+ *     q = qh + ql, k = kh + kl, each half an fp16, and
+ *         q . k ~= qh . kh + ql . kh + qh . kl
+ *     one matmul with K = 3 hd (X = [qh | ql | qh], W = [kh | kh | kl]); the
+ *     dropped ql . kl is 2^-22 of the product. The NPU's fp16 products are
+ *     exact in fp32 and summed in fp32 (r450, every cell within 2^-18 of
+ *     sum |a b|), so those scores lose only the summation order. That is
+ *     CHARSIU_NPU3588_LATTN_QK=3, which halves each layer's worst error
+ *     (CHARSIU_ATTN_NPU_CHECK, layer 0: 1.2e-3 -> 4.8e-4 relative) and does
+ *     not buy perplexity; 1 is r450's plain fp16 q and k and the default (a
+ *     third of the scores' MACs, two thirds of the mirror), 2
+ *     splits q alone (X = [qh | ql], W = [kh | kh]). The values (fp16 in the
+ *     mirror) and the probabilities (fp16 after the fp32 softmax) are
+ *     rounded in every mode.
+ *
+ * ONE LAYER OF A CHUNK, m rows at positions pos0 .. pos0 + m - 1, T = pos0 + m:
+ *
+ *   mirror  positions [filled, T) of every kv head, out of the float cache
+ *           (which every path writes), into key blocks of LA_KB positions
+ *   q pack  kv head g's query rows as one surface: its gqa heads stacked,
+ *           row hh * Mp + r (Mp = m rounded to 4), cut into slabs of at most
+ *           mt rows (mt = 256 on a 128 head)
+ *   scores  per (g, slab, block, sub-tile): X = q (Mt x Ks), W = the block's
+ *           keys (N = ns positions), Y = Mt x N fp32 -- one round, every core
+ *   softmax on the CPU pool, fp32, over [0, pos] of each row across all of
+ *           its blocks at once (max, exp, sum), into fp16 probabilities laid
+ *           out as the values' input; positions past pos are written zero
+ *   values  per (g, slab, block): X = those probabilities (Mt x LA_KB),
+ *           W = the block's values (N = hd, K = LA_KB), Y = Mt x hd fp32
+ *   sum     out = the sum over blocks of Y, per row, on the pool
+ *
+ * The values matmul is a key block wide, not T wide, for the CBUF: a K of
+ * 2048 does not fit beside its weights at any row count (rk3588_f16_fits), and
+ * the emitter is one task. Its K is always the whole block: the weight layout
+ * strides by 16 K, so a shorter K would read the block wrongly; the positions
+ * past T meet zero probabilities, and the mirror's are zero (a new buffer is
+ * zero filled) or an older finite value (after a truncate), never a NaN --
+ * every conversion into the mirror saturates at the fp16 maximum.
+ *
+ * THE MARK. filled[l] is how many positions of layer l are mirrored. A chunk
+ * that starts below it rewrites those positions, so the mark drops to pos0;
+ * llama_cache_truncate drops it through npu3588_lattn_truncate; decode never
+ * appends (it does not run this arm), so the next chunk catches up from the
+ * float cache, once.
+ *
+ * NOT BIT EXACT AGAINST THE CPU, AND NOT MEANT TO BE. The measure is the ppl
+ * on a fixed corpus past 1024 positions, and the chat suite.
+ */
+
+/* the vector paths, off in the scalar control build (CHARSIU_NO_NEON) */
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
+#define LA_NEON 1
+#else
+#define LA_NEON 0
+#endif
+
+#define LA_KB 512u          /* positions a key block */
+#define LA_MT 256u          /* rows a task, at most */
+#define LA_NKV_MAX 64u
+
+/*
+ * A core's buffers. [p][h]: round p (0 scores, 1 values) of half h of the kv
+ * heads; with CHARSIU_NPU3588_LATTN_PIPE=1 (default) the two halves overlap,
+ * so each has its own outputs, probabilities and streams. q is shared: both
+ * halves read it and nothing writes it until the call is over.
+ */
+struct la_core {
+	struct charsiu_bo q, s[2], p[2], o[2], reg[2][2];
+	struct charsiu_task *task[2][2];
+	unsigned taskcap[2][2], ntask[2][2];
+	uint32_t *ins[2][2];
+	unsigned inscap[2][2], nins;
+	uint32_t outs[2][2][1];
+	struct charsiu_joblist job[2][2];
+	size_t sbytes[2], pbytes[2], obytes[2];    /* this call's */
+};
+
+struct la {
+	unsigned nl, nkv, hd, ks, nbmax, slots, ncores, ns, mt, qk;
+	size_t kbytes, slotbytes;
+	struct charsiu_bo *blk;           /* [nl][nbmax][ncores] */
+	unsigned *filled;                 /* [nl] */
+	struct la_core c[NPU3588_CORES_MAX];
+	uint16_t *qh;                     /* the host's q pack, every (g, slab) */
+	size_t qhcap;
+};
+
+static unsigned la_owner(const struct la *la, unsigned g, unsigned b)
+{
+	return (g + la->nkv * b) % la->ncores;
+}
+
+static unsigned la_slot(const struct la *la, unsigned g, unsigned b)
+{
+	unsigned c = la_owner(la, g, b), n = 0;
+
+	for (unsigned i = 0; i < g; i++)
+		n += la_owner(la, i, b) == c;
+	return n;
+}
+
+static struct charsiu_bo *la_blk(struct la *la, unsigned l, unsigned b, unsigned c)
+{
+	return &la->blk[((size_t)l * la->nbmax + b) * la->ncores + c];
+}
+
+static void la_free(struct npu3588 *r)
+{
+	struct la *la = r ? r->la : NULL;
+
+	if (!la)
+		return;
+	if (la->blk)
+		for (unsigned l = 0; l < la->nl; l++)
+			for (unsigned b = 0; b < la->nbmax; b++)
+				for (unsigned c = 0; c < la->ncores; c++)
+					hw_free(r, &r->core[c], la_blk(la, l, b, c));
+	for (unsigned c = 0; c < la->ncores; c++) {
+		struct la_core *k = &la->c[c];
+
+		hw_free(r, &r->core[c], &k->q);
+		for (unsigned h = 0; h < 2; h++) {
+			hw_free(r, &r->core[c], &k->s[h]);
+			hw_free(r, &r->core[c], &k->p[h]);
+			hw_free(r, &r->core[c], &k->o[h]);
+			for (unsigned p = 0; p < 2; p++) {
+				hw_free(r, &r->core[c], &k->reg[p][h]);
+				free(k->task[p][h]);
+				free(k->ins[p][h]);
+			}
+		}
+	}
+	free(la->blk);
+	free(la->filled);
+	free(la->qh);
+	free(la);
+	r->la = NULL;
+}
+
+static int la_fits(unsigned h, unsigned k, unsigned n)
+{
+	struct rk3588_mm t = { .w = 1, .h = h, .k = k, .n = n, .f16 = 1 };
+
+	return rk3588_f16_fits(&t);
+}
+
+/* the columns q . k is carried in: hd, 2 hd or 3 hd (see the comment above) */
+static unsigned la_qk_cols(unsigned qk, unsigned hd)
+{
+	return hd * (qk == 1 ? 1 : qk == 2 ? 2 : 3);
+}
+
+static struct la *la_get(struct npu3588 *r, unsigned n_layer, unsigned nkv,
+			 unsigned hd, unsigned n_ctx)
+{
+	struct la *la = r->la;
+
+	if (la)
+		return la->nl == n_layer && la->nkv == nkv && la->hd == hd &&
+		       (size_t)la->nbmax * LA_KB >= n_ctx ? la : NULL;
+	if (!n_layer || !nkv || nkv > LA_NKV_MAX || hd % 32 || hd > 256 || !n_ctx)
+		return NULL;
+	la = calloc(1, sizeof(*la));
+	if (!la)
+		return NULL;
+	la->nl = n_layer;
+	la->nkv = nkv;
+	la->hd = hd;
+	la->qk = r->lattn_qk;
+	la->ks = la_qk_cols(la->qk, hd);
+	la->ncores = r->ncores;
+	la->nbmax = (n_ctx + LA_KB - 1) / LA_KB;
+	la->slots = (nkv + la->ncores - 1) / la->ncores;
+	la->kbytes = (size_t)LA_KB * la->ks * 2;
+	la->slotbytes = ALIGN_UP(la->kbytes + (size_t)hd * LA_KB * 2, 4096);
+	/* rows a task: both rounds' shapes must fit at the smallest sub-tile */
+	for (la->mt = LA_MT; la->mt >= 4; la->mt -= 4)
+		if (la_fits(la->mt, la->ks, 16) && la_fits(la->mt, LA_KB, hd))
+			break;
+	for (la->ns = LA_KB; la->ns >= 16; la->ns /= 2)
+		if (la_fits(la->mt, la->ks, la->ns))
+			break;
+	la->blk = calloc((size_t)n_layer * la->nbmax * la->ncores, sizeof(*la->blk));
+	la->filled = calloc(n_layer, sizeof(*la->filled));
+	if (la->mt < 4 || la->ns < 16 || !la->blk || !la->filled) {
+		free(la->blk);
+		free(la->filled);
+		free(la);
+		return NULL;
+	}
+	r->la = la;
+	fprintf(stderr, "charsiu: rk3588 NPU long-prompt attention: key blocks of %u positions, "
+		"%u-row tasks, scores %u positions a task, q . k in %u columns (QK %u), "
+		"from a context of %u; the mirror takes %.0f MB at %u positions\n", LA_KB,
+		la->mt, la->ns, la->ks, la->qk, r->lattn_min,
+		(double)n_layer * la->nbmax * la->ncores * la->slots * la->slotbytes / 1048576.0,
+		la->nbmax * LA_KB);
+	return la;
+}
+
+int npu3588_lattn_wants(const struct npu3588 *r, unsigned T)
+{
+	return r && !r->dead && r->lattn && T >= r->lattn_min;
+}
+
+void npu3588_lattn_truncate(struct npu3588 *r, int pos)
+{
+	struct la *la = r ? r->la : NULL;
+
+	if (!la)
+		return;
+	if (pos < 0)
+		pos = 0;
+	for (unsigned l = 0; l < la->nl; l++)
+		if (la->filled[l] > (unsigned)pos)
+			la->filled[l] = (unsigned)pos;
+}
+
+/* fp32 to fp16, saturating: a mirror must never hold an infinity */
+static inline uint16_t la_h(float f)
+{
+	__fp16 h;
+	uint16_t u;
+
+	if (f > 65504.0f)
+		f = 65504.0f;
+	else if (f < -65504.0f)
+		f = -65504.0f;
+	h = (__fp16)f;
+	memcpy(&u, &h, sizeof(u));
+	return u;
+}
+
+static inline float la_f(uint16_t u)
+{
+	__fp16 h;
+
+	memcpy(&h, &u, sizeof(h));
+	return (float)h;
+}
+
+/*
+ * Eight floats into their fp16 high halves and, when lo is not NULL, the fp16
+ * of what each half left (f - (float)h): the operands of the split. Saturating,
+ * like la_h; NEON's convert rounds to nearest even, as the scalar cast does.
+ */
+static inline void la_split8(const float *f, uint16_t *hi, uint16_t *lo)
+{
+#if LA_NEON
+	const float32x4_t mx = vdupq_n_f32(65504.0f), mn = vdupq_n_f32(-65504.0f);
+
+	for (unsigned i = 0; i < 8; i += 4) {
+		float32x4_t v = vminq_f32(vmaxq_f32(vld1q_f32(f + i), mn), mx);
+		float16x4_t h = vcvt_f16_f32(v);
+
+		vst1_u16(hi + i, vreinterpret_u16_f16(h));
+		if (lo)
+			vst1_u16(lo + i, vreinterpret_u16_f16(vcvt_f16_f32(
+				vsubq_f32(v, vcvt_f32_f16(h)))));
+	}
+#else
+	for (unsigned i = 0; i < 8; i++) {
+		hi[i] = la_h(f[i]);
+		if (lo)
+			lo[i] = la_h(f[i] - la_f(hi[i]));
+	}
+#endif
+}
+
+struct la_ctx {
+	struct npu3588 *r;
+	struct la *la;
+	const struct npu3588_attn_job *a;
+	unsigned l, T, nb, Mp, Mq, R, gqa, from, nsub;
+	unsigned nh, gr0;                 /* halves; the first (g, slab) of the one running */
+	size_t qsurf;                     /* halves a (g, slab) q surface, at mt rows */
+	/* [((g * R + rs) * nb + b) * nsub + sub], host pointers */
+	float **sp;
+	uint16_t **pp;                    /* [(g * R + rs) * nb + b] */
+	float **op;
+	int *failed;                      /* a worker could not get its scratch */
+};
+
+static unsigned la_rows(const struct la_ctx *x, unsigned rs)
+{
+	unsigned left = x->Mq - rs * x->la->mt;
+
+	return left < x->la->mt ? left : x->la->mt;
+}
+
+/* positions [from, T) of kv head g into the mirror */
+static void la_mirror_items(void *v, uint64_t i0, uint64_t n)
+{
+	const struct la_ctx *x = v;
+	struct la *la = x->la;
+	const struct npu3588_attn_job *a = x->a;
+	unsigned hd = la->hd, ks = la->ks;
+
+	for (uint64_t g = i0; g < i0 + n; g++) {
+		for (unsigned t = x->from; t < x->T; t++) {
+			unsigned b = t / LA_KB, tl = t % LA_KB;
+			unsigned c = la_owner(la, (unsigned)g, b);
+			uint16_t *base = (uint16_t *)la_blk(la, x->l, b, c)->map +
+					 la_slot(la, (unsigned)g, b) * (la->slotbytes / 2);
+			uint16_t *K = base + (size_t)(tl / 16) * 16 * ks + (tl % 16) * 32;
+			uint16_t *V = base + la->kbytes / 2 + (tl / 32) * 512 + tl % 32;
+			const float *kf = a->k + (size_t)t * a->kvt + g * a->kvh;
+			const float *vf = a->v + (size_t)t * a->kvt + g * a->kvh;
+
+			/* columns d .. d + 7 of one position are contiguous in K */
+			for (unsigned d = 0; d < hd; d += 8) {
+				uint16_t *k0 = K + (d / 32) * 512 + d % 32;
+				uint16_t vh[8];
+
+				la_split8(kf + d, k0, la->qk == 3 ?
+					  K + ((2 * hd + d) / 32) * 512 + d % 32 : NULL);
+				if (la->qk >= 2)
+					memcpy(K + ((hd + d) / 32) * 512 + d % 32, k0, 16);
+				la_split8(vf + d, vh, NULL);
+				for (unsigned i = 0; i < 8; i++)
+					V[(size_t)((d + i) / 16) * 16 * LA_KB + ((d + i) % 16) * 32] = vh[i];
+			}
+		}
+	}
+}
+
+/* (g, slab) q surfaces into the host pack: rows hh * Mp + r, C2 = 8 */
+static void la_q_items(void *v, uint64_t i0, uint64_t n)
+{
+	const struct la_ctx *x = v;
+	struct la *la = x->la;
+	const struct npu3588_attn_job *a = x->a;
+	unsigned hd = la->hd, ks = la->ks;
+
+	for (uint64_t it = i0; it < i0 + n; it++) {
+		unsigned g = (unsigned)(it / x->R), rs = (unsigned)(it % x->R);
+		unsigned Mt = la_rows(x, rs);
+		uint16_t *dst = la->qh + (size_t)it * x->qsurf;
+
+		for (unsigned y = 0; y < Mt; y++) {
+			unsigned yy = rs * la->mt + y, hh = yy / x->Mp, r = yy % x->Mp;
+			const float *qf = a->q + (size_t)r * a->qstride +
+					  (size_t)(g * x->gqa + hh) * hd;
+
+			/* columns c .. c + 7 of one row are one 16-byte run */
+			for (unsigned d = 0; d < hd; d += 8) {
+				uint16_t *h0 = dst + ((size_t)(d / 8) * Mt + y) * 8;
+				uint16_t *l0 = dst + ((size_t)((hd + d) / 8) * Mt + y) * 8;
+
+				if (r >= a->m) {
+					memset(h0, 0, 16);
+					if (la->qk >= 2)
+						memset(l0, 0, 16);
+				} else {
+					la_split8(qf + d, h0, la->qk >= 2 ? l0 : NULL);
+				}
+				if (la->qk == 3)
+					memcpy(dst + ((size_t)((2 * hd + d) / 8) * Mt + y) * 8, h0, 16);
+			}
+		}
+		(void)ks;
+	}
+}
+
+static __thread float *la_e;
+static __thread size_t la_ecap;
+
+/*
+ * FOUR ROWS AT A TIME, BECAUSE OF WHERE THE SCORES LIE. The fp16 arm writes
+ * row y's positions tl .. tl + 3 at ((tl / 4) Mt + y) 4: one row walks lines
+ * Mt * 16 bytes apart (4 KiB at 256 rows), which fall into a handful of L1
+ * sets, and uses 16 bytes of each. Rows y .. y + 3 of a quad (y a multiple of
+ * four) fill those 64 bytes exactly, so a quad reads every line once and
+ * whole; the probabilities ((tl / 8) Mt + y) 8 and the values' outputs
+ * ((d / 4) Mt + y) 4 are the same shape. Mt is a multiple of four, and so is
+ * Mp, so a quad never straddles two heads.
+ */
+#define LA_Q 4
+
+/* (g, slab, quad): the softmax over every block of each row, into fp16 */
+static void la_soft_items(void *v, uint64_t i0, uint64_t n)
+{
+	const struct la_ctx *x = v;
+	struct la *la = x->la;
+	const struct npu3588_attn_job *a = x->a;
+	unsigned nb = x->nb, ns = la->ns, nq = la->mt / LA_Q;
+	size_t row = (size_t)nb * LA_KB, need = row * LA_Q;
+
+	if (la_ecap < need) {
+		free(la_e);
+		la_e = malloc(need * sizeof(float));
+		la_ecap = la_e ? need : 0;
+		if (!la_e) {
+			__atomic_store_n(x->failed, 1, __ATOMIC_RELAXED);
+			return;
+		}
+	}
+	for (uint64_t it = i0; it < i0 + n; it++) {
+		unsigned gr = x->gr0 + (unsigned)(it / nq), y0 = (unsigned)(it % nq) * LA_Q;
+		unsigned rs = gr % x->R, Mt = la_rows(x, rs);
+		int pos[LA_Q], top = -1;
+		float inv[LA_Q];
+
+		if (y0 >= Mt)
+			continue;
+		for (unsigned i = 0; i < LA_Q; i++) {
+			unsigned r = (rs * la->mt + y0 + i) % x->Mp;
+
+			pos[i] = r < a->m ? a->pos0 + (int)r : -1;
+			if (pos[i] > top)
+				top = pos[i];
+		}
+		/* gather the quad's scores, scaled: one whole line a group of four */
+		for (unsigned b = 0; b < nb && top >= 0; b++) {
+			unsigned t0 = b * LA_KB;
+
+			if ((int)t0 > top)
+				break;
+			for (unsigned sub = 0; sub < x->nsub; sub++) {
+				unsigned s0 = t0 + sub * ns, lim;
+				const float *S = x->sp[((size_t)gr * nb + b) * x->nsub + sub];
+
+				if ((int)s0 > top)
+					break;
+				lim = (unsigned)top + 1 - s0;
+				if (lim > ns)
+					lim = ns;
+				for (unsigned tl = 0; tl < lim; tl += 4) {
+					const float *line = S + ((size_t)(tl / 4) * Mt + y0) * 4;
+
+					for (unsigned i = 0; i < LA_Q; i++) {
+#if LA_NEON
+						vst1q_f32(la_e + i * row + s0 + tl,
+							  vmulq_n_f32(vld1q_f32(line + i * 4), a->scale));
+#else
+						for (unsigned j = 0; j < 4; j++)
+							la_e[i * row + s0 + tl + j] = line[i * 4 + j] * a->scale;
+#endif
+					}
+				}
+			}
+		}
+		/* each row: max, exp, sum over [0, pos] */
+		for (unsigned i = 0; i < LA_Q; i++) {
+			float *e = la_e + i * row, mx = -3.0e38f, sum = 0.0f;
+			int t = 0, p = pos[i];
+
+			inv[i] = 0.0f;
+			if (p < 0)
+				continue;
+#if LA_NEON
+			{
+				float32x4_t vm = vdupq_n_f32(-3.0e38f), vs = vdupq_n_f32(0.0f);
+
+				for (; t + 4 <= p + 1; t += 4)
+					vm = vmaxq_f32(vm, vld1q_f32(e + t));
+				mx = vmaxvq_f32(vm);
+				for (; t <= p; t++)
+					if (e[t] > mx)
+						mx = e[t];
+				vm = vdupq_n_f32(mx);
+				for (t = 0; t + 4 <= p + 1; t += 4) {
+					float32x4_t ev = charsiu_vexpq(vsubq_f32(vld1q_f32(e + t), vm));
+
+					vst1q_f32(e + t, ev);
+					vs = vaddq_f32(vs, ev);
+				}
+				sum = vaddvq_f32(vs);
+			}
+#else
+			for (t = 0; t <= p; t++)
+				if (e[t] > mx)
+					mx = e[t];
+			t = 0;
+#endif
+			for (; t <= p; t++) {
+				e[t] = expf(e[t] - mx);
+				sum += e[t];
+			}
+			inv[i] = 1.0f / sum;
+		}
+		/* the probabilities of every block, zero past each row's pos */
+		for (unsigned b = 0; b < nb; b++) {
+			uint16_t *P = x->pp[(size_t)gr * nb + b];
+			unsigned t0 = b * LA_KB;
+
+			for (unsigned tl = 0; tl < LA_KB; tl += 8) {
+				uint16_t *line = P + ((size_t)(tl / 8) * Mt + y0) * 8;
+				int t = (int)(t0 + tl);
+
+				for (unsigned i = 0; i < LA_Q; i++) {
+					const float *e = la_e + i * row;
+					uint16_t *dst = line + i * 8;
+
+					if (t + 7 <= pos[i]) {
+#if LA_NEON
+						float16x4_t lo = vcvt_f16_f32(vmulq_n_f32(vld1q_f32(e + t), inv[i]));
+						float16x4_t hi = vcvt_f16_f32(vmulq_n_f32(vld1q_f32(e + t + 4),
+											  inv[i]));
+
+						vst1q_u16(dst, vreinterpretq_u16_f16(vcombine_f16(lo, hi)));
+#else
+						for (unsigned j = 0; j < 8; j++)
+							dst[j] = la_h(e[t + j] * inv[i]);
+#endif
+					} else if (t > pos[i]) {
+						memset(dst, 0, 16);
+					} else {
+						for (unsigned j = 0; j < 8; j++)
+							dst[j] = t + (int)j <= pos[i] ? la_h(e[t + j] * inv[i]) : 0;
+					}
+				}
+			}
+		}
+	}
+}
+
+/* (g, slab, quad): out = the sum over blocks of the values */
+static void la_sum_items(void *v, uint64_t i0, uint64_t n)
+{
+	const struct la_ctx *x = v;
+	struct la *la = x->la;
+	const struct npu3588_attn_job *a = x->a;
+	unsigned nb = x->nb, hd = la->hd, nq = la->mt / LA_Q;
+
+	for (uint64_t it = i0; it < i0 + n; it++) {
+		unsigned gr = x->gr0 + (unsigned)(it / nq), y0 = (unsigned)(it % nq) * LA_Q;
+		unsigned g = gr / x->R, rs = gr % x->R, Mt = la_rows(x, rs);
+		float *dst[LA_Q];
+
+		if (y0 >= Mt)
+			continue;
+		for (unsigned i = 0; i < LA_Q; i++) {
+			unsigned yy = rs * la->mt + y0 + i, hh = yy / x->Mp, r = yy % x->Mp;
+
+			dst[i] = r < a->m ? a->out + (size_t)r * a->ostride +
+					    (size_t)(g * x->gqa + hh) * hd : NULL;
+		}
+		for (unsigned d = 0; d < hd; d += 4) {
+#if LA_NEON
+			float32x4_t acc[LA_Q];
+
+			for (unsigned i = 0; i < LA_Q; i++)
+				acc[i] = vdupq_n_f32(0.0f);
+			for (unsigned b = 0; b < nb; b++) {
+				const float *line = x->op[(size_t)gr * nb + b] +
+						    ((size_t)(d / 4) * Mt + y0) * 4;
+
+				for (unsigned i = 0; i < LA_Q; i++)
+					acc[i] = vaddq_f32(acc[i], vld1q_f32(line + i * 4));
+			}
+			for (unsigned i = 0; i < LA_Q; i++)
+				if (dst[i])
+					vst1q_f32(dst[i] + d, acc[i]);
+#else
+			for (unsigned i = 0; i < LA_Q; i++)
+				for (unsigned j = 0; j < 4; j++) {
+					float acc = 0.0f;
+
+					for (unsigned b = 0; b < nb; b++)
+						acc += x->op[(size_t)gr * nb + b][((size_t)(d / 4) * Mt + y0) * 4 +
+										  i * 4 + j];
+					if (dst[i])
+						dst[i][d + j] = acc;
+				}
+#endif
+		}
+	}
+}
+
+static int la_grow(struct npu3588 *r, unsigned c, struct charsiu_bo *bo, size_t need)
+{
+	int fresh = !bo->handle || bo->size < need;
+
+	if (!need)
+		return 0;
+	if (grow(r, &r->core[c], bo, need))
+		return -1;
+	if (fresh)
+		hw_prep(r, &r->core[c], bo, WAIT_NS);
+	return 0;
+}
+
+static int la_tasks_cap(struct la_core *k, unsigned p, unsigned h, unsigned n)
+{
+	if (k->taskcap[p][h] >= n)
+		return 0;
+	free(k->task[p][h]);
+	k->task[p][h] = calloc(n, sizeof(*k->task[p][h]));
+	k->taskcap[p][h] = k->task[p][h] ? n : 0;
+	return k->task[p][h] ? 0 : -1;
+}
+
+/* the kv heads of half h */
+static void la_half(const struct la_ctx *x, unsigned h, unsigned *g0, unsigned *g1)
+{
+	*g0 = h * x->la->nkv / x->nh;
+	*g1 = (h + 1) * x->la->nkv / x->nh;
+}
+
+/*
+ * Round p (0 scores, 1 values) of half h: every task, in (g, slab, block,
+ * sub-tile) order, emitted into its owner's stream and submitted, one job a
+ * busy core. The order is also where each output lands, and la_submit sets
+ * the scores' and the values' host pointers from it; the probabilities'
+ * pointers are la_ppoint's, in the same order.
+ */
+static int la_submit(struct la_ctx *x, unsigned p, unsigned h, const char **why)
+{
+	struct npu3588 *r = x->r;
+	struct la *la = x->la;
+	unsigned nb = x->nb, hd = la->hd, g0, g1;
+	unsigned at[NPU3588_CORES_MAX] = { 0 };
+	size_t off[NPU3588_CORES_MAX] = { 0 };
+
+	la_half(x, h, &g0, &g1);
+	for (unsigned g = g0; g < g1; g++) {
+		for (unsigned rs = 0; rs < x->R; rs++) {
+			unsigned Mt = la_rows(x, rs), gr = g * x->R + rs;
+
+			for (unsigned b = 0; b < nb; b++) {
+				unsigned c = la_owner(la, g, b), vb = x->T - b * LA_KB;
+				struct la_core *k = &la->c[c];
+				struct charsiu_bo *blk = la_blk(la, x->l, b, c);
+				uint32_t base = (uint32_t)(blk->dma_address +
+							   (size_t)la_slot(la, g, b) * la->slotbytes);
+
+				if (vb > LA_KB)
+					vb = LA_KB;
+				for (unsigned sub = 0; sub < (p ? 1 : x->nsub); sub++) {
+					struct rk3588_mm mm = { .w = 1, .h = Mt, .f16 = 1 };
+					size_t nw;
+
+					if (p == 0) {
+						unsigned s0 = sub * la->ns;
+
+						if (s0 >= vb)
+							continue;
+						mm.k = la->ks;
+						mm.n = ALIGN_UP(vb - s0 < la->ns ? vb - s0 : la->ns, 16u);
+						mm.input_addr = (uint32_t)(k->q.dma_address +
+									   (size_t)gr * x->qsurf * 2);
+						mm.weight_addr = base + (uint32_t)((size_t)s0 * la->ks * 2);
+						mm.output_addr = (uint32_t)(k->s[h].dma_address + off[c]);
+						x->sp[((size_t)gr * nb + b) * x->nsub + sub] =
+							(float *)((uint8_t *)k->s[h].map + off[c]);
+						off[c] += (size_t)Mt * mm.n * 4;
+					} else {
+						/* the probabilities in la_ppoint's order, and one
+						 * output a task at a full slab's stride */
+						mm.k = LA_KB;
+						mm.n = hd;
+						mm.input_addr = (uint32_t)(k->p[h].dma_address + off[c]);
+						mm.weight_addr = base + (uint32_t)la->kbytes;
+						mm.output_addr = (uint32_t)(k->o[h].dma_address +
+									    (size_t)at[c] * la->mt * hd * 4);
+						x->op[(size_t)gr * nb + b] =
+							(float *)((uint8_t *)k->o[h].map +
+								  (size_t)at[c] * la->mt * hd * 4);
+						off[c] += (size_t)Mt * LA_KB * 2;
+					}
+					if (at[c] >= k->ntask[p][h]) {
+						*why = "the long attention's task plan and its emission disagree";
+						return -1;
+					}
+					nw = rk3588_emit_matmul(&mm, (uint64_t *)((uint8_t *)k->reg[p][h].map +
+										   (size_t)at[c] * TASK_BYTES),
+								TASK_WORDS);
+					if (!nw) {
+						*why = "the fp16 emitter refused a long attention shape";
+						return -1;
+					}
+					k->task[p][h][at[c]].regcmd = (uint32_t)(k->reg[p][h].dma_address +
+										 (size_t)at[c] * TASK_BYTES);
+					k->task[p][h][at[c]].regcmd_count = (uint32_t)nw;
+					at[c]++;
+				}
+			}
+		}
+	}
+	for (unsigned c = 0; c < la->ncores; c++) {
+		struct la_core *k = &la->c[c];
+		struct r88_core *rc = &r->core[c];
+		uint32_t *ins = k->ins[p][h];
+
+		if (at[c] != k->ntask[p][h]) {
+			*why = "the long attention's task plan and its emission disagree";
+			return -1;
+		}
+		if (!at[c])
+			continue;
+		hw_fini(r, rc, &k->reg[p][h]);
+		if (p)
+			hw_fini(r, rc, &k->p[h]);
+		ins[0] = p ? k->p[h].handle : k->q.handle;
+		k->outs[p][h][0] = p ? k->o[h].handle : k->s[h].handle;
+		k->job[p][h] = (struct charsiu_joblist){
+			.tasks = k->task[p][h], .task_count = at[c],
+			.in_handles = ins, .in_count = k->nins,
+			.out_handles = k->outs[p][h], .out_count = 1,
+		};
+		if (hw_submit(r, rc, &k->job[p][h], why))
+			return -1;
+#ifdef CHARSIU_RK3588_SIM
+		/* the simulator holds one job a core: run it now, in order */
+		if (r->sim && hw_wait(r, rc, why))
+			return -1;
+#endif
+		r->la_tasks += at[c];
+	}
+	return 0;
+}
+
+/* round p of half h: its outputs, CPU side */
+static int la_wait(struct la_ctx *x, unsigned p, unsigned h, const char **why)
+{
+	struct npu3588 *r = x->r;
+	struct la *la = x->la;
+	int bad = 0;
+
+	if (r->sim)
+		return 0;
+	for (unsigned c = 0; c < la->ncores; c++) {
+		struct la_core *k = &la->c[c];
+
+		if (!k->ntask[p][h])
+			continue;
+		if (charsiu_bo_prep(r->core[c].dev, p ? &k->o[h] : &k->s[h], WAIT_NS)) {
+			*why = "the wait for a long attention output timed out";
+			bad = 1;
+		}
+	}
+	return bad ? -1 : 0;
+}
+
+/* the probabilities' host pointers of half h, in la_submit's order */
+static void la_ppoint(struct la_ctx *x, unsigned h)
+{
+	struct la *la = x->la;
+	size_t off[NPU3588_CORES_MAX] = { 0 };
+	unsigned g0, g1;
+
+	la_half(x, h, &g0, &g1);
+	for (unsigned g = g0; g < g1; g++)
+		for (unsigned rs = 0; rs < x->R; rs++)
+			for (unsigned b = 0; b < x->nb; b++) {
+				unsigned c = la_owner(la, g, b);
+
+				x->pp[((size_t)g * x->R + rs) * x->nb + b] =
+					(uint16_t *)((uint8_t *)la->c[c].p[h].map + off[c]);
+				off[c] += (size_t)la_rows(x, rs) * LA_KB * 2;
+			}
+}
+
+/*
+ * CHARSIU_NPU3588_LATTN_PIPE=1 (default): the kv heads in two halves, so the
+ * CPU's softmax of one half runs while the NPU computes the other's scores,
+ * and its sums while the NPU computes the other's values:
+ *
+ *   NPU  S0 S1 .. V0 .. V1
+ *   CPU        soft0 soft1 sum0 sum1
+ *
+ * Each half has its own outputs and probabilities; the arithmetic of a task
+ * does not depend on the split, so =0 (one half, the plain two rounds) gives
+ * the same bits.
+ */
+static int la_pipe(void)
+{
+	static int v = -1;
+
+	if (v < 0)
+		v = charsiu_env_flag("CHARSIU_NPU3588_LATTN_PIPE", 1);
+	return v;
+}
+
+int npu3588_lattn(struct npu3588 *r, const struct npu3588_attn_job *a,
+		  unsigned layer, unsigned n_layer, unsigned n_ctx)
+{
+	struct la_ctx x = { 0 };
+	struct la *la;
+	unsigned gqa, T, b0, b1;
+	int failed = 0;
+	const char *why = NULL;
+	double t0 = now_ms(), tp;
+	int rc = -1;
+
+	if (!r || r->dead || !r->lattn || !a || !a->m || pend_busy(r))
+		goto refuse;
+	T = (unsigned)a->pos0 + a->m;
+	if (T < r->lattn_min || !a->nkv || a->n_head % a->nkv || T > n_ctx)
+		goto refuse;
+	gqa = a->n_head / a->nkv;
+	la = la_get(r, n_layer, a->nkv, a->hd, n_ctx);
+	if (!la || layer >= la->nl)
+		goto refuse;
+	x.r = r; x.la = la; x.a = a; x.l = layer; x.T = T; x.gqa = gqa;
+	x.failed = &failed;
+	x.nb = (T + LA_KB - 1) / LA_KB;
+	x.Mp = ALIGN_UP(a->m, 4u);
+	x.Mq = gqa * x.Mp;
+	x.R = (x.Mq + la->mt - 1) / la->mt;
+	x.nsub = LA_KB / la->ns;
+	x.qsurf = (size_t)la->mt * la->ks;
+	x.nh = la_pipe() && la->nkv >= 2 ? 2 : 1;
+	/* a chunk below the mark rewrites what is above it */
+	if (la->filled[layer] > (unsigned)a->pos0)
+		la->filled[layer] = (unsigned)a->pos0;
+	x.from = la->filled[layer];
+	tp = now_ms();
+#define LPT(i) do { double t_ = now_ms(); r->la_pt[i] += t_ - tp; tp = t_; } while (0)
+
+	/* ---- the mirror: the blocks [from, T) touches, then the positions */
+	b0 = x.from / LA_KB;
+	b1 = (T - 1) / LA_KB;
+	for (unsigned b = b0; b <= b1 && x.from < T; b++)
+		for (unsigned c = 0; c < la->ncores; c++) {
+			struct charsiu_bo *blk = la_blk(la, layer, b, c);
+
+			if (!blk->handle) {
+				/* a new buffer is zero filled (shmem; calloc in the
+				 * simulator), so the values past T are finite */
+				if (hw_alloc(r, &r->core[c], (size_t)la->slots * la->slotbytes, blk))
+					goto refuse;
+				r->la_pt[6] += now_ms() - tp;
+				tp = now_ms();
+			}
+			hw_prep(r, &r->core[c], blk, WAIT_NS);
+		}
+	if (x.from < T) {
+		charsiu_parallel_for(la_mirror_items, &x, la->nkv);
+		for (unsigned b = b0; b <= b1; b++)
+			for (unsigned c = 0; c < la->ncores; c++)
+				hw_fini(r, &r->core[c], la_blk(la, layer, b, c));
+		r->la_filled += T - x.from;
+		la->filled[layer] = T;
+	}
+	LPT(0);
+
+	/* ---- plan: tasks a core per round and half, and the buffers */
+	{
+		size_t qhalves = (size_t)la->nkv * x.R * x.qsurf;
+		size_t ptrs = (size_t)la->nkv * x.R * x.nb;
+
+		x.sp = calloc(ptrs * x.nsub, sizeof(*x.sp));
+		x.pp = calloc(ptrs, sizeof(*x.pp));
+		x.op = calloc(ptrs, sizeof(*x.op));
+		if (!x.sp || !x.pp || !x.op)
+			goto out;
+		if (la->qhcap < qhalves) {
+			free(la->qh);
+			la->qh = calloc(qhalves, 2);
+			la->qhcap = la->qh ? qhalves : 0;
+			if (!la->qh)
+				goto out;
+		}
+		for (unsigned c = 0; c < la->ncores; c++)
+			memset(la->c[c].ntask, 0, sizeof(la->c[c].ntask)),
+			memset(la->c[c].sbytes, 0, sizeof(la->c[c].sbytes)),
+			memset(la->c[c].pbytes, 0, sizeof(la->c[c].pbytes)),
+			memset(la->c[c].obytes, 0, sizeof(la->c[c].obytes));
+		for (unsigned h = 0; h < x.nh; h++) {
+			unsigned g0, g1;
+
+			la_half(&x, h, &g0, &g1);
+			for (unsigned g = g0; g < g1; g++)
+				for (unsigned rs = 0; rs < x.R; rs++) {
+					unsigned Mt = la_rows(&x, rs);
+
+					for (unsigned b = 0; b < x.nb; b++) {
+						struct la_core *k = &la->c[la_owner(la, g, b)];
+						unsigned vb = T - b * LA_KB;
+
+						if (vb > LA_KB)
+							vb = LA_KB;
+						for (unsigned s0 = 0; s0 < vb; s0 += la->ns) {
+							unsigned nn = ALIGN_UP(vb - s0 < la->ns ?
+									       vb - s0 : la->ns, 16u);
+
+							k->ntask[0][h]++;
+							k->sbytes[h] += (size_t)Mt * nn * 4;
+						}
+						k->ntask[1][h]++;
+						k->pbytes[h] += (size_t)Mt * LA_KB * 2;
+						k->obytes[h] += (size_t)la->mt * la->hd * 4;
+					}
+				}
+		}
+		for (unsigned c = 0; c < la->ncores; c++) {
+			struct la_core *k = &la->c[c];
+			int busy = 0;
+
+			for (unsigned h = 0; h < x.nh; h++) {
+				for (unsigned p = 0; p < 2; p++) {
+					busy |= k->ntask[p][h] != 0;
+					if (la_tasks_cap(k, p, h, k->ntask[p][h]) ||
+					    la_grow(r, c, &k->reg[p][h], (size_t)k->ntask[p][h] * TASK_BYTES))
+						goto out;
+					if (k->inscap[p][h] < 1 + la->nbmax) {
+						free(k->ins[p][h]);
+						k->ins[p][h] = calloc(1 + la->nbmax, sizeof(uint32_t));
+						k->inscap[p][h] = k->ins[p][h] ? 1 + la->nbmax : 0;
+						if (!k->ins[p][h])
+							goto out;
+					}
+				}
+				if (la_grow(r, c, &k->s[h], k->sbytes[h]) ||
+				    la_grow(r, c, &k->p[h], k->pbytes[h]) ||
+				    la_grow(r, c, &k->o[h], k->obytes[h]))
+					goto out;
+			}
+			if (!busy)
+				continue;
+			if (la_grow(r, c, &k->q, qhalves * 2))
+				goto out;
+			/* in handles: the input, then this layer's blocks on this core */
+			k->nins = 1;
+			for (unsigned b = 0; b < x.nb; b++) {
+				uint32_t hd_ = la_blk(la, layer, b, c)->handle;
+
+				for (unsigned h = 0; h < x.nh; h++)
+					for (unsigned p = 0; p < 2; p++)
+						k->ins[p][h][k->nins] = hd_;
+				k->nins++;
+			}
+		}
+	}
+	r->la_pt[6] += now_ms() - tp;
+	tp = now_ms();
+
+	/* ---- q, packed once on the host, the same bytes to every busy core */
+	charsiu_parallel_for(la_q_items, &x, (uint64_t)la->nkv * x.R);
+	for (unsigned c = 0; c < la->ncores; c++) {
+		struct la_core *k = &la->c[c];
+
+		if (!k->ntask[0][0] && !k->ntask[0][1])
+			continue;
+		memcpy(k->q.map, la->qh, (size_t)la->nkv * x.R * x.qsurf * 2);
+		hw_fini(r, &r->core[c], &k->q);
+	}
+	LPT(1);
+
+	/* ---- scores of every half queued, then each half's softmax and values */
+	for (unsigned h = 0; h < x.nh; h++)
+		if (la_submit(&x, 0, h, &why))
+			goto fail;
+	LPT(2);
+	for (unsigned h = 0; h < x.nh; h++) {
+		unsigned g0, g1;
+
+		la_half(&x, h, &g0, &g1);
+		if (la_wait(&x, 0, h, &why))
+			goto fail;
+		LPT(2);
+		la_ppoint(&x, h);
+		x.gr0 = g0 * x.R;
+		charsiu_parallel_for(la_soft_items, &x, (uint64_t)(g1 - g0) * x.R * (la->mt / LA_Q));
+		if (failed) {
+			why = "no memory for the softmax's row";
+			goto fail;
+		}
+		LPT(3);
+		if (la_submit(&x, 1, h, &why))
+			goto fail;
+		LPT(4);
+	}
+	for (unsigned h = 0; h < x.nh; h++) {
+		unsigned g0, g1;
+
+		la_half(&x, h, &g0, &g1);
+		if (la_wait(&x, 1, h, &why))
+			goto fail;
+		LPT(4);
+		x.gr0 = g0 * x.R;
+		charsiu_parallel_for(la_sum_items, &x, (uint64_t)(g1 - g0) * x.R * (la->mt / LA_Q));
+		LPT(5);
+	}
+	/* every input and stream back to the CPU for the next call */
+	for (unsigned c = 0; c < la->ncores; c++) {
+		struct la_core *k = &la->c[c];
+		struct r88_core *rc_ = &r->core[c];
+
+		if (k->ntask[0][0] || k->ntask[0][1])
+			hw_prep(r, rc_, &k->q, WAIT_NS);
+		for (unsigned h = 0; h < x.nh; h++) {
+			if (k->ntask[1][h])
+				hw_prep(r, rc_, &k->p[h], WAIT_NS);
+			for (unsigned p = 0; p < 2; p++)
+				if (k->ntask[p][h])
+					hw_prep(r, rc_, &k->reg[p][h], WAIT_NS);
+		}
+	}
+	LPT(5);
+#undef LPT
+	r->la_calls++;
+	r->la_rows += a->m;
+	r->la_ms += now_ms() - t0;
+	rc = 0;
+	goto out;
+fail:
+	/* the same rule as a projection's: a failed job turns the NPU off */
+	r->dead = 1;
+	fprintf(stderr, "charsiu: rk3588 NPU long-prompt attention failed (%s); the NPU is off "
+		"for the rest of this run, everything is on the CPU\n", why ? why : "?");
+out:
+	free(x.sp);
+	free(x.pp);
+	free(x.op);
+	if (rc)
+		r->la_refused++;
+	return rc;
+refuse:
+	if (r)
+		r->la_refused++;
+	return -1;
 }
