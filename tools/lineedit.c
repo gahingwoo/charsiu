@@ -112,8 +112,30 @@ static void le_install(void)
 		if (cur.sa_handler == SIG_DFL)
 			sigaction(le_sigs[k], &sa, NULL);
 	}
-	sa.sa_handler = le_on_winch;   /* no SA_RESTART: a resize redraws */
-	sigaction(SIGWINCH, &sa, NULL);
+}
+
+/*
+ * SIGWINCH ONLY WHILE A LINE IS READ, AND WITH SA_RESTART. Left installed
+ * without it, a resize during a reply interrupted the NPU submit ioctl,
+ * which does not retry on EINTR. A resize at the prompt now redraws at
+ * the next key rather than at once.
+ */
+static struct sigaction le_old_winch;
+
+static void le_winch_on(void)
+{
+	struct sigaction sa;
+
+	memset(&sa, 0, sizeof(sa));
+	sigemptyset(&sa.sa_mask);
+	sa.sa_handler = le_on_winch;
+	sa.sa_flags = SA_RESTART;
+	sigaction(SIGWINCH, &sa, &le_old_winch);
+}
+
+static void le_winch_off(void)
+{
+	sigaction(SIGWINCH, &le_old_winch, NULL);
 }
 
 static int le_enter_raw(void)
@@ -761,6 +783,7 @@ int le_readline(const char *prompt, char *out, size_t outsz,
 		return (int)strlen(out);
 	}
 
+	le_winch_on();
 	memset(&e, 0, sizeof(e));
 	e.buf = out;
 	e.cap = outsz;
@@ -978,6 +1001,7 @@ int le_readline(const char *prompt, char *out, size_t outsz,
 	free(e.o.b);
 	free(e.stash);
 	le_restore();
+	le_winch_off();
 	return ret;
 }
 
