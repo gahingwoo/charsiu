@@ -2919,6 +2919,35 @@ static int npu_call_worth(uint64_t mac, const char *name)
  * Both halves are charged to the staging clock (llama_stage_ms): the pool's
  * quantising already is, and the packing is added here.
  */
+/*
+ * The projections of layer l, or of the head at l == n_layer, in the order the
+ * forward pass asks for them. ONE LIST: both stagings and the memory budget
+ * walk it, so what is sized is what is staged.
+ */
+static unsigned stage_list(const struct llama_model *m, unsigned l,
+			   const struct gguf_tensor *list[9])
+{
+	unsigned nl = 0;
+
+	if (l < m->n_layer) {
+		const struct llama_layer *L = &m->layers[l];
+
+		list[nl++] = L->wq;
+		list[nl++] = L->wk;
+		list[nl++] = L->wv;
+		list[nl++] = L->wo;
+		list[nl++] = L->gate;
+		list[nl++] = L->up;
+		list[nl++] = L->down;
+		list[nl++] = L->pl_inp_gate;
+		list[nl++] = L->pl_proj;
+	} else {
+		list[nl++] = m->output;
+		list[nl++] = m->pl_model_proj;
+	}
+	return nl;
+}
+
 static void r88_stage_all(struct llama_state *s)
 {
 	const struct llama_model *m = s->m;
@@ -2929,24 +2958,8 @@ static void r88_stage_all(struct llama_state *s)
 		return;
 	for (unsigned l = 0; l <= m->n_layer; l++) {
 		const struct gguf_tensor *list[9];
-		unsigned nl = 0;
+		unsigned nl = stage_list(m, l, list);
 
-		if (l < m->n_layer) {
-			const struct llama_layer *L = &m->layers[l];
-
-			list[nl++] = L->wq;
-			list[nl++] = L->wk;
-			list[nl++] = L->wv;
-			list[nl++] = L->wo;
-			list[nl++] = L->gate;
-			list[nl++] = L->up;
-			list[nl++] = L->down;
-			list[nl++] = L->pl_inp_gate;
-			list[nl++] = L->pl_proj;
-		} else {
-			list[nl++] = m->output;
-			list[nl++] = m->pl_model_proj;
-		}
 		for (unsigned i = 0; i < nl; i++) {
 			const struct gguf_tensor *w = list[i];
 			const struct npu_tensor *nt;
@@ -2959,8 +2972,16 @@ static void r88_stage_all(struct llama_state *s)
 			if (!nt)
 				continue;
 			seen++;
-			if (!npu3588_prepare(s->r88, nt))
+			if (!npu3588_prepare(s->r88, nt)) {
 				on++;
+				/* the budget's release: the pack holds every
+				 * channel and nothing here reads the codes */
+				if (s->pool.release &&
+				    !npu3588_host_reads(s->r88, nt)) {
+					npu_tensor_release_q((struct npu_tensor *)nt);
+					s->pool.released++;
+				}
+			}
 		}
 	}
 	/* FUSE's slabs go to the device here, not at the prompt's first submits */
@@ -3013,25 +3034,10 @@ static void rk3576_stage_all(struct llama_state *s)
 		return;
 	for (unsigned l = 0; l <= m->n_layer; l++) {
 		const struct gguf_tensor *list[9];
-		unsigned nl = 0;
+		unsigned nl = stage_list(m, l, list);
 
-		if (l < m->n_layer) {
-			const struct llama_layer *L = &m->layers[l];
-
-			list[nl++] = L->wq;
-			list[nl++] = L->wk;
-			list[nl++] = L->wv;
-			list[nl++] = L->wo;
-			list[nl++] = L->gate;
-			list[nl++] = L->up;
-			list[nl++] = L->down;
-			list[nl++] = L->pl_inp_gate;
-			list[nl++] = L->pl_proj;
-		} else {
+		if (l == m->n_layer)
 			charsiu_pool_prewarm_m = 0;
-			list[nl++] = m->output;
-			list[nl++] = m->pl_model_proj;
-		}
 		for (unsigned i = 0; i < nl; i++) {
 			const struct gguf_tensor *w = list[i];
 
@@ -3041,6 +3047,7 @@ static void rk3576_stage_all(struct llama_state *s)
 		}
 	}
 	charsiu_pool_prewarm_m = keep_m;
+	charsiu_mem_report("after staging");
 }
 
 static void matvec_pair(struct llama_state *s, const float *x,
@@ -3201,6 +3208,12 @@ static void matvec_again(struct llama_state *s, const struct gguf_tensor *w,
 	 * FALLBACK -- the hardware path returned above -- so it is also the
 	 * only place the CPU forms are needed at all.
 	 */
+	/*
+	 * A TENSOR WHOSE HOST CODES THE MEMORY BUDGET GAVE BACK falls back to
+	 * the gguf weights: the right model, rounded the CPU path's way.
+	 */
+	if (nt && !nt->q)
+		nt = NULL;
 	if (nt)
 		act_q1_timed(a);
 	else
@@ -4014,7 +4027,7 @@ int charsiu_model_md5(const char *path, char out[33])
  * from the cache, made once by charsiu_calibrate (src/aclipcal.c,
  * CHARSIU_ACLIP_SELFCAL=0 to keep the plain steps instead).
  */
-static void aclip_auto(const char *path)
+static void aclip_auto(struct llama_model *m, const char *path)
 {
 	const char *w4 = getenv("CHARSIU_NPU_W4V"), *w4b = getenv("CHARSIU_NPU_W4");
 	char sib[1100], md5[33];
@@ -4031,8 +4044,9 @@ static void aclip_auto(const char *path)
 		/* no published table: this model's own (src/aclipcal.c). It
 		 * sets only the int4 steps, never the RK3588 W4 decision or
 		 * the per-model mix, which r88_weights_auto and the switch
-		 * below take from the published table alone */
-		charsiu_aclip_selfcal(path);
+		 * below take from the published table alone. Recorded here
+		 * and run by llama_state_new, after the memory budget. */
+		snprintf(m->selfcal, sizeof(m->selfcal), "%s", path);
 		return;
 	case CHARSIU_ACLIP_TABLE_BAD:
 		fprintf(stderr, "charsiu: %s is not a charsiu calibration "
@@ -4327,7 +4341,7 @@ int llama_load(struct llama_model *m, const char *path)
 	}
 
 	r88_weights_auto(path);
-	aclip_auto(path);
+	aclip_auto(m, path);
 
 	gguf_get_str(&m->gguf, "general.architecture", arch, sizeof(arch));
 	/*
@@ -5092,10 +5106,289 @@ static void llama_auto_kmax(const struct llama_model *m)
 
 static void r88_stage_all(struct llama_state *s);
 
+/* ---- THE MEMORY BUDGET; the arithmetic and the why are in src/membudget.c */
+
+static uint64_t env_u64(const char *name, uint64_t dflt)
+{
+	const char *e = getenv(name);
+
+	return e && *e ? strtoull(e, NULL, 10) : dflt;
+}
+
+/* what npu3588's ent_pack allocates: channels in groups of 64, K in 32 */
+static uint64_t r88_dev_bytes(uint64_t n, uint64_t k, unsigned bits)
+{
+	uint64_t np = (n + 63) / 64 * 64, kp = (k + 31) / 32 * 32;
+
+	return np * kp * bits / 8 + 3 * 4096;
+}
+
+/*
+ * What npudev's charsiu_npu_add allocates: per slice the weights, a
+ * coefficient buffer (charsiu_coef_bytes, which CHARSIU_COEF_ELEMS sizes) and
+ * a register page, each with a page of margin; the output slots; and, with a
+ * CPU share, the CPU's packed rows, which stay on the host (*cq).
+ */
+static uint64_t r76_dev_bytes(uint64_t n, uint64_t k, unsigned bits, uint64_t *cq)
+{
+	uint64_t kmax = env_u64("CHARSIU_NPU_KMAX", 4096);
+	uint64_t nmax = env_u64("CHARSIU_NPU_NMAX", 8192);
+	const char *f = getenv("CHARSIU_NPU_CPU_FRAC");
+	double frac = f ? atof(f) : 0.0;
+	uint64_t nn = n, ks, ns, bytes;
+	struct charsiu_matmul mm;
+
+	if (!kmax)
+		kmax = 4096;
+	if (!nmax)
+		nmax = 8192;
+	*cq = 0;
+	if (frac > 0.0 && frac <= 0.9 && bits == 4 && n >= 64) {
+		uint64_t keep = (uint64_t)((double)n * (1.0 - frac)) & ~15ull;
+
+		if (keep < 16)
+			keep = 16;
+		if (keep < n) {
+			*cq = (n - keep) * ((k + 1) / 2);
+			nn = keep;
+		}
+	}
+	ks = (k + kmax - 1) / kmax;
+	ns = (nn + nmax - 1) / nmax;
+	memset(&mm, 0, sizeof(mm));
+	mm.m = 1;
+	mm.k = (unsigned)(k < kmax ? k : kmax);
+	mm.n = (unsigned)(nn < nmax ? nn : nmax);
+	mm.wdtype = bits == 4 ? CHARSIU_INT4 : CHARSIU_INT8;
+	mm.adtype = bits == 4 ? CHARSIU_FP16 : CHARSIU_INT8;
+	bytes = (nn + 1) / 2 * 2 * k * bits / 8;
+	bytes += ns * ks * (charsiu_coef_bytes(&mm) + 3 * 4096);
+	bytes += (ns * ks + 2) * (uint64_t)mm.n * 4 + 2 * 4096;
+	return bytes;
+}
+
+/*
+ * The budget's inputs for this model at this context, walking the list the
+ * stagings walk. Returns the number of units (n_layer + 1), filled into u.
+ * *mirror is the fp16 attention mirror a long prompt would build, which is
+ * priced apart: it is a speed for long prompts, and is the first thing to go.
+ */
+static unsigned mem_inputs(const struct llama_model *m, int n_ctx, int r88,
+			   struct charsiu_mem_in *in, struct charsiu_mem_unit *u,
+			   uint64_t *mirror)
+{
+	uint64_t grp = env_u64("CHARSIU_NPU_W4_GROUP", 0);
+	uint64_t kvn = (uint64_t)m->n_layer * (uint64_t)n_ctx * m->n_head_kv * m->head_dim;
+	uint64_t total = 0, units_gguf = 0;
+	const struct gguf_tensor *embd = gguf_tensor(&m->gguf, "token_embd.weight");
+
+	memset(in, 0, sizeof(*in));
+	for (unsigned l = 0; l <= m->n_layer; l++) {
+		/* the head first: units[0] is the head, units[1 + l] layer l */
+		struct charsiu_mem_unit *x = &u[l == m->n_layer ? 0 : l + 1];
+		const struct gguf_tensor *list[9];
+		unsigned nl = stage_list(m, l, list);
+
+		memset(x, 0, sizeof(*x));
+		for (unsigned i = 0; i < nl; i++) {
+			const struct gguf_tensor *w = list[i];
+			uint64_t n, k, g, host, cq = 0;
+			unsigned bits;
+
+			if (!w || w->type == GGML_F32 || w->type == GGML_F16)
+				continue;
+			n = w->ne[1];
+			k = w->ne[0];
+			if (n * k < npu_min_mac())
+				continue;
+			bits = npu_weight_bits(w->name);
+			g = grp && grp < k ? grp : k;
+			host = n * (bits == 4 ? (k + 1) / 2 : k);
+			x->host += host;
+			x->keep += n * ((k + g - 1) / g) * sizeof(float) + n * sizeof(int32_t);
+			x->dev += r88 ? r88_dev_bytes(n, k, bits) : r76_dev_bytes(n, k, bits, &cq);
+			x->keep += cq;
+			x->gguf += w->nbytes;
+			if (host > in->transient)
+				in->transient = host;
+		}
+		units_gguf += x->gguf;
+	}
+	for (uint64_t i = 0; i < m->gguf.n_tensors; i++)
+		total += m->gguf.t[i].nbytes;
+	/* the embedding table is read a row a token, so it is not resident --
+	 * unless it is also the head, which is in units[0] already */
+	if (embd && embd != m->output)
+		total -= embd->nbytes < total ? embd->nbytes : total;
+	/* the KV cache, float, and its fp16 copy when CHARSIU_KV16 is on */
+	in->fixed = kvn * 2 * sizeof(float) + (kv16_on() ? kvn * 2 * sizeof(uint16_t) : 0);
+	/* the scratch state_new allocates, and room for the prompt's buffers */
+	in->fixed += (uint64_t)m->n_head * n_ctx * sizeof(float)
+		   + (uint64_t)m->n_vocab * sizeof(float) * 2 + (64ull << 20);
+	/* norms and anything else the CPU reads from the gguf */
+	in->fixed += total > units_gguf ? total - units_gguf : 0;
+	/* per-core input, output and register buffers */
+	in->npu_fixed = 64ull << 20;
+	*mirror = kvn * 2 * sizeof(uint16_t);
+	in->nunit = m->n_layer + 1;
+	in->unit = u;
+	return in->nunit;
+}
+
+/* the owed calibration, once a model (charsiu_serve makes several states) */
+static void selfcal_once(const struct llama_model *m)
+{
+	char path[sizeof(m->selfcal)];
+
+	if (!m->selfcal[0])
+		return;
+	memcpy(path, m->selfcal, sizeof(path));
+	((struct llama_model *)m)->selfcal[0] = '\0';
+	charsiu_aclip_selfcal(path);
+}
+
+/*
+ * Before anything is quantised or staged: what fits, and the one line that
+ * says so. Returns 1 when the plan is the CPU alone. Also where the int4
+ * self-calibration runs, so a model that cannot run on the NPU is not
+ * calibrated for it first (r498: 1111 s, then the OOM killer).
+ */
+static int mem_budget(struct llama_state *s)
+{
+	const struct llama_model *m = s->m;
+	int r88 = charsiu_soc(NULL, 0) == CHARSIU_SOC_RK3588;
+	struct charsiu_mem_unit *u;
+	struct charsiu_mem_in in;
+	struct charsiu_mem_plan p;
+	uint64_t mirror, left, host_dropped = 0;
+	const char *cf = getenv("CHARSIU_NPU3588_CPU_FRAC");
+	char what[160];
+	int cpu = 0;
+
+	if (!charsiu_mem_budget_on()) {
+		selfcal_once(m);
+		return 0;
+	}
+	/* the RK3576 path's K slice is chosen by the model; choose it now */
+	if (!r88)
+		llama_auto_kmax(m);
+	u = calloc(m->n_layer + 1, sizeof(*u));
+	if (!u)
+		return 0;
+	mem_inputs(m, s->n_ctx, r88, &in, u, &mirror);
+	in.avail = charsiu_mem_available();
+	in.margin = charsiu_mem_margin(in.avail);
+	/* on the RK3588 the host codes are what the CPU's decode share reads:
+	 * a share the caller asked for keeps them */
+	in.can_release = !r88 || !cf || atof(cf) <= 0.0;
+	if (!in.avail) {
+		free(u);
+		selfcal_once(m);
+		return 0;          /* no /proc/meminfo: nothing to judge by */
+	}
+	/*
+	 * ON THE RK3576 THE HOST CODES ARE DROPPED WHATEVER THE BUDGET SAYS.
+	 * npudev packs them into its own buffers (the CPU share, when there is
+	 * one, into its own cq) and reads only the scales after; the copy was
+	 * kept for a CPU fallback, which multiplies the gguf now. Phi-3.5:
+	 * 1.8 GB of a 4 GB board. CHARSIU_MEM_RELEASE=0 keeps them.
+	 */
+	if (!r88 && charsiu_env_flag("CHARSIU_MEM_RELEASE", 1)) {
+		for (unsigned i = 0; i < in.nunit; i++) {
+			host_dropped += u[i].host;
+			u[i].host = 0;
+		}
+		in.npu_fixed += in.transient;
+		in.transient = 0;
+		in.can_release = 0;
+		s->pool.release = 1;
+	}
+	charsiu_mem_plan(&in, &p);
+	/* half the margin; CHARSIU_MEM_FLOOR_MB moves it (0 is off) */
+	s->pool.mem_floor = getenv("CHARSIU_MEM_FLOOR_MB")
+		? env_u64("CHARSIU_MEM_FLOOR_MB", 0) << 20 : in.margin / 2;
+	snprintf(what, sizeof(what), "%s at -c %d (%s)",
+		 r88 ? (npu_weight_bits("blk.0.ffn_down.weight") == 4 ? "int4 W4A8" : "int8 w8a8")
+		     : (npu_weight_bits("blk.0.ffn_down.weight") == 4 ? "int4" : "int8"),
+		 s->n_ctx, r88 ? "rk3588" : "rk3576");
+	charsiu_mem_say(&in, &p, m->n_layer, what);
+	if (charsiu_env_flag("CHARSIU_MEM_VERBOSE", 0)) {
+		uint64_t dev = 0, host = 0, keep = 0, gg = 0;
+
+		host = host_dropped;
+		for (unsigned i = 0; i < in.nunit; i++) {
+			dev += u[i].dev;
+			host += u[i].host;
+			keep += u[i].keep;
+			gg += u[i].gguf;
+		}
+		fprintf(stderr, "charsiu: memory plan %s: device %.0f MB, host codes "
+			"%.0f MB%s, host scales %.0f MB, gguf of the projections %.0f MB, "
+			"fixed %.0f MB (KV and scratch), NPU buffers %.0f MB, attention "
+			"mirror %.0f MB; avail %.0f MB, margin %.0f MB; need %.0f MB "
+			"(full %.0f, cpu %.0f); %u of %u units staged\n",
+			charsiu_mem_mode_name(p.mode), dev / 1048576.0, host / 1048576.0,
+			host_dropped ? " (dropped after staging)" : "", keep / 1048576.0, gg / 1048576.0, in.fixed / 1048576.0,
+			in.npu_fixed / 1048576.0, mirror / 1048576.0,
+			in.avail / 1048576.0, in.margin / 1048576.0, p.need / 1048576.0,
+			p.need_full / 1048576.0, p.need_cpu / 1048576.0, p.units, in.nunit);
+	}
+	switch (p.mode) {
+	case CHARSIU_MEM_CPU:
+		cpu = 1;
+		s->pool.lim_on = 1;
+		s->pool.lim_layers = 0;
+		s->pool.lim_head = 0;
+		if (m->selfcal[0]) {
+			fprintf(stderr, "charsiu: no int4 calibration either: "
+				"the NPU path does not fit\n");
+			((struct llama_model *)m)->selfcal[0] = '\0';
+		}
+		free(u);
+		return cpu;
+	case CHARSIU_MEM_LAYERS:
+		s->pool.lim_on = 1;
+		s->pool.lim_layers = p.units - 1;
+		s->pool.lim_head = 1;
+		/* fall through */
+	case CHARSIU_MEM_RELEASE:
+		s->pool.release |= p.release;
+		if (p.release && r88 && !cf)
+			setenv("CHARSIU_NPU3588_CPU_FRAC", "0", 1);
+		break;
+	default:
+		break;
+	}
+	/*
+	 * THE ATTENTION MIRROR LAST: what is left after the weights, or it is
+	 * refused when a long prompt asks for it (attention on the CPU).
+	 */
+	left = p.room > p.need ? p.room - p.need : 0;
+	if (mirror > left) {
+		if (r88 && !getenv("CHARSIU_NPU3588_LATTN")) {
+			setenv("CHARSIU_NPU3588_LATTN", "0", 1);
+			fprintf(stderr, "charsiu: memory: the long-prompt attention "
+				"mirror (%.0f MB at -c %d) does not fit beside the "
+				"weights; long prompts' attention stays on the CPU\n",
+				mirror / 1048576.0, s->n_ctx);
+		} else if (!r88 && !getenv("CHARSIU_ATTN_NPU_MB")) {
+			char buf[32];
+
+			snprintf(buf, sizeof(buf), "%llu",
+				 (unsigned long long)(left >> 20));
+			setenv("CHARSIU_ATTN_NPU_MB", buf, 1);
+		}
+	}
+	free(u);
+	selfcal_once(m);
+	return 0;
+}
+
 struct llama_state *llama_state_new(const struct llama_model *m, int n_ctx)
 {
 	struct llama_state *s = calloc(1, sizeof(*s));
 	size_t kvn;
+	int mem_cpu = 0;
 
 	if (!s)
 		return NULL;
@@ -5228,7 +5521,19 @@ struct llama_state *llama_state_new(const struct llama_model *m, int n_ctx)
 				"CHARSIU_NPU_W4_GROUP=1024 to measure what the "
 				"board runs.\n");
 	}
-	if (charsiu_env_flag("CHARSIU_NPU", 0) &&
+	/*
+	 * THE MEMORY BUDGET, before either backend opens or anything is
+	 * quantised: what fits in MemAvailable, said in one line (and the int4
+	 * self-calibration, which only runs for a plan that uses the NPU).
+	 */
+	if (charsiu_env_flag("CHARSIU_NPU", 0) && npu_mode())
+		mem_cpu = mem_budget(s);
+	else
+		selfcal_once(m);
+	if (mem_cpu) {
+		/* the CPU alone: no device, and the pool's limits keep every
+		 * weight on the gguf path */
+	} else if (charsiu_env_flag("CHARSIU_NPU", 0) &&
 	    charsiu_soc(NULL, 0) == CHARSIU_SOC_RK3588) {
 		/*
 		 * THE RK3588 TAKES ITS OWN BACKEND AND NOTHING ELSE. The RK3576
@@ -5283,6 +5588,7 @@ struct llama_state *llama_state_new(const struct llama_model *m, int n_ctx)
 	/* after the pool has started: the quantising fans out over it */
 	if (s->r88 && charsiu_env_flag("CHARSIU_NPU3588_EAGER", 1))
 		r88_stage_all(s);
+	charsiu_mem_report("after the load");
 	return s;
 }
 
@@ -5290,6 +5596,7 @@ void llama_state_free(struct llama_state *s)
 {
 	if (!s)
 		return;
+	charsiu_mem_report("at the end");
 	free(s->kcache); free(s->vcache);
 	free(s->kc16); free(s->vc16);
 	free(s->x); free(s->xb); free(s->xb2);

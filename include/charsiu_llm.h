@@ -281,6 +281,54 @@ int charsiu_threads(void);
 
 int  npu_tensor_build(struct npu_tensor *t, const struct gguf_tensor *w);
 void npu_tensor_free(struct npu_tensor *t);
+/* give back t->q (only the memory budget does: src/membudget.c) */
+void npu_tensor_release_q(struct npu_tensor *t);
+/* the width npu_tensor_build gives a tensor of this name, 4 or 8 */
+unsigned npu_weight_bits(const char *name);
+/* bytes of host codes (npu_tensor q) held, live and at the most */
+extern size_t charsiu_hostq_bytes_live, charsiu_hostq_bytes_peak;
+void charsiu_hostq_count(long long delta);
+
+/*
+ * ---- the memory budget at load (src/membudget.c) ----
+ *
+ * A unit is one layer's projections or the output head. Staged, it costs its
+ * device bytes, the host bytes that stay (scales, sums) and, unless released,
+ * the host copy of its codes; left on the CPU it costs the gguf bytes the CPU
+ * reads. units[0] is the head; a plan stages units [0, units).
+ */
+struct charsiu_mem_unit {
+	uint64_t dev, host, keep, gguf;
+};
+
+struct charsiu_mem_in {
+	uint64_t avail, margin;
+	uint64_t fixed;       /* every plan: KV at n_ctx, scratch, embeddings */
+	uint64_t npu_fixed;   /* any NPU plan: per-core buffers, attention mirror */
+	uint64_t transient;   /* the largest host copy, alive during its staging */
+	int can_release;
+	unsigned nunit;
+	const struct charsiu_mem_unit *unit;
+};
+
+enum { CHARSIU_MEM_FULL, CHARSIU_MEM_RELEASE, CHARSIU_MEM_LAYERS, CHARSIU_MEM_CPU };
+
+struct charsiu_mem_plan {
+	int mode;
+	unsigned units;       /* staged units, the head first */
+	int release;
+	uint64_t need, need_full, need_cpu, room;
+};
+
+int charsiu_mem_budget_on(void);
+uint64_t charsiu_mem_available(void);
+uint64_t charsiu_mem_margin(uint64_t avail);
+uint64_t charsiu_mem_need(const struct charsiu_mem_in *in, unsigned units, int release);
+void charsiu_mem_plan(const struct charsiu_mem_in *in, struct charsiu_mem_plan *p);
+const char *charsiu_mem_mode_name(int mode);
+void charsiu_mem_say(const struct charsiu_mem_in *in, const struct charsiu_mem_plan *p,
+		     unsigned n_layer, const char *what);
+void charsiu_mem_report(const char *when);
 /* tensors CHARSIU_W4_FILE supplied, and (in *missed) the ones it did not */
 unsigned npu_w4file_count(unsigned *missed);
 /* tensors this process read back from the weight cache instead of building */
@@ -1034,6 +1082,13 @@ struct llama_model {
 	const struct gguf_tensor *output;      /* may alias tok_embd (tied) */
 	const struct gguf_tensor *rope_freqs;  /* llama 3.1 style scaling, or NULL */
 	struct llama_layer *layers;
+	/*
+	 * The gguf whose int4 self-calibration is owed (no step table beside
+	 * it), or empty. llama_load records it and llama_state_new runs it
+	 * after the memory budget, so a model the NPU path cannot hold is not
+	 * calibrated for it first.
+	 */
+	char selfcal[1024];
 };
 
 /*
@@ -1078,6 +1133,19 @@ struct charsiu_npu_pool {
 	double hw_ms;
 	unsigned n, cap;
 	struct charsiu_npu *dev;  /* CHARSIU_NPU=1 */
+	/*
+	 * THE MEMORY BUDGET'S LIMITS (src/membudget.c), all off at zero:
+	 * lim_on refuses any blk.N tensor with N >= lim_layers (and the rest,
+	 * the head, when lim_head is 0); release gives back the host codes of
+	 * a tensor once the device holds all of it.
+	 */
+	int lim_on, lim_head, release;
+	unsigned lim_layers;
+	unsigned long released, refused_mem;
+	/* the backstop: no new tensor is staged once MemAvailable is under
+	 * this (0 = off), whatever the plan predicted */
+	uint64_t mem_floor;
+	int mem_stopped;
 };
 
 /*

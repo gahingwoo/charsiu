@@ -147,6 +147,42 @@ const struct npu_tensor *charsiu_pool_get(struct charsiu_npu_pool *p,
 		return NULL;
 	}
 	/*
+	 * THE MEMORY BUDGET'S LAYER LIMIT, before anything is built: a
+	 * refused tensor costs nothing here and the CPU multiplies the gguf.
+	 */
+	if (p->lim_on) {
+		unsigned l;
+		int blk = sscanf(w->name, "blk.%u.", &l) == 1;
+
+		if (blk ? l >= p->lim_layers : !p->lim_head) {
+			p->refused_mem++;
+			return NULL;
+		}
+	}
+	/*
+	 * AND THE BACKSTOP, for when the plan's arithmetic is wrong about a
+	 * model: a device buffer is not reclaimable and VmRSS does not show it,
+	 * so the one honest reading is MemAvailable, here, before each tensor.
+	 * Under the floor, staging stops for good and the rest stays on the CPU.
+	 */
+	if (p->mem_floor && !p->mem_stopped) {
+		uint64_t avail = charsiu_mem_available();
+
+		if (avail && avail < p->mem_floor) {
+			p->mem_stopped = 1;
+			fprintf(stderr, "charsiu: memory: %llu MB available, under the "
+				"%llu MB floor, at %s: nothing more is staged and the "
+				"rest stays on the CPU (CHARSIU_MEM_BUDGET=0 to stage "
+				"anyway)\n",
+				(unsigned long long)(avail >> 20),
+				(unsigned long long)(p->mem_floor >> 20), w->name);
+		}
+	}
+	if (p->mem_stopped) {
+		p->refused_mem++;
+		return NULL;
+	}
+	/*
 	 * w->name IS INSIDE THE MAPPED FILE for a whole tensor and inside
 	 * the layer for one of phi3's slices; both outlive a crash.
 	 */
@@ -164,6 +200,16 @@ const struct npu_tensor *charsiu_pool_get(struct charsiu_npu_pool *p,
 		if ((!only || strstr(w->name, only)) &&
 		    w->ne[1] <= (uint64_t)pool_maxn()) {
 			p->id[p->n] = charsiu_npu_add(p->dev, &p->t[p->n]);
+			/*
+			 * THE HOST COPY GOES BACK under the budget: npudev
+			 * packed the codes into its own buffers (and the CPU
+			 * share, if any, into cq) and reads only the scales
+			 * from here on.
+			 */
+			if (p->id[p->n] >= 0 && p->release) {
+				npu_tensor_release_q(&p->t[p->n]);
+				p->released++;
+			}
 			/* inside the staging clock; see charsiu_npu_prewarm */
 			if (p->id[p->n] >= 0 && charsiu_pool_prewarm_m)
 				charsiu_npu_prewarm(p->dev, p->id[p->n],

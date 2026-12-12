@@ -1436,6 +1436,26 @@ static int w4file_v2(FILE *f, struct npu_tensor *t, uint64_t n, uint64_t k,
 	return ok;
 }
 
+/*
+ * The width npu_tensor_build gives a tensor of this name: CHARSIU_NPU_W4V (or
+ * _W4) and CHARSIU_NPU_W4_ONLY choose four bits, CHARSIU_NPU_INT8_LAYERS and
+ * _INT8_ONLY take some back to eight. One function, so the memory budget
+ * (src/membudget.c) sizes the copy the quantiser makes and not a guess of it.
+ */
+unsigned npu_weight_bits(const char *name)
+{
+	const char *w4only = getenv("CHARSIU_NPU_W4_ONLY");
+	/* CHARSIU_NPU_W4V, the int4 DECODE path, implies int4 weights: one
+	 * switch cannot select the layout and registers while another leaves
+	 * the quantiser at eight bits. */
+	unsigned bits = w4_env() && (!w4only || strstr(name, w4only)) ? 4 : 8;
+
+	if (bits == 4 && int8_spec_match(getenv("CHARSIU_NPU_INT8_LAYERS"), name) &&
+	    name_in_list(getenv("CHARSIU_NPU_INT8_ONLY"), name))
+		bits = 8;
+	return bits;
+}
+
 int npu_tensor_build(struct npu_tensor *t, const struct gguf_tensor *w)
 {
 	uint64_t n = w->ne[1], k = w->ne[0];
@@ -1480,12 +1500,7 @@ int npu_tensor_build(struct npu_tensor *t, const struct gguf_tensor *w)
 	 * Most of the saving for a fraction of the error, if the error turns
 	 * out to live in attention.
 	 */
-	const char *w4only = getenv("CHARSIU_NPU_W4_ONLY");
-	/* CHARSIU_NPU_W4V, the int4 DECODE path, implies int4 weights: one
-	 * switch cannot select the layout and registers while another leaves
-	 * the quantiser at eight bits. */
-	unsigned bits = w4_env()
-		&& (!w4only || strstr(w->name, w4only)) ? 4 : 8;
+	unsigned bits = npu_weight_bits(w->name);
 
 	/*
 	 * CHARSIU_NPU_INT8_LAYERS keeps a range of blocks at EIGHT bits while
@@ -1498,10 +1513,6 @@ int npu_tensor_build(struct npu_tensor *t, const struct gguf_tensor *w)
 	 * CHARSIU_NPU_W4_ONLY expresses the same mix but unpacks EVERY tensor,
 	 * so it costs a byte a code throughout, which is what all int8 costs.
 	 */
-	if (bits == 4 && int8_spec_match(getenv("CHARSIU_NPU_INT8_LAYERS"),
-					 w->name) &&
-	    name_in_list(getenv("CHARSIU_NPU_INT8_ONLY"), w->name))
-		bits = 8;
 	uint64_t grp = getenv("CHARSIU_NPU_W4_GROUP")
 		? (uint64_t)atoi(getenv("CHARSIU_NPU_W4_GROUP")) : k;
 	/*
@@ -1843,6 +1854,8 @@ int npu_tensor_build(struct npu_tensor *t, const struct gguf_tensor *w)
 	 */
 	t->rot = bits == 4 ? rot_block(k, grp) : 0;
 	t->q = malloc((size_t)n * npu_q_stride_t(t));
+	if (t->q)
+		charsiu_hostq_count((long long)((size_t)n * npu_q_stride_t(t)));
 	t->scale = malloc((size_t)n * ngrp * sizeof(float));
 	t->wsum = malloc((size_t)n * sizeof(int32_t));
 	row = malloc((size_t)k * sizeof(float));
@@ -2418,11 +2431,37 @@ no_awq:
 	return 0;
 }
 
+size_t charsiu_hostq_bytes_live, charsiu_hostq_bytes_peak;
+
+void charsiu_hostq_count(long long delta)
+{
+	size_t now = __atomic_add_fetch(&charsiu_hostq_bytes_live, (size_t)delta,
+					__ATOMIC_RELAXED);
+
+	if (delta > 0 && now > __atomic_load_n(&charsiu_hostq_bytes_peak, __ATOMIC_RELAXED))
+		__atomic_store_n(&charsiu_hostq_bytes_peak, now, __ATOMIC_RELAXED);
+}
+
+/*
+ * Give back the host copy of the codes of a tensor whose every channel the
+ * device holds and nothing on the CPU reads. Its scales and weight sums stay
+ * (the output step reads them); a CPU fallback for it takes the gguf weights
+ * instead (llama.c, matvec_again). Only ever done under the memory budget.
+ */
+void npu_tensor_release_q(struct npu_tensor *t)
+{
+	if (!t || !t->q)
+		return;
+	charsiu_hostq_count(-(long long)((size_t)t->n * npu_q_stride_t(t)));
+	free(t->q);
+	t->q = NULL;
+}
+
 void npu_tensor_free(struct npu_tensor *t)
 {
 	if (!t)
 		return;
-	free(t->q);
+	npu_tensor_release_q(t);
 	free(t->scale);
 	free(t->kscale);
 	free(t->astat);

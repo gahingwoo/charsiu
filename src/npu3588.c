@@ -722,6 +722,7 @@ static int hw_alloc(struct npu3588 *r, struct r88_core *c, size_t size,
 		bo->dma_address = sb->iova;
 		bo->size = size;
 		bo->map = sb->map;
+		charsiu_bo_count((long long)size);
 		return 0;
 	}
 #endif
@@ -745,6 +746,7 @@ static void hw_free(struct npu3588 *r, struct r88_core *c, struct charsiu_bo *bo
 	if (r->sim) {
 		for (unsigned i = 0; i < c->nsb; i++)
 			if (c->sb[i].handle == bo->handle) {
+				charsiu_bo_count(-(long long)c->sb[i].size);
 				free(c->sb[i].map);
 				c->sb[i] = c->sb[--c->nsb];
 				break;
@@ -4259,6 +4261,31 @@ int npu3588_prepare(struct npu3588 *r, const struct npu_tensor *t)
 		r->packed_open++;
 		r->pack_open_ms += now_ms() - t0;
 	}
+	return 0;
+}
+
+/*
+ * Whether anything here still reads t's host codes after the pack: the CPU's
+ * share of a decode call (CHARSIU_NPU3588_CPU_FRAC, cpu_rows) and an int4
+ * tensor's uncertified channels (w4_cpu_channel) do. 1 too when t is not
+ * packed at all, so the caller keeps the copy its own fallback reads.
+ */
+int npu3588_host_reads(const struct npu3588 *r, const struct npu_tensor *t)
+{
+	const struct r88_ent *e = NULL;
+
+	if (!r || r->dead || !t)
+		return 1;
+	for (unsigned i = 0; i < r->ne; i++)
+		if (r->e[i].t == t) {
+			e = &r->e[i];
+			break;
+		}
+	if (!e || e->state <= 0 || e->nbad)
+		return 1;
+	for (unsigned c = 0; c < r->ncores; c++)
+		if (e->dn[c] < e->cn[c])
+			return 1;
 	return 0;
 }
 
