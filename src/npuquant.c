@@ -2180,9 +2180,15 @@ no_awq:
 		 * CHARSIU_NPU_ROT the row and the activation are H w and H x,
 		 * whose diagonal moments need the full covariance, which the
 		 * file does not hold. =1 weighs every coordinate the same and
-		 * means the same thing in either basis.
+		 * means the same thing in either basis. A statistics file
+		 * recorded under ROT=B (npu_calib_note then sees H x) is in the
+		 * right basis: CHARSIU_NPU_W4_ACLIP_ROT=B says so, and is
+		 * honoured only for tensors rotated in blocks of B.
 		 */
-		if (bits == 4 && ac && t->rot && strcmp(ac, "1")) {
+		if (bits == 4 && ac && t->rot && strcmp(ac, "1") &&
+		    (!getenv("CHARSIU_NPU_W4_ACLIP_ROT") ||
+		     strtoul(getenv("CHARSIU_NPU_W4_ACLIP_ROT"), NULL, 10)
+			     != t->rot)) {
 			static int said_rot;
 
 			if (!said_rot) {
@@ -2529,15 +2535,34 @@ static int32_t qdot(const int8_t *row, const int8_t *x, uint64_t lo,
  */
 void npu_calib_note(struct npu_tensor *t, const struct charsiu_act *a)
 {
+	/*
+	 * UNDER CHARSIU_NPU_ROT THE STATISTICS ARE OF H x, the activation the
+	 * rotated weights actually meet, so a file recorded with ROT=B is in
+	 * the basis an ACLIP search under ROT=B needs (see
+	 * CHARSIU_NPU_W4_ACLIP_ROT). Without ROT, x as it is.
+	 */
+	const float *xf = a->f;
+	float *rx = NULL;
+
+	if (t->rot) {
+		rx = malloc((size_t)t->k * sizeof(*rx));
+		if (!rx)
+			return;
+		memcpy(rx, a->f, (size_t)t->k * sizeof(*rx));
+		rot_apply(rx, t->k, t->rot);
+		xf = rx;
+	}
 	if (!t->astat) {
 		t->astat = calloc(t->k, sizeof(*t->astat));
-		if (!t->astat)
+		if (!t->astat) {
+			free(rx);
 			return;
+		}
 	}
 	if (!t->asq)
 		t->asq = calloc(2 * t->k, sizeof(*t->asq));
 	for (uint64_t i = 0; i < t->k; i++) {
-		double v = a->f[i];
+		double v = xf[i];
 
 		t->astat[i] += fabs(v);
 		if (t->asq) {
@@ -2582,11 +2607,12 @@ void npu_calib_note(struct npu_tensor *t, const struct charsiu_act *a)
 				float *dst = t->xcal + (size_t)t->nxcal * t->k;
 
 				for (uint64_t i = 0; i < t->k; i++)
-					dst[i] = a->f[i];
+					dst[i] = xf[i];
 				t->nxcal++;
 			}
 		}
 	}
+	free(rx);
 }
 
 void npu_matvec(const struct npu_tensor *t, const struct charsiu_act *a,
