@@ -48,6 +48,27 @@ rm -f "$T/api/commits/stable"
 o=$(uc --refresh 2>&1); rc=$?
 [ "$rc" = 0 ] && [ -z "$o" ] && ok "offline is silent" || bad "offline rc=$rc out=$o"
 grep -q "$NEW" "$T/home/.charsiu/update-check" && ok "and keeps the last answer" || bad "offline lost the cache"
+# ... and records that it asked, so the next run does not ask again: a
+# failure that cached nothing forked a 15 s request on every run (the cache
+# is put back afterwards, for the checks below)
+cp "$T/home/.charsiu/update-check" "$T/cache.keep"
+NOW=1100000 uc --refresh
+grep -q "^checked 1100000" "$T/home/.charsiu/update-check" && grep -q "$NEW" "$T/home/.charsiu/update-check" \
+	&& ok "a failed check records its time and keeps the answer" || bad "failed check: $(cat "$T/home/.charsiu/update-check")"
+o=$(NOW=1100100 uc --kick 2>&1; sleep 1; cat "$T/home/.charsiu/update-check")
+case "$o" in *"checked 1100000"*) ok "and is not asked again the same day" ;; *) bad "asked again: $o" ;; esac
+
+# the dev channel asks for CHARSIU_DEV_REF, as charsiu update takes it
+printf '[update]\nchannel = dev\n' > "$T/home/.charsiu/config.ini"
+echo "$HEAD" > "$T/api/commits/dev"; echo "$NEW" > "$T/api/commits/ux"
+env -i PATH="$PATH" HOME="$T/home" CHARSIU_HOME="$T/home/.charsiu" \
+	CHARSIU_COMMIT_FILE="$T/COMMIT" CHARSIU_UPDATE_API="file://$T/api" \
+	CHARSIU_NOW=1200000 CHARSIU_DEV_REF=ux sh "$SCR/charsiu-update-check" --refresh
+grep -q "$NEW" "$T/home/.charsiu/update-check" && ok "dev honours CHARSIU_DEV_REF" \
+	|| bad "dev ref ignored: $(cat "$T/home/.charsiu/update-check")"
+rm -f "$T/api/commits/dev" "$T/api/commits/ux"
+printf '[update]\nchannel = stable\n' > "$T/home/.charsiu/config.ini"
+cp "$T/cache.keep" "$T/home/.charsiu/update-check"
 
 # a dirty install is not asked about, and not told
 echo "v0.2.0-119-g98b403af8de0-dirty" > "$T/COMMIT"

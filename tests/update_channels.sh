@@ -97,7 +97,12 @@ case "$o" in *"predates the release channel"*) ok "and says it predates the chan
 # no release at all: nothing moves
 G tag -d v0.2.0 >/dev/null
 before=$(git -C "$T/src" rev-parse HEAD)
+printf '[update]\nchannel = stable\n' > "$T/home/.charsiu/config.ini"
 o=$(up release); rc=$?
+# ... not even the channel: saved before the lookup, it stuck on release
+grep -q 'channel = stable' "$T/home/.charsiu/config.ini" \
+	&& ok "no release: the channel stays stable" \
+	|| bad "no release saved the channel: $(cat "$T/home/.charsiu/config.ini")"
 [ "$rc" != 0 ] && [ "$(git -C "$T/src" rev-parse HEAD)" = "$before" ] && case "$o" in *"no release found"*) true ;; *) false ;; esac \
 	&& ok "no release: rc $rc, nothing changed, said so" || bad "no release rc=$rc: $o"
 G tag v0.2.0 "$(G rev-list --max-parents=0 HEAD)"

@@ -110,6 +110,26 @@ has "$o" "charsiu can hold the NPU clock at max" rk3588-fixed
 has "$o" "NPU interrupts on a big core" rk3588-fixed
 hasnt "$o" "cannot write the NPU's min_freq" rk3588-fixed
 
+# the two A76 clusters binned apart (policy4 2256 MHz, policy6 2304): both
+# are big, measured against the A55s of policy0, not against each other
+for i in 6 7; do w "$T/88/sys/devices/system/cpu/cpu$i/cpufreq/cpuinfo_max_freq" 2304000; done
+P="$T/88/sys/devices/system/cpu/cpufreq"
+w "$P/policy6/scaling_governor" performance
+w "$P/policy6/cpuinfo_max_freq" 2304000; w "$P/policy6/scaling_max_freq" 2304000
+w "$T/88/proc/irq/100/effective_affinity_list" 4
+w "$T/88/proc/irq/101/effective_affinity_list" 5
+w "$T/88/proc/irq/102/effective_affinity_list" 6
+o=$(run "$T/88")
+has "$o" "3 CPU clusters; big cores are CPUs 4,5,6,7; charsiu pins to the fastest, CPUs 6,7 at 2304 MHz" rk3588-a76-binned
+has "$o" "NPU interrupts on a big core (irq:cpu 100:4, 101:5, 102:6)" rk3588-a76-binned
+hasnt "$o" "NPU interrupts on a little core" rk3588-a76-binned
+hasnt "$o" "may land on either cluster" rk3588-a76-binned
+w "$T/88/proc/irq/100/effective_affinity_list" 0
+o=$(run "$T/88")
+has "$o" "NPU interrupts on a little core" rk3588-a76-binned-cpu0
+for i in 6 7; do w "$T/88/sys/devices/system/cpu/cpu$i/cpufreq/cpuinfo_max_freq" 2256000; done
+rm -rf "$P/policy6"
+
 # no DVFS at all: mainline
 rm -rf "$T/88/sys/class/devfreq"
 o=$(run "$T/88")
@@ -137,6 +157,25 @@ w "$T/76/proc/irq/100/effective_affinity_list" 7
 rm -rf "$T/76/sys/bus/platform/devices/27708000.npu"
 o=$(run "$T/76")
 has "$o" "only 1 of the 2 NPU cores are bound" rk3576-onecore
+
+# --- RK3576, rocket built but not loaded ----------------------------------
+# a rocket without the RK3576 series (no rk3576-rknn-core in modules.alias)
+# is not a modprobe away: the same rule as the installer's npu_why
+r="$T/76k"; kr=$(uname -r)
+mkdir -p "$r/proc/device-tree"
+printf 'radxa,rock-4d\0rockchip,rk3576\0' > "$r/proc/device-tree/compatible"
+w "$r/lib/modules/$kr/modules.dep" "kernel/drivers/accel/rocket/rocket.ko:"
+w "$r/lib/modules/$kr/modules.alias" "alias of:N*T*Crockchip,rk3588-rknn-coreC* rocket"
+o=$(run "$r")
+has "$o" "the SoC is an RK3576" rk3576-norocket
+has "$o" "has no RK3576 support" rk3576-norocket
+has "$o" "charsiu-install.sh --kernel" rk3576-norocket
+hasnt "$o" "sudo modprobe rocket" rk3576-norocket
+# the same kernel with the series: one modprobe is the fix
+printf 'alias of:N*T*Crockchip,rk3576-rknn-coreC* rocket\n' >> "$r/lib/modules/$kr/modules.alias"
+o=$(run "$r")
+has "$o" "sudo modprobe rocket" rk3576-rocket-unloaded
+hasnt "$o" "has no RK3576 support" rk3576-rocket-unloaded
 
 # --- -q hides a fix whose line it hid --------------------------------------
 o=$(CHARSIU_SOC_ROOT="$T/76" CHARSIU_CONFIG="$T/none.ini" ${DOCSH:-sh} "$DOC" -q 2>&1 || true)

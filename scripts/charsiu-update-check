@@ -88,36 +88,48 @@ installed() {
 
 cache_get() { [ -r "$CACHE" ] && awk -v k="$1" '$1 == k { print $2; exit }' "$CACHE"; }
 
+# save REMOTE: the cache, written whole. A FAILED CHECK IS RECORDED TOO, with
+# the answer the last good one gave (none if that was another channel):
+# caching nothing kept stale() true, so every run forked another 15 s
+# request while offline, and a 403 rate limit was asked again each time.
+save() {
+	mkdir -p "$CHARSIU_HOME" 2>/dev/null || return 0
+	printf 'checked %s\nchannel %s\nremote %s\n' "$NOW" "$CHANNEL" "$1" \
+		> "$CACHE.$$" 2>/dev/null && mv "$CACHE.$$" "$CACHE" 2>/dev/null
+	rm -f "$CACHE.$$" 2>/dev/null
+	return 0
+}
+
 refresh() {
 	[ -n "$(installed)" ] || return 0
+	_old=
+	[ "$(cache_get channel)" = "$CHANNEL" ] && _old=$(cache_get remote)
+	_r=
 	if [ "$CHANNEL" = release ]; then
 		case "$(command -v curl || command -v wget)" in
-		*curl) _j=$(curl -fsSL --max-time 15 "$API/tags?per_page=100" 2>/dev/null) || return 0 ;;
-		*wget) _j=$(wget -qO- -T 15 "$API/tags?per_page=100" 2>/dev/null) || return 0 ;;
+		*curl) _j=$(curl -fsSL --max-time 15 "$API/tags?per_page=100" 2>/dev/null) || _j= ;;
+		*wget) _j=$(wget -qO- -T 15 "$API/tags?per_page=100" 2>/dev/null) || _j= ;;
 		*) return 0 ;;
 		esac
-		_r=$(printf '%s\n' "$_j" | tr ',{' '\n\n' | sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\(v[^"]*\)".*/\1/p' | release_max)
-		[ -n "$_r" ] || return 0
-		mkdir -p "$CHARSIU_HOME" 2>/dev/null || return 0
-		printf 'checked %s\nchannel %s\nremote %s\n' "$NOW" "$CHANNEL" "$_r" \
-			> "$CACHE.$$" 2>/dev/null && mv "$CACHE.$$" "$CACHE" 2>/dev/null
-		rm -f "$CACHE.$$" 2>/dev/null
+		[ -n "$_j" ] && _r=$(printf '%s\n' "$_j" | tr ',{' '\n\n' | sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\(v[^"]*\)".*/\1/p' | release_max)
+		save "${_r:-$_old}"
 		return 0
 	fi
+	# the ref charsiu-update takes for this channel: dev is CHARSIU_DEV_REF
+	# when that is set, or the check compares against the wrong branch
+	_ref=$CHANNEL
+	[ "$CHANNEL" = dev ] && _ref=${CHARSIU_DEV_REF:-dev}
 	case "$(command -v curl || command -v wget)" in
 	*curl) _r=$(curl -fsSL --max-time 15 -H 'Accept: application/vnd.github.sha' \
-			"$API/commits/$CHANNEL" 2>/dev/null) || return 0 ;;
+			"$API/commits/$_ref" 2>/dev/null) || _r= ;;
 	*wget) _r=$(wget -qO- -T 15 --header='Accept: application/vnd.github.sha' \
-			"$API/commits/$CHANNEL" 2>/dev/null) || return 0 ;;
+			"$API/commits/$_ref" 2>/dev/null) || _r= ;;
 	*) return 0 ;;
 	esac
 	_r=$(printf '%s\n' "$_r" | head -1)
-	case "$_r" in *[!0-9a-f]*|"") return 0 ;; esac
-	[ ${#_r} = 40 ] || return 0
-	mkdir -p "$CHARSIU_HOME" 2>/dev/null || return 0
-	printf 'checked %s\nchannel %s\nremote %s\n' "$NOW" "$CHANNEL" "$_r" \
-		> "$CACHE.$$" 2>/dev/null && mv "$CACHE.$$" "$CACHE" 2>/dev/null
-	rm -f "$CACHE.$$" 2>/dev/null
+	case "$_r" in *[!0-9a-f]*) _r= ;; esac
+	[ ${#_r} = 40 ] || _r=
+	save "${_r:-$_old}"
 	return 0
 }
 

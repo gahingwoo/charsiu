@@ -16,7 +16,7 @@
 CHARSIU_HOME="${CHARSIU_HOME:-$HOME/.charsiu}"
 CHARSIU_SYS_LIB=/opt/charsiu
 CHARSIU_SYS_MODELS=/opt/charsiu/models
-CHARSIU_SYS_CONF=/etc/charsiu/config.ini
+CHARSIU_SYS_CONF="${CHARSIU_SYS_CONF:-/etc/charsiu/config.ini}"
 
 # --- the config -----------------------------------------------------------
 #

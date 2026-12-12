@@ -261,6 +261,15 @@ if [ -d "$R/sys/bus/platform/drivers/rocket" ]; then
 	else
 		info "rocket is built into the kernel"
 	fi
+elif [ "${SOC:-}" = rk3576 ] && _kr=$(uname -r) && \
+     grep -qs '/rocket\.ko' "$R/lib/modules/$_kr/modules.dep" && \
+     [ -r "$R/lib/modules/$_kr/modules.alias" ] && \
+     ! grep -qs 'rk3576-rknn-core' "$R/lib/modules/$_kr/modules.alias"; then
+	# THE INSTALLER'S RULE (npu_why in charsiu-install.sh): mainline rocket
+	# has no RK3576 compatible, so it never auto-loads and modprobe would
+	# load a driver that takes nothing. modules.alias says which chips it knows.
+	bad "this kernel's rocket driver ($_kr) has no RK3576 support, so it is not loaded and would not take the NPU if it were"
+	fix "a kernel with the RK3576 rocket series: charsiu-install.sh --kernel"
 elif [ -n "${SOC:-}" ] && [ "$SOC" != other ]; then
 	warn "the rocket driver is not loaded"
 	fix "sudo modprobe rocket; if that fails, this kernel does not have it"
@@ -331,13 +340,22 @@ if [ "${CL:-0}" -eq 0 ]; then
 elif [ "$CL" -eq 1 ]; then
 	info "one CPU cluster: nothing to pin to, and charsiu leaves the scheduler alone"
 else
-	FAST=$(for c in "$CPUS"/cpu[0-9]*; do
+	_mf=$(for c in "$CPUS"/cpu[0-9]*; do
 		[ -r "$c/cpufreq/cpuinfo_max_freq" ] || continue
-		echo "$(cat "$c/cpufreq/cpuinfo_max_freq") ${c##*cpu}"; done | sort -k1,1rn -k2,2n |
-		awk 'NR==1{t=$1} $1==t{printf "%s%s", (n++?" ":""), $2}')
-	TOP=$(for c in "$CPUS"/cpu[0-9]*/cpufreq/cpuinfo_max_freq; do
-		[ -r "$c" ] && cat "$c"; done | sort -rn | head -1)
-	ok "$CL CPU clusters; charsiu pins to the fastest, CPUs $(echo $FAST | tr ' ' ,) at $((TOP / 1000)) MHz"
+		echo "$(cat "$c/cpufreq/cpuinfo_max_freq") ${c##*cpu}"; done | sort -k1,1rn -k2,2n)
+	# PIN: the top clock only, what the runtime pins to (cpus_fastest_cluster
+	# in src/llama.c). FAST: every big core, i.e. every CPU above the slowest
+	# cluster. An RK3588 can bin its two A76 clusters apart (policy4 2256 MHz,
+	# policy6 2304); both are big, and an IRQ on cpu4 is not on a little core.
+	PIN=$(printf '%s\n' "$_mf" | awk 'NR==1{t=$1} $1==t{printf "%s%s", (n++?" ":""), $2}')
+	FAST=$(printf '%s\n' "$_mf" | sort -k2,2n | awk '{f[NR]=$1; c[NR]=$2; if (NR==1 || $1<lo) lo=$1}
+		END{for (i=1;i<=NR;i++) if (f[i]>lo) printf "%s%s", (n++?" ":""), c[i]}')
+	TOP=$(printf '%s\n' "$_mf" | head -1 | cut -d' ' -f1)
+	if [ "$PIN" = "$FAST" ]; then
+		ok "$CL CPU clusters; charsiu pins to the fastest, CPUs $(echo $PIN | tr ' ' ,) at $((TOP / 1000)) MHz"
+	else
+		ok "$CL CPU clusters; big cores are CPUs $(echo $FAST | tr ' ' ,); charsiu pins to the fastest, CPUs $(echo $PIN | tr ' ' ,) at $((TOP / 1000)) MHz"
+	fi
 fi
 
 # THE GOVERNOR. Armbian tunes ondemand at boot (up_threshold 25, io_is_busy,
