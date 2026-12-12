@@ -377,7 +377,14 @@ static int midrise_grid(void)
 }
 
 #define WCACHE_MAGIC  0x43535743u        /* "CSWC" */
-#define WCACHE_FORMAT 1u
+/*
+ * 1 -> 2 on 2026-12-13: every record carries the byte count of its codes, so
+ * a model that mixes widths (CHARSIU_NPU_INT8_LAYERS) can be cached: an int8
+ * record read where an int4 tensor is being built has a different count and
+ * stops the cache like any other out of step record. The width spec itself is
+ * in the stamp (wcache_variant). Old files fail the header and are rebuilt.
+ */
+#define WCACHE_FORMAT 2u
 /* BUMP THIS whenever the quantiser's arithmetic changes, or an old cache
  * will quietly feed the new code the old numbers.
  *
@@ -527,6 +534,8 @@ static int wcache_variant(char *out, size_t max)
 	if (!done) {
 		const char *ac = aclip_env();
 		const char *wf = getenv("CHARSIU_W4_FILE");
+		const char *i8 = getenv("CHARSIU_NPU_INT8_LAYERS");
+		const char *i8o = getenv("CHARSIU_NPU_INT8_ONLY");
 		uint64_t h = 1469598103934665603ull;
 		int any = 0;
 
@@ -555,6 +564,17 @@ static int wcache_variant(char *out, size_t max)
 				       : "0.025");
 			h = fnv_str(h, getenv("CHARSIU_NPU_W4_ACLIP_LS")
 				       ? getenv("CHARSIU_NPU_W4_ACLIP_LS") : "0");
+		}
+		/*
+		 * WHICH TENSORS ARE EIGHT BITS is a decision outside the
+		 * model, so the spec goes into the key as typed. Two spellings
+		 * of one set key differently and only cost a rebuild.
+		 */
+		if (i8 && *i8) {
+			any = 1;
+			h = fnv_str(h, "int8");
+			h = fnv_str(h, i8);
+			h = fnv_str(h, i8o ? i8o : "");
 		}
 		if (wf && *wf) {
 			FILE *f = fopen(wf, "rb");
@@ -610,11 +630,16 @@ static void wcache_setup(unsigned bits, uint64_t grp)
 	 * safe the moment they do not, so a mixed model does not use the cache
 	 * at all rather than use it carefully.
 	 */
-	if (getenv("CHARSIU_NPU_INT8_LAYERS") || getenv("CHARSIU_NPU_W4_ONLY") ||
-	    getenv("CHARSIU_NPU_ROT")) {
+	/*
+	 * A MIXED MODEL IS CACHED NOW (format 2): every record carries the
+	 * byte count of its codes and the INT8_LAYERS spec is in the stamp.
+	 * W4_ONLY still is not -- its own note says a truncated name can make
+	 * the two files disagree about a width -- and neither is ROT.
+	 */
+	if (getenv("CHARSIU_NPU_W4_ONLY") || getenv("CHARSIU_NPU_ROT")) {
 		fprintf(stderr, "charsiu: the weight cache is off -- this model "
-			"mixes widths or rotates K, and the cache header "
-			"describes neither\n");
+			"narrows int4 by name or rotates K, and the cache "
+			"header describes neither\n");
 		return;
 	}
 
@@ -707,7 +732,7 @@ static size_t wcache_qbytes(const struct npu_tensor *t)
 static int wcache_read(struct npu_tensor *t, const char *name)
 {
 	char nm[80];
-	uint64_t n, k, ngrp;
+	uint64_t n, k, ngrp, rqb;
 	size_t qb;
 
 	if (!wc.f || wc.writing)
@@ -715,7 +740,8 @@ static int wcache_read(struct npu_tensor *t, const char *name)
 	if (fread(nm, 1, sizeof(nm), wc.f) != sizeof(nm) ||
 	    fread(&n, sizeof(n), 1, wc.f) != 1 ||
 	    fread(&k, sizeof(k), 1, wc.f) != 1 ||
-	    fread(&ngrp, sizeof(ngrp), 1, wc.f) != 1)
+	    fread(&ngrp, sizeof(ngrp), 1, wc.f) != 1 ||
+	    fread(&rqb, sizeof(rqb), 1, wc.f) != 1)
 		return 0;
 	/*
 	 * The records are written in the order the tensors are built and are
@@ -724,7 +750,8 @@ static int wcache_read(struct npu_tensor *t, const char *name)
 	 * record: an out of order cache is a bug, not a case to handle.
 	 */
 	if (strcmp(nm, name) || n != t->n || k != t->k ||
-	    ngrp != (t->kgroup ? (t->k + t->kgroup - 1) / t->kgroup : 1)) {
+	    ngrp != (t->kgroup ? (t->k + t->kgroup - 1) / t->kgroup : 1) ||
+	    rqb != (uint64_t)wcache_qbytes(t)) {
 		fprintf(stderr, "charsiu: weight cache is out of step at %s, "
 			"ignoring the rest of it and removing it, so the next "
 			"load writes it again\n", name);
@@ -761,6 +788,7 @@ static void wcache_write(const struct npu_tensor *t, const char *name)
 	uint64_t n = t->n, k = t->k;
 	uint64_t ngrp = t->kgroup ? (k + t->kgroup - 1) / t->kgroup : 1;
 	size_t qb = wcache_qbytes(t);
+	uint64_t wqb = qb;
 
 	if (!wc.f || !wc.writing)
 		return;
@@ -769,7 +797,8 @@ static void wcache_write(const struct npu_tensor *t, const char *name)
 	if (fwrite(nm, 1, sizeof(nm), wc.f) != sizeof(nm) ||
 	    fwrite(&n, sizeof(n), 1, wc.f) != 1 ||
 	    fwrite(&k, sizeof(k), 1, wc.f) != 1 ||
-	    fwrite(&ngrp, sizeof(ngrp), 1, wc.f) != 1)
+	    fwrite(&ngrp, sizeof(ngrp), 1, wc.f) != 1 ||
+	    fwrite(&wqb, sizeof(wqb), 1, wc.f) != 1)
 		goto bad;
 	if (fwrite(t->q, 1, qb, wc.f) != qb)
 		goto bad;

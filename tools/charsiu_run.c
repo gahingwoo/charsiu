@@ -702,6 +702,19 @@ int main(int argc, char **argv)
 		charsiu_diag_quiet(1);
 
 	t0 = now_ms();
+	/*
+	 * CHARSIU_WCACHE=1: the same cache with no flag, under XDG_CACHE_HOME
+	 * (charsiu_cache_path) rather than beside the model, so a runner can
+	 * turn it on from the environment. Opt in for the same reason as
+	 * --cache: it writes 0.36 GB (Qwen3-0.6B) to 0.9 GB (1.7B) unasked.
+	 */
+	if (!cache && path && charsiu_env_flag("CHARSIU_WCACHE", 0)) {
+		const char *cp = charsiu_cache_path(path, cachepath,
+						    sizeof(cachepath));
+
+		if (cp)
+			cache = cp;
+	}
 	if (cache) {
 		struct stat sb;
 		char stamp[64];
