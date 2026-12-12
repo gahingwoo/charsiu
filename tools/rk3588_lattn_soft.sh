@@ -21,8 +21,8 @@
 # every one names SOFT, SQ, PF, LEAN, PARTS and FEXP:
 #   r503   SOFT=0 LEAN=0 PARTS=2: r503's code, the anchor
 #   p2     SOFT=1 SQ=2 PF=8 LEAN=1 PARTS=2: r506's best arm (sq2)
-#   p4     the same, PARTS=4: the new default (the values tail a quarter)
-#   p8     the same, PARTS=8
+#   p4     the same, PARTS=4
+#   p8     the same, PARTS=8: the default since r510
 #   t8     p4 with -t 8 instead of -t 4 (the pool's thread count; exact)
 #   fexp   p4 with FEXP=1: the fast exp, NOT EXACT (its own text sha)
 #

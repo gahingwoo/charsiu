@@ -5021,7 +5021,7 @@ static struct la *la_get(struct npu3588 *r, unsigned n_layer, unsigned nkv,
 	la->lean = (unsigned)charsiu_env_flag("CHARSIU_NPU3588_LATTN_LEAN", r->lean);
 	/* how many parts the kv heads are pipelined in (above la_qbusy) */
 	la->parts = charsiu_env_flag("CHARSIU_NPU3588_LATTN_PIPE", 1)
-		    ? env_uint("CHARSIU_NPU3588_LATTN_PARTS", 4, 1, LA_NH_MAX, 1) : 1;
+		    ? env_uint("CHARSIU_NPU3588_LATTN_PARTS", 8, 1, LA_NH_MAX, 1) : 1;
 	if (la->parts > nkv)
 		la->parts = nkv;
 	/* NOT EXACT, opt-in: the softmax's exp in fewer operations (la_fexpq) */
@@ -5923,8 +5923,19 @@ static void la_ppoint(struct la_ctx *x, unsigned h)
  * (r504's LATTN_PARTS=2); r506 showed the cost of that tail once the sum got
  * fast: "values" 896 -> 1843 ms on Qwen3-4B at 3842 tokens (TaishanPi 4M),
  * because the old 4 s sum of half 0 had covered all of V1, and a 1 s one
- * does not. CHARSIU_NPU3588_LATTN_PARTS (default 4, at most 8 and the kv
- * heads) makes the tail a quarter. Each part has its own outputs and
+ * does not. CHARSIU_NPU3588_LATTN_PARTS (default 8, at most 8 and the kv
+ * heads) makes the tail an eighth. r510 (TaishanPi 4M, interleaved, text
+ * identical): Qwen3-0.6B at 3842 tokens 15.8-15.9 s with 2 parts, 15.4-15.5
+ * with 4, 15.1-15.3 with 8 (r503's code 17.5); Qwen3-4B 3842 50.1/52.2,
+ * 49.8/52.7, 47.6/52.3 (r503 54.7/56.5).
+ *
+ * The same run's -t 8 arm (4 parts) was 50-60% slower on the whole prompt
+ * (4B 3842: 77.8 s against 49.8), and the long attention was not where: its
+ * softmax was 11.7 s against 11.9 at -t 4 -- twice the threads, the same
+ * time, so at these lengths it is bound by memory, not by cores -- while the
+ * prompt grew 28 s outside it (pool threads on the A55s holding the other
+ * stages). Pinning this arm's pool would not buy that back; the thread
+ * placement is the scheduler's question, not this function's. Each part has its own outputs and
  * probabilities; the arithmetic of a task does not depend on the split, so
  * any number of parts, and =0 (one part, the plain two rounds), gives the
  * same bits.
