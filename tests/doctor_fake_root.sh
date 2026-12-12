@@ -110,6 +110,26 @@ has "$o" "charsiu can hold the NPU clock at max" rk3588-fixed
 has "$o" "NPU interrupts on a big core" rk3588-fixed
 hasnt "$o" "cannot write the NPU's min_freq" rk3588-fixed
 
+# the two A76 clusters binned apart (policy4 2256 MHz, policy6 2304): both
+# are big, measured against the A55s of policy0, not against each other
+for i in 6 7; do w "$T/88/sys/devices/system/cpu/cpu$i/cpufreq/cpuinfo_max_freq" 2304000; done
+P="$T/88/sys/devices/system/cpu/cpufreq"
+w "$P/policy6/scaling_governor" performance
+w "$P/policy6/cpuinfo_max_freq" 2304000; w "$P/policy6/scaling_max_freq" 2304000
+w "$T/88/proc/irq/100/effective_affinity_list" 4
+w "$T/88/proc/irq/101/effective_affinity_list" 5
+w "$T/88/proc/irq/102/effective_affinity_list" 6
+o=$(run "$T/88")
+has "$o" "3 CPU clusters; big cores are CPUs 4,5,6,7; charsiu pins to the fastest, CPUs 6,7 at 2304 MHz" rk3588-a76-binned
+has "$o" "NPU interrupts on a big core (irq:cpu 100:4, 101:5, 102:6)" rk3588-a76-binned
+hasnt "$o" "NPU interrupts on a little core" rk3588-a76-binned
+hasnt "$o" "may land on either cluster" rk3588-a76-binned
+w "$T/88/proc/irq/100/effective_affinity_list" 0
+o=$(run "$T/88")
+has "$o" "NPU interrupts on a little core" rk3588-a76-binned-cpu0
+for i in 6 7; do w "$T/88/sys/devices/system/cpu/cpu$i/cpufreq/cpuinfo_max_freq" 2256000; done
+rm -rf "$P/policy6"
+
 # no DVFS at all: mainline
 rm -rf "$T/88/sys/class/devfreq"
 o=$(run "$T/88")
