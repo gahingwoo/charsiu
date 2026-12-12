@@ -8391,7 +8391,8 @@ static unsigned attn_npu_max_tokens(void)
 	if (v < 0) {
 		const char *e = getenv("CHARSIU_ATTN_NPU_MAX");
 
-		v = e && *e ? atol(e) : 512;
+		/* 0, no ceiling, since r494 confirmed the surface fix */
+		v = e && *e ? atol(e) : 0;
 		if (v < 0)
 			v = 0;
 	}
@@ -8843,8 +8844,8 @@ static struct attn_npu *attn_npu_get(struct llama_state *s)
 					< attn_npu_min_for(m)))
 			return NULL;
 		/*
-		 * AND A CEILING, CHARSIU_ATTN_NPU_MAX (512 KV positions; 0 =
-		 * none), BECAUSE PAST IT THE ANSWER IS WRONG.
+		 * AND A CEILING, CHARSIU_ATTN_NPU_MAX (KV positions; default 0 =
+		 * none since r494), WHICH WAS 512 WHILE PAST IT THE ANSWER WAS WRONG.
 		 *
 		 * r492 (TaishanPi 3M, Qwen3-0.6B, 1788-token prompt,
 		 * CHARSIU_ATTN_NPU_CHECK=2 on layers 14 and 0): every chunk
@@ -8864,9 +8865,12 @@ static struct attn_npu *attn_npu_get(struct llama_state *s)
 		 * bytes, so that chunk asked the hardware for a 9472-entry input
 		 * surface where 5120 is the last value measured right -- see the
 		 * note where a->mmax is set, now fixed, and the guard in
-		 * charsiu_fp16_matmul_group_submit. The fix has not run on a
-		 * board; tools/rk3576_squeeze_kit.sh parts I and G decide, and
-		 * until they do the NPU arm takes only what was measured good: the gate here refuses a prompt longer than the
+		 * charsiu_fp16_matmul_group_submit. r494 (TaishanPi 3M) ran the
+		 * fix: bare matmuls exact within 5120 surface entries, all 72
+		 * chunks of a 1788-token prompt identical across NPU runs (gap
+		 * to the fp16 emulation 0.054), 1014- and 1125-token prompts
+		 * repeating. So the default ceiling is 0, none; the knob and
+		 * the submit-time guard stay. With a ceiling set, the gate here refuses a prompt longer than the
 		 * ceiling, so no mirror is built for it, and attn_npu_layer
 		 * refuses any chunk whose END passes it (a second turn on a long
 		 * context). r487 priced the CPU arm at 23.7-24.2 s against
@@ -8879,9 +8883,9 @@ static struct attn_npu *attn_npu_get(struct llama_state *s)
 			if (!said++)
 				fprintf(stderr, "charsiu: a %d-token prompt's "
 					"attention stays on the CPU, above the "
-					"fp16 path's ceiling of %u KV positions "
-					"(past it the NPU's answer is wrong, "
-					"r492; CHARSIU_ATTN_NPU_MAX=0 lifts it)\n", s->prompt_total,
+					"ceiling CHARSIU_ATTN_NPU_MAX=%u KV "
+					"positions sets (0 or unset: none)\n",
+					s->prompt_total,
 					attn_npu_max_tokens());
 			return NULL;
 		}

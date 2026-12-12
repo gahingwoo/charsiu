@@ -97,8 +97,8 @@ struct arm {
  */
 static const struct arm arms[] = {
 	/* ---- which threshold, from the head counts alone ----
-	 * (at 500 tokens: past both thresholds and under the 512-position
-	 * ceiling, which is checked by its own rows at the end) */
+	 * (at 500 tokens: past both thresholds; the optional ceiling is
+	 * checked by its own rows at the end) */
 	{ "gqa 4:1 takes the shared threshold",
 	  NULL, NULL, NULL, 32, 8, 500, GQA_MIN, ENGAGE },
 	{ "gqa 2:1 takes the shared threshold",
@@ -257,26 +257,26 @@ static const struct arm arms[] = {
 	 * Every row above runs with CHARSIU_NPU=1, as the front door does. r487
 	 * found `auto` opening the hardware for a run with CHARSIU_NPU=0, the
 	 * CPU arm of every comparison; a row whose name starts "NPU off:" runs
-	 * with CHARSIU_NPU unset. And above CHARSIU_ATTN_NPU_MAX (512) auto
-	 * stays on the CPU (r492: the answer is wrong past it); a row whose name
-	 * starts "ceiling lifted:" sets it
-	 * to 0.
+	 * with CHARSIU_NPU unset. CHARSIU_ATTN_NPU_MAX has no default ceiling
+	 * since r494 confirmed the surface fix (it was 512 after r492); a row
+	 * whose name starts "ceiling 512:" sets it to 512, and auto then stays
+	 * on the CPU above it.
 	 */
 	{ "NPU off: auto refuses a prompt past both thresholds",
 	  NULL, NULL, NULL, 32, 8, 852, GQA_MIN, REFUSE },
 	{ "NPU off: CHARSIU_ATTN_NPU=1 still engages, the probes' path",
 	  NULL, NULL, "1", 32, 8, 852, GQA_MIN, ENGAGE },
-	{ "auto engages at the ceiling, 512",
-	  NULL, NULL, NULL, 32, 8, 512, GQA_MIN, ENGAGE },
-	{ "auto refuses one above the ceiling, 513",
-	  NULL, NULL, NULL, 32, 8, 513, GQA_MIN, REFUSE },
-	{ "auto refuses r492's 1014",
-	  NULL, NULL, NULL, 32, 8, 1014, GQA_MIN, REFUSE },
-	{ "auto refuses r487's 1788",
-	  NULL, NULL, NULL, 32, 8, 1788, GQA_MIN, REFUSE },
-	{ "ceiling lifted: auto engages at 1788",
+	{ "no ceiling by default: auto engages at r492's 1014",
+	  NULL, NULL, NULL, 32, 8, 1014, GQA_MIN, ENGAGE },
+	{ "no ceiling by default: auto engages at r487's 1788",
 	  NULL, NULL, NULL, 32, 8, 1788, GQA_MIN, ENGAGE },
-	{ "CHARSIU_ATTN_NPU=1 ignores the ceiling",
+	{ "ceiling 512: auto engages at the ceiling, 512",
+	  NULL, NULL, NULL, 32, 8, 512, GQA_MIN, ENGAGE },
+	{ "ceiling 512: auto refuses one above the ceiling, 513",
+	  NULL, NULL, NULL, 32, 8, 513, GQA_MIN, REFUSE },
+	{ "ceiling 512: auto refuses 1788",
+	  NULL, NULL, NULL, 32, 8, 1788, GQA_MIN, REFUSE },
+	{ "ceiling 512: CHARSIU_ATTN_NPU=1 ignores the ceiling",
 	  NULL, NULL, "1", 32, 8, 1788, GQA_MIN, ENGAGE },
 };
 
@@ -302,7 +302,7 @@ static int run_arm(const struct arm *a)
 	set_or_clear("CHARSIU_NPU",
 		     strncmp(a->what, "NPU off:", 8) ? "1" : NULL);
 	set_or_clear("CHARSIU_ATTN_NPU_MAX",
-		     strncmp(a->what, "ceiling lifted:", 15) ? NULL : "0");
+		     strncmp(a->what, "ceiling 512:", 12) ? NULL : "512");
 
 	memset(&m, 0, sizeof(m));
 	m.n_head = a->n_head;
