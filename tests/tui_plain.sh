@@ -91,6 +91,20 @@ for SH in $SHELLS; do
 	[ $? = 1 ] && ok "an unset key exits 1" || bad "an unset key did not exit 1"
 	run "$SH" charsiu-config get </dev/null | grep -q '^npu.enable = yes$' \
 		&& ok "get with no key lists section.key = value" || bad "get lists nothing useful"
+	# a get against a system config this user cannot write reads it and
+	# writes nothing: no copy appears in ~/.charsiu to hide later edits
+	if [ "$(id -u)" != 0 ]; then
+		rm -rf "$T/home" "$T/sys"; mkdir -p "$T/home" "$T/sys"
+		printf '[run]\ncontext = 1536\n' > "$T/sys/config.ini"
+		chmod 444 "$T/sys/config.ini"; chmod 555 "$T/sys"
+		o=$(env -i PATH="$PATH" HOME="$T/home" CHARSIU_HOME="$T/home/.charsiu" \
+			CHARSIU_LIB="$LIB" CHARSIU_PLAIN=1 CHARSIU_SYS_CONF="$T/sys/config.ini" \
+			TERM=dumb $SH "$LIB/charsiu-config" get run.context </dev/null)
+		[ "$o" = 1536 ] && ok "get reads a read-only system config" || bad "system get said: $o"
+		[ ! -e "$T/home/.charsiu/config.ini" ] && ok "and a get writes nothing" \
+			|| bad "a get copied the system config into ~/.charsiu"
+		chmod 755 "$T/sys"; fresh
+	fi
 	o=$(run "$SH" charsiu config get run.threads </dev/null)
 	[ "$o" = 4 ] && ok "charsiu config reaches it" || bad "charsiu config get said: $o"
 
