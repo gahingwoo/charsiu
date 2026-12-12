@@ -52,6 +52,7 @@ struct charsiu_fp16 {
 	 * LENGTH, because the values matmul contracts over the whole of it */
 	unsigned long long packel, trisk, partial, preskip, prewrote;
 	unsigned long waitfail;      /* group fence waits that failed */
+	unsigned long surfwarn;      /* ops refused for their input surface */
 	/* THE ARITHMETIC, so "the hardware is the wall" is a reading
 	 * and not a division somebody did in a report. sum of m*k*n. */
 	unsigned long long macs;
@@ -964,6 +965,32 @@ int charsiu_fp16_matmul_group_submit(struct charsiu_fp16 *f,
 
 	if (!f)
 		return -1;
+	/*
+	 * THE INPUT SURFACE, IN CBUF ENTRIES, AND THE UNIT REFUSES WHAT THE
+	 * HARDWARE GETS WRONG. npudev measured an input surface of 5120
+	 * entries exact and 6144 and up WRONG, and guards it there as
+	 * (k_bytes / 32) * m. This unit had no guard, and its one caller sized
+	 * row blocks with k in elements, so the values matmul asked for twice
+	 * the surface past the 1024 rung and the answer was garbage (r492).
+	 * An fp16 element is two bytes. A refusal sends the layer to the CPU,
+	 * which is always right; CHARSIU_NPU_ANY_SURFACE=1 lets a probe ask.
+	 */
+	if (!charsiu_env_flag("CHARSIU_NPU_ANY_SURFACE", 0))
+		for (i = 0; i < nops; i++)
+			if ((size_t)((ops[i].k * 2u + 31u) / 32u) * ops[i].m
+			    > 5120u) {
+				if (!f->surfwarn++)
+					fprintf(stderr, "charsiu fp16 %s: an op of "
+						"m %u, k %u asks for a %u entry "
+						"input surface, past the 5120 the "
+						"hardware takes; refused\n",
+						f->name ? f->name : "-",
+						ops[i].m, ops[i].k,
+						((ops[i].k * 2u + 31u) / 32u)
+						* ops[i].m);
+				f->refused += nops;
+				return -1;
+			}
 	tcall = now_ms();
 	tprev = f->t.plan + f->t.wcopy + f->t.pack + f->t.psync + f->t.coefs
 	      + f->t.emit + f->t.poison + f->t.submit + f->t.fence + f->t.read;
