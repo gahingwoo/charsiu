@@ -73,8 +73,13 @@ static int attn_npu_check(void)
 {
 	static int v = -1;
 
-	if (v < 0)
-		v = charsiu_env_flag("CHARSIU_ATTN_NPU_CHECK", 0);
+	if (v < 0) {
+		const char *e = getenv("CHARSIU_ATTN_NPU_CHECK");
+
+		v = e && *e ? atoi(e) : 0;
+		if (v < 0)
+			v = 0;
+	}
 	return v;
 }
 
@@ -7983,6 +7988,20 @@ static unsigned attn_npu_kv_step(void)
 	return (unsigned)v;
 }
 
+static unsigned attn_npu_max_tokens(void)
+{
+	static long v = -1;
+
+	if (v < 0) {
+		const char *e = getenv("CHARSIU_ATTN_NPU_MAX");
+
+		v = e && *e ? atol(e) : 1024;
+		if (v < 0)
+			v = 0;
+	}
+	return (unsigned)v;
+}
+
 static unsigned attn_npu_min_tokens(void)
 {
 	static long v = -1;
@@ -8395,6 +8414,19 @@ static struct attn_npu *attn_npu_get(struct llama_state *s)
 		if (!want)
 			return NULL;
 		/*
+		 * NO NPU MEANS NO NPU. Without the pool's device this used to
+		 * open one of its own (the probes' path below), so a run with
+		 * CHARSIU_NPU unset or 0 -- the CPU arm of every comparison --
+		 * still put a long prompt's attention on the hardware in fp16.
+		 * r487 found it that way: the "CPU only" arm varied run to run
+		 * exactly like the NPU arm, and CHARSIU_ATTN_NPU=0 was the only
+		 * arm that repeated. `auto` now needs CHARSIU_NPU on; an
+		 * explicit CHARSIU_ATTN_NPU=1 still opens its own device, which
+		 * is what the probes ask for.
+		 */
+		if (want == 2 && !charsiu_env_flag("CHARSIU_NPU", 0))
+			return NULL;
+		/*
 		 * THE DECISION IS HERE, BEFORE THE MIRROR EXISTS, AND THAT
 		 * IS THE WHOLE POINT. r401 put the length test inside
 		 * attn_npu_layer instead and measured it: at 202 tokens every
@@ -8414,6 +8446,36 @@ static struct attn_npu *attn_npu_get(struct llama_state *s)
 				  (unsigned)s->prompt_total
 					< attn_npu_min_for(m)))
 			return NULL;
+		/*
+		 * AND A CEILING, CHARSIU_ATTN_NPU_MAX (1024; 0 = none), until
+		 * the long end is explained. r484 and r487 (TaishanPi 3M,
+		 * Qwen3-0.6B): a 1754/1788-token prompt gave a different
+		 * greedy text on every run with this path on and the same text
+		 * every run with it off, while 445 and 878 tokens repeated.
+		 * 1024 is where the V surface's ladder steps from 1024 to 2048
+		 * positions, so the values matmul reduces over 2048 and its fp16
+		 * weight surface doubles to 512 KB a head -- a shape no
+		 * exactness check here has run. Above the ceiling the prompt's
+		 * attention is the CPU's fp32 arm, which repeats: r487 priced
+		 * that at 23.7-24.2 s against 11.7-12.1 s for the 1788-token
+		 * prompt, decode unchanged. tools/rk3576_squeeze_kit.sh parts G
+		 * and H decide whether the ceiling stays, moves, or becomes a
+		 * fix in the values matmul.
+		 */
+		if (want == 2 && attn_npu_max_tokens() &&
+		    (unsigned)s->prompt_total > attn_npu_max_tokens()) {
+			static int said;
+
+			if (!said++)
+				fprintf(stderr, "charsiu: a %d-token prompt's "
+					"attention stays on the CPU, above the "
+					"fp16 path's ceiling of %u "
+					"(CHARSIU_ATTN_NPU_MAX=0 lifts it; the "
+					"long end does not repeat run to run, "
+					"r487)\n", s->prompt_total,
+					attn_npu_max_tokens());
+			return NULL;
+		}
 	}
 	a = calloc(1, sizeof(*a));
 	if (!a)
@@ -10102,6 +10164,163 @@ static int attn_npu_any(struct attn_block_job *j)
 	return attn_npu3588(j);
 }
 
+
+/*
+ * CHARSIU_ATTN_NPU_CHECK=2: IS THE fp16 ATTENTION WRONG, OR ONLY NOT REPEATABLE?
+ *
+ * r487 (TaishanPi 3M): a 1788-token prompt gave a different greedy text on
+ * every run while CHARSIU_ATTN_NPU=0 repeated, and so did CHARSIU_NPU=0,
+ * which left this path on. =1 above compares against the fp32 CPU arm, which
+ * cannot tell an fp16 rounding from a wrong word: the two arms differ by
+ * fp16 everywhere. This compares against a CPU EMULATION of what the NPU
+ * path computes -- q and K rounded to fp16, the scores in double rounded to
+ * float, the same softmax_scaled, the probabilities and V rounded to fp16,
+ * the values in double -- so what is left is the hardware's own accumulation,
+ * and runs the NPU arm a SECOND time on the same inputs to see whether it
+ * agrees with itself. One line a layer a chunk:
+ *
+ *   rep    cells that differ between the two NPU runs, and the largest gap
+ *   emu    the largest gap to the emulation, the rms gap, the largest
+ *          |value|, and cells over 1e-2 of their row's largest |value|
+ *          (an accumulation-order difference is ~1e-6 of it; a wrong word
+ *          is not), with the worst cell's row, head and channel
+ *   nan    non-finite cells in either NPU run
+ *
+ * The CPU's fp32 answer is what the run keeps, so the text is the CPU arm's.
+ * Only the default cache layout and full-attention layers are checked, and
+ * only CHARSIU_ATTN_NPU_CHECK_LAYER (14 unless set); a model with fewer
+ * layers than that is simply not checked.
+ */
+static int attn_npu_check2(struct attn_block_job *j)
+{
+	struct llama_state *s = j->s;
+	size_t cells = (size_t)j->n * j->n_head * j->hd;
+	size_t qstride = (size_t)j->n_head * j->hd;
+	float *o1 = malloc(cells * sizeof(float));
+	float *o2 = malloc(cells * sizeof(float));
+	float *emu = malloc(cells * sizeof(float));
+	float *sc = malloc((size_t)(j->pos0 + j->n) * sizeof(float));
+	float *k16 = NULL, *v16 = NULL;
+	size_t T = (size_t)(j->pos0 + j->n), nrep = 0, nnan = 0, nbig = 0;
+	double repmax = 0, emax = 0, esq = 0, vmax = 0;
+	size_t wr = 0, wh = 0, wc = 0;
+	float *cpu = NULL;
+	double cmax = 0;
+	int rc = -1, have = 0;
+
+	if (!o1 || !o2 || !emu || !sc || kv_posmajor())
+		goto out;
+	/* the CPU arm FIRST, so its distance to the emulation says whether
+	 * the emulation itself is sane -- on a desk with no NPU that is the
+	 * only line there is, and it is what tests the emulation */
+	memset(j->out, 0, cells * sizeof(float));
+	if (attn_block_cpu(j))
+		goto out;
+	cpu = malloc(cells * sizeof(float));
+	if (!cpu)
+		goto out;
+	memcpy(cpu, j->out, cells * sizeof(float));
+	if (!attn_npu_any(j)) {
+		memcpy(o1, j->out, cells * sizeof(float));
+		if (!attn_npu_any(j)) {
+			memcpy(o2, j->out, cells * sizeof(float));
+			have = 2;
+		} else {
+			memcpy(o2, o1, cells * sizeof(float));
+			have = 1;
+		}
+	} else {
+		memcpy(o1, cpu, cells * sizeof(float));   /* no NPU: emu vs cpu only */
+		memcpy(o2, cpu, cells * sizeof(float));
+	}
+	k16 = malloc(T * j->hd * sizeof(float));
+	v16 = malloc(T * j->hd * sizeof(float));
+	if (!k16 || !v16)
+		goto out;
+	for (uint32_t h = 0; h < j->n_head; h++) {
+		uint32_t kvh = h / j->gqa;
+		size_t b = (size_t)(j->l * j->nkv + kvh) * s->n_ctx * j->hdmax;
+
+		for (size_t t = 0; t < T; t++)
+			for (uint32_t c = 0; c < j->hd; c++) {
+				k16[t * j->hd + c] = charsiu_half_to_float(
+					charsiu_float_to_half(
+					s->kcache[b + t * j->hdmax + c]));
+				v16[t * j->hd + c] = charsiu_half_to_float(
+					charsiu_float_to_half(
+					s->vcache[b + t * j->hdmax + c]));
+			}
+		for (int r = 0; r < j->n; r++) {
+			int pos = j->pos0 + r;
+			const float *q = j->q + (size_t)r * qstride + h * j->hd;
+			float *e = emu + (size_t)r * qstride + h * j->hd;
+			double rowmax = 0;
+
+			for (int t = 0; t <= pos; t++) {
+				double d = 0;
+
+				for (uint32_t c = 0; c < j->hd; c++)
+					d += (double)charsiu_half_to_float(
+						charsiu_float_to_half(q[c]))
+					   * k16[(size_t)t * j->hd + c];
+				sc[t] = (float)d;
+			}
+			softmax_scaled(sc, pos + 1, j->scale);
+			for (uint32_t c = 0; c < j->hd; c++) {
+				double d = 0;
+
+				for (int t = 0; t <= pos; t++)
+					d += (double)charsiu_half_to_float(
+						charsiu_float_to_half(sc[t]))
+					   * v16[(size_t)t * j->hd + c];
+				e[c] = (float)d;
+				if (fabs(d) > rowmax)
+					rowmax = fabs(d);
+			}
+			for (uint32_t c = 0; c < j->hd; c++) {
+				size_t i = (size_t)r * qstride + h * j->hd + c;
+				double g = fabs((double)o1[i] - (double)e[c]);
+
+				if (!isfinite(o1[i]) || !isfinite(o2[i]))
+					nnan++;
+				if (memcmp(&o1[i], &o2[i], sizeof(float))) {
+					double rg = fabs((double)o1[i] - o2[i]);
+
+					nrep++;
+					if (rg > repmax || rg != rg)
+						repmax = rg;
+				}
+				if (fabs((double)cpu[i] - e[c]) > cmax)
+					cmax = fabs((double)cpu[i] - e[c]);
+				esq += g * g;
+				if (g > 1e-2 * (rowmax > 0 ? rowmax : 1))
+					nbig++;
+				if (g > emax) {
+					emax = g;
+					wr = (size_t)r; wh = h; wc = c;
+				}
+				if (fabs(e[c]) > vmax)
+					vmax = fabs(e[c]);
+			}
+		}
+	}
+	fprintf(stderr, "charsiu: attn check layer %u rows %d..%d: %s rep "
+		"%zu/%zu differ (max %.3g) | emu max %.3g rms %.3g of |v| %.3g, "
+		"%zu over 1e-2 of row, worst row %zu head %zu ch %zu (npu %.6g "
+		"emu %.6g) | nan %zu | cpu-fp32 to emu max %.3g\n", j->l,
+		j->pos0, j->pos0 + j->n - 1,
+		have == 2 ? "npu x2" : have ? "npu x1" : "NO NPU (cpu as npu)",
+		nrep, cells, repmax, emax, sqrt(esq / (double)cells), vmax, nbig,
+		wr, wh, wc, (double)o1[wr * qstride + wh * j->hd + wc],
+		(double)emu[wr * qstride + wh * j->hd + wc], nnan, cmax);
+	memcpy(j->out, cpu, cells * sizeof(float));
+	rc = 0;
+out:
+	free(o1); free(o2); free(emu); free(sc); free(k16); free(v16);
+	free(cpu);
+	return rc;
+}
+
 static int attn_block(struct attn_block_job *j)
 {
 	int R = attn_block_rows(), n = j->n;
@@ -10134,6 +10353,23 @@ static int attn_block(struct attn_block_job *j)
 	 * or is it noise"; comparing the sentences alone cannot tell a
 	 * rounding difference from a cache written in the wrong order.
 	 */
+	if (attn_npu_check() >= 2) {
+		/* one layer, CHARSIU_ATTN_NPU_CHECK_LAYER (default 14): the
+		 * emulation is a double loop over every position of every row,
+		 * seconds a chunk at 1700 tokens; the other layers run the
+		 * ordinary path so the run is the run being diagnosed */
+		const char *e = getenv("CHARSIU_ATTN_NPU_CHECK_LAYER");
+		uint32_t cl = e && *e ? (uint32_t)atoi(e) : 14u;
+
+		if (j->l == cl && !j->swa) {
+			if (attn_npu_check2(j) == 0)
+				return 0;
+			return attn_block_cpu(j);
+		}
+		if (!attn_npu_any(j))
+			return 0;
+		return attn_block_cpu(j);
+	}
 	if (attn_npu_check()) {
 		size_t cells = (size_t)n * j->n_head * j->hd;
 		float *mine = malloc(cells * sizeof(float));
