@@ -11205,7 +11205,8 @@ static int batch_layers(struct llama_state *s, const struct llama_model *m,
 		 */
 		s->bcstab = malloc((size_t)n * hdmax * 2 * sizeof(float));
 		s->bcstab_have = malloc((size_t)n * 2);
-		free(s->qkgain); free(s->qkgain2);
+		/* already freed with the rest above: freeing them again here was
+		 * a double free the second time this grew */
 		s->qkgain = malloc((size_t)hdmax * sizeof(float));
 		s->qkgain2 = malloc((size_t)hdmax * sizeof(float));
 		/*
