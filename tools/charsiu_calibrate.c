@@ -129,6 +129,16 @@ static void desk_env(void)
 	setenv("CHARSIU_NPU_A16", "1", 1);
 	setenv("CHARSIU_NO_WCACHE", "1", 1);
 	setenv("CHARSIU_ACLIP_SELFCAL", "0", 1);
+	/*
+	 * AND THE CPU REFERENCE'S OWN DEFAULTS, NAMED. Release aclip-1 was
+	 * recorded with an fp32 KV cache and the two-rounding attention; the
+	 * runtime's defaults have since moved (KV16 on everywhere, PV_FMA on
+	 * an RK3588) and move by SoC, so leaving them to the default made the
+	 * statistics, and the steps, depend on the day and the board.
+	 */
+	setenv("CHARSIU_KV16", "0", 1);
+	setenv("CHARSIU_ATTN_PV_FMA", "0", 1);
+	setenv("CHARSIU_NPU3588_LATTN", "0", 1);
 	/* and nothing beside the model decides for it: llama_load would
 	 * otherwise take a <model>.gguf.aclip or .awq it finds there */
 	setenv("CHARSIU_NPU_W4_ACLIP", "0", 1);
