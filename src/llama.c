@@ -3915,6 +3915,71 @@ static int model_md5(const char *path, char out[33])
 	}
 	return 0;
 }
+/*
+ * Read the header of a step table: 0 and the md5 and size of the gguf it was
+ * recorded on, or -1 when the file is not a charsiu table.
+ */
+static int aclip_header(const char *sib, char want[33],
+			unsigned long long *want_size)
+{
+	char text[512], magic[8];
+	uint32_t tl;
+	FILE *f = fopen(sib, "rb");
+
+	want[0] = '\0';
+	*want_size = 0;
+	if (!f)
+		return -1;
+	if (fread(magic, 1, sizeof(magic), f) != sizeof(magic) ||
+	    memcmp(magic, "CSACLIP2", sizeof(magic)) ||
+	    fread(&tl, sizeof(tl), 1, f) != 1) {
+		fclose(f);
+		return -1;
+	}
+	if (tl >= sizeof(text))
+		tl = sizeof(text) - 1;
+	tl = (uint32_t)fread(text, 1, tl, f);
+	text[tl] = '\0';
+	fclose(f);
+	{
+		const char *p = strstr(text, "md5=");
+		const char *q = strstr(text, "size=");
+
+		if (p)
+			sscanf(p + 4, "%32[0-9a-f]", want);
+		if (q)
+			*want_size = strtoull(q + 5, NULL, 10);
+	}
+	return 0;
+}
+
+/*
+ * Does <path>.aclip validate for the gguf at path? One of
+ * CHARSIU_ACLIP_TABLE_*; md5 gets the gguf's md5 when it is MATCH. The md5 of
+ * the table's header is compared first and the gguf is hashed only when the
+ * size agrees (model_md5 remembers it, so that is once per file).
+ */
+static int aclip_table_state(const char *path, char sib[1100], char md5[33])
+{
+	char want[33];
+	unsigned long long want_size;
+	struct stat sb;
+	int len = snprintf(sib, 1100, "%s.aclip", path);
+
+	md5[0] = '\0';
+	if (len < 0 || len >= 1100 || stat(sib, &sb))
+		return CHARSIU_ACLIP_TABLE_NONE;
+	if (aclip_header(sib, want, &want_size))
+		return CHARSIU_ACLIP_TABLE_BAD;
+	if (stat(path, &sb) || strlen(want) != 32 ||
+	    want_size != (unsigned long long)sb.st_size)
+		return CHARSIU_ACLIP_TABLE_OTHER;
+	if (model_md5(path, md5) || strcmp(md5, want)) {
+		md5[0] = '\0';
+		return CHARSIU_ACLIP_TABLE_OTHER;
+	}
+	return CHARSIU_ACLIP_TABLE_MATCH;
+}
 
 /*
  * INT4 STEPS CHOSEN BY CALIBRATION, ON WHEN THE MODEL'S OWN TABLE IS HERE.
@@ -3934,13 +3999,7 @@ static int model_md5(const char *path, char out[33])
 static void aclip_auto(const char *path)
 {
 	const char *w4 = getenv("CHARSIU_NPU_W4V"), *w4b = getenv("CHARSIU_NPU_W4");
-	char sib[1100], text[512], md5[33], want[40] = "";
-	unsigned long long want_size = 0;
-	char magic[8];
-	uint32_t tl;
-	struct stat sb;
-	FILE *f;
-	int len;
+	char sib[1100], md5[33];
 
 	if (getenv("CHARSIU_NPU_W4_ACLIP"))
 		return;
@@ -3949,45 +4008,189 @@ static void aclip_auto(const char *path)
 		return;
 	if (!((w4 && *w4 && *w4 != '0') || (w4b && *w4b && *w4b != '0')))
 		return;
-	len = snprintf(sib, sizeof(sib), "%s.aclip", path);
-	if (len < 0 || (size_t)len >= sizeof(sib) || !(f = fopen(sib, "rb")))
+	switch (aclip_table_state(path, sib, md5)) {
+	case CHARSIU_ACLIP_TABLE_NONE:
 		return;
-	if (fread(magic, 1, sizeof(magic), f) != sizeof(magic) ||
-	    memcmp(magic, "CSACLIP2", sizeof(magic)) ||
-	    fread(&tl, sizeof(tl), 1, f) != 1) {
-		fclose(f);
+	case CHARSIU_ACLIP_TABLE_BAD:
 		fprintf(stderr, "charsiu: %s is not a charsiu calibration "
 			"file; the int4 steps stay plain\n", sib);
 		return;
-	}
-	if (tl >= sizeof(text))
-		tl = sizeof(text) - 1;
-	tl = (uint32_t)fread(text, 1, tl, f);
-	text[tl] = '\0';
-	fclose(f);
-	{
-		const char *p = strstr(text, "md5=");
-		const char *q = strstr(text, "size=");
-
-		if (p)
-			sscanf(p + 4, "%32[0-9a-f]", want);
-		if (q)
-			want_size = strtoull(q + 5, NULL, 10);
-	}
-	if (stat(path, &sb) || strlen(want) != 32 ||
-	    want_size != (unsigned long long)sb.st_size) {
-		fprintf(stderr, "charsiu: %s was recorded on another file "
-			"(size); the int4 steps stay plain\n", sib);
-		return;
-	}
-	if (model_md5(path, md5) || strcmp(md5, want)) {
-		fprintf(stderr, "charsiu: %s was recorded on another file "
-			"(md5); the int4 steps stay plain\n", sib);
+	case CHARSIU_ACLIP_TABLE_OTHER:
+		fprintf(stderr, "charsiu: %s was recorded on another file; "
+			"the int4 steps stay plain\n", sib);
 		return;
 	}
 	setenv("CHARSIU_NPU_W4_ACLIP", sib, 1);
 	fprintf(stderr, "charsiu: int4 steps chosen by calibration (%s); "
 		"CHARSIU_NPU_W4_ACLIP=0 for the plain ones\n", sib);
+}
+
+/*
+ * RK3588: INT4 WEIGHTS (W4A8) BY DEFAULT, ONLY WHERE THEY WERE VALIDATED.
+ *
+ * The models W4A8 was validated on, by the md5 of the gguf (which is also the
+ * md5 the shipped step table's header names), with the CHARSIU_NPU_INT8_LAYERS
+ * mix each was validated with. r486, TaishanPi 4M, 3 cores, release aclip-1
+ * tables, KMAX/group 1024, every ppl fnv64 equal to the desk:
+ *
+ *   Qwen3-0.6B Q8_0 (ggml-org)  decode 34.7 -> 44.8 tok/s, ppl +7.5%,
+ *                               chat 29/30, with the mix below
+ *   Qwen3-1.7B Q8_0 (unsloth)   decode 14.6 -> 21.3 tok/s, ppl +2.6%,
+ *                               chat 30/30, table alone
+ *
+ * THIS TABLE IS THE ONLY PLACE THE LIST LIVES. A model goes in only after a
+ * board ppl hash and a chat check on its own file; plain RTN int4 without a
+ * table is 1.68x ppl on 0.6B (docs/w4a8-acc-notes.md), so a model that is
+ * merely "Qwen3 at another size" does not qualify, and neither does the Q4_0
+ * file of the same model (its int4 codes are requantised from four bits).
+ */
+static const struct {
+	const char *md5, *name, *int8_layers;
+} r88_w4_models[] = {
+	{ "18cb0a3651e57aba6743882c7bfd09b0", "Qwen3-0.6B Q8_0",
+	  "0-6:ffn_down,14-27:attn" },
+	{ "92c73a7fca33bef2890a40a45f703f8c", "Qwen3-1.7B Q8_0", NULL },
+};
+
+/*
+ * The rule, without I/O, so tests/r88_w4_pick.c can drive every branch:
+ * `table` is a CHARSIU_ACLIP_TABLE_* for <model>.gguf.aclip and `md5` the
+ * gguf's md5 when it is MATCH. Reads the environment, sets nothing.
+ *
+ *   CHARSIU_NPU3588_W4=0         int8 (w8a8), whatever the model
+ *   CHARSIU_NPU3588_W4=<not 0>   int4 on any model (the caller's choice;
+ *                                no INT8_LAYERS default is added)
+ *   unset                        int4 only when the table validates for
+ *                                this gguf AND the gguf is in r88_w4_models,
+ *                                and nothing the caller set (CHARSIU_NPU_W4V,
+ *                                _W4_ACLIP, CHARSIU_W4_FILE, a group or
+ *                                K slice other than 1024) says otherwise.
+ *                                CHARSIU_NPU_W4V=1 alone keeps its old meaning
+ *                                (w4 = -1: nothing decided here).
+ */
+void charsiu_r88_w4_pick(int table, const char *md5, struct charsiu_r88_w4 *p)
+{
+	const char *knob = getenv("CHARSIU_NPU3588_W4");
+	const char *w4v = getenv("CHARSIU_NPU_W4V");
+	const char *grp = getenv("CHARSIU_NPU_W4_GROUP");
+	const char *kmax = getenv("CHARSIU_NPU_KMAX");
+	const char *wf = getenv("CHARSIU_W4_FILE");
+	size_t i;
+
+	memset(p, 0, sizeof(*p));
+	p->w4 = 0;
+	if (md5)
+		for (i = 0; i < sizeof(r88_w4_models) / sizeof(r88_w4_models[0]); i++)
+			if (!strcmp(md5, r88_w4_models[i].md5))
+				p->model = r88_w4_models[i].name;
+	if (knob) {
+		if (!charsiu_env_flag("CHARSIU_NPU3588_W4", 0)) {
+			snprintf(p->why, sizeof(p->why), "CHARSIU_NPU3588_W4=%s",
+				 knob);
+			return;
+		}
+		p->w4 = 1;
+		p->forced = 1;
+		p->table = table == CHARSIU_ACLIP_TABLE_MATCH;
+		snprintf(p->why, sizeof(p->why), "forced by CHARSIU_NPU3588_W4=%s",
+			 knob);
+		return;
+	}
+	if (w4v) {
+		if (charsiu_env_flag("CHARSIU_NPU_W4V", 0))
+			p->w4 = -1;
+		else
+			snprintf(p->why, sizeof(p->why), "CHARSIU_NPU_W4V=%s",
+				 w4v);
+		return;
+	}
+	if (getenv("CHARSIU_NPU_W4_ACLIP") || (wf && *wf)) {
+		snprintf(p->why, sizeof(p->why), "%s is set, and the default "
+			 "takes only the table beside the model",
+			 getenv("CHARSIU_NPU_W4_ACLIP") ? "CHARSIU_NPU_W4_ACLIP"
+							: "CHARSIU_W4_FILE");
+		return;
+	}
+	if ((grp && strcmp(grp, "1024")) || (kmax && strcmp(kmax, "1024"))) {
+		snprintf(p->why, sizeof(p->why), "the step tables are for "
+			 "group and K slice 1024, not %s",
+			 grp && strcmp(grp, "1024") ? grp : kmax);
+		return;
+	}
+	switch (table) {
+	case CHARSIU_ACLIP_TABLE_NONE:
+		snprintf(p->why, sizeof(p->why), "no step table (.aclip) "
+			 "beside the model");
+		return;
+	case CHARSIU_ACLIP_TABLE_BAD:
+		snprintf(p->why, sizeof(p->why), "the .aclip beside the model "
+			 "is not a charsiu step table");
+		return;
+	case CHARSIU_ACLIP_TABLE_OTHER:
+		snprintf(p->why, sizeof(p->why), "the .aclip beside the model "
+			 "was recorded on another file");
+		return;
+	}
+	if (!p->model) {
+		snprintf(p->why, sizeof(p->why), "int4 is validated only on "
+			 "Qwen3-0.6B and Qwen3-1.7B Q8_0");
+		return;
+	}
+	p->w4 = 1;
+	p->table = 1;
+	for (i = 0; i < sizeof(r88_w4_models) / sizeof(r88_w4_models[0]); i++)
+		if (!strcmp(md5, r88_w4_models[i].md5) &&
+		    !getenv("CHARSIU_NPU_INT8_LAYERS"))
+			p->int8_layers = r88_w4_models[i].int8_layers;
+	snprintf(p->why, sizeof(p->why), "the step table validates for %s",
+		 p->model);
+}
+
+/*
+ * Apply charsiu_r88_w4_pick on an RK3588 with the NPU on: set what the int4
+ * path needs and say in one line which weights run and why. Once a process.
+ */
+static void r88_weights_auto(const char *path)
+{
+	static int done;
+	struct charsiu_r88_w4 p;
+	char sib[1100], md5[33];
+	int table;
+
+	if (done++ || !charsiu_env_flag("CHARSIU_NPU", 0) ||
+	    !charsiu_env_flag("CHARSIU_NPU_QUANT", 0) ||
+	    charsiu_soc(NULL, 0) != CHARSIU_SOC_RK3588)
+		return;
+	table = aclip_table_state(path, sib, md5);
+	charsiu_r88_w4_pick(table, table == CHARSIU_ACLIP_TABLE_MATCH ? md5 : NULL,
+			    &p);
+	if (p.w4 < 0)
+		return;
+	if (!p.w4) {
+		if (getenv("CHARSIU_NPU3588_W4"))
+			fprintf(stderr, "charsiu: rk3588 int8 weights (w8a8): "
+				"%s\n", p.why);
+		else
+			fprintf(stderr, "charsiu: rk3588 int8 weights (w8a8): "
+				"%s; CHARSIU_NPU3588_W4=1 for int4\n", p.why);
+		return;
+	}
+	setenv("CHARSIU_NPU3588_W4", "1", 0);
+	setenv("CHARSIU_NPU_W4V", "1", 1);
+	setenv("CHARSIU_NPU_W4_GROUP", "1024", 0);
+	setenv("CHARSIU_NPU_KMAX", "1024", 0);
+	if (p.table && !getenv("CHARSIU_NPU_W4_ACLIP") &&
+	    !(getenv("CHARSIU_W4_FILE") && *getenv("CHARSIU_W4_FILE")))
+		setenv("CHARSIU_NPU_W4_ACLIP", sib, 1);
+	if (p.int8_layers)
+		setenv("CHARSIU_NPU_INT8_LAYERS", p.int8_layers, 1);
+	if (!p.forced)
+		fprintf(stderr, "charsiu: rk3588 int4 weights (W4A8) with the "
+			"step table; CHARSIU_NPU3588_W4=0 for int8\n");
+	else
+		fprintf(stderr, "charsiu: rk3588 int4 weights (W4A8), %s, %s\n",
+			p.why, p.table ? "with the step table"
+				       : "without a step table for this file");
 }
 
 int llama_load(struct llama_model *m, const char *path)
@@ -4030,6 +4233,7 @@ int llama_load(struct llama_model *m, const char *path)
 		}
 	}
 
+	r88_weights_auto(path);
 	aclip_auto(path);
 
 	gguf_get_str(&m->gguf, "general.architecture", arch, sizeof(arch));

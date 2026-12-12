@@ -1352,6 +1352,28 @@ uint64_t charsiu_pool_min(double units_per_us, int threads);
 double charsiu_pool_barrier_us(void);
 
 int charsiu_env_flag(const char *name, int dflt);
+
+/*
+ * RK3588 int4 weights (W4A8) by default, only for a model W4A8 was validated
+ * on and only with its step table beside it (llama.c, r88_w4_models).
+ * `table` says what <model>.gguf.aclip is, `md5` is the gguf's md5 when the
+ * table validates for it (else NULL). Reads the environment, sets nothing.
+ */
+enum {
+	CHARSIU_ACLIP_TABLE_NONE,       /* no <model>.gguf.aclip */
+	CHARSIU_ACLIP_TABLE_BAD,        /* not a charsiu step table */
+	CHARSIU_ACLIP_TABLE_OTHER,      /* recorded on another gguf (size/md5) */
+	CHARSIU_ACLIP_TABLE_MATCH,      /* recorded on this gguf */
+};
+struct charsiu_r88_w4 {
+	int w4;                 /* 1 int4 (W4A8), 0 int8 (w8a8), -1 not decided */
+	int forced;             /* CHARSIU_NPU3588_W4 set non-zero */
+	int table;              /* use the table beside the model */
+	const char *model;      /* validated model the md5 names, or NULL */
+	const char *int8_layers;/* CHARSIU_NPU_INT8_LAYERS to set, or NULL */
+	char why[160];
+};
+void charsiu_r88_w4_pick(int table, const char *md5, struct charsiu_r88_w4 *p);
 /* 1 when the q4_0, q8_0 and q6_K matvecs take the SDOT kernels: the core has
  * dotprod (HWCAP) and CHARSIU_CPU_SDOT is not 0. Same bits either way. */
 int charsiu_cpu_sdot(void);

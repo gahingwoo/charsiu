@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Copyright (c) 2026 Jiaxing Hu <gahing@gahingwoo.com>
+ *
+ * The RK3588 weights rule (llama.c, charsiu_r88_w4_pick): int4 (W4A8) by
+ * default ONLY when a step table that validates for this exact gguf sits
+ * beside it AND the gguf is one W4A8 was validated on; int8 (w8a8) for every
+ * other case, and the two knobs that force either side. No model, no board:
+ * the table state and the md5 are the inputs llama.c computes from the files.
+ */
+#define _POSIX_C_SOURCE 200809L
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "charsiu_llm.h"
+
+#define Q06 "18cb0a3651e57aba6743882c7bfd09b0"  /* Qwen3-0.6B-Q8_0.gguf */
+#define Q17 "92c73a7fca33bef2890a40a45f703f8c"  /* Qwen3-1.7B-Q8_0.gguf */
+#define Q06Q4 "45f23a28865da4194d4ad4517fcac430" /* Qwen3-0.6B-Q4_0.gguf */
+#define L1B "85cbddab190a86de3aa3907aeb9142fd"  /* Llama-3.2-1B Q8_0 */
+#define MIX "0-6:ffn_down,14-27:attn"
+
+static int bad;
+
+static void clear(void)
+{
+	static const char *const v[] = {
+		"CHARSIU_NPU3588_W4", "CHARSIU_NPU_W4V", "CHARSIU_NPU_W4_GROUP",
+		"CHARSIU_NPU_KMAX", "CHARSIU_NPU_W4_ACLIP", "CHARSIU_W4_FILE",
+		"CHARSIU_NPU_INT8_LAYERS",
+	};
+	size_t i;
+
+	for (i = 0; i < sizeof(v) / sizeof(v[0]); i++)
+		unsetenv(v[i]);
+}
+
+static void want(const char *what, int table, const char *md5, int w4,
+		 int forced, int tab, const char *layers)
+{
+	struct charsiu_r88_w4 p;
+
+	charsiu_r88_w4_pick(table, md5, &p);
+	if (p.w4 != w4 || (w4 == 1 && (p.forced != forced || p.table != tab)) ||
+	    (layers ? !p.int8_layers || strcmp(layers, p.int8_layers)
+		    : p.int8_layers != NULL) ||
+	    (w4 == 0 && !*p.why)) {
+		printf("  FAIL %-44s w4 %d forced %d table %d layers %s (%s)\n",
+		       what, p.w4, p.forced, p.table,
+		       p.int8_layers ? p.int8_layers : "-", p.why);
+		bad++;
+	} else {
+		printf("  ok   %-44s w4 %2d %s\n", what, p.w4, p.why);
+	}
+}
+
+int main(void)
+{
+	enum { NONE = CHARSIU_ACLIP_TABLE_NONE, BADT = CHARSIU_ACLIP_TABLE_BAD,
+	       OTHER = CHARSIU_ACLIP_TABLE_OTHER,
+	       MATCH = CHARSIU_ACLIP_TABLE_MATCH };
+
+	clear();
+	/* the default picks int4 for the two validated files with a table */
+	want("0.6B Q8_0, table validates", MATCH, Q06, 1, 0, 1, MIX);
+	want("1.7B Q8_0, table validates", MATCH, Q17, 1, 0, 1, NULL);
+	/* what the runner exports on every board run */
+	setenv("CHARSIU_NPU_KMAX", "1024", 1);
+	setenv("CHARSIU_NPU_W4_GROUP", "1024", 1);
+	want("0.6B Q8_0, KMAX/group 1024 exported", MATCH, Q06, 1, 0, 1, MIX);
+	clear();
+	setenv("CHARSIU_NPU_INT8_LAYERS", "0-1", 1);
+	want("0.6B, the caller's INT8_LAYERS kept", MATCH, Q06, 1, 0, 1, NULL);
+	setenv("CHARSIU_NPU_INT8_LAYERS", "", 1);
+	want("0.6B, INT8_LAYERS= (empty) kept", MATCH, Q06, 1, 0, 1, NULL);
+	clear();
+
+	/* and int8 for everything else */
+	want("no table", NONE, NULL, 0, 0, 0, NULL);
+	want("not a charsiu table", BADT, NULL, 0, 0, 0, NULL);
+	want("table for another file (wrong md5)", OTHER, NULL, 0, 0, 0, NULL);
+	want("other model with its own table (Llama)", MATCH, L1B, 0, 0, 0, NULL);
+	want("same model, Q4_0 file, its own table", MATCH, Q06Q4, 0, 0, 0, NULL);
+	setenv("CHARSIU_NPU_W4_GROUP", "2048", 1);
+	want("group 2048", MATCH, Q06, 0, 0, 0, NULL);
+	clear();
+	setenv("CHARSIU_NPU_KMAX", "2048", 1);
+	want("K slice 2048", MATCH, Q06, 0, 0, 0, NULL);
+	clear();
+	setenv("CHARSIU_NPU_W4_ACLIP", "0", 1);
+	want("CHARSIU_NPU_W4_ACLIP=0 (plain steps asked)", MATCH, Q06, 0, 0, 0, NULL);
+	clear();
+	setenv("CHARSIU_W4_FILE", "x.w4g", 1);
+	want("CHARSIU_W4_FILE set", MATCH, Q06, 0, 0, 0, NULL);
+	clear();
+	setenv("CHARSIU_NPU_W4V", "0", 1);
+	want("CHARSIU_NPU_W4V=0", MATCH, Q06, 0, 0, 0, NULL);
+	setenv("CHARSIU_NPU_W4V", "1", 1);
+	want("CHARSIU_NPU_W4V=1 alone: not decided here", MATCH, Q06, -1, 0, 0, NULL);
+	clear();
+
+	/* the knob */
+	setenv("CHARSIU_NPU3588_W4", "0", 1);
+	want("knob 0, 0.6B with its table", MATCH, Q06, 0, 0, 0, NULL);
+	want("knob 0, 1.7B with its table", MATCH, Q17, 0, 0, 0, NULL);
+	setenv("CHARSIU_NPU3588_W4", "", 1);
+	want("knob empty = 0", MATCH, Q06, 0, 0, 0, NULL);
+	setenv("CHARSIU_NPU3588_W4", "1", 1);
+	want("knob 1, no table", NONE, NULL, 1, 1, 0, NULL);
+	want("knob 1, Llama with its table", MATCH, L1B, 1, 1, 1, NULL);
+	want("knob 1, 0.6B: no mix added", MATCH, Q06, 1, 1, 1, NULL);
+	setenv("CHARSIU_NPU_W4V", "0", 1);
+	want("knob 1 beats CHARSIU_NPU_W4V=0", OTHER, NULL, 1, 1, 0, NULL);
+	clear();
+
+	if (bad) {
+		printf("r88_w4_pick: %d FAILED\n", bad);
+		return 1;
+	}
+	printf("r88_w4_pick: all cases as the rule says\n");
+	return 0;
+}

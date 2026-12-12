@@ -34,6 +34,7 @@ fake_charsiu_run.sh:a stand-in binary that board_arms.sh runs, not a test
 get_stall.sh:run by .github/workflows/scripts.yml, which installs every wget it needs
 host_awq.sh:takes a model file as argv[1]
 host_rot.sh:takes a model file as argv[1]
+host_w4_default.sh:takes a directory of models and the aclip-1 tables (tests/r88_w4_pick.c is the model-free half)
 neon_control.sh:takes a binary and a board directory
 pad_identity.sh:takes a binary, a model and a text
 prefill_control.sh:needs a board directory of models
