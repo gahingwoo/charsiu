@@ -137,7 +137,8 @@ int main(int argc, char **argv)
 	char *text = NULL;
 	size_t tlen = 0, cap = 0;
 	int n_ctx = 512, want = 0, n = 0, i, scored = 0, batch = 0, top1 = 0, verify = 0;
-	int prefix = 0;
+	int prefix = 0, windows = 0, n_all = 0, w;
+	int32_t *all;
 	double nll = 0.0;
 	uint64_t fnv = FNV_INIT;
 	const char *path = NULL, *tfile = NULL;
@@ -171,6 +172,15 @@ int main(int argc, char **argv)
 		 * question CHARSIU_NPU3588_DECODE_CPU changes the answer to. */
 		else if (!strcmp(argv[i], "--prefix") && i + 1 < argc)
 			prefix = atoi(argv[++i]);
+		/* --windows W: the first W independent windows of -c tokens
+		 * each, a fresh state per window, no BOS. With --prefix P
+		 * the scored targets are positions P..c-1 of every window:
+		 * -c 512 --prefix 257 --windows 32 is the 32 x 255 = 8160
+		 * target WikiText-2 protocol open_rknpu2_lm_infer publishes
+		 * (README_REBENCH_20261025: first 32 windows of 512, target
+		 * positions 257-511, reset per window, no BOS/EOS). */
+		else if (!strcmp(argv[i], "--windows") && i + 1 < argc)
+			windows = atoi(argv[++i]);
 		else if (!path)
 			path = argv[i];
 		else
@@ -178,7 +188,8 @@ int main(int argc, char **argv)
 	}
 	if (!path || !tfile) {
 		fprintf(stderr, "usage: charsiu_ppl MODEL.gguf TEXT [-c ctx]"
-			" [-n tokens] [--batch | --verify | --prefix P] [--top1]\n"
+			" [-n tokens] [--batch | --verify | --prefix P] [--top1]"
+			" [--windows W]\n"
 			"  --top1  print \"prefix_len argmax_id actual_id\" a line,"
 			" so a runtime that\n"
 			"          cannot be asked for logits can be scored against"
@@ -204,8 +215,19 @@ int main(int argc, char **argv)
 	tk = tokenizer_from_gguf(&m.gguf);
 	if (!tk) { fprintf(stderr, "no tokenizer\n"); return 1; }
 	ids = malloc((tlen + 8) * sizeof(*ids));
-	n = tokenizer_encode(tk, text, 1, ids, (int)(tlen + 8));
+	n = tokenizer_encode(tk, text, windows ? 0 : 1, ids, (int)(tlen + 8));
 	if (n < 2) { fprintf(stderr, "text too short: %d tokens\n", n); return 1; }
+	n_all = n;
+	all = ids;
+	if (windows && (verify || top1 || want)) {
+		fprintf(stderr, "--windows: no -n/--verify/--top1\n");
+		return 2;
+	}
+	if (windows && (long)windows * n_ctx > n_all) {
+		fprintf(stderr, "--windows %d x %d needs %ld tokens, the text has"
+			" %d\n", windows, n_ctx, (long)windows * n_ctx, n_all);
+		return 1;
+	}
 	if (want && n > want) n = want;
 	if (n > n_ctx) n = n_ctx;
 
@@ -253,9 +275,27 @@ int main(int argc, char **argv)
 		lga = malloc((size_t)chunk * m.n_vocab * sizeof(*lga));
 		if (!lga) { fprintf(stderr, "oom on %d x %u logits\n",
 				    chunk, m.n_vocab); return 1; }
+		/*
+		 * --windows with --batch: every window is a fresh state run
+		 * through the same all-rows pass, and only the rows whose
+		 * target is at --prefix or later are scored and hashed, so
+		 * the hash covers the rows the token loop's --prefix run
+		 * hashes, in the same order.
+		 */
+		for (w = 0; w < (windows ? windows : 1); w++) {
+		if (windows) {
+			ids = all + (size_t)w * n_ctx;
+			n = n_ctx;
+			if (w) {
+				llama_state_free(st);
+				st = llama_state_new(&m, n_ctx);
+				if (!st) { fprintf(stderr, "state failed\n"); return 1; }
+			}
+		}
 		for (a = 0; a + 1 < n; a += chunk) {
 			int w = n - a < chunk ? n - a : chunk;
 			int r;
+
 
 			/* a perplexity pass is a prompt, not a decode step:
 			 * the same pool mask llama_prefill_batch_keep runs */
@@ -271,6 +311,9 @@ int main(int argc, char **argv)
 				float mx = lg[0], sum = 0.0f;
 				uint32_t j;
 
+				if (windows && a + r + 1 < (prefix > 0 ? prefix : 1))
+					continue;
+
 				fnv = logits_fnv(fnv, lg, m.n_vocab);
 
 				for (j = 1; j < m.n_vocab; j++)
@@ -281,13 +324,27 @@ int main(int argc, char **argv)
 				       - log((double)sum);
 				scored++;
 			}
-			fprintf(stderr, "\r  %d/%d  ppl %.4f", scored, n - 1,
-				exp(nll / scored));
+			if (scored)
+				fprintf(stderr, "\r  %d/%d  ppl %.4f", scored, n - 1,
+					exp(nll / scored));
 		}
+		if (windows)
+			fprintf(stderr, "\r  window %d/%d  %d targets  ppl %.4f\n",
+				w + 1, windows, scored, exp(nll / scored));
+		}
+		ids = all;
 		free(lga);
 		fprintf(stderr, "\r%*s\r", 40, "");
 		fprintf(stderr, "charsiu_ppl: logits fnv64 %016llx  nll %a\n",
 			(unsigned long long)fnv, nll);
+		if (windows)
+			printf("ppl %.4f  over %d scored positions in %d windows of %d"
+			       " (targets %d-%d, text %d tokens)  (%s, --batch in"
+			       " chunks of %d, ceiling %d)\n",
+			       exp(nll / scored), scored, windows, n_ctx,
+			       prefix > 0 ? prefix : 1, n_ctx - 1, n_all, path,
+			       chunk, cap);
+		else
 		printf("ppl %.4f  over %d scored positions of %d tokens"
 		       "  (%s, %s in chunks of %d, ceiling %d)\n",
 		       exp(nll / scored), scored, n, path,
@@ -299,6 +356,16 @@ int main(int argc, char **argv)
 		return 0;
 	}
 
+	for (w = 0; w < (windows ? windows : 1); w++) {
+	if (windows) {
+		ids = all + (size_t)w * n_ctx;
+		n = n_ctx;
+		if (w) {
+			llama_state_free(st);
+			st = llama_state_new(&m, n_ctx);
+			if (!st) { fprintf(stderr, "state failed\n"); return 1; }
+		}
+	}
 	i = 0;
 	if (prefix > 0) {
 		if (batch || prefix >= n - 1) {
@@ -336,6 +403,11 @@ int main(int argc, char **argv)
 			fprintf(stderr, "\r  %d/%d  ppl %.4f", scored, n - 1,
 				exp(nll / scored));
 	}
+	if (windows)
+		fprintf(stderr, "\r  window %d/%d  %d targets  ppl %.4f\n",
+			w + 1, windows, scored, exp(nll / scored));
+	}
+	ids = all;
 	fprintf(stderr, "\r%*s\r", 40, "");
 	fprintf(stderr, "charsiu_ppl: logits fnv64 %016llx  nll %a\n",
 		(unsigned long long)fnv, nll);
@@ -351,6 +423,12 @@ int main(int argc, char **argv)
 	if (npu_wcache_hits())
 		fprintf(stderr, "charsiu_ppl: %u tensors read from the weight "
 			"cache\n", npu_wcache_hits());
+	if (windows)
+		printf("ppl %.4f  over %d scored positions in %d windows of %d"
+		       " (targets %d-%d, text %d tokens)  (%s)\n",
+		       exp(nll / scored), scored, windows, n_ctx,
+		       prefix > 0 ? prefix : 1, n_ctx - 1, n_all, path);
+	else
 	printf("ppl %.4f  over %d scored positions of %d tokens  (%s%s)\n",
 	       exp(nll / scored), scored, n, path,
 	       prefix > 0 ? ", after a batched prompt prefix" : "");
