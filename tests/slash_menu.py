@@ -442,6 +442,16 @@ def part_one(build, show):
           "not a command" not in p.raw[p.sent_at:].decode(),
           "'/usr/lib' is a message, not a command", p.screen)
 
+    # a lead byte with no continuation: the byte after it is given back,
+    # not eaten -- the Enter still sends, the paste still ends
+    p.send(b"ok\xe9\r")
+    p.wait_for("GOT [ok]")
+    check(True, "a stray lead byte before Enter: dropped, Enter kept")
+    p.send(b"\x1b[200~ab\xe9\x1b[201~")
+    p.send("x\r")
+    p.wait_for("GOT [abx]")
+    check(True, "a stray lead byte before the paste's end: paste mode ends")
+
     # editing keys
     p.send("hello world")
     p.send("\x17")                   # Ctrl-W

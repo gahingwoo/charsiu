@@ -587,10 +587,18 @@ static void ed_history(struct ed *e, int dir)
 }
 
 /* a byte, or -1 when nothing arrives within ms (ms < 0 waits forever) */
+static int le_back = -1;   /* one byte read too far, given back */
+
 static int rd(int ms)
 {
 	unsigned char c;
 
+	if (le_back >= 0) {
+		int b = le_back;
+
+		le_back = -1;
+		return b;
+	}
 	for (;;) {
 		ssize_t r;
 
@@ -619,7 +627,36 @@ static int pending(void)
 {
 	struct pollfd p = { 0, POLLIN, 0 };
 
+	if (le_back >= 0)
+		return 1;
+
 	return poll(&p, 1, 0) > 0;
+}
+
+/*
+ * The whole character that starts with byte c, into u: its length, or 0
+ * when it is not one. A byte that breaks the sequence is GIVEN BACK, not
+ * eaten: it may be the ESC that ends a paste, or the Enter after a stray
+ * lead byte. Nothing partial is ever returned, so nothing partial is
+ * ever inserted.
+ */
+static int read_char(int c, char *u)
+{
+	int need = c < 0x80 ? 1 : c >= 0xf5 ? 0 : c >= 0xf0 ? 4 :
+		   c >= 0xe0 ? 3 : c >= 0xc2 ? 2 : 0, k;
+
+	u[0] = (char)c;
+	for (k = 1; k < need; k++) {
+		int d = rd(100);
+
+		if (d < 0x80 || d > 0xbf) {
+			if (d >= 0)
+				le_back = d;
+			return 0;
+		}
+		u[k] = (char)d;
+	}
+	return need;
 }
 
 enum { K_NONE = 0x100, K_UP, K_DOWN, K_LEFT, K_RIGHT, K_HOME, K_END,
@@ -768,18 +805,11 @@ int le_readline(const char *prompt, char *out, size_t outsz,
 			if (c == '\r' || c == '\n' || c == '\t')
 				ed_insert(&e, c == '\t' ? "\t" : "\n", 1);
 			else if (c >= 0x20 && c < 0x100) {
-				char u[4] = { (char)c };
-				int need = c < 0x80 ? 1 : c >= 0xf0 ? 4 :
-					   c >= 0xe0 ? 3 : c >= 0xc0 ? 2 : 1, k;
+				char u[4];
+				int k = read_char(c, u);
 
-				for (k = 1; k < need; k++) {
-					int d = rd(100);
-
-					if (d < 0x80 || d > 0xbf)
-						break;
-					u[k] = (char)d;
-				}
-				ed_insert(&e, u, (size_t)k);
+				if (k)
+					ed_insert(&e, u, (size_t)k);
 			}
 			/* a long paste draws once, at the end */
 			if (!pending())
@@ -912,22 +942,13 @@ int le_readline(const char *prompt, char *out, size_t outsz,
 			break;
 		default:
 			if (c >= 0x20 && c < 0x100 && c != 0x7f) {
-				char u[4] = { (char)c };
-				int need = c < 0x80 ? 1 : c >= 0xf0 ? 4 :
-					   c >= 0xe0 ? 3 : c >= 0xc0 ? 2 : 1, k;
+				char u[4];
+				int k = read_char(c, u);
 
-				/* the whole character, so none is ever split */
-				for (k = 1; k < need; k++) {
-					int d = rd(100);
-
-					if (d < 0x80 || d > 0xbf)
-						break;
-					u[k] = (char)d;
-				}
-				if (k == need && !ed_insert(&e, u, (size_t)k))
-					ed_changed(&e);
-				else if (k != need)
+				if (!k)
 					break;   /* a broken sequence: dropped */
+				if (!ed_insert(&e, u, (size_t)k))
+					ed_changed(&e);
 				else if (write(1, "\a", 1) < 0) {
 					/* full; the bell says so */
 				}
