@@ -237,6 +237,8 @@ struct npu_tensor {
 	 * read-modify-write one shared byte.
 	 */
 	int8_t *q;
+	int q_mapped;      /* q points into the code cache's mapping (npuquant.c
+			    * wcache_read): not ours to free, read lazily */
 	int packed;        /* two codes a byte -- a property of THIS tensor's
 			    * width, not of the process. It used to be
 			    * npu_q_packed(), one global bool, which is why
@@ -362,6 +364,9 @@ void charsiu_mem_report(const char *when);
 unsigned npu_w4file_count(unsigned *missed);
 /* tensors this process read back from the weight cache instead of building */
 unsigned npu_wcache_hits(void);
+/* 1 reading, 2 writing, 0 off; and the identity of its codes */
+int npu_wcache_state(void);
+const void *npu_wcache_ident(size_t *len);
 /*
  * y[r] += W[r][oi[j]] * ov[j] over the j < no outliers charsiu_act_q1 took out
  * of an activation, for rows row0 .. row0 + nrows of t, with W as t holds it
@@ -1238,6 +1243,11 @@ void charsiu_pool_report_batch(const struct charsiu_npu_pool *p, FILE *out);
 
 /* $XDG_CACHE_HOME/charsiu/<name>.wq, made if it is not there. NULL on failure. */
 const char *charsiu_cache_path(const char *model, char *buf, size_t max);
+/* the cache directory's ceiling and free-space check (npupool.c) */
+long long charsiu_cache_prune(const char *keep, unsigned long long cap);
+int charsiu_cache_room(const char *keep, unsigned long long need,
+		       unsigned long long floor);
+void charsiu_cache_touch(const char *keep);
 
 extern double charsiu_pool_stage_ms;
 extern double charsiu_pool_quant_ms, charsiu_pool_add_ms, charsiu_pool_prewarm_ms;

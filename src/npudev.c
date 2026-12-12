@@ -32,6 +32,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 
 #include "reusekey.h"
 #include "argmaxrow.h"
@@ -474,6 +476,7 @@ struct charsiu_npu {
 	 * "pack and upload" with nothing finer. Timers only.
 	 */
 	double st_alloc, st_pack, st_copy, st_coef, st_reg;
+	double st_cached;          /* both buffers copied from the packed cache */
 	unsigned long st_bos;
 	struct charsiu_task *tasks;
 	uint32_t *handles;
@@ -3019,18 +3022,6 @@ static int solve3(double m[3][3], double *v, double *x)
 static void cp_report(void);
 static void ed_report(void);
 
-void charsiu_npu_stage_report(const struct charsiu_npu *g, FILE *out)
-{
-	if (!g)
-		return;
-	fprintf(out, "charsiu: rk3576 pack and upload, by part: %lu buffer "
-		"objects in %.0f ms (%.2f ms each), packing %.0f ms, the weight "
-		"copy %.0f ms, coefficients %.0f ms, register streams %.0f ms\n",
-		g->st_bos, g->st_alloc / 1e3,
-		g->st_bos ? g->st_alloc / 1e3 / (double)g->st_bos : 0.0,
-		g->st_pack / 1e3, g->st_copy / 1e3, g->st_coef / 1e3,
-		g->st_reg / 1e3);
-}
 
 void charsiu_npu_report(const struct charsiu_npu *g)
 {
@@ -3785,6 +3776,278 @@ static unsigned deal_pick(const struct charsiu_npu *g, double load[2],
 	return d;
 }
 
+/*
+ * THE PACKED CACHE: what add_slice writes into a slice's weight and
+ * coefficient buffers, kept beside the code cache as <CHARSIU_NPU_CACHE>.pk,
+ * so a warm start copies those bytes into the buffers instead of unpacking
+ * codes, packing them and building coefficients. r514 on the TaishanPi 3M,
+ * warm code cache: 0.6B pack and upload 2.9 s, 1.7B 5.1 s, of which packing
+ * 0.8 / 2.9 s and the copy 0.3 / 1.1 s.
+ *
+ * ONE SEQUENTIAL FILE, like the code cache: records in the order slices are
+ * staged (both devices and the int8 alt device share the stream), each
+ * checked against the slice asking for it -- tensor name, rows, columns,
+ * weight type and both byte counts. A record that does not match stops the
+ * reading and removes the file, so the next start writes it again.
+ *
+ * WHAT MAKES ITS BYTES THE SAME BYTES. They are a function of the codes and
+ * of how this binary packs them under this environment, so the header holds
+ * all three: the code cache's own header (model, variant, width, group), the
+ * executable's size and mtime (any relink of the packer rebuilds it), and a
+ * hash of every CHARSIU_ variable but the few that cannot touch staging. It
+ * is read only while the code cache is being read (the codes are the cached
+ * ones) and written whenever the code cache is written. The register streams
+ * are NOT cached: they hold this run's buffer addresses, and cost 12 ms.
+ *
+ * CHARSIU_NPU_PACK_CACHE=0 turns it off with the code cache still on.
+ */
+#define PK_MAGIC 0x4b505343u     /* "CSPK" */
+#define PK_FORMAT 1u
+
+struct pk_head {
+	uint32_t magic, format;
+	uint64_t exe_size, exe_mtime, env_hash;
+	unsigned char codes[128];       /* npu_wcache_ident(), zero padded */
+};
+
+struct pk_rec {
+	char name[80];
+	uint32_t n0, n, k0, k, wdtype, pad;
+	uint64_t wbytes, cbytes;
+};
+
+static struct {
+	int inited, mode;               /* mode: 0 off, 1 reading, 2 writing */
+	FILE *f;
+	unsigned char *map;
+	size_t size, off;
+	char path[1100];
+	unsigned long hits, written, missed;
+} pk;
+
+/* staging cannot see these, so a change in them must not rebuild the file */
+static int pk_env_skip(const char *e)
+{
+	static const char *const skip[] = {
+		"CHARSIU_DIAG=", "CHARSIU_THREADS=", "CHARSIU_WCACHE=",
+		"CHARSIU_NPU_CACHE=", "CHARSIU_NPU_CACHE_STAMP=",
+		"CHARSIU_NPU_PACK_CACHE=", "CHARSIU_CPUS=", "CHARSIU_STAGES=",
+		"CHARSIU_RUN=", "CHARSIU_NPU_VERBOSE=", "CHARSIU_CPU_HOLD=",
+	};
+
+	for (size_t i = 0; i < sizeof(skip) / sizeof(skip[0]); i++)
+		if (!strncmp(e, skip[i], strlen(skip[i])))
+			return 1;
+	return 0;
+}
+
+static int pk_cmpstr(const void *a, const void *b)
+{
+	return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+extern char **environ;
+
+static uint64_t pk_env_hash(void)
+{
+	uint64_t h = 1469598103934665603ull;
+	const char *v[512];
+	unsigned n = 0;
+
+	for (char **e = environ; e && *e && n < 512; e++)
+		if (!strncmp(*e, "CHARSIU_", 8) && !pk_env_skip(*e))
+			v[n++] = *e;
+	qsort(v, n, sizeof(v[0]), pk_cmpstr);
+	for (unsigned i = 0; i < n; i++) {
+		for (const char *p = v[i]; *p; p++)
+			h = (h ^ (unsigned char)*p) * 1099511628211ull;
+		h = (h ^ 0xffu) * 1099511628211ull;
+	}
+	return h;
+}
+
+static void pk_drop(const char *why)
+{
+	if (pk.f)
+		fclose(pk.f);
+	pk.f = NULL;
+	if (pk.mode && why) {
+		fprintf(stderr, "charsiu: packed cache %s: %s; removed, the "
+			"next start writes it again\n", pk.path, why);
+		remove(pk.path);
+	}
+	pk.mode = 0;
+	pk.map = NULL;       /* not unmapped: nothing points into it, cheap */
+}
+
+static void pk_init(void)
+{
+	const char *cache = getenv("CHARSIU_NPU_CACHE");
+	struct pk_head want, h;
+	struct stat sb;
+	const void *id;
+	size_t idl;
+	int ws;
+
+	pk.inited = 1;
+	if (!cache || !*cache || !charsiu_env_flag("CHARSIU_NPU_PACK_CACHE", 1))
+		return;
+	ws = npu_wcache_state();
+	if (!ws)
+		return;
+	memset(&want, 0, sizeof(want));
+	want.magic = PK_MAGIC;
+	want.format = PK_FORMAT;
+	if (!stat("/proc/self/exe", &sb)) {
+		want.exe_size = (uint64_t)sb.st_size;
+		want.exe_mtime = (uint64_t)sb.st_mtime;
+	}
+	want.env_hash = pk_env_hash();
+	id = npu_wcache_ident(&idl);
+	memcpy(want.codes, id, idl < sizeof(want.codes) ? idl : sizeof(want.codes));
+	snprintf(pk.path, sizeof(pk.path), "%s.pk", cache);
+
+	if (ws == 1) {
+		FILE *f = fopen(pk.path, "rb");
+
+		if (f && fread(&h, sizeof(h), 1, f) == 1 &&
+		    !memcmp(&h, &want, sizeof(h)) &&
+		    !fstat(fileno(f), &sb) && sb.st_size > (off_t)sizeof(h)) {
+			void *m = mmap(NULL, (size_t)sb.st_size, PROT_READ,
+				       MAP_PRIVATE, fileno(f), 0);
+
+			if (m != MAP_FAILED) {
+				pk.f = f;
+				pk.map = m;
+				pk.size = (size_t)sb.st_size;
+				pk.off = sizeof(h);
+				pk.mode = 1;
+				if (charsiu_diag())
+					fprintf(stderr, "charsiu: packed cache "
+						"%s, reading\n", pk.path);
+				return;
+			}
+		}
+		if (f)
+			fclose(f);
+	}
+	pk.f = fopen(pk.path, "wb");
+	if (!pk.f || fwrite(&want, sizeof(want), 1, pk.f) != 1) {
+		if (pk.f)
+			fclose(pk.f);
+		pk.f = NULL;
+		remove(pk.path);
+		return;
+	}
+	pk.mode = 2;
+	if (charsiu_diag())
+		fprintf(stderr, "charsiu: packed cache %s, writing\n", pk.path);
+}
+
+static void pk_key(struct pk_rec *r, const struct npu_tensor *t,
+		   unsigned n0, unsigned n, unsigned k0, unsigned k,
+		   unsigned wdtype, size_t wb, size_t cb)
+{
+	memset(r, 0, sizeof(*r));
+	snprintf(r->name, sizeof(r->name), "%s", t->name);
+	r->n0 = n0; r->n = n; r->k0 = k0; r->k = k; r->wdtype = wdtype;
+	r->wbytes = wb; r->cbytes = cb;
+}
+
+/* the next record, if it is this slice's: pointers to its two payloads */
+static int pk_take(const struct npu_tensor *t, unsigned n0, unsigned n,
+		   unsigned k0, unsigned k, unsigned wdtype, size_t wb,
+		   size_t cb, const unsigned char **w, const unsigned char **c)
+{
+	struct pk_rec want, r;
+
+	if (!pk.inited)
+		pk_init();
+	if (pk.mode != 1)
+		return 0;
+	if (npu_wcache_state() != 1) {
+		pk_drop("the code cache stopped being read");
+		return 0;
+	}
+	pk_key(&want, t, n0, n, k0, k, wdtype, wb, cb);
+	if (pk.size - pk.off < sizeof(r)) {
+		pk.missed++;
+		pk_drop("it ended early");
+		return 0;
+	}
+	memcpy(&r, pk.map + pk.off, sizeof(r));
+	if (memcmp(&r, &want, sizeof(r)) ||
+	    pk.size - pk.off - sizeof(r) < wb + cb) {
+		pk.missed++;
+		pk_drop("a record does not match the slice asking for it");
+		return 0;
+	}
+	*w = pk.map + pk.off + sizeof(r);
+	*c = *w + wb;
+	pk.off += sizeof(r) + wb + cb;
+	pk.hits++;
+	return 1;
+}
+
+static void pk_put(const struct npu_tensor *t, unsigned n0, unsigned n,
+		   unsigned k0, unsigned k, unsigned wdtype,
+		   const void *w, size_t wb, const void *c, size_t cb)
+{
+	struct pk_rec r;
+
+	if (!pk.inited)
+		pk_init();
+	if (pk.mode != 2)
+		return;
+	if (npu_wcache_state() != 2) {
+		pk_drop("the code cache stopped being written");
+		return;
+	}
+	pk_key(&r, t, n0, n, k0, k, wdtype, wb, cb);
+	if (fwrite(&r, sizeof(r), 1, pk.f) != 1 ||
+	    fwrite(w, 1, wb, pk.f) != wb || fwrite(c, 1, cb, pk.f) != cb) {
+		pk_drop("it could not be written");
+		return;
+	}
+	pk.written++;
+}
+
+/*
+ * THE INT8 DEVICE COUNTS TOO. r514's 0.6B line left 1.4 s of "pack and
+ * upload" unaccounted and the 1.7B's nothing: the 0.6B's int8 mix tensors
+ * are staged on g->alt (charsiu_npu_add recurses into it), whose counters
+ * this did not print. Both devices' parts are summed now, and the alt
+ * device's share is named.
+ */
+void charsiu_npu_stage_report(const struct charsiu_npu *g, FILE *out)
+{
+	const struct charsiu_npu *a;
+	unsigned long bos;
+	double al, pa, co, cf, rg, ca;
+
+	if (!g)
+		return;
+	a = g->alt;
+	bos = g->st_bos + (a ? a->st_bos : 0);
+	al = g->st_alloc + (a ? a->st_alloc : 0);
+	pa = g->st_pack + (a ? a->st_pack : 0);
+	co = g->st_copy + (a ? a->st_copy : 0);
+	cf = g->st_coef + (a ? a->st_coef : 0);
+	rg = g->st_reg + (a ? a->st_reg : 0);
+	ca = g->st_cached + (a ? a->st_cached : 0);
+	fprintf(out, "charsiu: rk3576 pack and upload, by part: %lu buffer "
+		"objects in %.0f ms (%.2f ms each), packing %.0f ms, the weight "
+		"copy %.0f ms, coefficients %.0f ms, register streams %.0f ms, "
+		"from the packed cache %.0f ms (%lu slices, %lu written)%s\n",
+		bos, al / 1e3, bos ? al / 1e3 / (double)bos : 0.0,
+		pa / 1e3, co / 1e3, cf / 1e3, rg / 1e3, ca / 1e3,
+		pk.hits, pk.written, pk.missed ? ", it went out of step" : "");
+	if (a)
+		fprintf(out, "charsiu: of which the int8 device: %.0f ms in "
+			"charsiu_npu_add (%lu buffer objects)\n",
+			a->add_us / 1e3, a->st_bos);
+}
+
 /* One slice: rows [n0, n0+n) and columns [k0, k0+k) of t, writing region si. */
 static int add_slice(struct charsiu_npu *g, unsigned di,
 		     const struct npu_tensor *t,
@@ -3898,6 +4161,27 @@ static int add_slice(struct charsiu_npu *g, unsigned di,
 	 * shapes and five split counts.
 	 */
 	{
+		const unsigned char *pw, *pc;
+		size_t wb = charsiu_weight_bytes(&s->job.mm);
+		size_t cb = charsiu_coef_bytes(&s->job.mm);
+
+		if (pk_take(t, n0, n, k0, k, s->job.mm.wdtype, wb, cb,
+			    &pw, &pc)) {
+			st0 = now_us();
+			g->st_pack += st0 - st1;
+			charsiu_bo_prep(g->dev[di], &s->wt, 1000000000);
+			memcpy(s->wt.map, pw, wb);
+			charsiu_bo_fini(g->dev[di], &s->wt);
+			charsiu_bo_prep(g->dev[di], &s->coef, 1000000000);
+			memcpy(s->coef.map, pc, cb);
+			charsiu_bo_fini(g->dev[di], &s->coef);
+			st1 = now_us();
+			g->st_cached += st1 - st0;
+			st0 = st1;
+			goto regs;
+		}
+	}
+	{
 		struct wrows wr = { g, t, &s->job.mm, n0, k0, k };
 
 		memset(g->wpack, 0, charsiu_weight_bytes(&s->job.mm));
@@ -3943,9 +4227,13 @@ static int add_slice(struct charsiu_npu *g, unsigned di,
 	charsiu_build_coefs(&s->job, bias, wsum, s->coef.map);
 	charsiu_bo_fini(g->dev[di], &s->coef);
 	unsetenv("CHARSIU_NO_LIFT");
+	pk_put(t, n0, n, k0, k, s->job.mm.wdtype,
+	       g->wpack, charsiu_weight_bytes(&s->job.mm),
+	       s->coef.map, charsiu_coef_bytes(&s->job.mm));
 	st0 = now_us();
 	g->st_coef += st0 - st1;
 
+regs:
 	charsiu_bo_prep(g->dev[di], &s->regcmd, 1000000000);
 	s->nreg = (unsigned)charsiu_emit_job(&s->job, s->regcmd.map, 4096 / 8);
 	charsiu_bo_fini(g->dev[di], &s->regcmd);

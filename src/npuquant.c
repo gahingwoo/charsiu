@@ -19,11 +19,17 @@
  * the per channel weight sum the coefficient buffer needs.
  */
 
+#define _POSIX_C_SOURCE 200809L
 #include <math.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "charsiu.h"
 #include "charsiu_llm.h"
@@ -405,6 +411,17 @@ struct wcache_head {
 
 static struct {
 	FILE *f;
+	/*
+	 * READING IS A MAPPING, NOT A STREAM. A record's codes are handed to
+	 * the tensor as a pointer into the mapping (t->q_mapped), so a page is
+	 * read off the disk only if something reads those codes. When the
+	 * device's packed cache (npudev.c) serves every slice of a tensor,
+	 * nothing does, and the codes cost nothing at all. r514: the 1.7B's
+	 * warm quantise was still 1.8 s of fread into fresh memory.
+	 */
+	unsigned char *map;
+	size_t size, off;
+	struct wcache_head head;   /* what this run matched or wrote */
 	int writing;
 	int checked;
 	char path[512];
@@ -463,6 +480,29 @@ static unsigned wcache_hits;
 unsigned npu_wcache_hits(void)
 {
 	return wcache_hits;
+}
+
+/*
+ * What the code cache is doing, for npudev's packed cache, which may only
+ * be read when this one is (its codes are what the packed bytes came from)
+ * and must be rewritten whenever this one is: 1 reading, 2 writing, 0 off,
+ * not decided yet, or abandoned (out of step).
+ */
+int npu_wcache_state(void)
+{
+	if (!wc.f)
+		return 0;
+	return wc.writing ? 2 : 1;
+}
+
+/*
+ * The code cache's header, the identity of the codes it holds (model stamp,
+ * variant, width, group). Valid while npu_wcache_state() is not 0.
+ */
+const void *npu_wcache_ident(size_t *len)
+{
+	*len = sizeof(wc.head);
+	return &wc.head;
 }
 
 static uint64_t fnv_bytes(uint64_t h, const void *p, size_t n)
@@ -697,9 +737,23 @@ static void wcache_setup(unsigned bits, uint64_t grp)
 	if (wc.f) {
 		if (fread(&h, sizeof(h), 1, wc.f) == 1 &&
 		    !memcmp(&h, &want, sizeof(h))) {
+			struct stat sb;
+			void *m = MAP_FAILED;
+
+			if (!fstat(fileno(wc.f), &sb) && sb.st_size > 0)
+				m = mmap(NULL, (size_t)sb.st_size,
+					 PROT_READ | PROT_WRITE, MAP_PRIVATE,
+					 fileno(wc.f), 0);
+			wc.head = want;
+			if (m != MAP_FAILED) {
+				wc.map = m;
+				wc.size = (size_t)sb.st_size;
+				wc.off = sizeof(h);
+			}
 			if (charsiu_diag())
 				fprintf(stderr, "charsiu: weight cache %s, "
-					"reading\n", path);
+					"reading%s\n", path,
+					wc.map ? " (mapped)" : "");
 			return;
 		}
 		fclose(wc.f);
@@ -719,6 +773,7 @@ static void wcache_setup(unsigned bits, uint64_t grp)
 		return;
 	}
 	wc.writing = 1;
+	wc.head = want;
 	if (charsiu_diag())
 		fprintf(stderr, "charsiu: weight cache %s, writing\n", path);
 }
@@ -729,6 +784,17 @@ static size_t wcache_qbytes(const struct npu_tensor *t)
 	return (size_t)t->n * npu_q_stride_t(t);
 }
 
+/* the mapped reader's fread: n bytes at the cursor, or 0 at the end */
+static int wc_take(void *dst, size_t n)
+{
+	if (wc.off > wc.size || wc.size - wc.off < n)
+		return 0;
+	if (dst)
+		memcpy(dst, wc.map + wc.off, n);
+	wc.off += n;
+	return 1;
+}
+
 static int wcache_read(struct npu_tensor *t, const char *name)
 {
 	char nm[80];
@@ -737,6 +803,31 @@ static int wcache_read(struct npu_tensor *t, const char *name)
 
 	if (!wc.f || wc.writing)
 		return 0;
+	if (wc.map) {
+		size_t at;
+
+		if (!wc_take(nm, sizeof(nm)) || !wc_take(&n, sizeof(n)) ||
+		    !wc_take(&k, sizeof(k)) || !wc_take(&ngrp, sizeof(ngrp)) ||
+		    !wc_take(&rqb, sizeof(rqb)))
+			return 0;
+		nm[sizeof(nm) - 1] = '\0';
+		if (strcmp(nm, name) || n != t->n || k != t->k ||
+		    ngrp != (t->kgroup ? (t->k + t->kgroup - 1) / t->kgroup : 1) ||
+		    rqb != (uint64_t)wcache_qbytes(t))
+			goto out_of_step;
+		qb = wcache_qbytes(t);
+		at = wc.off;
+		if (!wc_take(NULL, qb) ||
+		    !wc_take(t->scale, sizeof(float) * (size_t)(n * ngrp)) ||
+		    !wc_take(t->wsum, sizeof(int32_t) * (size_t)n))
+			return 0;
+		/* the codes stay where they are; the malloc was never touched */
+		charsiu_hostq_count(-(long long)qb);
+		free(t->q);
+		t->q = (int8_t *)(wc.map + at);
+		t->q_mapped = 1;
+		return 1;
+	}
 	if (fread(nm, 1, sizeof(nm), wc.f) != sizeof(nm) ||
 	    fread(&n, sizeof(n), 1, wc.f) != 1 ||
 	    fread(&k, sizeof(k), 1, wc.f) != 1 ||
@@ -752,11 +843,14 @@ static int wcache_read(struct npu_tensor *t, const char *name)
 	if (strcmp(nm, name) || n != t->n || k != t->k ||
 	    ngrp != (t->kgroup ? (t->k + t->kgroup - 1) / t->kgroup : 1) ||
 	    rqb != (uint64_t)wcache_qbytes(t)) {
+out_of_step:
 		fprintf(stderr, "charsiu: weight cache is out of step at %s, "
 			"ignoring the rest of it and removing it, so the next "
 			"load writes it again\n", name);
 		fclose(wc.f);
 		wc.f = NULL;
+		/* the mapping stays: tensors already read point into it */
+		wc.map = NULL;
 		/*
 		 * Left in place it was out of step on EVERY load after this:
 		 * the header still matched, nothing rewrote it, and the whole
@@ -2499,6 +2593,12 @@ void npu_tensor_release_q(struct npu_tensor *t)
 {
 	if (!t || !t->q)
 		return;
+	if (t->q_mapped) {
+		/* page cache, not ours: nothing to count or free */
+		t->q = NULL;
+		t->q_mapped = 0;
+		return;
+	}
 	charsiu_hostq_count(-(long long)((size_t)t->n * npu_q_stride_t(t)));
 	free(t->q);
 	t->q = NULL;
