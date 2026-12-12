@@ -115,11 +115,15 @@ refresh() {
 		save "${_r:-$_old}"
 		return 0
 	fi
+	# the ref charsiu-update takes for this channel: dev is CHARSIU_DEV_REF
+	# when that is set, or the check compares against the wrong branch
+	_ref=$CHANNEL
+	[ "$CHANNEL" = dev ] && _ref=${CHARSIU_DEV_REF:-dev}
 	case "$(command -v curl || command -v wget)" in
 	*curl) _r=$(curl -fsSL --max-time 15 -H 'Accept: application/vnd.github.sha' \
-			"$API/commits/$CHANNEL" 2>/dev/null) || _r= ;;
+			"$API/commits/$_ref" 2>/dev/null) || _r= ;;
 	*wget) _r=$(wget -qO- -T 15 --header='Accept: application/vnd.github.sha' \
-			"$API/commits/$CHANNEL" 2>/dev/null) || _r= ;;
+			"$API/commits/$_ref" 2>/dev/null) || _r= ;;
 	*) return 0 ;;
 	esac
 	_r=$(printf '%s\n' "$_r" | head -1)

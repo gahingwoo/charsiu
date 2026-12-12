@@ -58,6 +58,16 @@ grep -q "^checked 1100000" "$T/home/.charsiu/update-check" && grep -q "$NEW" "$T
 o=$(NOW=1100100 uc --kick 2>&1; sleep 1; cat "$T/home/.charsiu/update-check")
 case "$o" in *"checked 1100000"*) ok "and is not asked again the same day" ;; *) bad "asked again: $o" ;; esac
 
+# the dev channel asks for CHARSIU_DEV_REF, as charsiu update takes it
+printf '[update]\nchannel = dev\n' > "$T/home/.charsiu/config.ini"
+echo "$HEAD" > "$T/api/commits/dev"; echo "$NEW" > "$T/api/commits/ux"
+env -i PATH="$PATH" HOME="$T/home" CHARSIU_HOME="$T/home/.charsiu" \
+	CHARSIU_COMMIT_FILE="$T/COMMIT" CHARSIU_UPDATE_API="file://$T/api" \
+	CHARSIU_NOW=1200000 CHARSIU_DEV_REF=ux sh "$SCR/charsiu-update-check" --refresh
+grep -q "$NEW" "$T/home/.charsiu/update-check" && ok "dev honours CHARSIU_DEV_REF" \
+	|| bad "dev ref ignored: $(cat "$T/home/.charsiu/update-check")"
+rm -f "$T/api/commits/dev" "$T/api/commits/ux"
+printf '[update]\nchannel = stable\n' > "$T/home/.charsiu/config.ini"
 cp "$T/cache.keep" "$T/home/.charsiu/update-check"
 
 # a dirty install is not asked about, and not told
