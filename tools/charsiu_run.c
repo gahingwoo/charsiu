@@ -911,6 +911,16 @@ int main(int argc, char **argv)
 	 */
 	struct chat cc;
 	int fancy = interactive && le_usable();
+	/*
+	 * A PIPE IS DEV'S CONVERSATION, BYTE FOR BYTE. Board harnesses feed
+	 * -i through a pipe and diff its stdout, so with stdin not a terminal
+	 * every turn runs exactly as before the editor came: 64 tokens unless
+	 * -n says otherwise, the template and BOS keyed on the loop counter,
+	 * /quit and /exit the only words it reads, and a full context ends
+	 * the run. Slash commands, replies until done and starting over are
+	 * for a person at a terminal.
+	 */
+	int piped = interactive && !isatty(0);
 
 	memset(&cc, 0, sizeof(cc));
 	if (interactive) {
@@ -974,7 +984,11 @@ int main(int argc, char **argv)
 			}
 			if (!*line)
 				continue;
-			if (line[0] == '/') {
+			if (piped) {
+				if (!strcmp(line, "/quit") ||
+				    !strcmp(line, "/exit"))
+					break;
+			} else if (line[0] == '/') {
 				int r = chat_command(&cc, line, sizeof(line));
 
 				fflush(stdout);
@@ -1007,7 +1021,7 @@ int main(int argc, char **argv)
 
 		/* turn two onwards has to close the reply the model just gave:
 		 * generation stops AT the end marker without emitting it. */
-		if (conv > 0) {
+		if ((piped ? turn : conv) > 0) {
 			k = chat_close(turnbuf, turnbuf_n, fmt);
 		} else {
 			k = chat_turn(turnbuf, turnbuf_n, fmt, "system", sys);
@@ -1022,7 +1036,7 @@ int main(int argc, char **argv)
 		 * keeps its rule below: the marker if the prompt has one, the
 		 * front of the prompt if not.
 		 */
-		if (cc.img_pending && (conv > 0 || cc.img_slash)) {
+		if (!piped && cc.img_pending && (conv > 0 || cc.img_slash)) {
 			size_t un = strlen(line) + 16;
 			char *u = malloc(un);
 
@@ -1053,9 +1067,9 @@ int main(int argc, char **argv)
 	 * seen puts it -- and it says so rather than doing it quietly.
 	 */
 	n_img_at = -1;
-	if (img_embd && (interactive ? cc.img_pending : turn == 0)) {
+	if (img_embd && (interactive && !piped ? cc.img_pending : turn == 0)) {
 		/* a BOS only at the start of a conversation */
-		int bos = interactive && conv > 0 ? 0 : add_bos;
+		int bos = interactive && !piped && conv > 0 ? 0 : add_bos;
 
 		const char *mk = strstr(feed, "<image>");
 
@@ -1087,7 +1101,7 @@ int main(int argc, char **argv)
 		}
 	} else {
 		n_ids = tokenizer_encode(m.tk, feed,
-					 (interactive ? conv : turn) == 0
+					 (interactive && !piped ? conv : turn) == 0
 					 ? add_bos : 0, ids, max_ids);
 	}
 	/* a loaded conversation too long to tokenize: drop it, keep going */
@@ -1139,11 +1153,16 @@ int main(int argc, char **argv)
 	{
 		int used = st->pos + n_ids +
 			   (int)(n_img_at >= 0 ? img_tok : 0);
-		int want = interactive && !n_gen_set ? 16 : n_gen;
+		int want = interactive && !piped && !n_gen_set ? 16 : n_gen;
 
-		n_gen_turn = interactive && !n_gen_set
+		n_gen_turn = interactive && !piped && !n_gen_set
 			   ? st->n_ctx - used - 1 : n_gen;
 		if (used + want >= st->n_ctx) {
+			if (piped) {
+				printf("\n[the %d token context is full -- /quit and start again]\n",
+				       st->n_ctx);
+				break;
+			}
 			if (interactive && conv > 0) {
 				printf("[the %d token context is full; starting "
 				       "a new conversation, the model stays "
@@ -2006,7 +2025,8 @@ next:
 		if (interactive) {
 			if (stop_reply)
 				printf("\n[stopped]");
-			else if (!n_gen_set && produced >= n_gen_turn)
+			else if (!piped && !n_gen_set &&
+				 produced >= n_gen_turn)
 				printf("\n[the context is full; the next message "
 				       "starts a new conversation]");
 			printf("\n[%d tok, %.1f tok/s, %d/%d context]\n",
@@ -2098,7 +2118,7 @@ next:
 		if (spec_on) {
 			/* the pass accounting is a board log's; a turn in a
 			 * conversation ended on its tok/s line above */
-			if (charsiu_diag())
+			if (charsiu_diag() || piped)
 				llama_spec_report(&spec, stdout);
 			llama_spec_free(&spec);
 			spec_on = 0;
