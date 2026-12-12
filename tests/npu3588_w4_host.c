@@ -126,6 +126,9 @@ static void act_row(const float *x, unsigned k, int8_t *q1, struct charsiu_act *
 	a->nb = (int)((k + 31) / 32);
 	a->q1 = q1;
 	a->npu_ok = 1;
+	/* llama.c's s->act splits outliers by this policy, and so does a
+	 * batched call's own quantising (npu3588.c q1_items) */
+	a->osplit = npu_osplit_on();
 	charsiu_act_q1(a);
 }
 

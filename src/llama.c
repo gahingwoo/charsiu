@@ -3214,10 +3214,12 @@ static void matvec_again(struct llama_state *s, const struct gguf_tensor *w,
 	 */
 	if (nt && !nt->q)
 		nt = NULL;
-	if (nt)
+	if (nt) {
 		act_q1_timed(a);
-	else
+		npu_outlier_prepare((struct npu_tensor *)nt, (unsigned)a->no, a->oi);
+	} else {
 		act_blocks_timed(a);
+	}
 
 	if (g_pool.n <= 1) {
 		if (nt) {
@@ -5355,6 +5357,9 @@ static int mem_budget(struct llama_state *s)
 		s->pool.release |= p.release;
 		if (p.release && r88 && !cf)
 			setenv("CHARSIU_NPU3588_CPU_FRAC", "0", 1);
+		/* the split's float half reads the host codes this frees */
+		if (p.release && r88)
+			npu_osplit_off("the memory plan frees the host codes");
 		break;
 	default:
 		break;
@@ -5577,6 +5582,14 @@ struct llama_state *llama_state_new(const struct llama_model *m, int n_ctx)
 				maxn, m->n_layer * 7 + 1);
 		}
 	}
+
+	/*
+	 * The int8 activation's outliers go to a float half (charsiu_act's
+	 * osplit) wherever that half is added back: the CPU reference and the
+	 * RK3588 backend. Never with the RK3576 device open, whose int8 paths
+	 * multiply q1 and nothing else.
+	 */
+	s->act.osplit = npu_osplit_on() && !s->pool.dev;
 
 	if (!s->kcache || !s->vcache || !s->x || !s->xb || !s->xb2 || !s->hb ||
 	    !s->hb2 || !s->q || !s->k || !s->v || !s->att || !s->logits) {

@@ -274,6 +274,10 @@ struct npu3588 {
 	int8_t *q1;                          /* matmul: rows of q1 */
 	size_t q1cap;
 	float *d1;
+	/* matmul: each row's split outliers (charsiu_act's osplit), OMAX a row */
+	unsigned char *ono;
+	int *ooi;
+	float *oov;
 	int32_t *acc;                        /* a member after another, m x np each */
 	size_t acccap;
 	size_t accoff[NPU3588_GROUP_MAX];    /* where each member of the last round starts */
@@ -1315,6 +1319,9 @@ void npu3588_close(struct npu3588 *r)
 	free(r->q1);
 	free(r->pend);
 	free(r->d1);
+	free(r->ono);
+	free(r->ooi);
+	free(r->oov);
 	free(r->acc);
 	free(r);
 }
@@ -3871,6 +3878,8 @@ int npu3588_matvec(struct npu3588 *r, const struct npu_tensor *t,
 	} else {
 		dequant_row(e, r->acc, a->d1, y);
 	}
+	npu_outlier_prepare((struct npu_tensor *)t, (unsigned)a->no, a->oi);
+	npu_outlier_add(t, (unsigned)a->no, a->oi, a->ov, y, 0, t->n);
 	r->fuse_now = 0;
 	r->calls++;
 	r->rows++;
@@ -3938,6 +3947,10 @@ unsigned npu3588_matvec_group(struct npu3588 *r, const struct npu_tensor *const 
 		for (unsigned j = 0; j < np; j++) {
 			if (!ps[j]->w4)
 				dequant_row(ps[j], r->acc + r->accoff[j], a->d1, ys[pi[j]]);
+			npu_outlier_prepare((struct npu_tensor *)ps[j]->t,
+					    (unsigned)a->no, a->oi);
+			npu_outlier_add(ps[j]->t, (unsigned)a->no, a->oi, a->ov,
+					ys[pi[j]], 0, ps[j]->t->n);
 			done |= 1u << pi[j];
 		}
 		r->calls += np;
@@ -3958,6 +3971,20 @@ static int q1_room(struct npu3588 *r, size_t stride)
 		if (!nq || !nd)
 			return -1;
 		r->q1cap = (size_t)NPU3588_MMAX * stride;
+	}
+	if (!r->ono) {
+		r->ono = calloc(NPU3588_MMAX, sizeof(*r->ono));
+		r->ooi = calloc((size_t)NPU3588_MMAX * CHARSIU_ACT_OMAX, sizeof(*r->ooi));
+		r->oov = calloc((size_t)NPU3588_MMAX * CHARSIU_ACT_OMAX, sizeof(*r->oov));
+		if (!r->ono || !r->ooi || !r->oov) {
+			free(r->ono);
+			free(r->ooi);
+			free(r->oov);
+			r->ono = NULL;
+			r->ooi = NULL;
+			r->oov = NULL;
+			return -1;
+		}
 	}
 	return 0;
 }
@@ -3987,8 +4014,12 @@ static void q1_items(void *v, uint64_t i0, uint64_t n)
 		a.nb = (int)((c->k + 31) / 32);
 		a.q1 = c->r->q1 + (size_t)y * c->stride;
 		a.npu_ok = 1;
+		a.osplit = npu_osplit_on();
 		charsiu_act_q1(&a);
 		c->r->d1[y] = a.d1;
+		c->r->ono[y] = (unsigned char)a.no;
+		memcpy(c->r->ooi + (size_t)y * CHARSIU_ACT_OMAX, a.oi, sizeof(a.oi));
+		memcpy(c->r->oov + (size_t)y * CHARSIU_ACT_OMAX, a.ov, sizeof(a.ov));
 	}
 }
 
@@ -3998,6 +4029,52 @@ static void q1_rows(struct npu3588 *r, const float *X, unsigned k, size_t stride
 	struct q1_ctx c = { r, X, k, r0, stride };
 
 	charsiu_parallel_for(q1_items, &c, mc);
+}
+
+/*
+ * THE SPLIT'S FLOAT HALF for a batched round: row y of member j gets
+ * W[:, oi] * ov for the outliers q1_items took out of row y. The device
+ * multiplied zeros there, so this is what makes the round npu_matvec's
+ * answer again. A row with none costs one byte read.
+ */
+struct ofix_ctx {
+	const struct npu3588 *r;
+	struct r88_ent *const *es;
+	float *const *ys;        /* member j's Y, already at row r0 */
+	unsigned mc;
+};
+
+static void ofix_items(void *v, uint64_t i0, uint64_t n)
+{
+	const struct ofix_ctx *c = v;
+
+	for (uint64_t it = i0; it < i0 + n; it++) {
+		unsigned j = (unsigned)(it / c->mc), y = (unsigned)(it % c->mc);
+		const struct r88_ent *e = c->es[j];
+
+		if (!c->r->ono[y])
+			continue;
+		npu_outlier_add(e->t, c->r->ono[y], c->r->ooi + (size_t)y * CHARSIU_ACT_OMAX,
+				c->r->oov + (size_t)y * CHARSIU_ACT_OMAX,
+				c->ys[j] + (size_t)y * e->t->n, 0, e->t->n);
+	}
+}
+
+static void ofix_rows(const struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
+		      float *const *ys, unsigned mc)
+{
+	struct ofix_ctx c = { r, es, ys, mc };
+	unsigned any = 0;
+
+	for (unsigned y = 0; y < mc; y++) {
+		any |= r->ono[y];
+		/* the columns, here and not on the pool: it writes the tensor */
+		for (unsigned j = 0; j < ne && r->ono[y]; j++)
+			npu_outlier_prepare((struct npu_tensor *)es[j]->t, r->ono[y],
+					    r->ooi + (size_t)y * CHARSIU_ACT_OMAX);
+	}
+	if (any)
+		charsiu_parallel_for(ofix_items, &c, (uint64_t)ne * mc);
 }
 
 /*
@@ -4082,6 +4159,7 @@ int npu3588_matmul(struct npu3588 *r, const struct npu_tensor *t,
 		}
 		if (!r->fuse_now)
 			deq_rows(r, &e, 1, &yr, mc);
+		ofix_rows(r, &e, 1, &yr, mc);
 		r->fuse_now = 0;
 		r->rows += mc;
 	}
@@ -4137,6 +4215,7 @@ unsigned npu3588_matmul_group(struct npu3588 *r, const struct npu_tensor *const 
 			}
 			if (!r->fuse_now)
 				deq_rows(r, ps, np, yr, mc);
+			ofix_rows(r, ps, np, yr, mc);
 			r->fuse_now = 0;
 		}
 		r->rows += (unsigned long)mc * ne;
@@ -4237,6 +4316,7 @@ int npu3588_group_end(struct npu3588 *r)
 	}
 	if (!r->pend_fuse)
 		deq_rows(r, r->pend->es, ne, r->pend_ys, mc);
+	ofix_rows(r, r->pend->es, ne, r->pend_ys, mc);
 	r->fuse_now = 0;
 	r->rows += (unsigned long)mc * ne;
 	r->calls += ne;
