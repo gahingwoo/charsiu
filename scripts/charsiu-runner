@@ -214,9 +214,12 @@ yes|1|true|on)
 	env_default CHARSIU_NPU 1
 	env_default CHARSIU_NPU_QUANT 1
 	if [ "$(charsiu_soc)" = rk3588 ]; then
-		# The RK3588 backend is w8a8 and refuses int4; three cores were
-		# exact on a TaishanPi 4M and faster than one (docs/rk3588-day-one.md).
-		env_default CHARSIU_NPU_W4V 0
+		# CHARSIU_NPU_W4V is left unset here: the runtime picks the
+		# weights (llama.c, r88_weights_auto) -- int4 (W4A8) for a model
+		# validated on it with its step table beside it, int8 (w8a8) for
+		# every other, and says which on stderr. CHARSIU_NPU3588_W4=0
+		# forces int8, =1 int4. Three cores were exact on a TaishanPi 4M
+		# and faster than one (docs/rk3588-day-one.md).
 		env_default CHARSIU_NPU3588_CORES 3
 	else
 		env_default CHARSIU_NPU_W4V 1
@@ -362,7 +365,8 @@ if [ "$BENCH" = 1 ]; then
 	printf '\n  charsiu bench: %s\n' "$(basename "$MODEL")"
 	printf '  %s, %s threads, context %s\n\n' \
 	       "$(case "$NPU" in
-		  yes|1|true|on) [ "$(charsiu_soc)" = rk3588 ] && echo "NPU w8a8" \
+		  yes|1|true|on) [ "$(charsiu_soc)" = rk3588 ] \
+				 && echo "NPU (the weights line below says int4 or int8)" \
 				 || echo "NPU int4" ;;
 		  *) echo "CPU" ;; esac)" \
 	       "$THREADS" "$CTX"

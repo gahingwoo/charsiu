@@ -170,7 +170,9 @@ echo "ok  a symlinked model has its target's size; the mark holds from inside th
 # ---- what is recommended, by SoC and RAM
 rec() { CHARSIU_SOC=$1 CHARSIU_RAM_MB=$2 sh "$G" | grep '\[recommended\]' | awk '{print $1}' | tr '\n' ' '; }
 r=$(rec rk3588 7800); [ "$r" = "llama3.2-1b-q8 qwen3-0.6b-q8 qwen3-1.7b-q8 " ] || fail "rk3588 8 GB: $r"
-r=$(rec rk3588 3900); [ "$r" = "llama3.2-1b-q8 qwen3-0.6b-q8 qwen3-1.7b-q4 " ] || fail "rk3588 4 GB: $r"
+# the 1.7B q8 runs int4 (W4A8) there with its step table: 2693 MB peak (r486),
+# so it fits a 4 GB board (it was the q4 there at w8a8)
+r=$(rec rk3588 3900); [ "$r" = "llama3.2-1b-q8 qwen3-0.6b-q8 qwen3-1.7b-q8 " ] || fail "rk3588 4 GB: $r"
 r=$(rec rk3576 3900); [ "$r" = "llama3.2-1b-q8 qwen3-0.6b-q8 qwen3-1.7b-q8 " ] || fail "rk3576 4 GB: $r"
 r=$(rec rk3576 2800); [ "$r" = "llama3.2-1b-q8 qwen3-0.6b-q8 qwen3-1.7b-q4 " ] || fail "rk3576 3 GB: $r"
 r=$(rec rk3576 1900); [ "$r" = "qwen3-0.6b-q8 " ] || fail "rk3576 2 GB: $r"

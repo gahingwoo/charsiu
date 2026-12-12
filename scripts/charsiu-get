@@ -109,9 +109,9 @@ qwen2.5-coder-1.5b-q4|bartowski/Qwen2.5-Coder-1.5B-Instruct-GGUF|Qwen2.5-Coder-1
 phi3.5-mini-q4|bartowski/Phi-3.5-mini-instruct-GGUF|Phi-3.5-mini-instruct-Q4_0.gguf|2082|3.8B; check the card has room
 smollm3-3b-q4|unsloth/SmolLM3-3B-GGUF|SmolLM3-3B-Q4_0.gguf|1728|3B, reasoning, 65K context
 qwen3-0.6b-q4|ggml-org/Qwen3-0.6B-GGUF|Qwen3-0.6B-Q4_0.gguf|410|0.6B that reasons in <think>; smallest of the new ones
-qwen3-0.6b-q8|ggml-org/Qwen3-0.6B-GGUF|Qwen3-0.6B-Q8_0.gguf|768|same, at eight bits; both NPUs make better weights from it than from the q4, same speed
+qwen3-0.6b-q8|ggml-org/Qwen3-0.6B-GGUF|Qwen3-0.6B-Q8_0.gguf|768|same, at eight bits; both NPUs make better weights from it than from the q4; int4 on the RK3588 too, 1.3x the decode
 qwen3-1.7b-q4|unsloth/Qwen3-1.7B-GGUF|Qwen3-1.7B-Q4_0.gguf|1008|answers better than the 0.6B, and runs slower
-qwen3-1.7b-q8|unsloth/Qwen3-1.7B-GGUF|Qwen3-1.7B-Q8_0.gguf|1750|same, at eight bits; better on the RK3588 at the same speed, 3.5 GB to run there
+qwen3-1.7b-q8|unsloth/Qwen3-1.7B-GGUF|Qwen3-1.7B-Q8_0.gguf|1750|same, at eight bits; int4 on the RK3588 with its step table, 1.5x the decode, 2.7 GB to run there
 qwen3-4b-q4|unsloth/Qwen3-4B-Instruct-2507-GGUF|Qwen3-4B-Instruct-2507-Q4_0.gguf|2266|4B, answers straight out with no <think>; check the card has room
 gemma3-270m-q8|unsloth/gemma-3-270m-it-GGUF|gemma-3-270m-it-Q8_0.gguf|279|tiny, and it still answers
 gemma3-1b-q4|unsloth/gemma-3-1b-it-GGUF|gemma-3-1b-it-Q4_0.gguf|689|32K context on a 512 sliding window
@@ -138,8 +138,10 @@ BAD
 # WHAT TO RECOMMEND, BY SoC AND RAM.
 #
 # charsiu re-quantises what it loads, so a Q4_0 file is rounded twice. On the
-# RK3588 (int8 weights) a Q8_0 file is better at the same speed for every model
-# measured (README, RK3588). On the RK3576 (int4) with the ACLIP step table
+# RK3588 with int8 weights a Q8_0 file is better at the same speed for every
+# model measured (README, RK3588), and Qwen3-0.6B and Qwen3-1.7B from their
+# Q8_0 files run int4 weights (W4A8) there with the step table: decode 34.7 ->
+# 44.8 and 14.6 -> 21.3 tok/s, ppl +7.5% and +2.6% against w8a8 (r486). On the RK3576 (int4) with the ACLIP step table
 # beside the file, the Q8_0 file is the better source for all three: desk ppl
 # on long/long2/heldout3, Q4_0+table vs Q8_0+table, Qwen3-0.6B 53.5/106.4/44.4
 # vs 44.2/79.5/37.9, Qwen3-1.7B 23.9/52.1/27.9 vs 21.9/47.5/26.9, Llama-3.2-1B
@@ -150,6 +152,10 @@ BAD
 # file. Half a gigabyte is left for the system. Measured:
 #   RK3588 Q8_0  about 2x    (1.7B 1750 MiB -> 3463-3486 MB, r466;
 #                             1B 1260 MiB -> about 2530 MB)
+#   RK3588 Qwen3 0.6B/1.7B Q8_0 with the step table (int4 weights, W4A8):
+#                about 1.6x  (1.7B 1750 MiB -> 2693 MB, 0.6B 768 MiB ->
+#                             1054 MB, r486); charsiu-get fetches the table
+#                             with the file, so this is the default there
 #   RK3588 Q4_0  about 2.7x  (1.7B 1008 MiB -> 2748 MB, r446): int8 weights
 #                             from an int4 file are twice the file's size
 #   RK3576 Q4_0  about 1.9x  (1.7B 1008 MiB -> 1934 MB, r454)
@@ -188,6 +194,8 @@ RAM_SPARE=512
 need_mb() {
 	case "$SOC:${2:-}" in
 	rk3588:*-q4*|rk3588:*[Qq]4_*) echo $(( $1 * 11 / 4 )) ;;
+	rk3588:qwen3-0.6b-q8|rk3588:qwen3-1.7b-q8|rk3588:Qwen3-0.6B-Q8_0.gguf|rk3588:Qwen3-1.7B-Q8_0.gguf)
+		echo $(( $1 * 8 / 5 )) ;;
 	rk3576:*-q8*|rk3576:*[Qq]8_*) echo $(( $1 * 3 / 2 )) ;;
 	*) echo $(( $1 * 2 )) ;;
 	esac
@@ -228,13 +236,15 @@ board_line() {
 
 REC=$(rec_fit)
 
-# INT4 STEP TABLES. On the RK3576 int4 path charsiu chooses each row's int4
+# INT4 STEP TABLES. On the int4 paths charsiu chooses each row's int4
 # step by its error under calibration activations when <model>.gguf.aclip is
 # beside the model and was recorded on that exact file (its header carries the
 # md5; charsiu declines a table for any other file out loud). The search is
 # done once on a desk; the table is its answer, so the board stages as fast as
 # it does without one. These are the zoo files a table is published for.
-# Missing or unreachable, the model runs with the plain steps.
+# Missing or unreachable, the model runs with the plain steps on the RK3576,
+# and with int8 weights (w8a8) on the RK3588, which takes int4 by default only
+# for Qwen3-0.6B and Qwen3-1.7B Q8_0 with their table (llama.c, r88_w4_models).
 #
 #   CHARSIU_ACLIP_URL   where the tables are (default: the charsiu release)
 #   CHARSIU_NPU_W4_ACLIP=0 at run time turns a fetched table off.
@@ -722,7 +732,8 @@ ZOOEOF
 	set -- "$@" "skip" "decide later; charsiu-get lists them all"
 	case "$SOC" in
 	rk3588) _why="On an RK3588 the q8 files give the NPU better weights than the
-q4 ones, at the same speed." ;;
+q4 ones. The Qwen3 q8 files run int4 there with their step table: 1.3x
+(0.6B) and 1.5x (1.7B) the decode, for 7.5% and 2.6% more ppl." ;;
 	rk3576) _why="On an RK3576 the 1.7B answers best in a chat; the 0.6B is the
 fast one. The q8 files give the NPU better weights than the q4 ones, at the
 same speed; a board short of memory gets the q4 instead." ;;
