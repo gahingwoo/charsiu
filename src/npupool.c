@@ -20,6 +20,9 @@
 #include <string.h>
 #include <errno.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <dirent.h>
+#include <fcntl.h>
 
 #include <time.h>
 
@@ -680,6 +683,112 @@ const char *charsiu_cache_path(const char *model, char *buf, size_t max)
 	base = base ? base + 1 : model;
 	snprintf(buf, max, "%s/%s.wq", dir, base);
 	return buf;
+}
+
+/*
+ * THE CACHE DIRECTORY HAS A CEILING. Every model the runner starts leaves
+ * its codes (.wq) and, on the RK3576, its packed slices (.wq.pk): 0.7 GB
+ * for Qwen3-0.6B, about 1.7 GB for the 1.7B. charsiu_cache_prune keeps the
+ * directory of `keep` under cap bytes by deleting whole models, least
+ * recently used first (mtime: charsiu_cache_touch marks a model used each
+ * time it is read), never `keep` itself. Returns the bytes left in the
+ * directory, or -1 if it could not be read.
+ *
+ * charsiu_cache_room says whether a model with no cache yet may write one:
+ * 0 when the filesystem would have less than `floor` bytes free after the
+ * worst case of `need` bytes, which is the case a full SD card makes.
+ */
+static int cache_name(const char *n)
+{
+	size_t l = strlen(n);
+
+	return (l > 3 && !strcmp(n + l - 3, ".wq")) ||
+	       (l > 6 && !strcmp(n + l - 6, ".wq.pk"));
+}
+
+/* the model stem of a cache file: its name without .wq or .wq.pk */
+static size_t cache_stem(const char *n)
+{
+	size_t l = strlen(n);
+
+	return l > 6 && !strcmp(n + l - 6, ".wq.pk") ? l - 3 : l;
+}
+
+long long charsiu_cache_prune(const char *keep, unsigned long long cap)
+{
+	char dir[1024], kname[512], path[1600];
+	const char *slash = strrchr(keep, '/');
+	long long total;
+
+	if (!slash || (size_t)(slash - keep) >= sizeof(dir))
+		return -1;
+	memcpy(dir, keep, (size_t)(slash - keep));
+	dir[slash - keep] = '\0';
+	snprintf(kname, sizeof(kname), "%s", slash + 1);
+	for (;;) {
+		DIR *d = opendir(dir);
+		struct dirent *de;
+		char oldest[512] = "";
+		time_t ot = 0;
+
+		if (!d)
+			return -1;
+		total = 0;
+		while ((de = readdir(d))) {
+			struct stat sb;
+
+			if (!cache_name(de->d_name))
+				continue;
+			snprintf(path, sizeof(path), "%s/%s", dir, de->d_name);
+			if (stat(path, &sb))
+				continue;
+			total += (long long)sb.st_size;
+			if (cache_stem(de->d_name) == strlen(kname) &&
+			    !strncmp(de->d_name, kname, strlen(kname)))
+				continue;
+			if (!*oldest || sb.st_mtime < ot) {
+				ot = sb.st_mtime;
+				snprintf(oldest, sizeof(oldest), "%.*s",
+					 (int)cache_stem(de->d_name), de->d_name);
+			}
+		}
+		closedir(d);
+		if ((unsigned long long)total <= cap || !*oldest)
+			return total;
+		snprintf(path, sizeof(path), "%s/%s", dir, oldest);
+		fprintf(stderr, "charsiu: weight cache over %llu MB, removing the "
+			"least recently used: %s\n", cap >> 20, oldest);
+		remove(path);
+		snprintf(path, sizeof(path), "%s/%s.pk", dir, oldest);
+		remove(path);
+	}
+}
+
+int charsiu_cache_room(const char *keep, unsigned long long need,
+		       unsigned long long floor)
+{
+	char dir[1024];
+	const char *slash = strrchr(keep, '/');
+	struct statvfs v;
+	unsigned long long avail;
+
+	if (!slash || (size_t)(slash - keep) >= sizeof(dir))
+		return 0;
+	memcpy(dir, keep, (size_t)(slash - keep));
+	dir[slash - keep] = '\0';
+	if (statvfs(dir, &v))
+		return 0;
+	avail = (unsigned long long)v.f_bavail * v.f_frsize;
+	return avail > need + floor;
+}
+
+void charsiu_cache_touch(const char *keep)
+{
+	char pk[1100];
+
+	utimensat(AT_FDCWD, keep, NULL, 0);
+	snprintf(pk, sizeof(pk), "%s.pk", keep);
+	utimensat(AT_FDCWD, pk, NULL, 0);
 }
 
 int charsiu_pool_stage_all(struct charsiu_npu_pool *p,

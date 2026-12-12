@@ -149,3 +149,83 @@ On the board:
 Part A (startup, 12 short runs) must show one text hash per model across
 off/cold/warm; part B (0.6B, five mix specs) gives decode, ppl and chat for
 each. SKIP_A=1 / SKIP_B=1 run one part.
+
+## r514 and round 3: startup
+
+r514 (codes cache only): text identical off / cold / warm; 0.6B staging warm
+3.1-3.4 s against 4.8 s off (quantise 1864 -> 186 ms), 1.7B 7.0-7.7 s against
+12.1 s (quantise 6923 -> 1837 ms). Mixes: no cheaper int8 spec kept the
+default's ppl ("half": +5% decode, chat 29/30 as the default, ppl 34.61 ->
+37.19); the default stays.
+
+### The two unexplained numbers
+
+- **0.6B: 1.4 s of "pack and upload" outside the parts.** The 0.6B's int8 mix
+  tensors are refused by the int4 device and staged on its int8 device
+  (`g->alt`, charsiu_npu_add recurses); that device's counters were not
+  printed. The 1.7B has no mix and its parts add up (5081 of 5127 ms). The
+  line now sums both devices and names the int8 device's share.
+- **1.7B: 1.8 s of "quantise" on a warm cache.** The code cache was read with
+  fread into freshly allocated memory: 870 MB copied, and r514's script
+  alternates two models (0.6B gguf + cache, 1.7B gguf + cache, about 3.6 GB)
+  on a 4 GB board, so the 1.7B's cache was read off the disk, not the page
+  cache. It is now mapped: a record's codes are a pointer into the file
+  (t->q_mapped), read only if something reads them.
+
+### What a warm start does now
+
+1. Codes cache mapped (desk, host reference path, 0.6B: warm staging 139 ->
+   5 ms; text and charsiu_ppl logits fnv64 d3500f85a4043552 unchanged).
+2. Packed cache `<model>.wq.pk`: per slice, the weight buffer's bytes and the
+   coefficient buffer's bytes, copied straight into the new buffers; no
+   unpacking, packing or coefficient build, and the codes are never touched,
+   so their pages are never read. Register streams are rebuilt (they hold
+   this run's addresses; 12 ms). Keyed by the code cache's header, the
+   executable's size and mtime, and a hash of the CHARSIU_ environment;
+   read only while the code cache is read, written whenever it is written;
+   a record that does not match its slice removes the file. Not
+   desk-testable (it lives inside add_slice); board part B checks it with
+   charsiu_ppl fnv64 none / writing / reading.
+
+Expected warm staging from r514's parts: 0.6B about BOs 0.27 + copy 0.3-0.4
++ the int8 device's share (its copy, not its packing) + scales, near 1 s;
+1.7B BOs 0.9 + copy 1.1 + scales, about 2-2.5 s. The rest is the buffer
+objects (0.4-0.6 ms each, 624 / 1626 of them).
+
+**Slabs not done.** Coefficient buffers are listed as job handles on the
+batched path, and a slab would put one handle in a job's list many times;
+whether rocket accepts that (the reservation lock of the same object twice)
+is a board question. Weight buffers are not listed, but each slice's weight
+buffer is synced once at staging with a whole-BO prep/fini, so a slab has to
+be written whole and finished once. Both are a next round once the parts
+show the buffer objects are what is left.
+
+### Placement, size, default
+
+- Where: `$XDG_CACHE_HOME/charsiu` or `~/.cache/charsiu`, `<model>.wq` and
+  `<model>.wq.pk`. About 1.1-1.2x the gguf in all: 0.6B ~0.36 + ~0.36 GB,
+  1.7B ~0.87 + ~0.87 GB.
+- Ceiling: CHARSIU_WCACHE_MAX_MB (default 4096). After each load the
+  directory is pruned to it, least recently used model first (mtime, touched
+  on every read), never the model in use (tests/cache_prune.c). A first start
+  writes the cache only if the filesystem keeps 1 GB free after it.
+- Default: ON in the runner on the RK3576 (`env_default CHARSIU_WCACHE 1`),
+  with one line on the start that writes it ("keeping this model's prepared
+  weights in ..., about N MB, once; CHARSIU_WCACHE=0 turns this off").
+
+Trade-off. For: every later start saves 1.5-2 s (0.6B) to 5-10 s (1.7B),
+the bytes reaching the NPU are the same, and a stale file can only be
+rebuilt, not used (header + per-record checks). Against: 0.7-1.7 GB of disk
+a model (up to 4 GB with the ceiling), a first start that is slower (r514
+cold 4.8 / 12.9-15.1 s, writing), SD card wear from those writes, and on a
+board with little free space the cache simply stays off. Off by default
+would leave the gain to the few who find the variable.
+
+### Board, round 3
+
+    make build/charsiu_run.aarch64 build/charsiu_ppl.aarch64
+    scp -O build/charsiu_run.aarch64 gahingwoo@<3M>:charsiu_run.port3576
+    scp -O build/charsiu_ppl.aarch64 gahingwoo@<3M>:charsiu_ppl.port3576
+    scp -O tests/board_startup_3576.sh tests/corpus/long.txt gahingwoo@<3M>:sq/
+    # on the board (sudo for part C, the dropped page cache):
+    sh ~/sq/board_startup_3576.sh 2>&1 | tee ~/startup-3576.txt

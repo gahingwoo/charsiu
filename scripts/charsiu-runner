@@ -224,6 +224,13 @@ yes|1|true|on)
 		env_default CHARSIU_NPU3588_CORES 3
 	else
 		env_default CHARSIU_NPU_W4V 1
+		# THE PREPARED WEIGHTS ARE KEPT (RK3576): codes and packed slices
+		# under ~/.cache/charsiu, about 1.2x the gguf, so a later start
+		# skips quantising and packing (r514: 0.6B 4.8 -> 3.1 s with the
+		# codes alone). Exact: the same bytes reach the NPU. Capped at
+		# CHARSIU_WCACHE_MAX_MB (4096), least recently used model first;
+		# CHARSIU_WCACHE=0 turns it off.
+		env_default CHARSIU_WCACHE 1
 	fi
 	# kslice writes BOTH, and they must match. See the note above.
 	env_default CHARSIU_NPU_KMAX "$KSLICE"
