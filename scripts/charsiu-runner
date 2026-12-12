@@ -174,7 +174,7 @@ fi
 [ -n "$RUN" ] || { echo "charsiu: charsiu_run not found" >&2; exit 1; }
 
 THREADS=$(ini_get run threads);  : "${THREADS:=4}"
-CTX=$(ini_get run context);      : "${CTX:=512}"
+CTX=$(ini_get run context);      : "${CTX:=2048}"
 CPUS=$(ini_get run cpus)
 NPU=$(ini_get npu enable);       : "${NPU:=yes}"
 KSLICE=$(ini_get npu kslice);    : "${KSLICE:=1024}"

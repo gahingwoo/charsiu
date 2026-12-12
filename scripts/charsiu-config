@@ -256,7 +256,7 @@ The next screen downloads one." "Continue"
 	esac
 	R=$(find_bin charsiu-runner)
 	[ -n "$R" ] || { ui_say "charsiu-runner is not installed. Reinstall charsiu."; return 0; }
-	ctx=$(ini_get run context); : "${ctx:=512}"
+	ctx=$(ini_get run context); : "${ctx:=2048}"
 	ui_clear
 	{
 		printf '%scharsiu%s  %s  on %s, remembers about %s words\n\n' \
@@ -416,7 +416,7 @@ page_settings() {
 	s_last=""
 	while :; do
 		m=$(active)
-		ctx=$(ini_get run context); : "${ctx:=512}"
+		ctx=$(ini_get run context); : "${ctx:=2048}"
 		st=$(ini_get ui start); : "${st:=menu}"
 		ns=$(npu_state)
 		ne=$(ini_get npu enable); nd=$(onoff "${ne:-yes}")
@@ -454,7 +454,7 @@ two, or for working around a problem the Doctor found." \
 }
 
 set_memory() {
-	c=$(ini_get run context); : "${c:=512}"
+	c=$(ini_get run context); : "${c:=2048}"
 	case "$c" in 512|1024|2048|4096) ;; *) c=Custom ;; esac
 	v=$(ui_pick -t "Conversation length" -d "$c" -o Choose -b Back \
 "How much of the conversation the model can see at once, in tokens
@@ -462,7 +462,7 @@ set_memory() {
 chats, and uses more of the board's memory." \
 		512    "about 380 words; quickest, least memory" \
 		1024   "about 770 words" \
-		2048   "about 1500 words" \
+		2048   "about 1500 words; the default" \
 		4096   "about 3000 words; check the board has memory to spare" \
 		Custom "type a number") || return 0
 	if [ "$v" = Custom ]; then
