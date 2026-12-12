@@ -85,8 +85,9 @@ fi
 # charsiu_conf_w, not charsiu_conf: ini_set writes to $CONF, and the readable
 # one can be /etc where this has no business writing.
 CONF=$(charsiu_conf_w 2>/dev/null || echo "")
+SAVE=
 if [ -n "$CHANNEL" ]; then
-	[ -n "$CONF" ] && ini_set update channel "$CHANNEL"
+	SAVE=1
 else
 	CHANNEL=$(ini_get update channel 2>/dev/null || echo "")
 	: "${CHANNEL:=stable}"
@@ -107,6 +108,10 @@ release) REF=$(newest_release)
 *)       echo "charsiu update: no channel called $CHANNEL. Try release, stable or dev." >&2
 	 exit 1 ;;
 esac
+# SAVED ONLY ONCE THE REF IS KNOWN: saved first, a release lookup that
+# failed offline said "Nothing was changed" and left channel = release,
+# and every plain `charsiu update` after it failed the same way.
+[ -n "$SAVE" ] && [ -n "$CONF" ] && ini_set update channel "$CHANNEL"
 
 if [ -z "$AUTO" ]; then
 	case "$(ini_get update auto 2>/dev/null || echo "")" in
