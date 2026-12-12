@@ -280,6 +280,7 @@ int main(void)
 	static const char *const frac[] = { "0", "0.35" };
 	static struct npu_tensor ts[sizeof(shapes) / sizeof(shapes[0])];
 	static struct npu_tensor qkv[3], gu[2], mixed[2], badgrp, uncert, fewbad, fewbad2;
+	static struct npu_tensor tail[4];
 	struct npu3588 *r;
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
@@ -314,6 +315,23 @@ int main(void)
 	build(&uncert, 128, 1024, 1, 1);
 	build(&fewbad, 3072, 1024, 1, 2);    /* 32 of 3072 rows uncertified */
 	build(&fewbad2, 1024, 3072, 1, 2);   /* 11 of 1024, three slices */
+	/*
+	 * CHARSIU_NPU_W4_GROUP_TAIL: group 1024 on a K it does not divide, the
+	 * last group short (Qwen3-4B's 2560 and 9728). The last K slice is
+	 * that group and carries its own step.
+	 */
+	setenv("CHARSIU_NPU_W4_GROUP_TAIL", "1", 1);
+	build(&tail[0], 640, 2560, 1, 0);    /* 1024 + 1024 + 512 */
+	build(&tail[1], 256, 9728, 1, 0);    /* nine slices + 512 */
+	build(&tail[2], 384, 2560, 1, 0);    /* a group with tail[0] */
+	build(&tail[3], 300, 1536, 1, 2);    /* 1024 + 512, ragged N, rows 5, 102, 199, 296 uncertified */
+	unsetenv("CHARSIU_NPU_W4_GROUP_TAIL");
+	for (unsigned i = 0; i < 4; i++)
+		if (!tail[i].packed || tail[i].kgroup != 1024) {
+			printf("  tail tensor %u: kgroup %llu, not a short last group of 1024\n",
+			       i, (unsigned long long)tail[i].kgroup);
+			return 1;
+		}
 	if (!qkv[2].packed || mixed[1].packed || !badgrp.packed || !uncert.packed) {
 		printf("  the group tensors did not build at the widths asked\n");
 		return 1;
@@ -360,6 +378,17 @@ int main(void)
 
 				grp(r, gb, 2, 2, 1, 3, "fewbad,up");
 				grp(r, gb, 2, 70, 2, 3, "fewbad,up");
+			}
+			for (unsigned i = 0; i < 4; i++) {
+				one(r, &tail[i], 2, 1, 0);
+				one(r, &tail[i], 9, 0, 0);
+				one(r, &tail[i], 70, 0, 0);
+			}
+			{
+				const struct npu_tensor *gt[2] = { &tail[0], &tail[2] };
+
+				grp(r, gt, 2, 2, 1, 3, "tail 2560 pair");
+				grp(r, gt, 2, 70, 2, 3, "tail 2560 pair");
 			}
 			one(r, &badgrp, 1, 1, 1);
 			one(r, &uncert, 1, 1, 1);

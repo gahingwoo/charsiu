@@ -441,6 +441,25 @@ zoo-kit:
 	chmod 755 $(ZOOKIT)/run-zoo-sweep.sh $(ZOOKIT)/chat_quality.sh
 	cd $(ZOOKIT) && sha256sum run-zoo-sweep.sh chat_quality.sh chat_quality.py chat_quality.txt long.txt > SHA256SUMS
 
+# Qwen3-4B W4A8 (and w8a8 if it fits) on the TaishanPi 4M, for the
+# same-model table against open_rknpu2_lm_infer (docs/qwen3-4b-notes.md).
+# The table, the two prompts and wiki.test.raw come from Q4B_DATA / WIKITEXT,
+# not from git.
+Q4BKIT ?= $(HOME)/Desktop/charsiu-rk3588-kit-q4b
+Q4B_DATA ?= $(HOME)/Desktop/charsiu-wf/q4b-data
+WIKITEXT ?= $(HOME)/Desktop/charsiu-models-src/wikitext-2-raw/wikitext-2-raw/wiki.test.raw
+rk3588-q4b-kit: $(BUILD)/charsiu_run.aarch64 $(BUILD)/charsiu_ppl.aarch64
+	rm -rf $(Q4BKIT) && mkdir -p $(Q4BKIT)
+	cp $(BUILD)/charsiu_run.aarch64 $(Q4BKIT)/charsiu_run
+	cp $(BUILD)/charsiu_ppl.aarch64 $(Q4BKIT)/charsiu_ppl
+	cp tools/rk3588_q4b.sh $(Q4BKIT)/run-q4b.sh
+	cp tests/corpus/long.txt tests/chat_quality.sh tests/chat_quality.py tests/chat_quality.txt $(Q4BKIT)/
+	cp $(Q4B_DATA)/Qwen3-4B-Q8_0.gguf.aclip $(Q4B_DATA)/prompts/p512.txt $(Q4B_DATA)/prompts/p3800.txt $(WIKITEXT) $(Q4BKIT)/
+	chmod 755 $(Q4BKIT)/run-q4b.sh
+	cd $(Q4BKIT) && sha256sum charsiu_run charsiu_ppl run-q4b.sh long.txt chat_quality.sh \
+		chat_quality.py chat_quality.txt Qwen3-4B-Q8_0.gguf.aclip p512.txt p3800.txt wiki.test.raw \
+		> SHA256SUMS
+
 # The RK3588 stream as text, one write a line, for diffing against another
 # encoder (tools/rk3588_rku_diff.sh). Links no device.
 $(BUILD)/rk3588_emit_dump: tools/rk3588_emit_dump.c src/job_rk3588.c | $(BUILD)
@@ -576,7 +595,7 @@ $(BUILD)/tokenizer_roundtrip: tools/tokenizer_roundtrip.c $(LLM) | $(BUILD)
 $(BUILD)/charsiu_serve.aarch64: tools/charsiu_serve.c $(LLM) | $(BUILD)
 	$(CROSS)gcc $(CFLAGS) -static -o $@ $^ -lm -lpthread
 
-test: $(BUILD)/pack_int4 $(BUILD)/reuse_key $(BUILD)/argmax_fused $(BUILD)/sample_fast $(BUILD)/spec_sample $(BUILD)/overlap_guard $(BUILD)/cpu_hold $(BUILD)/pack_stride $(BUILD)/even_ks $(BUILD)/pack_f16w $(BUILD)/pack_w8 $(BUILD)/patch_waddr $(BUILD)/softmax_half $(BUILD)/pack_f16run $(BUILD)/sentinel $(BUILD)/coef_scales $(BUILD)/fp16_plan $(BUILD)/fp16_regrow $(BUILD)/fp16_regrow_fuzz $(BUILD)/pack_groups $(BUILD)/pack2 $(BUILD)/axpy8 $(BUILD)/attn_two_thresholds $(BUILD)/dattn_exact $(BUILD)/attn_tile $(BUILD)/acc_index_check $(BUILD)/vattn_bench $(BUILD)/charsiu_run_scalar $(BUILD)/soc_guard $(BUILD)/rk3588_i32_host $(BUILD)/rk3588_pack_group $(BUILD)/rk3588_f16_host $(BUILD)/npu3588_host $(BUILD)/lattn_host $(BUILD)/npu3588_w4_host $(BUILD)/r88_w4_pick $(BUILD)/rk3588_gemm_bench_sim $(BUILD)/rk3588_w4_probe_sim $(BUILD)/act_q1_neon $(BUILD)/quant8_neon $(BUILD)/row_f32_neon $(BUILD)/sdot_exact $(BUILD)/act_blocks_neon $(BUILD)/lineedit_drive $(BUILD)/charsiu_run $(BUILD)/peer_gone $(BUILD)/npu_lock $(BUILD)/aclip_selfcal $(BUILD)/charsiu_calibrate $(BUILD)/mem_budget
+.PHONY: all board test clean rk3588-kit rk3588-w4-kit rk3588-w4ab-kit zoo-kit rk3588-q4b-kit
 #
 # THE WIDTH LAW, WHICH NOTHING RAN. tools/acc_index_check.c says of itself
 # that it ASSERTS the law rather than only printing it, and that it is the
@@ -845,7 +864,7 @@ $(BUILD)/even_ks: tests/even_ks.c src/kslice.h | $(BUILD)
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all board test clean rk3588-kit rk3588-w4-kit rk3588-w4ab-kit zoo-kit
+.PHONY: all board test clean rk3588-kit rk3588-w4-kit rk3588-w4ab-kit zoo-kit rk3588-q4b-kit
 
 # THE POOL'S OWN PRICE, a dispatch with nothing in it. Named charsiu_run_pool*
 # on the board so the shared board's lock check sees it.

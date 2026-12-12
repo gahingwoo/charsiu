@@ -649,7 +649,9 @@ static void wcache_setup(unsigned bits, uint64_t grp)
 	want.group = grp | (midrise_grid() ? (1ull << 63) : 0)
 			 | (npu_q_packed() ? (1ull << 62) : 0)
 			 | (charsiu_env_flag("CHARSIU_NPU_W4_GROUP_FIT", 0)
-			    ? (1ull << 61) : 0);
+			    ? (1ull << 61) : 0)
+			 | (charsiu_env_flag("CHARSIU_NPU_W4_GROUP_TAIL", 0)
+			    ? (1ull << 60) : 0);
 	{
 		char var[24];
 		int len;
@@ -1591,7 +1593,23 @@ int npu_tensor_build(struct npu_tensor *t, const struct gguf_tensor *w)
 		if (d > 1)
 			grp = d;
 	}
-	if (k % grp)
+	/*
+	 * CHARSIU_NPU_W4_GROUP_TAIL=1 (default 0, int4 only): keep the width
+	 * and let the LAST group be short, instead of one scale for the whole
+	 * row. Qwen3-4B is n_embd 2560 and n_ff 9728: at width 1024 six of its
+	 * seven projections and the head would otherwise be one scale a row,
+	 * and the RK3588 int4 arm refuses a row-wide group that spans more
+	 * than one K slice, so they would all run on the CPU.
+	 *
+	 * Who can read it: npu_matvec (the desk reference) and the RK3588
+	 * backend, whose last K slice is short and carries its own step
+	 * (scale[row * ceil(k / grp) + slice]). The RK3576 consumer cannot:
+	 * tensor_grouped() wants k % kgroup == 0, and npudev sends such a
+	 * tensor to the CPU and says so rather than read its scales as one a
+	 * row. In the weight cache key as bit 60.
+	 */
+	if (k % grp &&
+	    !(bits == 4 && charsiu_env_flag("CHARSIU_NPU_W4_GROUP_TAIL", 0)))
 		grp = k;
 	/*
 	 * AND THE SAME DISAGREEMENT AGAIN, ON THE OTHER SIDE OF bits.
