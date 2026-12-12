@@ -12,8 +12,10 @@
 # MODELDIR holds Qwen3-0.6B-Q8_0.gguf and Qwen3-1.7B-Q8_0.gguf (with their
 # .aclip tables beside them where the board has them: the runtime picks the
 # weights as the front door does). The kit directory (this script's) holds
-# charsiu_run (`make build/charsiu_run` on the desk) and long.txt
-# (tests/corpus/long.txt). REPS defaults to 3.
+# charsiu_run (`make build/charsiu_run` on the desk), long.txt
+# (tests/corpus/long.txt) and, for p3400, longcat.txt (tools/kit-p128/).
+# REPS defaults to 3. Six arms x three workloads x two models is about
+# 36 runs a rep; ARMS_OVERRIDE and LONG=0 cut it down.
 #
 # The SoC comes from /proc/device-tree/compatible; every arm gets the front
 # door's NPU environment for it (scripts/charsiu-runner), named here:
@@ -21,8 +23,8 @@
 #   RK3576  CHARSIU_NPU=1 CHARSIU_NPU_QUANT=1 CHARSIU_NPU_W4V=1
 #           CHARSIU_NPU_KMAX=1024 CHARSIU_NPU_W4_GROUP=1024
 #           CHARSIU_NPU_MAXN=262144 CHARSIU_COEF_ELEMS=65536
-# plus CHARSIU_DIAG=1 (the one lines below are diag lines), -t 4, --spec 0,
-# no taskset. Arms, every one naming CHARSIU_SCHED:
+# plus CHARSIU_DIAG=1 (the one lines below are diag lines), -t 4 (but the
+# *8 arms), --spec 0, -c 2048 (4096 for p3400), no taskset. Arms, every one naming CHARSIU_SCHED:
 #   fixed   CHARSIU_SCHED=0: today (CPU_FRAC 0.35, 0.25 under W4; the pool's
 #           n / (4 threads) chunks; the fast cluster by equal max clock)
 #   sched   CHARSIU_SCHED=1: all three pieces
@@ -32,10 +34,20 @@
 #           the searched CPU share alone (RK3588 only; the RK3576 has no
 #           runtime share, its CPU_FRAC is cut at the pack and r507 found it
 #           dead at the DDR wall)
+#   fixed8  fixed with -t 8 instead of -t 4
+#   sched8  sched with -t 8 instead of -t 4
+#           r510 (4M): -t 8 made 3842-token prompts 50-60% slower (0.6B 15.4
+#           -> 24.1-24.9 s, 4B 49.8 -> 77.8 s), almost all of it outside the
+#           long-prompt attention: pool threads on the A55s holding every
+#           other stage's barrier. sched8 asks whether chunks sized to each
+#           CPU's measured speed take that back; fixed8 is r510's arm.
 # Workloads, per model:
 #   dec   a short prompt, -n 128 --ignore-eos: decode tok/s
 #   p512  the first 2300 bytes of long.txt (about 512 Qwen3 tokens; the line
 #         says how many), -n 16: prompt ms
+#   p3400 when the kit has longcat.txt (tools/kit-p128/): its first 12513
+#         bytes, 3407 Qwen3 tokens, -n 16 -c 4096: the long prompt r510 lost
+#         at -t 8 (LONG=0 skips it)
 #
 # One line a run:
 #   REP MODEL WORK ARM TEXT-SHA prompt N tok in T ms ... gen N tok in T ms, R tok/s
@@ -55,6 +67,11 @@ RUN=$KIT/charsiu_run
 [ -f "$KIT/long.txt" ] || { echo "no $KIT/long.txt"; exit 2; }
 P512=$(head -c 2300 "$KIT/long.txt")
 PDEC="Explain in three paragraphs what a neural processing unit does."
+WORKS="dec p512"
+if [ "${LONG:-1}" = 1 ] && [ -f "$KIT/longcat.txt" ]; then
+	PLONG=$(head -c 12513 "$KIT/longcat.txt")
+	WORKS="$WORKS p3400"
+fi
 
 # SOC=rk3588|rk3576 in the environment skips the detection (a desk dry run)
 if [ -z "${SOC:-}" ]; then
@@ -64,11 +81,11 @@ if [ -z "${SOC:-}" ]; then
 fi
 if [ "${SOC:-}" = rk3588 ]; then
 	NPU="CHARSIU_NPU=1 CHARSIU_NPU_QUANT=1 CHARSIU_NPU3588_CORES=3"
-	ARMS="fixed sched chunk split"
+	ARMS="fixed sched chunk split fixed8 sched8"
 elif [ "${SOC:-}" = rk3576 ]; then
 	NPU="CHARSIU_NPU=1 CHARSIU_NPU_QUANT=1 CHARSIU_NPU_W4V=1 CHARSIU_NPU_KMAX=1024"
 	NPU="$NPU CHARSIU_NPU_W4_GROUP=1024 CHARSIU_NPU_MAXN=262144 CHARSIU_COEF_ELEMS=65536"
-	ARMS="fixed sched chunk"
+	ARMS="fixed sched chunk fixed8 sched8"
 else
 	echo "neither an RK3588 nor an RK3576"; exit 2
 fi
@@ -76,8 +93,8 @@ ARMS=${ARMS_OVERRIDE:-$ARMS}
 
 arm_env() {
 	case $1 in
-	fixed) echo "CHARSIU_SCHED=0" ;;
-	sched) echo "CHARSIU_SCHED=1" ;;
+	fixed|fixed8) echo "CHARSIU_SCHED=0" ;;
+	sched|sched8) echo "CHARSIU_SCHED=1" ;;
 	chunk) echo "CHARSIU_SCHED=1 CHARSIU_SCHED_SPLIT=0 CHARSIU_SCHED_TOPO=0" ;;
 	split) echo "CHARSIU_SCHED=1 CHARSIU_SCHED_CHUNK=0 CHARSIU_SCHED_TOPO=0" ;;
 	esac
@@ -114,20 +131,20 @@ for rep in $(seq "$REPS"); do
 	temps
 	for m in Qwen3-0.6B-Q8_0 Qwen3-1.7B-Q8_0; do
 		[ -f "$MD/$m.gguf" ] || { echo "skip $m: no $MD/$m.gguf"; continue; }
-		for w in dec p512; do
+		for w in $WORKS; do
 			for a in $ARMS; do
 				tag="$m-$w-$a-$rep"
-				if [ $w = dec ]; then
-					# shellcheck disable=SC2046
-					env $NPU CHARSIU_DIAG=1 $(arm_env $a) "$RUN" "$MD/$m.gguf" \
-						-n 128 -t 4 --spec 0 --ignore-eos -p "$PDEC" \
-						> "o-$tag.txt" 2> "e-$tag.txt"
-				else
-					# shellcheck disable=SC2046
-					env $NPU CHARSIU_DIAG=1 $(arm_env $a) "$RUN" "$MD/$m.gguf" \
-						-n 16 -t 4 --spec 0 --ignore-eos -p "$P512" \
-						> "o-$tag.txt" 2> "e-$tag.txt"
-				fi
+				t=4
+				case $a in *8) t=8 ;; esac
+				case $w in
+				dec)  n=128; c=2048; p=$PDEC ;;
+				p512) n=16; c=2048; p=$P512 ;;
+				*)    n=16; c=4096; p=$PLONG ;;
+				esac
+				# shellcheck disable=SC2046
+				env $NPU CHARSIU_DIAG=1 $(arm_env $a) "$RUN" "$MD/$m.gguf" \
+					-n $n -c $c -t $t --spec 0 --ignore-eos -p "$p" \
+					> "o-$tag.txt" 2> "e-$tag.txt"
 				dead "e-$tag.txt"
 				h=$(sed '/^\[load /,$d' "o-$tag.txt" | sha256sum | cut -c1-16)
 				l=$(grep -ho 'prompt [0-9]* tok in [0-9]* ms\|gen [0-9]* tok in [0-9]* ms, [0-9.]* tok/s' \
@@ -142,7 +159,7 @@ for rep in $(seq "$REPS"); do
 done
 echo "# text shas per model and workload, over every arm and rep:"
 for m in Qwen3-0.6B-Q8_0 Qwen3-1.7B-Q8_0; do
-	for w in dec p512; do
+	for w in $WORKS; do
 		n=$(grep "^$m $w " shas.txt | awk '{print $3}' | sort -u | wc -l)
 		[ "$n" -eq 0 ] && continue
 		if [ "$n" -eq 1 ]; then
