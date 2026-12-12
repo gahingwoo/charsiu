@@ -416,6 +416,17 @@ void charsiu_close(struct charsiu_device *dev)
 	free(dev);
 }
 
+size_t charsiu_bo_bytes_live, charsiu_bo_bytes_peak;
+
+void charsiu_bo_count(long long delta)
+{
+	size_t now = __atomic_add_fetch(&charsiu_bo_bytes_live, (size_t)delta,
+					__ATOMIC_RELAXED);
+
+	if (delta > 0 && now > __atomic_load_n(&charsiu_bo_bytes_peak, __ATOMIC_RELAXED))
+		__atomic_store_n(&charsiu_bo_bytes_peak, now, __ATOMIC_RELAXED);
+}
+
 int charsiu_bo_alloc(struct charsiu_device *dev, size_t size, struct charsiu_bo *bo)
 {
 	struct drm_rocket_create_bo req = { 0 };
@@ -437,6 +448,7 @@ int charsiu_bo_alloc(struct charsiu_device *dev, size_t size, struct charsiu_bo 
 	bo->dma_address = req.dma_address;
 	bo->size = size;
 	bo->map = map;
+	charsiu_bo_count((long long)size);
 	return 0;
 }
 
@@ -448,6 +460,7 @@ void charsiu_bo_free(struct charsiu_device *dev, struct charsiu_bo *bo)
 		return;
 	munmap(bo->map, bo->size);
 	bo->map = NULL;
+	charsiu_bo_count(-(long long)bo->size);
 	/*
 	 * And give the HANDLE back, which this did not do. rocket has no
 	 * DESTROY_BO of its own, so the generic GEM close is it, and without it

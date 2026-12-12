@@ -692,6 +692,14 @@ void charsiu_note_install(void);
 
 int charsiu_bo_alloc(struct charsiu_device *dev, size_t size, struct charsiu_bo *bo);
 void charsiu_bo_free(struct charsiu_device *dev, struct charsiu_bo *bo);
+/*
+ * Bytes of device buffer this process holds, live and at the most. A rocket
+ * GEM buffer is mapped with VM_PFNMAP, so neither VmRSS nor the OOM report's
+ * anon-rss shows it: these counters are the only place it is visible. The
+ * desk simulator's buffers count here too (src/npu3588.c, hw_alloc).
+ */
+extern size_t charsiu_bo_bytes_live, charsiu_bo_bytes_peak;
+void charsiu_bo_count(long long delta);
 
 /* Take CPU ownership before touching bo->map, and give it back before submitting.
  * These are the cache maintenance; skipping them returns stale data rather than

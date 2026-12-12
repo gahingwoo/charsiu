@@ -63,7 +63,7 @@ CROSS  ?= $(if $(wildcard $(BRCROSS)gcc),$(BRCROSS),)
 SRC    := src/regcmd.c src/device.c src/job.c
 LLM    := src/gguf.c src/tokenizer.c src/llama.c src/npuquant.c src/aclipcal.c \
           src/npudev.c src/npupool.c src/npufp16.c src/device.c src/job.c src/regcmd.c \
-          src/npu3588.c src/job_rk3588.c
+          src/npu3588.c src/job_rk3588.c src/membudget.c
 # THE SAME LIST WITHOUT llama.c, for one test that IS a llama.c translation
 # unit. tests/attn_two_thresholds.c includes src/llama.c so it can reach the
 # two static threshold functions and the gate that composes them, so llama.c
@@ -72,7 +72,7 @@ LLM    := src/gguf.c src/tokenizer.c src/llama.c src/npuquant.c src/aclipcal.c \
 # it tests would not rebuild it.
 LLMNOLL := src/gguf.c src/tokenizer.c src/npuquant.c src/aclipcal.c \
           src/npudev.c src/npupool.c src/npufp16.c src/device.c src/job.c src/regcmd.c \
-          src/npu3588.c src/job_rk3588.c
+          src/npu3588.c src/job_rk3588.c src/membudget.c
 
 all: $(BUILD)/emit_dump $(BUILD)/emit_job $(BUILD)/charsiu_run \
      $(BUILD)/charsiu_check $(BUILD)/charsiu_serve $(BUILD)/bench_batch \
@@ -448,6 +448,10 @@ $(BUILD)/rk3588_emit_dump: tools/rk3588_emit_dump.c src/job_rk3588.c | $(BUILD)
 
 # The SoC guard on fake sysfs trees: charsiu_open only on an rk3576,
 # charsiu_open_rk3588 only on an rk3588.
+# the memory budget's arithmetic and knobs (src/membudget.c), no model
+$(BUILD)/mem_budget: tests/mem_budget.c $(LLM) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ -lm -lpthread
+
 $(BUILD)/soc_guard: tests/soc_guard.c src/device.c | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^
 
@@ -572,7 +576,7 @@ $(BUILD)/tokenizer_roundtrip: tools/tokenizer_roundtrip.c $(LLM) | $(BUILD)
 $(BUILD)/charsiu_serve.aarch64: tools/charsiu_serve.c $(LLM) | $(BUILD)
 	$(CROSS)gcc $(CFLAGS) -static -o $@ $^ -lm -lpthread
 
-test: $(BUILD)/pack_int4 $(BUILD)/reuse_key $(BUILD)/argmax_fused $(BUILD)/sample_fast $(BUILD)/spec_sample $(BUILD)/overlap_guard $(BUILD)/cpu_hold $(BUILD)/pack_stride $(BUILD)/even_ks $(BUILD)/pack_f16w $(BUILD)/pack_w8 $(BUILD)/patch_waddr $(BUILD)/softmax_half $(BUILD)/pack_f16run $(BUILD)/sentinel $(BUILD)/coef_scales $(BUILD)/fp16_plan $(BUILD)/fp16_regrow $(BUILD)/fp16_regrow_fuzz $(BUILD)/pack_groups $(BUILD)/pack2 $(BUILD)/axpy8 $(BUILD)/attn_two_thresholds $(BUILD)/dattn_exact $(BUILD)/attn_tile $(BUILD)/acc_index_check $(BUILD)/vattn_bench $(BUILD)/charsiu_run_scalar $(BUILD)/soc_guard $(BUILD)/rk3588_i32_host $(BUILD)/rk3588_pack_group $(BUILD)/rk3588_f16_host $(BUILD)/npu3588_host $(BUILD)/lattn_host $(BUILD)/npu3588_w4_host $(BUILD)/r88_w4_pick $(BUILD)/rk3588_gemm_bench_sim $(BUILD)/rk3588_w4_probe_sim $(BUILD)/act_q1_neon $(BUILD)/quant8_neon $(BUILD)/row_f32_neon $(BUILD)/sdot_exact $(BUILD)/act_blocks_neon $(BUILD)/lineedit_drive $(BUILD)/charsiu_run $(BUILD)/peer_gone $(BUILD)/npu_lock $(BUILD)/aclip_selfcal $(BUILD)/charsiu_calibrate
+test: $(BUILD)/pack_int4 $(BUILD)/reuse_key $(BUILD)/argmax_fused $(BUILD)/sample_fast $(BUILD)/spec_sample $(BUILD)/overlap_guard $(BUILD)/cpu_hold $(BUILD)/pack_stride $(BUILD)/even_ks $(BUILD)/pack_f16w $(BUILD)/pack_w8 $(BUILD)/patch_waddr $(BUILD)/softmax_half $(BUILD)/pack_f16run $(BUILD)/sentinel $(BUILD)/coef_scales $(BUILD)/fp16_plan $(BUILD)/fp16_regrow $(BUILD)/fp16_regrow_fuzz $(BUILD)/pack_groups $(BUILD)/pack2 $(BUILD)/axpy8 $(BUILD)/attn_two_thresholds $(BUILD)/dattn_exact $(BUILD)/attn_tile $(BUILD)/acc_index_check $(BUILD)/vattn_bench $(BUILD)/charsiu_run_scalar $(BUILD)/soc_guard $(BUILD)/rk3588_i32_host $(BUILD)/rk3588_pack_group $(BUILD)/rk3588_f16_host $(BUILD)/npu3588_host $(BUILD)/lattn_host $(BUILD)/npu3588_w4_host $(BUILD)/r88_w4_pick $(BUILD)/rk3588_gemm_bench_sim $(BUILD)/rk3588_w4_probe_sim $(BUILD)/act_q1_neon $(BUILD)/quant8_neon $(BUILD)/row_f32_neon $(BUILD)/sdot_exact $(BUILD)/act_blocks_neon $(BUILD)/lineedit_drive $(BUILD)/charsiu_run $(BUILD)/peer_gone $(BUILD)/npu_lock $(BUILD)/aclip_selfcal $(BUILD)/charsiu_calibrate $(BUILD)/mem_budget
 #
 # THE WIDTH LAW, WHICH NOTHING RAN. tools/acc_index_check.c says of itself
 # that it ASSERTS the law rather than only printing it, and that it is the
@@ -611,6 +615,8 @@ test: $(BUILD)/pack_int4 $(BUILD)/reuse_key $(BUILD)/argmax_fused $(BUILD)/sampl
 	./$(BUILD)/soc_guard
 	./$(BUILD)/npu_lock
 	./$(BUILD)/aclip_selfcal
+	./$(BUILD)/mem_budget
+	CHARSIU_MEM_AVAIL_MB=1 ./$(BUILD)/mem_budget
 	./$(BUILD)/charsiu_calibrate --print-text | cmp - tests/corpus/calib.txt
 	./$(BUILD)/rk3588_i32_host
 	./$(BUILD)/rk3588_pack_group

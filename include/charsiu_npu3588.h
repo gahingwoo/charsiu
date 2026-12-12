@@ -136,6 +136,9 @@ int npu3588_group_end(struct npu3588 *r);
  * have. The time goes to the open column of the close() summary.
  */
 int npu3588_prepare(struct npu3588 *r, const struct npu_tensor *t);
+/* 1 while the backend still reads t->q after the pack (the CPU share, int4
+ * uncertified channels), so the host copy must stay; see src/membudget.c */
+int npu3588_host_reads(const struct npu3588 *r, const struct npu_tensor *t);
 /*
  * Give the device every weight slab the CPU has written and not given it yet
  * (CHARSIU_NPU3588_FUSE). The staging calls it once after npu3588_prepare of
