@@ -394,6 +394,24 @@ rk3588-w4-kit: $(BUILD)/rk3588_w4_probe.aarch64 $(BUILD)/rk3588_gemm_bench.aarch
 	chmod 755 $(W4KIT)/run-w4-probe.sh
 	cd $(W4KIT) && sha256sum rk3588_w4_probe rk3588_gemm_bench run-w4-probe.sh > SHA256SUMS
 
+# W4A8 decode (CHARSIU_NPU3588_W4) against w8a8 on the TaishanPi 4M
+# (tools/rk3588_w4_ab.sh), in one directory: the two binaries, the script,
+# long.txt, the chat-quality check and the two Qwen3 Q8_0 step tables. The
+# models are not copied.
+W4ABKIT ?= $(HOME)/Desktop/charsiu-rk3588-kit-w4ab
+ACLIP_DIR ?= $(HOME)/Desktop/charsiu-wf/r76-ship-data/release-aclip-1
+rk3588-w4ab-kit: $(BUILD)/charsiu_run.aarch64 $(BUILD)/charsiu_ppl.aarch64
+	rm -rf $(W4ABKIT) && mkdir -p $(W4ABKIT)
+	cp $(BUILD)/charsiu_run.aarch64 $(W4ABKIT)/charsiu_run
+	cp $(BUILD)/charsiu_ppl.aarch64 $(W4ABKIT)/charsiu_ppl
+	cp tools/rk3588_w4_ab.sh $(W4ABKIT)/run-w4-ab.sh
+	cp tests/corpus/long.txt tests/chat_quality.sh tests/chat_quality.py tests/chat_quality.txt $(W4ABKIT)/
+	cp $(ACLIP_DIR)/Qwen3-0.6B-Q8_0.gguf.aclip $(ACLIP_DIR)/Qwen3-1.7B-Q8_0.gguf.aclip $(W4ABKIT)/
+	chmod 755 $(W4ABKIT)/run-w4-ab.sh
+	cd $(W4ABKIT) && sha256sum charsiu_run charsiu_ppl run-w4-ab.sh long.txt chat_quality.sh \
+		chat_quality.py chat_quality.txt Qwen3-0.6B-Q8_0.gguf.aclip Qwen3-1.7B-Q8_0.gguf.aclip \
+		> SHA256SUMS
+
 # The RK3588 stream as text, one write a line, for diffing against another
 # encoder (tools/rk3588_rku_diff.sh). Links no device.
 $(BUILD)/rk3588_emit_dump: tools/rk3588_emit_dump.c src/job_rk3588.c | $(BUILD)
@@ -754,7 +772,7 @@ $(BUILD)/even_ks: tests/even_ks.c src/kslice.h | $(BUILD)
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all board test clean rk3588-kit rk3588-w4-kit
+.PHONY: all board test clean rk3588-kit rk3588-w4-kit rk3588-w4ab-kit
 
 # THE POOL'S OWN PRICE, a dispatch with nothing in it. Named charsiu_run_pool*
 # on the board so the shared board's lock check sees it.
