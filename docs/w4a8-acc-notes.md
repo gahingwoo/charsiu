@@ -152,7 +152,7 @@ measured +4..10% on 0.6B but broke 1.7B on heldout3, so it stays off; the
 code (ROT, rotated calibration, ACLIP_ROT) is kept for the record and for
 a per-model decision.
 
-## What is still needed to wire int4 decode into src/npu3588.c
+## What wiring int4 decode into src/npu3588.c needed (done: next section)
 
 1. **Accept int4 tensors.** `npu3588_refuses` refuses `t->packed` and
    `kgroup != k`. Accept packed with `kgroup == r->kslice` (1024) and keep
@@ -203,6 +203,115 @@ output weights would mean rotating the residual stream, which the GGUF does
 not have. A shipped table for a rotated model must carry the rotation in its
 header; today a table has no such field and ACLIP_ROT is an assertion by the
 caller.
+
+## Wired: CHARSIU_NPU3588_W4 (branch wf/w4a8-wire)
+
+2026-12-12, desk only; nothing below has run on a board.
+
+`CHARSIU_NPU3588_W4=1` (default 0) lets the RK3588 backend take int4
+tensors (`CHARSIU_NPU_W4V=1`) on the int4 x int4 arm. The int8 ones
+(`CHARSIU_NPU_INT8_LAYERS`) stay on the int8 arm. Without the knob, W4V
+still keeps the backend shut, as before. Every item of the list above is
+done:
+
+1. An int4 tensor is accepted when its scale group is the K slice (1024), or
+   when the whole row is one group and one slice. Any other group stays on
+   the CPU. Rotation and `CHARSIU_NPU_OUT8` are refused for int4.
+2. Packing: groups of 64 kernels per slice, K padded to 128. The bytes are
+   charsiu's packed row with the nibbles swapped (hh order, r479).
+   `CHARSIU_NPU3588_PACK_REF=1` packs through `rk3588_w4_pack_weights`
+   instead. Core shares, tiles and the CPU share are cut in groups of 64.
+3. Activation: each token becomes two nibble rows (hi, lo). They go on the
+   width, padded to 4, with h = 1. This is the cube the probe ran for decode
+   and for 64-token chunks, whatever `LAYOUT`/`DECODE_H` say for int8. Under
+   the knob a batched job holds 64 tokens (128 rows), int8 rounds included.
+4. Recombine, per channel and slice: `16 hi + lo + 8 wsum4[s][n]`, then
+   npu_matvec's double expression in slice order. The NEON form uses
+   mul+add (no FMA), so it gives the same bits. This runs straight into Y in
+   the decode, batched and prompt-pipeline paths. The CPU share
+   (`CPU_FRAC`) has an int4 dot (nibble unpack + SDOT or smull) and the same
+   formula, so it stays on under W4.
+5. Output is always int16. Every (channel, slice) kernel is certified by
+   `rk3588_w4_bound_ok` at pack time. A channel that fails is packed as zero
+   codes, so the NPU computes 0 there, inside int16. The CPU then recomputes
+   that channel after every round with npu_matvec's expression, in all three
+   paths. A tensor with more than one failing channel in 64 stays on the CPU
+   whole. With the ACLIP tables: 0.6B Q8_0 has no failing kernel. 1.7B Q8_0
+   has exactly one tensor with failures, blk.2.ffn_up.weight: 2 kernels
+   fail, both in one channel of 6144. A first version refused that whole tensor, which put
+   a 6 MB int4 matvec on the CPU every token. Each case prints one line on
+   stderr, and the report counts both kinds.
+6. A group that mixes widths runs as two rounds, one per width
+   (`npu3588_matvec_group`, `_matmul_group`). The async entry
+   (`group_begin`) takes the first member's width; the caller computes the
+   others on the CPU. On the recommended config no group is mixed: q/k/v and
+   gate/up share a width in every block. The report counts the extra rounds
+   (0 on both models).
+7. The weight cache is not touched (mixed models already turn it off; the
+   kit sets `CHARSIU_NO_WCACHE=1` on both arms).
+
+Prefill is W4 as well, so there is no second copy of the weights. KDIAG and
+FUSE are off for int4 rounds; both are opt-in and off by default anyway.
+
+### Exactness (desk)
+
+`tests/npu3588_w4_host.c` is in `make test`, run twice (default; and
+PACK_REF + NEON=0 + no SDOT). It covers Qwen3-0.6B shapes, a 20480-wide
+slab, ragged N, K below a slice, M up to 130, groups including mixed widths,
+the async pair, 1 and 3 cores, and CPU share 0 and 0.35. Every output is
+bit-identical to npu_matvec. It also covers tensors where every 97th row is
+uncertified (CPU-recomputed channels) in matvec, matmul, a group and the
+async pair. Each of these mutations was caught: wsum factor 8 -> 7, no
+nibble swap, one lane of the vector recombine, and the CPU recompute
+skipped.
+
+charsiu_ppl, long.txt -n 300, logits fnv64. "cpu" is `CHARSIU_NPU=0`
+(desk W4A8 reference). "sim" is charsiu_ppl_r88sim, 3 cores,
+`CHARSIU_NPU3588_W4=1`. Both use KMAX=1024, W4V=1, W4_GROUP=1024 and the
+release aclip-1 table; 0.6B adds INT8_LAYERS=0-6:ffn_down,14-27:attn:
+
+| model | cpu token | cpu --batch | sim token | sim --batch | ppl |
+|---|---|---|---|---|---|
+| 0.6B Q8_0 | 9e8fca7176bf8426 | 9e8fca7176bf8426 | 9e8fca7176bf8426 | 9e8fca7176bf8426 | 39.9557 |
+| 1.7B Q8_0 | 9d799f392c0b7a8a | 9d799f392c0b7a8a | 9d799f392c0b7a8a | 9d799f392c0b7a8a | 22.2311 |
+
+w8a8 at -n 300 (cpu, W4V=0): 0.6B 37.1589 d57b915dce940114 (sim --batch the
+same), 1.7B 21.6704 f9e192164e358deb. So W4 costs 1.075x and 1.026x on this
+passage.
+
+With the knob off, w8a8 is unchanged. charsiu_ppl_r88sim -n 64 and
+charsiu_run_r88sim -n 32 text sha256 are the same before and after:
+0.6B 2bc9f5d7e83dbeaf / 4b23a424e48065ed, 1.7B 71fcb9b2e2fc6c8b /
+fa1279622afd0ff3, Llama-3.2-1B edecde83b22d39af / 6a55fb63fd6cf5e8.
+
+### Prediction from bytes (not measured)
+
+Model: a token costs F + B / BW, calibrated on today's w8a8. F is about
+4.5 ms of fixed per-round cost (112 rounds x ~40 us, r446).
+
+- 0.6B: w8a8 runs 34.7 tok/s = 28.8 ms over 598 MB, so BW is
+  598 / 24.3 = 24.6 GB/s. W4 config: 355 MB, 4.5 + 355 / 24.6 = 18.9 ms,
+  **about 53 tok/s**. Pricing per call with r479's measured times (int4
+  slower per byte on small shapes) gives 14.0 ms of layers + a 3.2 ms head
+  + 2.5 ms other = 19.7 ms, **about 51 tok/s**. Expect 45-53 (+30..50%).
+- 1.7B: w8a8 runs about 14.5 tok/s = 69 ms over 1723 MB, so BW is about
+  26.7 GB/s. W4: 867 MB, 4.5 + 867 / 26.7 = 37 ms, **about 27 tok/s**.
+  r479's big 1.7B gate+up was 1.65x, not 2x, which gives about 23. Expect
+  22-27 (+50..85%).
+
+Prompt: r479's 64-token chunk ran faster in int4 (128 rows) than in int8,
+but the host recombine is per (token, channel, slice). Measure it, do not
+assume it.
+
+### Board kit
+
+`make rk3588-w4ab-kit` writes `~/Desktop/charsiu-rk3588-kit-w4ab`. On the
+TaishanPi 4M: `./run-w4-ab.sh MODELDIR 3 2>&1 | tee w4ab.txt`, where MODELDIR
+holds both Q8_0 ggufs. The script runs one smoke run per model, then 3
+interleaved reps of w8/w4 per model (decode tok/s, prompt ms, text sha256,
+peak MB). Then ppl fnv64 token and --batch, checked against the desk hashes
+above. Then chat_quality.sh on the w4 arm. It stops at the first "failed on
+core".
 
 ## Earlier in this branch: the rotation bug
 
