@@ -473,6 +473,16 @@ rk3588-decode4b-kit: $(BUILD)/charsiu_run.aarch64 $(BUILD)/dattn_bench.aarch64 $
 	chmod 755 $(D4BKIT)/run-decode4b.sh
 	cd $(D4BKIT) && sha256sum charsiu_run dattn_bench charsiu_membw run-decode4b.sh > SHA256SUMS
 
+# the second probe (tools/rk3588_decode4b_probe2.sh): the split decode
+# attention and the pooled decode sums; only charsiu_run and the script
+D4B2KIT ?= $(HOME)/Desktop/charsiu-rk3588-kit-decode4b2
+rk3588-decode4b2-kit: $(BUILD)/charsiu_run.aarch64
+	rm -rf $(D4B2KIT) && mkdir -p $(D4B2KIT)
+	cp $(BUILD)/charsiu_run.aarch64 $(D4B2KIT)/charsiu_run
+	cp tools/rk3588_decode4b_probe2.sh $(D4B2KIT)/run-decode4b2.sh
+	chmod 755 $(D4B2KIT)/run-decode4b2.sh
+	cd $(D4B2KIT) && sha256sum charsiu_run run-decode4b2.sh > SHA256SUMS
+
 # The RK3588 stream as text, one write a line, for diffing against another
 # encoder (tools/rk3588_rku_diff.sh). Links no device.
 $(BUILD)/rk3588_emit_dump: tools/rk3588_emit_dump.c src/job_rk3588.c | $(BUILD)
@@ -878,7 +888,7 @@ clean:
 	rm -rf $(BUILD)
 
 .PHONY: all board test clean rk3588-kit rk3588-w4-kit rk3588-w4ab-kit zoo-kit rk3588-q4b-kit \
-	rk3588-decode4b-kit
+	rk3588-decode4b-kit rk3588-decode4b2-kit
 
 # THE POOL'S OWN PRICE, a dispatch with nothing in it. Named charsiu_run_pool*
 # on the board so the shared board's lock check sees it.
