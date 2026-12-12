@@ -2,7 +2,8 @@
 // Copyright (c) 2026 Jiaxing Hu <gahing@gahingwoo.com>
 /*
  * The RK3588 w8a8 backend. include/charsiu_npu3588.h says what it computes
- * and what it refuses; this file is how.
+ * and what it refuses; this file is how. Under CHARSIU_NPU3588_W4=1 it also
+ * runs int4 tensors as W4A8 on the int4 x int4 arm (see THE INT4 ARM below).
  *
  * NOTHING HERE IS SHARED WITH THE RK3576 PATH. npudev.c is not called and not
  * changed: the RK3576 stream, its coefficient buffers, its int4 and its two
@@ -118,6 +119,24 @@ struct r88_ent {
 	unsigned dn[NPU3588_CORES_MAX];
 	double pwait;            /* CHARSIU_NPU3588_PROF: ms waited, this tensor */
 	unsigned long pcalls, ptasks;
+	/*
+	 * CHARSIU_NPU3588_W4: an int4 tensor (t->packed) on the int4 x int4
+	 * arm, one K slice per scale group. Channels go in groups of 64
+	 * (np, the shares, the CPU share), a slice is K padded to 128 at half
+	 * a byte a code, and wsum4[s * np + o] is the sum of channel o's codes
+	 * in slice s, the constant of the nibble split (rk3588_w4_split). See
+	 * the W4 block above ent_pack.
+	 */
+	unsigned w4;
+	int32_t *wsum4;
+	float *sc4;              /* the steps as [s * np + o], for w4_item's vector arm */
+	/*
+	 * The channels with a K slice rk3588_w4_bound_ok does not certify:
+	 * packed as zero codes (the NPU computes 0 there, inside int16) and
+	 * recomputed on the CPU after every round (w4_fix). nbad of them.
+	 */
+	unsigned *bad, nbad;
+	unsigned char *isbad;    /* n flags, for the packer */
 };
 
 #ifdef CHARSIU_RK3588_SIM
@@ -471,6 +490,16 @@ struct npu3588 {
 	 */
 	unsigned stream_rows;
 	/*
+	 * CHARSIU_NPU3588_W4=1 (default 0): int4 tensors (CHARSIU_NPU_W4V=1)
+	 * run on the int4 x int4 arm instead of staying on the CPU, the int8
+	 * ones (CHARSIU_NPU_INT8_LAYERS) as before. A round carries one width;
+	 * a batched job carries at most NPU3588_MMAX / 2 tokens, since each
+	 * token is two int4 rows. w4_tensors counts the int4 tensors packed,
+	 * w4_uncert the ones refused because a K slice could leave int16.
+	 */
+	int w4;
+	unsigned long w4_tensors, w4_uncert, w4_split_rounds, w4_badch;
+	/*
 	 * The NPU devfreq min_freq as found at open, restored at close; empty
 	 * when charsiu did not raise it. See clock_hold.
 	 */
@@ -816,9 +845,10 @@ static int env_on(const char *name)
 /* the reason the whole backend stays shut, or NULL */
 static const char *env_refuses(void)
 {
-	if (env_on("CHARSIU_NPU_W4") || env_on("CHARSIU_NPU_W4V"))
-		return "int4 (CHARSIU_NPU_W4/W4V) is not on this backend; "
-		       "CHARSIU_NPU_W4V=0 runs w8a8";
+	if ((env_on("CHARSIU_NPU_W4") || env_on("CHARSIU_NPU_W4V")) &&
+	    !charsiu_env_flag("CHARSIU_NPU3588_W4", 0))
+		return "int4 (CHARSIU_NPU_W4/W4V) needs CHARSIU_NPU3588_W4=1 on this "
+		       "backend; CHARSIU_NPU_W4V=0 runs w8a8";
 	if (!env_on("CHARSIU_NPU_QUANT"))
 		return "CHARSIU_NPU_QUANT is not set, so no tensor is quantised for it";
 	if (env_on("CHARSIU_NO_QACT"))
@@ -1058,6 +1088,16 @@ struct npu3588 *npu3588_open(void)
 		r->kslice = NPU3588_KSLICE;
 		r->mmax = rows_a_job(r);
 	}
+	/*
+	 * CHARSIU_NPU3588_W4: a token of an int4 round is two int4 rows, and the
+	 * board has run 128 of them a job (r479, 64 tokens), so a batched job is
+	 * half the rows -- for every round, so a prompt chunk is one size
+	 * whichever widths its tensors have. The int8 rounds' bits do not
+	 * depend on the chunk.
+	 */
+	r->w4 = charsiu_env_flag("CHARSIU_NPU3588_W4", 0);
+	if (r->w4)
+		r->mmax = r->mmax / 2 / 2 * 2;
 #ifdef CHARSIU_RK3588_SIM
 	r->sim = 1;
 	r->fail_core = -1;
@@ -1113,6 +1153,12 @@ struct npu3588 *npu3588_open(void)
 		r->stream_nt, r->dec_h, r->kslice, r->mmax, r->regcache ? "on" : "off",
 		r->flagwait ? "on" : "off", r->kdiag ? "on" : "off", r->hostpool ? "on" : "off",
 		r->fuse ? "on" : "off", r->stream ? r->stream_rows : 0);
+	if (r->w4)
+		fprintf(stderr, "charsiu: rk3588 NPU int4 arm on (CHARSIU_NPU3588_W4): int4 "
+			"tensors as int4 x int4 with the int8 activation split into two "
+			"nibble rows, int16 out, one K slice of %u a scale group; a slice "
+			"whose partial sums could leave int16 keeps its tensor on the CPU; "
+			"%u tokens a batched job\n", r->kslice, r->mmax);
 	return r;
 }
 
@@ -1123,10 +1169,15 @@ void npu3588_close(struct npu3588 *r)
 #ifndef CHARSIU_RK3588_SIM
 	clock_release(r);
 #endif
-	for (unsigned i = 0; i < r->ne; i++)
+	for (unsigned i = 0; i < r->ne; i++) {
 		for (unsigned c = 0; c < r->ncores; c++)
 			if (!r->e[i].sub[c])
 				hw_free(r, &r->core[c], &r->e[i].w[c]);
+		free(r->e[i].wsum4);
+		free(r->e[i].sc4);
+		free(r->e[i].bad);
+		free(r->e[i].isbad);
+	}
 	for (unsigned c = 0; c < r->ncores; c++) {
 		struct r88_core *k = &r->core[c];
 
@@ -1211,6 +1262,12 @@ void npu3588_report(const struct npu3588 *r)
 			"their begins and ends, %.1f ms of it waiting on the device; %lu calls "
 			"refused while one was in flight\n", r->async_jobs, r->async_ms,
 			r->async_wait_ms, r->pend_refused);
+	if (r->w4)
+		fprintf(stderr, "charsiu: rk3588 NPU int4 arm (CHARSIU_NPU3588_W4): %lu int4 "
+			"tensors packed, %lu left on the CPU (int16 not certified), %lu channels "
+			"of packed ones on the CPU (int16 not certified), %lu extra rounds for "
+			"groups of two widths\n", r->w4_tensors, r->w4_uncert, r->w4_badch,
+			r->w4_split_rounds);
 	if (r->data_reuse)
 		fprintf(stderr, "charsiu: rk3588 NPU DATA_REUSE on %lu of %lu tasks emitted\n",
 			r->reuse_tasks, r->emitted_tasks);
@@ -1344,11 +1401,24 @@ const char *npu3588_refuses(const struct npu_tensor *t)
 {
 	if (!t || !t->q || !t->scale || !t->n || !t->k)
 		return "an empty tensor";
-	if (t->packed)
-		return "int4 codes";
+	/*
+	 * int4 codes only under CHARSIU_NPU3588_W4, and only with the plain
+	 * arithmetic npu_matvec gives them: no rotation (its activation is
+	 * rotated per call on the CPU, desk only) and no output step. Whether
+	 * the scale groups are the K slices is ent_pack's question, since the
+	 * slice is the backend's.
+	 */
+	if (t->packed) {
+		if (!charsiu_env_flag("CHARSIU_NPU3588_W4", 0))
+			return "int4 codes (CHARSIU_NPU3588_W4=1 takes them)";
+		if (t->rot)
+			return "a rotated K (CHARSIU_NPU_ROT)";
+		if (npu_out8_mode() > 0)
+			return "an int4 tensor under CHARSIU_NPU_OUT8";
+	}
 	if (t->kscale)
 		return "a k factor (AWQ)";
-	if (t->kgroup && t->kgroup != t->k)
+	if (!t->packed && t->kgroup && t->kgroup != t->k)
 		return "more than one scale a row";
 	if (t->n > 0x7fffffffu || t->k > 0xffffu)
 		return "a shape the stream cannot express";
@@ -1376,7 +1446,19 @@ static unsigned slice_kw(const struct r88_ent *e, unsigned s)
 
 static unsigned slice_kp(const struct r88_ent *e, unsigned s)
 {
-	return ALIGN_UP(slice_kw(e, s), RK3588_I32_KALIGN);
+	return ALIGN_UP(slice_kw(e, s), e->w4 ? RK3588_W4_KALIGN : RK3588_I32_KALIGN);
+}
+
+/* the bytes n channels of slice s take in a pack: a byte a code, or half */
+static size_t slice_wbytes(const struct r88_ent *e, unsigned n, unsigned s)
+{
+	return e->w4 ? (size_t)n * slice_kp(e, s) / 2 : (size_t)n * slice_kp(e, s);
+}
+
+/* the channel group the shares, the tiles and the CPU share are cut in */
+static unsigned ent_cgroup(const struct r88_ent *e)
+{
+	return e->w4 ? RK3588_W4_NALIGN : 32;
 }
 
 /* where slice s starts in core c's weight buffer, which holds cn[c] channels */
@@ -1385,7 +1467,7 @@ static size_t slice_woff(const struct r88_ent *e, unsigned c, unsigned s)
 	size_t off = 0;
 
 	for (unsigned i = 0; i < s; i++)
-		off += (size_t)e->cn[c] * slice_kp(e, i);
+		off += slice_wbytes(e, e->cn[c], i);
 	return off;
 }
 
@@ -1402,28 +1484,168 @@ static size_t slice_woff(const struct r88_ent *e, unsigned c, unsigned s)
 static void ent_split_cpu(const struct npu3588 *r, struct r88_ent *e)
 {
 	double f = e->n > CPU_HEAD_N ? r->cpu_frac_head : r->cpu_frac;
+	unsigned cg = ent_cgroup(e);
 
 	for (unsigned c = 0; c < r->ncores; c++) {
-		unsigned g = e->cn[c] / 32, gc = (unsigned)(g * f + 0.5);
+		unsigned g = e->cn[c] / cg, gc = (unsigned)(g * f + 0.5);
 
 		if (gc > g)
 			gc = g;
-		e->dn[c] = (g - gc) * 32;
+		e->dn[c] = (g - gc) * cg;
 	}
 }
 
-/* the cores' shares of np, in groups of 32, as even as the groups allow */
+/* the cores' shares of np, in groups of 32 (int4: 64), as even as the groups allow */
 static void ent_split(const struct npu3588 *r, struct r88_ent *e)
 {
-	unsigned g = e->np / 32;
+	unsigned cg = ent_cgroup(e), g = e->np / cg;
 
 	for (unsigned c = 0; c < r->ncores; c++) {
 		unsigned a = g * c / r->ncores, b = g * (c + 1) / r->ncores;
 
-		e->c0[c] = a * 32;
-		e->cn[c] = (b - a) * 32;
+		e->c0[c] = a * cg;
+		e->cn[c] = (b - a) * cg;
 	}
 	ent_split_cpu(r, e);
+}
+
+/*
+ * ---- THE INT4 ARM (CHARSIU_NPU3588_W4) ------------------------------------
+ *
+ * WHAT IT COMPUTES. npu_matvec's int4 answer is, per output channel n,
+ * y = (float)((sum over groups g of (double)dot_g * scale[n * ngrp + g]) * d1),
+ * dot_g the int32 sum of codes times q1 over group g's columns. The chip has
+ * int4 x int4 and no int4 x int8 (RK3588 TRM precision code 6), so q1 goes in
+ * as two int4 rows a token: hi = floor(a / 16) and lo = (a mod 16) - 8, both
+ * in [-8, 7], with a = 16 hi + lo + 8 exactly for every int8 a. Then
+ *   dot_g = 16 * sum w hi + sum w lo + 8 * sum w,
+ * an identity in int32, so with the K slice equal to the scale group the
+ * host takes the chip's two partials a slice, adds 8 wsum4[s][n], and runs
+ * npu_matvec's expression in npu_matvec's order: the same bits, which is the
+ * oracle (tests/npu3588_w4_host.c, charsiu_ppl_r88sim's fnv64).
+ *
+ * WHAT THE BOARD SAID (r479, TaishanPi 4M): nibble order hh (the even value
+ * in the high nibble, input and weights), int16 out exact, int32 out NOT
+ * exact. So the output is int16 and each (channel, slice) kernel must be
+ * certified by rk3588_w4_bound_ok before a tensor is packed; one that is not
+ * keeps the whole tensor on the CPU, where npu_matvec computes the same
+ * answer (Qwen3-0.6B: every kernel certifies at 1024, desk scan).
+ *
+ * THE CUBE is the one the probe ran: the 2m rows on the width, padded to 4,
+ * h = 1, whatever CHARSIU_NPU3588_LAYOUT and DECODE_H say for int8.
+ */
+static inline int w4_code(const int8_t *row, unsigned i)
+{
+	unsigned v = (uint8_t)row[i >> 1];
+
+	v = (i & 1) ? v >> 4 : v & 15u;
+	return v >= 8 ? (int)v - 16 : (int)v;
+}
+
+/* the bytes of a packed int4 row (charsiu_llm.h: (k + 1) / 2) */
+static size_t w4_stride(const struct r88_ent *e)
+{
+	return ((size_t)e->k + 1) / 2;
+}
+
+/*
+ * One group of 64 kernels of slice s: (K / 32, 64, 16 bytes), kernel o's 32
+ * codes of K group c1 in atom c1 * 64 + o, value 2i in the high nibble of
+ * byte i (hh). charsiu's packed row has value 2i in the LOW nibble of byte
+ * i, so a whole atom of real columns is its 16 source bytes with the nibbles
+ * swapped. Rows past n and columns past kw are zero codes.
+ */
+static void w4_pack_group(const int8_t *q, size_t stride, unsigned nrows, unsigned k0,
+			  unsigned kw, unsigned kp, const unsigned char *isbad, uint8_t *dst)
+{
+	unsigned kg = kp / 32;
+
+	for (unsigned o = 0; o < 64; o++) {
+		const uint8_t *row = o < nrows && !(isbad && isbad[o])
+			? (const uint8_t *)q + (size_t)o * stride : NULL;
+
+		for (unsigned c1 = 0; c1 < kg; c1++) {
+			uint8_t *atom = dst + ((size_t)c1 * 64 + o) * 16;
+			unsigned col = c1 * 32;
+
+			if (!row || col >= kw) {
+				memset(atom, 0, 16);
+				continue;
+			}
+			if (col + 32 <= kw && !((k0 + col) & 1)) {
+				const uint8_t *b = row + (k0 + col) / 2;
+
+				for (unsigned i = 0; i < 16; i++)
+					atom[i] = (uint8_t)((b[i] << 4) | (b[i] >> 4));
+				continue;
+			}
+			for (unsigned i = 0; i < 16; i++) {
+				unsigned j = col + 2 * i;
+				int a = j < kw ? w4_code((const int8_t *)row, k0 + j) : 0;
+				int b = j + 1 < kw ? w4_code((const int8_t *)row, k0 + j + 1) : 0;
+
+				atom[i] = (uint8_t)((((unsigned)a & 15u) << 4) | ((unsigned)b & 15u));
+			}
+		}
+	}
+}
+
+/* the same bytes through rk3588_w4_pack_weights, the packer the probe ran (PACK_REF) */
+static void w4_pack_group_ref(const int8_t *q, size_t stride, unsigned nrows,
+			      unsigned k0, unsigned kw, unsigned kp, const unsigned char *isbad,
+			      uint8_t *dst)
+{
+	struct rk3588_mm mm = { .w = 1, .h = 1, .k = kp, .n = 64, .out_i32 = 1, .w4 = 1 };
+	int8_t *B = calloc((size_t)64 * kp, 1);
+
+	if (!B)
+		abort();
+	for (unsigned o = 0; o < nrows; o++)
+		for (unsigned i = 0; i < kw && !(isbad && isbad[o]); i++)
+			B[(size_t)o * kp + i] = (int8_t)w4_code(q + (size_t)o * stride, k0 + i);
+	rk3588_w4_pack_weights(&mm, B, kp, dst);
+	free(B);
+}
+
+/*
+ * Per channel, per slice: the code sum (wsum4) and the int16 certificate.
+ * One item a channel; bad counts the kernels that fail.
+ */
+struct w4sum_ctx {
+	const struct r88_ent *e;
+	int32_t *wsum4;
+	unsigned char *isbad;    /* n */
+	unsigned long bad;
+};
+
+static void w4sum_items(void *v, uint64_t i0, uint64_t n)
+{
+	struct w4sum_ctx *x = v;
+	const struct r88_ent *e = x->e;
+	size_t stride = w4_stride(e);
+	int8_t codes[8192];
+	unsigned long bad = 0;
+
+	for (uint64_t o = i0; o < i0 + n; o++) {
+		const int8_t *row = e->t->q + (size_t)o * stride;
+
+		for (unsigned s = 0; s < e->ks; s++) {
+			unsigned k0 = slice_k0(e, s), kw = slice_kw(e, s);
+			int32_t sum = 0;
+
+			for (unsigned i = 0; i < kw; i++) {
+				codes[i] = (int8_t)w4_code(row, k0 + i);
+				sum += codes[i];
+			}
+			x->wsum4[(size_t)s * e->np + o] = sum;
+			if (!rk3588_w4_bound_ok(codes, kw)) {
+				bad++;
+				x->isbad[o] = 1;
+			}
+		}
+	}
+	/* items run on the pool and share this count */
+	__atomic_add_fetch(&x->bad, bad, __ATOMIC_RELAXED);
 }
 
 /* the items of one tensor's pack: (core, slice, group of 32), all cores */
@@ -1447,15 +1669,28 @@ static void wpack_items(void *v, uint64_t i0, uint64_t n)
 
 		while (it >= p->first[c + 1])
 			c++;
-		gpc = e->cn[c] / 32;
+		gpc = e->cn[c] / ent_cgroup(e);
 		s = (unsigned)((it - p->first[c]) / gpc);
-		g = (unsigned)((it - p->first[c]) % gpc) * 32;
+		g = (unsigned)((it - p->first[c]) % gpc) * ent_cgroup(e);
 		k0 = slice_k0(e, s);
 		kw = slice_kw(e, s);
 		kp = slice_kp(e, s);
 		row0 = e->c0[c] + g;
+		dst = (uint8_t *)e->w[c].map + slice_woff(e, c, s) + slice_wbytes(e, g, s);
+		if (e->w4) {
+			size_t st = w4_stride(e);
+			const int8_t *q = p->q + (size_t)row0 * st;
+
+			nrows = row0 >= e->n ? 0 : e->n - row0 < 64 ? e->n - row0 : 64;
+			const unsigned char *ib = e->isbad ? e->isbad + row0 : NULL;
+
+			if (p->ref)
+				w4_pack_group_ref(q, st, nrows, k0, kw, kp, ib, dst);
+			else
+				w4_pack_group(q, st, nrows, k0, kw, kp, ib, dst);
+			continue;
+		}
 		nrows = row0 >= e->n ? 0 : e->n - row0 < 32 ? e->n - row0 : 32;
-		dst = (uint8_t *)e->w[c].map + slice_woff(e, c, s) + (size_t)g * kp;
 		if (!p->ref) {
 			rk3588_pack_group(nrows ? p->q + (size_t)row0 * e->k : NULL,
 					  e->k, nrows, k0, kw, kp, dst);
@@ -1497,7 +1732,7 @@ static void wpack_items(void *v, uint64_t i0, uint64_t n)
  * CHARSIU_NPU3588_PACK_REF=1 is the control: rk3588_pack_weights, the packer
  * the layout test holds to rocket-userspace's positions, over a memset buffer.
  */
-static int ent_pack(struct npu3588 *r, struct r88_ent *e)
+static int ent_pack(struct npu3588 *r, struct r88_ent *e, const char **why)
 {
 	const struct npu_tensor *t = e->t;
 	struct wpack_ctx wp;
@@ -1505,11 +1740,95 @@ static int ent_pack(struct npu3588 *r, struct r88_ent *e)
 
 	if (ref < 0)
 		ref = charsiu_env_flag("CHARSIU_NPU3588_PACK_REF", 0);
+	*why = "its weights would not fit a buffer";
+	e->w4 = t->packed ? 1u : 0u;
 	e->n = (unsigned)t->n;
 	e->k = (unsigned)t->k;
-	e->np = ALIGN_UP(e->n, 32u);
+	e->np = ALIGN_UP(e->n, ent_cgroup(e));
 	e->kslice = r->kslice;
 	e->ks = (e->k + e->kslice - 1) / e->kslice;
+	if (e->w4) {
+		/*
+		 * A slice must be exactly one scale group: the host applies a
+		 * group's step to a slice's partial sum. One group a row is
+		 * fine when the row is one slice.
+		 */
+		uint64_t kg = t->kgroup ? t->kgroup : t->k;
+		struct w4sum_ctx wc;
+
+		if (!(kg == e->kslice || (kg >= e->k && e->k <= e->kslice)) || e->ks > 64) {
+			*why = "an int4 scale group that is not the K slice "
+			       "(CHARSIU_NPU_W4_GROUP must equal CHARSIU_NPU3588_KSLICE)";
+			return -1;
+		}
+		e->wsum4 = calloc((size_t)e->np * e->ks, sizeof(*e->wsum4));
+		if (!e->wsum4)
+			return -1;
+		memset(&wc, 0, sizeof(wc));
+		wc.e = e;
+		wc.wsum4 = e->wsum4;
+		wc.isbad = e->isbad = calloc(e->n, 1);
+		if (!wc.isbad) {
+			free(e->wsum4);
+			e->wsum4 = NULL;
+			return -1;
+		}
+		charsiu_parallel_for(w4sum_items, &wc, e->n);
+		for (unsigned o = 0; o < e->n; o++)
+			e->nbad += e->isbad[o];
+		/*
+		 * A few uncertified channels (Qwen3-1.7B blk.2.ffn_up: 1 of 6144)
+		 * go to the CPU one by one; a tensor with more than one in 64
+		 * goes there whole.
+		 */
+		if (e->nbad > e->n / 64) {
+			fprintf(stderr, "charsiu: %s stays on the CPU on the rk3588: %u of %u "
+				"channels have an int4 K slice (of %u) that could take an int16 "
+				"partial sum out of range, and int32 out is not exact (r479)\n",
+				t->name, e->nbad, e->n, e->kslice);
+			r->w4_uncert++;
+			free(e->wsum4);
+			e->wsum4 = NULL;
+			free(e->isbad);
+			e->isbad = NULL;
+			e->nbad = 0;
+			*why = "an int4 tensor with too many uncertified channels";
+			return -1;
+		}
+		if (e->nbad) {
+			unsigned j = 0;
+
+			e->bad = malloc(e->nbad * sizeof(*e->bad));
+			if (!e->bad) {
+				free(e->wsum4);
+				e->wsum4 = NULL;
+				free(e->isbad);
+				e->isbad = NULL;
+				e->nbad = 0;
+				return -1;
+			}
+			for (unsigned o = 0; o < e->n; o++)
+				if (e->isbad[o])
+					e->bad[j++] = o;
+			r->w4_badch += e->nbad;
+			fprintf(stderr, "charsiu: %s: %u of %u channels have an int4 K slice "
+				"that could leave int16; the NPU gets zero codes there and the CPU "
+				"computes those channels (r479: int32 out is not exact)\n",
+				t->name, e->nbad, e->n);
+		} else {
+			free(e->isbad);
+			e->isbad = NULL;
+		}
+		e->sc4 = calloc((size_t)e->np * e->ks, sizeof(*e->sc4));
+		if (!e->sc4) {
+			free(e->wsum4);
+			e->wsum4 = NULL;
+			return -1;
+		}
+		for (unsigned o = 0; o < e->n; o++)
+			for (unsigned sl = 0; sl < e->ks; sl++)
+				e->sc4[(size_t)sl * e->np + o] = t->scale[(size_t)o * e->ks + sl];
+	}
 	ent_split(r, e);
 	memset(&wp, 0, sizeof(wp));
 	wp.e = e;
@@ -1520,12 +1839,13 @@ static int ent_pack(struct npu3588 *r, struct r88_ent *e)
 		struct r88_core *core = &r->core[c];
 		size_t total = 0;
 
-		wp.first[c + 1] = wp.first[c] + (uint64_t)(e->cn[c] / 32) * e->ks;
+		wp.first[c + 1] = wp.first[c] + (uint64_t)(e->cn[c] / ent_cgroup(e)) * e->ks;
 		if (!e->cn[c])
 			continue;
 		for (unsigned s = 0; s < e->ks; s++)
-			total += (size_t)e->cn[c] * slice_kp(e, s);
-		if (r->fuse && total + IN_MARGIN <= SLAB_BYTES / 3) {
+			total += slice_wbytes(e, e->cn[c], s);
+		/* int4 never fuses (fuse_ok), so it never needs a slab */
+		if (r->fuse && !e->w4 && total + IN_MARGIN <= SLAB_BYTES / 3) {
 			/*
 			 * Only shares of at most a third of a slab: a larger one
 			 * (the head) is never a group member, has a buffer of its
@@ -1570,6 +1890,7 @@ static int ent_pack(struct npu3588 *r, struct r88_ent *e)
 		if (e->cn[c] && !e->sub[c])
 			hw_fini(r, &r->core[c], &e->w[c]);
 	r->packed++;
+	r->w4_tensors += e->w4;
 	return 0;
 fail:
 	for (unsigned c = 0; c < r->ncores; c++) {
@@ -1579,6 +1900,15 @@ fail:
 			hw_free(r, &r->core[c], &e->w[c]);
 		e->sub[c] = 0;
 	}
+	free(e->wsum4);
+	e->wsum4 = NULL;
+	free(e->sc4);
+	e->sc4 = NULL;
+	free(e->bad);
+	e->bad = NULL;
+	free(e->isbad);
+	e->isbad = NULL;
+	e->nbad = 0;
 	return -1;
 }
 
@@ -1616,8 +1946,8 @@ static struct r88_ent *ent_get(struct npu3588 *r, const struct npu_tensor *t)
 		if (!why) {
 			double t0 = now_ms();
 
-			if (ent_pack(r, e))
-				why = "its weights would not fit a buffer";
+			if (ent_pack(r, e, &why) == 0)
+				why = NULL;
 			r->pack_ms += now_ms() - t0;
 		}
 		e->state = why ? -1 : 1;
@@ -1684,10 +2014,26 @@ static struct rk3588_mm slice_mm(const struct r88_ent *e, unsigned s, unsigned w
 {
 	struct rk3588_mm mm = {
 		.w = w, .h = h, .k = slice_kp(e, s), .n = n,
-		.out_i32 = 1, .in_slack = 1, .stream = stream,
+		.out_i32 = 1, .in_slack = 1, .stream = stream, .w4 = e->w4,
 	};
 
 	return mm;
+}
+
+/*
+ * The cube of a round whose first member is e0, m tokens: lay_dims for int8;
+ * for int4 (CHARSIU_NPU3588_W4) the 2m nibble rows on the width padded to 4,
+ * h = 1, the cube r479 ran on the board for decode and for 64-token chunks.
+ */
+static void round_dims(const struct npu3588 *r, const struct r88_ent *e0, int batched,
+		       unsigned m, unsigned *w, unsigned *h)
+{
+	if (e0->w4) {
+		*w = ALIGN_UP(2 * m, 4u);
+		*h = 1;
+		return;
+	}
+	lay_dims(r, batched, m, w, h);
 }
 
 /*
@@ -1707,6 +2053,8 @@ static unsigned tile_n(const struct npu3588 *r, const struct rk3588_mm *mm)
 		nw = rk3588_max_tile_n(&whole);
 		nt = r->stream_nt > nw ? r->stream_nt : nw;
 	}
+	if (mm->w4)
+		nt -= nt % RK3588_W4_NALIGN;
 	return nt;
 }
 
@@ -1770,6 +2118,70 @@ static void pack_items(void *v, uint64_t i0, uint64_t n)
 static uint64_t pack_count(const struct r88_ent *e)
 {
 	return (uint64_t)(e->ks - 1) * (e->kslice / 16) + slice_kp(e, e->ks - 1) / 16;
+}
+
+/*
+ * THE INT4 INPUT (CHARSIU_NPU3588_W4), from q1 as well: token y is rows 2y
+ * (hi = floor(a / 16)) and 2y + 1 (lo = (a mod 16) - 8) of the int4 cube,
+ * C2 = 32 values a 16-byte atom, atom (c1 * mp + p) of a slice holding
+ * columns c1 * 32 .. of row p, value 2i in the high nibble of byte i (hh,
+ * r479). hi's nibble is a's top four bits and lo's its bottom four with bit 3
+ * flipped, so a byte is two shifts and masks of two codes. Padded columns
+ * and padded rows are zero codes. One item a (slice, 32 columns), every
+ * physical row of it, into every busy core's in.
+ */
+static void pack_items_w4(void *v, uint64_t i0, uint64_t n)
+{
+	const struct pack_ctx *p = v;
+	const unsigned gps = ALIGN_UP(p->e->kslice, RK3588_W4_KALIGN) / 32;
+
+	for (uint64_t it = i0; it < i0 + n; it++) {
+		unsigned s = (unsigned)(it / gps), c1 = (unsigned)(it % gps);
+		unsigned kw = slice_kw(p->e, s), col = c1 * 32;
+		unsigned take = col >= kw ? 0 : kw - col < 32 ? kw - col : 32;
+		size_t base = p->inoff[s] + (size_t)c1 * p->mp * 16;
+
+		for (unsigned y = 0; y < p->mp / 2; y++) {
+			uint8_t hb[16], lb[16];
+
+			memset(hb, 0, sizeof(hb));
+			memset(lb, 0, sizeof(lb));
+			if (y < p->m && take) {
+				const uint8_t *a = (const uint8_t *)p->q1 + (size_t)y * p->stride +
+						   slice_k0(p->e, s) + col;
+
+				if (take == 32) {
+					for (unsigned i = 0; i < 16; i++) {
+						uint8_t x0 = a[2 * i], x1 = a[2 * i + 1];
+
+						hb[i] = (uint8_t)((x0 & 0xf0u) | (x1 >> 4));
+						lb[i] = (uint8_t)((((x0 & 15u) ^ 8u) << 4) | ((x1 & 15u) ^ 8u));
+					}
+				} else {
+					for (unsigned j = 0; j < take; j++) {
+						unsigned sh = (j & 1) ? 0 : 4;
+
+						hb[j / 2] |= (uint8_t)((a[j] >> 4) << sh);
+						lb[j / 2] |= (uint8_t)(((a[j] & 15u) ^ 8u) << sh);
+					}
+				}
+			}
+			for (unsigned d = 0; d < p->ndst; d++) {
+				memcpy(p->dst[d] + base + (size_t)(2 * y) * 16, hb, 16);
+				memcpy(p->dst[d] + base + (size_t)(2 * y + 1) * 16, lb, 16);
+			}
+		}
+	}
+}
+
+/* the items of pack_items_w4: every slice's kp / 32 groups of columns */
+static uint64_t pack_count_w4(const struct r88_ent *e)
+{
+	uint64_t n = 0;
+
+	for (unsigned s = 0; s < e->ks; s++)
+		n += slice_kp(e, s) / 32;
+	return n;
 }
 
 /*
@@ -1850,6 +2262,84 @@ static inline void deq4(int32x4_t d, const float *scale, float ad, float *y)
 }
 #endif
 
+/*
+ * AN INT4 ITEM: eight channels (one atom of the int16 cube) of one member on
+ * one core, every token, straight into Y. Channel o's partials for token y in
+ * slice s are rows 2y (hi) and 2y + 1 (lo) of the slice's cube; the slice's
+ * dot is 16 hi + lo + 8 wsum4, the int32 npu_matvec's qdot gives that group,
+ * and y is npu_matvec's expression over the slices in slice order.
+ */
+static void w4_item(const struct sum_ctx *x, const struct sum_seg *g, unsigned grp)
+{
+	const struct r88_ent *e = g->e;
+	const int16_t *raw = (const int16_t *)g->raw;
+	const float *sc = e->t->scale;
+	unsigned o0 = g->c0 + grp * 8, lanes = e->n - o0 < 8 ? e->n - o0 : 8;
+
+	for (unsigned y = 0; y < x->m; y++) {
+		float *yr = g->y + (size_t)y * e->n;
+
+#if defined(__aarch64__)
+		/*
+		 * Eight lanes at once: the int32 dot as above (no overflow, so
+		 * shifts and adds in any order are the same integer), SCVTF
+		 * exact, then per slice a multiply and an add in double from
+		 * 0.0, no fused multiply-add, and FCVTN to nearest: the scalar
+		 * loop's operations in its order, so its bits, a zero's sign
+		 * included. sc4 is the steps laid out [s][np] for the loads.
+		 */
+		if (lanes == 8 && r88_neon) {
+			float64x2_t a0 = vdupq_n_f64(0.0), a1 = a0, a2 = a0, a3 = a0, ad;
+
+			for (unsigned s = 0; s < e->ks; s++) {
+				const int16_t *at = raw + g->slice_words * s +
+						    ((size_t)grp * x->mp + 2 * y) * 8;
+				const int32_t *ws = e->wsum4 + (size_t)s * e->np + o0;
+				const float *sv = e->sc4 + (size_t)s * e->np + o0;
+				int16x8_t h = vld1q_s16(at), l = vld1q_s16(at + 8);
+				int32x4_t d0 = vaddq_s32(vaddq_s32(vshlq_n_s32(vmovl_s16(vget_low_s16(h)), 4),
+								   vmovl_s16(vget_low_s16(l))),
+							 vshlq_n_s32(vld1q_s32(ws), 3));
+				int32x4_t d1 = vaddq_s32(vaddq_s32(vshlq_n_s32(vmovl_high_s16(h), 4),
+								   vmovl_high_s16(l)),
+							 vshlq_n_s32(vld1q_s32(ws + 4), 3));
+				float32x4_t s0 = vld1q_f32(sv), s1 = vld1q_f32(sv + 4);
+
+				a0 = vaddq_f64(a0, vmulq_f64(vcvtq_f64_s64(vmovl_s32(vget_low_s32(d0))),
+							     vcvt_f64_f32(vget_low_f32(s0))));
+				a1 = vaddq_f64(a1, vmulq_f64(vcvtq_f64_s64(vmovl_high_s32(d0)),
+							     vcvt_high_f64_f32(s0)));
+				a2 = vaddq_f64(a2, vmulq_f64(vcvtq_f64_s64(vmovl_s32(vget_low_s32(d1))),
+							     vcvt_f64_f32(vget_low_f32(s1))));
+				a3 = vaddq_f64(a3, vmulq_f64(vcvtq_f64_s64(vmovl_high_s32(d1)),
+							     vcvt_high_f64_f32(s1)));
+			}
+			ad = vdupq_n_f64((double)x->d1[y]);
+			vst1q_f32(yr + o0, vcvt_high_f32_f64(vcvt_f32_f64(vmulq_f64(a0, ad)),
+							   vmulq_f64(a1, ad)));
+			vst1q_f32(yr + o0 + 4, vcvt_high_f32_f64(vcvt_f32_f64(vmulq_f64(a2, ad)),
+							       vmulq_f64(a3, ad)));
+			continue;
+		}
+#endif
+		for (unsigned l = 0; l < lanes; l++) {
+			unsigned o = o0 + l;
+			double acc = 0.0;
+
+			for (unsigned s = 0; s < e->ks; s++) {
+				const int16_t *at = raw + g->slice_words * s +
+						    ((size_t)grp * x->mp + 2 * y) * 8 + l;
+				int32_t dot = 16 * (int32_t)at[0] + (int32_t)at[8] +
+					      8 * e->wsum4[(size_t)s * e->np + o];
+				double part = (double)dot;
+
+				acc += part * sc[(size_t)o * e->ks + s];
+			}
+			yr[o] = (float)(acc * x->d1[y]);
+		}
+	}
+}
+
 static void sum_items(void *v, uint64_t i0, uint64_t n)
 {
 	const struct sum_ctx *x = v;
@@ -1867,6 +2357,10 @@ static void sum_items(void *v, uint64_t i0, uint64_t n)
 		e = g->e;
 		acc = g->acc;
 		grp = (unsigned)(it - g->first);
+		if (e->w4) {
+			w4_item(x, g, grp);
+			continue;
+		}
 		o0 = g->c0 + grp * 4;
 		lanes = e->n - o0 < 4 ? e->n - o0 : 4;
 		if (g->y) {
@@ -1993,7 +2487,7 @@ static void swap_set(struct npu3588 *r, unsigned a)
 static int diag_ok(const struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 		   int batched)
 {
-	if (!r->kdiag || batched || !streams(r, 0) || es[0]->ks < 2)
+	if (!r->kdiag || batched || !streams(r, 0) || es[0]->ks < 2 || es[0]->w4)
 		return 0;
 	for (unsigned i = 0; i < ne; i++)
 		if (es[i]->k % es[i]->kslice || es[i]->ks != es[0]->ks)
@@ -2016,7 +2510,7 @@ static int diag_ok(const struct npu3588 *r, struct r88_ent *const *es, unsigned 
 static int fuse_ok(const struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 		   int batched)
 {
-	if (!r->fuse || batched || ne < 2)
+	if (!r->fuse || batched || ne < 2 || es[0]->w4)
 		return 0;
 	for (unsigned i = 0; i < ne; i++)
 		if (es[i]->ks != 1 || es[i]->k != es[0]->k)
@@ -2044,6 +2538,8 @@ static int fuse_ok(const struct npu3588 *r, struct r88_ent *const *es, unsigned 
 /* member e's int32 output on core c: per slice, or the ks x ks diagonal cube */
 static size_t out_bytes(const struct r88_ent *e, unsigned cn, unsigned mp, int diag)
 {
+	if (e->w4)
+		return (size_t)mp * cn * 2 * e->ks;      /* int16, C2 = 8 */
 	return diag ? (size_t)e->ks * e->ks * cn * 4
 		    : (size_t)mp * cn * 4 * e->ks;
 }
@@ -2062,7 +2558,7 @@ static int run_job_set(struct npu3588 *r, struct r88_ent *const *es, unsigned ne
 	size_t most = 0;
 	unsigned w, h;
 
-	lay_dims(r, batched, m, &w, &h);
+	round_dims(r, es[0], batched, m, &w, &h);
 	for (unsigned c = 0; c < r->ncores; c++) {
 		size_t o = 0;
 
@@ -2141,7 +2637,7 @@ static void sets_enter(struct npu3588 *r, struct r88_ent *const *es, unsigned ne
 		unsigned stream = streams_m(r, batched, m), w, h;
 		size_t in_need = 0;
 
-		lay_dims(r, batched, m, &w, &h);
+		round_dims(r, es[0], batched, m, &w, &h);
 		for (unsigned s = 0; s < es[0]->ks; s++) {
 			struct rk3588_mm mm = slice_mm(es[0], s, w, h, es[0]->np, stream);
 
@@ -2294,6 +2790,7 @@ struct cpu_seg {
 	unsigned o0, o1;         /* channels o0 .. o1 - 1 of the tensor */
 	int32_t *acc;            /* the member's np sums (m = 1) */
 	uint64_t first;          /* the first item of this segment */
+	float *y;                /* int4: the member's Y, written here */
 };
 
 struct cpu_ctx {
@@ -2301,6 +2798,7 @@ struct cpu_ctx {
 	unsigned nseg;
 	const int8_t *q1;
 	int dot;
+	float d1;                /* int4: the token's activation scale */
 };
 
 /* channels a pool item: a few rows, so a 1024-row share is ~40 items */
@@ -2362,6 +2860,63 @@ static void dot_rows_plain(const int8_t *w, size_t stride, unsigned nr,
 	}
 }
 
+/*
+ * THE INT4 CPU SHARE (CHARSIU_NPU3588_W4): the int32 sum of one slice of a
+ * packed int4 row (value 2i in the low nibble of byte i) against q1, the
+ * qdot of npu_matvec. lo is a slice start, so even. The nibbles are sign
+ * extended by shifts and zipped back into column order, then SDOT or the
+ * widening multiply-accumulate; |w| <= 8 and |x| <= 127, exact either way.
+ */
+static int32_t w4_dot(const int8_t *row, const int8_t *x, unsigned lo, unsigned len, int sdot)
+{
+	unsigned i = lo, hi = lo + len;
+	int32_t s = 0;
+#if defined(__aarch64__)
+	int32x4_t a = vdupq_n_s32(0);
+
+	for (; i + 16 <= hi; i += 16) {
+		int8x8_t b = vreinterpret_s8_u8(vld1_u8((const uint8_t *)row + (i >> 1)));
+		int8x8x2_t z = vzip_s8(vshr_n_s8(vshl_n_s8(b, 4), 4), vshr_n_s8(b, 4));
+		int8x16_t w = vcombine_s8(z.val[0], z.val[1]), xv = vld1q_s8(x + i);
+
+		if (sdot) {
+			SDOT(a, w, xv);
+		} else {
+			a = vpadalq_s16(a, vmull_s8(vget_low_s8(w), vget_low_s8(xv)));
+			a = vpadalq_s16(a, vmull_high_s8(w, xv));
+		}
+	}
+	s = vaddvq_s32(a);
+#else
+	(void)sdot;
+#endif
+	for (; i < hi; i++)
+		s += (int32_t)w4_code(row, i) * (int32_t)x[i];
+	return s;
+}
+
+/* channel o of an int4 tensor on the CPU: npu_matvec's expression, exactly */
+static float w4_cpu_channel(const struct r88_ent *e, unsigned o, const int8_t *q1, float d1,
+			    int sdot)
+{
+	const int8_t *row = e->t->q + (size_t)o * w4_stride(e);
+	double acc = 0.0;
+
+	for (unsigned s = 0; s < e->ks; s++) {
+		double part = (double)w4_dot(row, q1, slice_k0(e, s), slice_kw(e, s), sdot);
+
+		acc += part * e->t->scale[(size_t)o * e->ks + s];
+	}
+	return (float)(acc * d1);
+}
+
+static void cpu_items_w4(const struct cpu_ctx *x, const struct cpu_seg *g, unsigned o,
+			 unsigned nr)
+{
+	for (unsigned r = o; r < o + nr; r++)
+		g->y[r] = w4_cpu_channel(g->e, r, x->q1, x->d1, x->dot);
+}
+
 static void cpu_items(void *v, uint64_t i0, uint64_t n)
 {
 	const struct cpu_ctx *x = v;
@@ -2378,6 +2933,10 @@ static void cpu_items(void *v, uint64_t i0, uint64_t n)
 		e = g->e;
 		o = g->o0 + (unsigned)(it - g->first) * CPU_ITEM;
 		nr = g->o1 - o < CPU_ITEM ? g->o1 - o : CPU_ITEM;
+		if (e->w4) {
+			cpu_items_w4(x, g, o, nr);
+			continue;
+		}
 #if defined(__aarch64__)
 		if (x->dot) {
 			dot_rows_sdot(e->t->q + (size_t)o * e->k, e->k, nr, x->q1, e->k,
@@ -2400,6 +2959,7 @@ static unsigned long cpu_rows(struct npu3588 *r, struct r88_ent *const *es, unsi
 	cc.nseg = 0;
 	cc.q1 = q1;
 	cc.dot = r->hyb_dot;
+	cc.d1 = r->dec_d1;
 	for (unsigned c = 0; c < r->ncores; c++)
 		for (unsigned i = 0; i < ne; i++) {
 			const struct r88_ent *e = es[i];
@@ -2414,6 +2974,7 @@ static unsigned long cpu_rows(struct npu3588 *r, struct r88_ent *const *es, unsi
 			g->o0 = o0;
 			g->o1 = o1;
 			g->acc = r->acc + r->accoff[i];
+			g->y = r->fys[i];
 			g->first = items;
 			items += (o1 - o0 + CPU_ITEM - 1) / CPU_ITEM;
 			rows += o1 - o0;
@@ -2464,6 +3025,7 @@ struct r88_pend {
 	size_t ooff[NPU3588_CORES_MAX][NPU3588_GROUP_MAX];
 	int failed, diag, batched, hyb;
 	const int8_t *q1;
+	size_t stride;
 	const char *why;
 	double t0, tq;
 };
@@ -2500,11 +3062,15 @@ static int run_job_start(struct npu3588 *r, struct r88_ent *const *es, unsigned 
 	e0 = es[0];
 	if (e0->ks > 64)
 		return -1;
-	/* one input for every member: the input's layout is k's and m's alone */
+	/*
+	 * One input for every member: the input's layout is k's and m's alone,
+	 * and the width's: an int4 round's input is the nibble rows, so a
+	 * round is all int4 or all int8 (the group entries split by width).
+	 */
 	for (unsigned i = 1; i < ne; i++)
-		if (es[i]->k != e0->k || es[i]->kslice != e0->kslice)
+		if (es[i]->k != e0->k || es[i]->kslice != e0->kslice || es[i]->w4 != e0->w4)
 			return -1;
-	lay_dims(r, batched, m, &w, &h);
+	round_dims(r, e0, batched, m, &w, &h);
 	mp = w * h;
 	for (unsigned i = 0; i < ne; i++)
 		mtask[i] = 0;
@@ -2646,12 +3212,17 @@ static int run_job_start(struct npu3588 *r, struct r88_ent *const *es, unsigned 
 			.e = e0, .q1 = q1, .stride = stride, .m = m, .mp = mp,
 			.inoff = inoff,
 		};
-		uint64_t items = pack_count(e0);
+		uint64_t items = e0->w4 ? pack_count_w4(e0) : pack_count(e0);
 
 		for (unsigned c = 0; c < r->ncores; c++)
 			if (busy & (1u << c))
 				pc.dst[pc.ndst++] = r->core[c].in.map;
-		if (diag)
+		if (e0->w4) {
+			if (batched)
+				charsiu_parallel_for(pack_items_w4, &pc, items);
+			else
+				pack_items_w4(&pc, 0, items);
+		} else if (diag)
 			pack_diag(&pc);
 		else if (batched)
 			charsiu_parallel_for(pack_items, &pc, items);
@@ -2700,7 +3271,7 @@ static int run_job_start(struct npu3588 *r, struct r88_ent *const *es, unsigned 
 			cm[i] = 0;
 		for (unsigned i = 0; i < ne; i++) {
 			const struct r88_ent *e = es[i];
-			size_t out_slice = (size_t)mp * CN(e, c) * 4;
+			size_t out_slice = (size_t)mp * CN(e, c) * (e->w4 ? 2 : 4);
 
 			if (!CN(e, c) || fdone)
 				continue;
@@ -2725,7 +3296,7 @@ static int run_job_start(struct npu3588 *r, struct r88_ent *const *es, unsigned 
 					struct rk3588_tile tile = {
 						.n0 = n0,
 						.n = nall - n0 < nt ? nall - n0 : nt,
-						.woff = (size_t)n0 * kp,
+						.woff = e->w4 ? (size_t)n0 * kp / 2 : (size_t)n0 * kp,
 					};
 					struct rk3588_mm sub;
 					size_t nw;
@@ -2735,7 +3306,7 @@ static int run_job_start(struct npu3588 *r, struct r88_ent *const *es, unsigned 
 						sub.input_addr == last.input_addr &&
 						sub.k == last.k && sub.w == last.w && sub.h == last.h &&
 						sub.in_slack == last.in_slack && sub.stream == last.stream &&
-						sub.out_i32 == last.out_i32;
+						sub.out_i32 == last.out_i32 && sub.w4 == last.w4;
 					last = sub;
 					have_last = 1;
 					r->reuse_tasks += sub.data_reuse;
@@ -2852,6 +3423,7 @@ static int run_job_start(struct npu3588 *r, struct r88_ent *const *es, unsigned 
 	p->batched = batched;
 	p->hyb = hyb;
 	p->q1 = q1;
+	p->stride = stride;
 	p->why = why;
 	p->t0 = t0;
 	p->tq = tq;
@@ -3005,8 +3577,9 @@ static int run_job_finish(struct npu3588 *r, struct r88_pend *p)
 				g->acc = r->acc + r->accoff[i];
 				g->c0 = e->c0[c];
 				g->first = items;
-				g->y = r->fuse_now ? r->fys[i] : NULL;
-				items += (end - e->c0[c] + 3) / 4;
+				/* int4 always writes Y (w4_item); its slice_words are int16 */
+				g->y = r->fuse_now || e->w4 ? r->fys[i] : NULL;
+				items += e->w4 ? (end - e->c0[c] + 7) / 8 : (end - e->c0[c] + 3) / 4;
 				sc.nseg++;
 			}
 		}
@@ -3019,6 +3592,26 @@ static int run_job_finish(struct npu3588 *r, struct r88_pend *p)
 			charsiu_parallel_for(sum_items, &sc, items);
 		else
 			sum_items(&sc, 0, items);
+		/*
+		 * An int4 member's uncertified channels (ent_pack): the NPU had
+		 * zero codes there, so their Y is recomputed here, every row,
+		 * whichever side of the CPU share they fell on (the CPU share's
+		 * answer is this same expression, so writing it twice is exact).
+		 */
+		for (unsigned i = 0; i < ne; i++) {
+			const struct r88_ent *e = es[i];
+
+			if (!e->w4 || !e->nbad)
+				continue;
+			for (unsigned y = 0; y < m; y++) {
+				const int8_t *row = q1 + (size_t)y * p->stride;
+				float d = batched ? r->d1[y] : r->dec_d1;
+				float *yr = r->fys[i] + (size_t)y * e->n;
+
+				for (unsigned j = 0; j < e->nbad; j++)
+					yr[e->bad[j]] = w4_cpu_channel(e, e->bad[j], row, d, r->hyb_dot);
+			}
+		}
 		for (unsigned c = 0; c < r->ncores && !r->lean; c++)
 			if (busy & (1u << c))
 				hw_fini(r, &r->core[c], &r->core[c].out);
@@ -3164,8 +3757,8 @@ int npu3588_matvec(struct npu3588 *r, const struct npu_tensor *t,
 		r->refused++;
 		return -1;
 	}
-	if (r->fuse_now) {
-		/* y is written */
+	if (r->fuse_now || e->w4) {
+		/* y is written (an int4 round always writes it, w4_item) */
 	} else if (r->hostpool && e->n >= HOST_POOL_ITEMS * 4) {
 		struct deq1_ctx dc = { e, r->acc, a->d1, y };
 
@@ -3212,16 +3805,39 @@ unsigned npu3588_matvec_group(struct npu3588 *r, const struct npu_tensor *const 
 	ne = group_take(r, ts, n, a->n, es, idx);
 	if (!ne)
 		return 0;
-	if (run_job(r, es, ne, a->q1, 0, 1, 0)) {
-		r->refused += ne;
-		return 0;
+	r->dec_d1 = a->d1;
+	/*
+	 * A round is one width (run_job_start), so a group that mixes int4 and
+	 * int8 members (CHARSIU_NPU3588_W4 with CHARSIU_NPU_INT8_LAYERS naming
+	 * some of q/k/v or gate/up) is two rounds: the first member's width,
+	 * then the other. Each member's bits are its own either way.
+	 */
+	for (unsigned pass = 0; pass < 2; pass++) {
+		struct r88_ent *ps[NPU3588_GROUP_MAX];
+		unsigned pi[NPU3588_GROUP_MAX], np = 0;
+
+		for (unsigned j = 0; j < ne; j++)
+			if (es[j]->w4 == (es[0]->w4 ^ pass)) {
+				ps[np] = es[j];
+				pi[np++] = idx[j];
+			}
+		if (!np)
+			continue;
+		r->w4_split_rounds += pass;
+		for (unsigned j = 0; j < np; j++)
+			r->fys[j] = ys[pi[j]];
+		if (run_job(r, ps, np, a->q1, 0, 1, 0)) {
+			r->refused += np;
+			continue;
+		}
+		for (unsigned j = 0; j < np; j++) {
+			if (!ps[j]->w4)
+				dequant_row(ps[j], r->acc + r->accoff[j], a->d1, ys[pi[j]]);
+			done |= 1u << pi[j];
+		}
+		r->calls += np;
+		r->rows += np;
 	}
-	for (unsigned j = 0; j < ne; j++) {
-		dequant_row(es[j], r->acc + r->accoff[j], a->d1, ys[idx[j]]);
-		done |= 1u << idx[j];
-	}
-	r->calls += ne;
-	r->rows += ne;
 	return done;
 }
 
@@ -3301,6 +3917,9 @@ static void deq_items(void *v, uint64_t i0, uint64_t n)
 		const struct r88_ent *e = c->es[j];
 		float *yr = c->ys[j] + (size_t)y * e->n;
 
+		/* an int4 round wrote Y itself (w4_item), and OUT8 refuses int4 */
+		if (e->w4)
+			continue;
 		dequant_row(e, c->r->acc + c->r->accoff[j] + (size_t)y * e->np,
 			    c->r->d1[y], yr);
 		npu_quantise_output((struct npu_tensor *)e->t, yr, e->n, (int)c->mode,
@@ -3382,23 +4001,39 @@ unsigned npu3588_matmul_group(struct npu3588 *r, const struct npu_tensor *const 
 	stride = ALIGN_UP((size_t)es[0]->k, 32);
 	if (q1_room(r, stride))
 		return 0;
-	/* all of it or none of it, as npu3588_matmul: the caller redoes every member */
+	/*
+	 * All of it or none of it, as npu3588_matmul: the caller redoes every
+	 * member. A group of two widths is two rounds a chunk, as in
+	 * npu3588_matvec_group.
+	 */
 	for (unsigned r0 = 0; r0 < m; r0 += r->mmax) {
 		unsigned mc = m - r0 < r->mmax ? m - r0 : r->mmax;
-		float *yr[NPU3588_GROUP_MAX];
 
 		q1_rows(r, X, es[0]->k, stride, r0, mc);
-		for (unsigned j = 0; j < ne; j++)
-			yr[j] = r->fys[j] = Ys[idx[j]] + (size_t)r0 * es[j]->n;
-		r->fuse_now = r->fuse_deq && npu_out8_mode() <= 0;
-		if (run_job(r, es, ne, r->q1, stride, mc, 1)) {
+		for (unsigned pass = 0; pass < 2; pass++) {
+			struct r88_ent *ps[NPU3588_GROUP_MAX];
+			float *yr[NPU3588_GROUP_MAX];
+			unsigned np = 0;
+
+			for (unsigned j = 0; j < ne; j++)
+				if (es[j]->w4 == (es[0]->w4 ^ pass)) {
+					ps[np] = es[j];
+					yr[np] = r->fys[np] = Ys[idx[j]] + (size_t)r0 * es[j]->n;
+					np++;
+				}
+			if (!np)
+				continue;
+			r->w4_split_rounds += pass;
+			r->fuse_now = r->fuse_deq && npu_out8_mode() <= 0;
+			if (run_job(r, ps, np, r->q1, stride, mc, 1)) {
+				r->fuse_now = 0;
+				r->refused += ne;
+				return 0;
+			}
+			if (!r->fuse_now)
+				deq_rows(r, ps, np, yr, mc);
 			r->fuse_now = 0;
-			r->refused += ne;
-			return 0;
 		}
-		if (!r->fuse_now)
-			deq_rows(r, es, ne, yr, mc);
-		r->fuse_now = 0;
 		r->rows += (unsigned long)mc * ne;
 	}
 	for (unsigned j = 0; j < ne; j++)
@@ -3436,6 +4071,21 @@ unsigned npu3588_group_begin(struct npu3588 *r, const struct npu_tensor *const *
 	if (!r->pend && !(r->pend = calloc(1, sizeof(*r->pend))))
 		return 0;
 	ne = group_take(r, ts, n, (int)ts[0]->k, es, idx);
+	/*
+	 * One round in flight, and a round is one width: the members of the
+	 * first one's width go, the others are left to the caller (which
+	 * computes them on the CPU while this round runs).
+	 */
+	{
+		unsigned keep = 0;
+
+		for (unsigned j = 0; j < ne; j++)
+			if (es[j]->w4 == es[0]->w4) {
+				es[keep] = es[j];
+				idx[keep++] = idx[j];
+			}
+		ne = keep;
+	}
 	if (!ne)
 		return 0;
 	stride = ALIGN_UP((size_t)es[0]->k, 32);
