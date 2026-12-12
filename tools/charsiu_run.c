@@ -404,6 +404,25 @@ static int spec_parse(const char *v)
 	return (int)k;
 }
 
+/*
+ * CHARSIU_SPEC_SAMPLE: speculate under --temp too. 0 (the default) leaves a
+ * sampled run plain, as before; 1 is the match rule, 2 the residual rule
+ * (src/samplerow.h, over charsiu_spec_commit, has both and why they are the
+ * same distribution). Anything else is said and means 0.
+ */
+static int spec_sample_mode(void)
+{
+	const char *v = getenv("CHARSIU_SPEC_SAMPLE");
+
+	if (!v || !*v || !strcmp(v, "0"))
+		return 0;
+	if (!strcmp(v, "1") || !strcmp(v, "2"))
+		return v[0] - '0';
+	fprintf(stderr, "charsiu: CHARSIU_SPEC_SAMPLE=\"%s\" is not 0, 1 or 2;"
+		" a sampled run will not speculate\n", v);
+	return 0;
+}
+
 static void usage(void)
 {
 	fprintf(stderr,
@@ -428,7 +447,8 @@ static void usage(void)
 "  --ignore-eos  keep going past end-of-generation, for a longer diff\n"
 "  --spec K      speculate: auto by default, which decides a pass at a\n"
 "                 time from measured costs; 0 is off; 1..5 is that many\n"
-"                 drafts every pass. Greedy only; a sampler runs plain.\n"
+"                 drafts every pass. With --temp it runs plain unless\n"
+"                 CHARSIU_SPEC_SAMPLE=1, which samples losslessly.\n"
 "                 The text is the plain loop's: a verify row computes the\n"
 "                 same bits as a single step.\n"
 "  --repeat N     run the same prompt N times in ONE process, so a rate\n"
@@ -1740,6 +1760,12 @@ int main(int argc, char **argv)
 	 */
 	spec_on = 0;
 	/*
+	 * A SAMPLED RUN SPECULATES ONLY WHEN ASKED (CHARSIU_SPEC_SAMPLE), and
+	 * then by the lossless rule, so "greedy only" below is the answer
+	 * only when it was not asked.
+	 */
+	int samp = temp > 0.0f ? spec_sample_mode() : 0;
+	/*
 	 * AUTO SAYS LESS THAN FORCED. Nobody asked auto to speculate, so a
 	 * sampled run stays quiet -- sampling is plain, as it always was --
 	 * and a refused model is said once, because "speculation gained
@@ -1756,7 +1782,7 @@ int main(int argc, char **argv)
 		static int said;
 		int say = !quiet && charsiu_diag() && !said;
 
-		if (temp > 0.0f)
+		if (temp > 0.0f && !samp)
 			;
 		else if (llama_npu_is_rk3588(st) && !r88_spec_ok()) {
 			if (say && ++said)
@@ -1779,9 +1805,9 @@ int main(int argc, char **argv)
 	} else if (spec_k > 0) {
 		const char *why = llama_batch_why_not(&m);
 
-		if (temp > 0.0f)
-			fprintf(stderr, "charsiu: --spec is greedy only and "
-				"--temp was given; not speculating\n");
+		if (temp > 0.0f && !samp)
+			fprintf(stderr, "charsiu: --spec under --temp needs "
+				"CHARSIU_SPEC_SAMPLE=1; not speculating\n");
 		else if (llama_npu_is_rk3588(st) && !r88_spec_ok())
 			fprintf(stderr, "charsiu: --spec off on the "
 				"rk3588 NPU backend "
@@ -1797,6 +1823,9 @@ int main(int argc, char **argv)
 			spec_on = 1;
 		}
 	}
+	/* the plain loop's own seed: one stream, drawn in token order */
+	if (spec_on && samp)
+		llama_spec_sampling(&spec, samp, temp, top_p, &seed);
 	temp_start = board_temp_c();
 	t0 = now_ms();
 	int produced = 0;

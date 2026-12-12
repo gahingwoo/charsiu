@@ -37,5 +37,7 @@ for a in "$@"; do
 	fi
 	_mb=$(( $(file_bytes "$t") / 1048576 ))
 	rm -f "$t" && echo "removed $t (${_mb} MB)"
+	# its int4 step table (charsiu-get) belongs to that file and no other
+	[ -f "$t.aclip" ] && rm -f "$t.aclip" && echo "removed $t.aclip"
 done
 exit $rc

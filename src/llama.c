@@ -26,6 +26,7 @@
 #include <unistd.h>
 #include <limits.h>
 #include <sys/syscall.h>
+#include <sys/stat.h>
 #include <linux/futex.h>
 
 #include "charsiu.h"
@@ -2968,6 +2969,71 @@ static void r88_stage_all(struct llama_state *s)
 			seen - on, seen);
 }
 
+/*
+ * EVERY PROJECTION STAGED BEFORE THE FIRST PROMPT'S FIRST JOB, on the RK3576.
+ *
+ * Lazily, each tensor was quantised the first time the prompt reached it, so
+ * the prompt's NPU jobs were separated by the time it took to quantise the
+ * next tensor. rocket runtime suspends a core 50 ms after its last job
+ * (pm_runtime autosuspend), and the job after a longer gap pays the resume --
+ * the core reset, the PC state init and the IOMMU attach -- inside the prompt
+ * clock, which subtracts only the staging itself. The built-in quantiser takes
+ * about 21 ms a tensor on the board, so few gaps passed 50 ms. A quantiser
+ * that takes longer passes it on every tensor: GPTQ's sidecar (r469, 9.6 s of
+ * staging) and ACLIP's search (r473, 78 s) both left decode where it was and
+ * made the prompt 25% and 48% slower, with the same codes/scales layout and
+ * the same jobs.
+ *
+ * So at the start of the first batched chunk every projection is staged in the
+ * order the chunk would have asked for it -- q k v o gate up down a layer,
+ * then the head -- with the chunk's width already set, so the buffers the
+ * prewarm builds are the ones it would have built. The head is staged with the
+ * prewarm off, as it was: the lazy path reaches it after the chunk's scope has
+ * closed. Same tensors, same order, same bits; only the gaps move out of the
+ * prompt. CHARSIU_NPU_EAGER=0 is the lazy control.
+ */
+static void rk3576_stage_all(struct llama_state *s)
+{
+	const struct llama_model *m = s->m;
+	unsigned keep_m = charsiu_pool_prewarm_m;
+
+	if (s->staged_all || !s->pool.dev || s->r88 || !npu_mode())
+		return;
+	s->staged_all = 1;
+	if (!charsiu_env_flag("CHARSIU_NPU_EAGER", 1))
+		return;
+	for (unsigned l = 0; l <= m->n_layer; l++) {
+		const struct gguf_tensor *list[9];
+		unsigned nl = 0;
+
+		if (l < m->n_layer) {
+			const struct llama_layer *L = &m->layers[l];
+
+			list[nl++] = L->wq;
+			list[nl++] = L->wk;
+			list[nl++] = L->wv;
+			list[nl++] = L->wo;
+			list[nl++] = L->gate;
+			list[nl++] = L->up;
+			list[nl++] = L->down;
+			list[nl++] = L->pl_inp_gate;
+			list[nl++] = L->pl_proj;
+		} else {
+			charsiu_pool_prewarm_m = 0;
+			list[nl++] = m->output;
+			list[nl++] = m->pl_model_proj;
+		}
+		for (unsigned i = 0; i < nl; i++) {
+			const struct gguf_tensor *w = list[i];
+
+			if (!w || w->type == GGML_F32 || w->type == GGML_F16)
+				continue;
+			(void)npu_get(s, w);
+		}
+	}
+	charsiu_pool_prewarm_m = keep_m;
+}
+
 static void matvec_pair(struct llama_state *s, const float *x,
 			const struct gguf_tensor *wa, float *ya,
 			const struct gguf_tensor *wb, float *yb,
@@ -3677,6 +3743,253 @@ static int subtensor(struct gguf_tensor *dst, const struct gguf_tensor *src,
 	return 0;
 }
 
+/*
+ * MD5, RFC 1321, for one purpose: saying whether a calibration file shipped
+ * for a model belongs to the model file on disk. The zoo publishes md5s, so
+ * that is the key the shipped file carries.
+ */
+struct md5c {
+	uint32_t h[4];
+	uint64_t len;
+	unsigned char buf[64];
+	unsigned nb;
+};
+
+static void md5_block(uint32_t h[4], const unsigned char *p)
+{
+	static const uint32_t K[64] = {
+		0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf,
+		0x4787c62a, 0xa8304613, 0xfd469501, 0x698098d8, 0x8b44f7af,
+		0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e,
+		0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa,
+		0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6,
+		0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8,
+		0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+		0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+		0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039,
+		0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244, 0x432aff97,
+		0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d,
+		0x85845dd1, 0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1,
+		0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391 };
+	static const unsigned char R[64] = {
+		7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+		5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+		4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+		6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21 };
+	uint32_t w[16], a = h[0], b = h[1], c = h[2], d = h[3];
+
+	for (int i = 0; i < 16; i++)
+		w[i] = (uint32_t)p[4 * i] | (uint32_t)p[4 * i + 1] << 8 |
+		       (uint32_t)p[4 * i + 2] << 16 | (uint32_t)p[4 * i + 3] << 24;
+	for (int i = 0; i < 64; i++) {
+		uint32_t f, t;
+		int g;
+
+		if (i < 16) { f = (b & c) | (~b & d); g = i; }
+		else if (i < 32) { f = (d & b) | (~d & c); g = (5 * i + 1) & 15; }
+		else if (i < 48) { f = b ^ c ^ d; g = (3 * i + 5) & 15; }
+		else { f = c ^ (b | ~d); g = (7 * i) & 15; }
+		t = d;
+		d = c;
+		c = b;
+		f += a + K[i] + w[g];
+		b += (f << R[i]) | (f >> (32 - R[i]));
+		a = t;
+	}
+	h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+}
+
+static void md5_init(struct md5c *c)
+{
+	c->h[0] = 0x67452301; c->h[1] = 0xefcdab89;
+	c->h[2] = 0x98badcfe; c->h[3] = 0x10325476;
+	c->len = 0;
+	c->nb = 0;
+}
+
+static void md5_add(struct md5c *c, const unsigned char *p, size_t n)
+{
+	c->len += n;
+	if (c->nb) {
+		while (n && c->nb < 64) { c->buf[c->nb++] = *p++; n--; }
+		if (c->nb < 64)
+			return;
+		md5_block(c->h, c->buf);
+		c->nb = 0;
+	}
+	for (; n >= 64; p += 64, n -= 64)
+		md5_block(c->h, p);
+	memcpy(c->buf, p, n);
+	c->nb = (unsigned)n;
+}
+
+static void md5_hex(struct md5c *c, char out[33])
+{
+	uint64_t bits = c->len * 8;
+	unsigned char pad = 0x80, z = 0, l[8];
+
+	md5_add(c, &pad, 1);
+	while (c->nb != 56)
+		md5_add(c, &z, 1);
+	for (int i = 0; i < 8; i++)
+		l[i] = (unsigned char)(bits >> (8 * i));
+	md5_add(c, l, 8);
+	for (int i = 0; i < 16; i++)
+		snprintf(out + 2 * i, 3, "%02x",
+			 (unsigned)(c->h[i / 4] >> (8 * (i % 4))) & 0xff);
+}
+
+/*
+ * The model's md5, remembered beside the weight cache as "size mtime md5" so
+ * it is read once per file and not once per load: hashing a gigabyte is
+ * seconds on the board. 0 on success.
+ */
+static int model_md5(const char *path, char out[33])
+{
+	struct stat sb;
+	char memo[1100], line[128];
+	const char *xdg = getenv("XDG_CACHE_HOME"), *home = getenv("HOME");
+	const char *base = strrchr(path, '/');
+	unsigned long long ms, mt;
+	char mh[40];
+	FILE *f;
+
+	if (stat(path, &sb))
+		return -1;
+	base = base ? base + 1 : path;
+	memo[0] = '\0';
+	if (xdg && *xdg)
+		snprintf(memo, sizeof(memo), "%s/charsiu/%s.md5", xdg, base);
+	else if (home && *home)
+		snprintf(memo, sizeof(memo), "%s/.cache/charsiu/%s.md5", home,
+			 base);
+	if (*memo && (f = fopen(memo, "r"))) {
+		int ok = fgets(line, sizeof(line), f) &&
+			 sscanf(line, "%llu %llu %39s", &ms, &mt, mh) == 3 &&
+			 ms == (unsigned long long)sb.st_size &&
+			 mt == (unsigned long long)sb.st_mtime &&
+			 strlen(mh) == 32;
+
+		fclose(f);
+		if (ok) {
+			memcpy(out, mh, 33);
+			return 0;
+		}
+	}
+	f = fopen(path, "rb");
+	if (!f)
+		return -1;
+	{
+		struct md5c c;
+		unsigned char *buf = malloc(1 << 20);
+		size_t got;
+
+		if (!buf) {
+			fclose(f);
+			return -1;
+		}
+		md5_init(&c);
+		while ((got = fread(buf, 1, 1 << 20, f)) > 0)
+			md5_add(&c, buf, got);
+		free(buf);
+		fclose(f);
+		md5_hex(&c, out);
+	}
+	if (*memo) {
+		char dir[1100];
+		char *sl;
+
+		snprintf(dir, sizeof(dir), "%s", memo);
+		sl = strrchr(dir, '/');
+		if (sl) {
+			*sl = '\0';
+			mkdir(dir, 0755);
+		}
+		f = fopen(memo, "w");
+		if (f) {
+			fprintf(f, "%llu %llu %s\n",
+				(unsigned long long)sb.st_size,
+				(unsigned long long)sb.st_mtime, out);
+			fclose(f);
+		}
+	}
+	return 0;
+}
+
+/*
+ * INT4 STEPS CHOSEN BY CALIBRATION, ON WHEN THE MODEL'S OWN TABLE IS HERE.
+ *
+ * <model>.gguf.aclip is what charsiu-get fetches beside a zoo model: the step
+ * CHARSIU_NPU_W4_ACLIP's search chose for every row and group of every int4
+ * projection, recorded on the desk from calibration text that is not an
+ * evaluation text, behind a header naming the md5 and size of the gguf it was
+ * recorded on (npuquant.c, ACLIP_TABLE_MAGIC). When the gguf on disk is that
+ * file, CHARSIU_NPU_W4_ACLIP is pointed at it. The table holds the search's
+ * answer, so the board does not search: staging costs what it costs plain.
+ *
+ * The environment wins, as it does for .awq: CHARSIU_NPU_W4_ACLIP=0 is off,
+ * any other value is what the caller asked for. A table for some other gguf is
+ * declined out loud. Only an int4 run reads it at all.
+ */
+static void aclip_auto(const char *path)
+{
+	const char *w4 = getenv("CHARSIU_NPU_W4V"), *w4b = getenv("CHARSIU_NPU_W4");
+	char sib[1100], text[512], md5[33], want[40] = "";
+	unsigned long long want_size = 0;
+	char magic[8];
+	uint32_t tl;
+	struct stat sb;
+	FILE *f;
+	int len;
+
+	if (getenv("CHARSIU_NPU_W4_ACLIP"))
+		return;
+	/* an offline weight file decides the int4 weights on its own */
+	if (getenv("CHARSIU_W4_FILE") && *getenv("CHARSIU_W4_FILE"))
+		return;
+	if (!((w4 && *w4 && *w4 != '0') || (w4b && *w4b && *w4b != '0')))
+		return;
+	len = snprintf(sib, sizeof(sib), "%s.aclip", path);
+	if (len < 0 || (size_t)len >= sizeof(sib) || !(f = fopen(sib, "rb")))
+		return;
+	if (fread(magic, 1, sizeof(magic), f) != sizeof(magic) ||
+	    memcmp(magic, "CSACLIP2", sizeof(magic)) ||
+	    fread(&tl, sizeof(tl), 1, f) != 1) {
+		fclose(f);
+		fprintf(stderr, "charsiu: %s is not a charsiu calibration "
+			"file; the int4 steps stay plain\n", sib);
+		return;
+	}
+	if (tl >= sizeof(text))
+		tl = sizeof(text) - 1;
+	tl = (uint32_t)fread(text, 1, tl, f);
+	text[tl] = '\0';
+	fclose(f);
+	{
+		const char *p = strstr(text, "md5=");
+		const char *q = strstr(text, "size=");
+
+		if (p)
+			sscanf(p + 4, "%32[0-9a-f]", want);
+		if (q)
+			want_size = strtoull(q + 5, NULL, 10);
+	}
+	if (stat(path, &sb) || strlen(want) != 32 ||
+	    want_size != (unsigned long long)sb.st_size) {
+		fprintf(stderr, "charsiu: %s was recorded on another file "
+			"(size); the int4 steps stay plain\n", sib);
+		return;
+	}
+	if (model_md5(path, md5) || strcmp(md5, want)) {
+		fprintf(stderr, "charsiu: %s was recorded on another file "
+			"(md5); the int4 steps stay plain\n", sib);
+		return;
+	}
+	setenv("CHARSIU_NPU_W4_ACLIP", sib, 1);
+	fprintf(stderr, "charsiu: int4 steps chosen by calibration (%s); "
+		"CHARSIU_NPU_W4_ACLIP=0 for the plain ones\n", sib);
+}
+
 int llama_load(struct llama_model *m, const char *path)
 {
 	char arch[64] = "llama";
@@ -3716,6 +4029,8 @@ int llama_load(struct llama_model *m, const char *path)
 			}
 		}
 	}
+
+	aclip_auto(path);
 
 	gguf_get_str(&m->gguf, "general.architecture", arch, sizeof(arch));
 	/*
@@ -4725,6 +5040,28 @@ void llama_state_free(struct llama_state *s)
 			fwrite(&t->k, sizeof(t->k), 1, f);
 			fwrite(t->astat, sizeof(double), t->k, f);
 			wrote++;
+			/*
+			 * <file>.sq beside it, same record layout with 2k
+			 * doubles: mean x*x then mean x. CHARSIU_NPU_W4_ACLIP
+			 * reads it. The .awq file above is unchanged.
+			 */
+			if (t->asq) {
+				char sp[256];
+				FILE *sf;
+
+				for (uint64_t j = 0; j < 2 * t->k; j++)
+					t->asq[j] /= (double)t->acalls;
+				snprintf(sp, sizeof(sp), "%s.sq",
+					 getenv("CHARSIU_CALIB"));
+				sf = fopen(sp, wrote > 1 ? "ab" : "wb");
+				if (sf) {
+					fwrite(t->name, 1, sizeof(t->name), sf);
+					fwrite(&t->k, sizeof(t->k), 1, sf);
+					fwrite(t->asq, sizeof(double),
+					       2 * t->k, sf);
+					fclose(sf);
+				}
+			}
 			if (t->xcal && t->nxcal) {
 				char xp[256];
 				FILE *xf;
@@ -12037,6 +12374,7 @@ int llama_prefill_batch_keep(struct llama_state *s,
 	if (keep < 1 || keep > n)
 		return -1;
 	llama_prefill_scope(n);
+	rk3576_stage_all(s);
 	rc = batch_layers(s, m, toks, n, pos0);
 	/* a split asked for and not taken (a refusal) is not the next chunk's */
 	s->pipe_h = 0;
@@ -12811,10 +13149,12 @@ int32_t llama_sample(const float *logits, uint32_t n, float temp, float top_p,
  * the one with no model to get wrong; the pass itself does not care where the
  * drafts come from.
  *
- * WHAT THIS DOES NOT DO. Sampling at a temperature is left to the plain
- * loop: lossless speculative SAMPLING exists (accept with p_target(d), else
- * draw from the residual) and is not written here, so with --temp the runner
- * says so once and does not speculate. And the argument that a pass costs
+ * SAMPLING AT A TEMPERATURE speculates too, under CHARSIU_SPEC_SAMPLE
+ * (llama_spec_sampling): a draft is accepted with its probability under the
+ * plain sampler's distribution and a rejection draws from the rest, which is
+ * lossless; src/samplerow.h (charsiu_spec_commit) has the rule and the two
+ * forms of it, and tests/spec_sample.c the distributions. Without it a
+ * sampled run does not speculate, as before. And the argument that a pass costs
  * about one decode step was an argument about bytes, and the board says
  * otherwise: the fence and the read back both grow with m, and a pass costs
  * between two and three plain steps (the cost policy below has the numbers).
@@ -13222,7 +13562,10 @@ int llama_spec_step(struct llama_spec *sp, struct llama_state *s,
 		lg = llama_forward(s, tok, s->pos);
 		if (!lg)
 			return -1;
-		out[0] = llama_argmax(lg, m->n_vocab);
+		out[0] = sp->sample
+			 ? llama_sample(lg, m->n_vocab, sp->temp, sp->top_p,
+					sp->rng)
+			 : llama_argmax(lg, m->n_vocab);
 		dt = now_ms() - t0;
 		spec_mean(&sp->t_plain, &sp->n_tplain, dt);
 		sp->ms_plain += dt;
@@ -13264,7 +13607,8 @@ int llama_spec_step(struct llama_spec *sp, struct llama_state *s,
 
 	t0 = now_ms();
 	s->in_verify = 1;
-	vrc = spec_argmax()
+	/* a sampler reads the logits themselves, so never the fused head */
+	vrc = spec_argmax() && !sp->sample
 		  ? llama_verify_batch_argmax(s, m, rows, n, pos0,
 					      sp->logits_all, best)
 		  : llama_verify_batch(s, m, rows, n, pos0, sp->logits_all);
@@ -13290,6 +13634,22 @@ int llama_spec_step(struct llama_spec *sp, struct llama_state *s,
 #define ROW_BEST(i) (spec_argmax() ? best[i]                                 \
 		     : llama_argmax(sp->logits_all + (size_t)(i) * m->n_vocab, \
 				    m->n_vocab))
+	/*
+	 * SAMPLING COMMITS BY THE LOSSLESS RULE, src/samplerow.h has it and
+	 * why: each committed token is distributed as the plain loop's, and
+	 * under match (mode 1) it IS the plain loop's for the same seed.
+	 */
+	if (sp->sample) {
+		int32_t got[8];
+
+		nc = charsiu_spec_commit(sp->logits_all, m->n_vocab, drafts, d,
+					 sp->sample, sp->temp, sp->top_p,
+					 sp->rng, llama_sample, got, &a);
+		if (nc > max_out)       /* never, at d <= 5: as greedy cuts */
+			nc = max_out;
+		memcpy(out, got, (size_t)nc * sizeof(*out));
+		goto committed;
+	}
 	a = 0;
 	for (int i = 0; i < d; i++) {
 		int32_t x = ROW_BEST(i);
@@ -13310,6 +13670,7 @@ int llama_spec_step(struct llama_spec *sp, struct llama_state *s,
 	if (nc < max_out)
 		out[nc++] = ROW_BEST(a);
 #undef ROW_BEST
+committed:
 	dt = now_ms() - t0;
 	sp->ms_spec += dt;
 	wi = spec_wi(d);
@@ -13371,6 +13732,17 @@ int llama_spec_step(struct llama_spec *sp, struct llama_state *s,
 	return nc;
 }
 
+void llama_spec_sampling(struct llama_spec *sp, int mode, float temp,
+			 float top_p, uint64_t *rng)
+{
+	sp->sample = mode == 1 || mode == 2 ? mode : 0;
+	if (!(temp > 0.0f) || !rng)
+		sp->sample = 0;
+	sp->temp = temp;
+	sp->top_p = top_p;
+	sp->rng = rng;
+}
+
 void llama_spec_report(const struct llama_spec *sp, FILE *out)
 {
 	unsigned long spec_passes = sp->passes - sp->plain;
@@ -13391,6 +13763,10 @@ void llama_spec_report(const struct llama_spec *sp, FILE *out)
 			   : 0.0,
 		sp->off ? ", REFUSED by the batched forward" : "",
 		sp->junk ? ", JUNK drafts (control)" : "");
+	if (sp->sample)
+		fprintf(out, "; sampled (%s) at temp %g top_p %g",
+			sp->sample == 1 ? "match" : "residual", sp->temp,
+			sp->top_p);
 	/*
 	 * THE FORCED LINE IS THE OLD LINE, closed where it always closed:
 	 * board_verify.sh and spec_identity.sh read it, and its costs go on a
