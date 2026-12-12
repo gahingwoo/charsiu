@@ -4900,6 +4900,7 @@ out:
 #define LA_NKV_MAX 64u
 #define LA_SQ_MAX 8u        /* quads a softmax item, at most (LATTN_SQ) */
 #define LA_SD 4u            /* column groups of four a sum item */
+#define LA_NH_MAX 8u        /* parts of the kv heads, at most (LATTN_PARTS) */
 
 /*
  * A core's buffers. [p][h]: round p (0 scores, 1 values) of half h of the kv
@@ -4908,19 +4909,20 @@ out:
  * halves read it and nothing writes it until the call is over.
  */
 struct la_core {
-	struct charsiu_bo q, s[2], p[2], o[2], reg[2][2];
-	struct charsiu_task *task[2][2];
-	unsigned taskcap[2][2], ntask[2][2];
-	uint32_t *ins[2][2];
-	unsigned inscap[2][2], nins;
-	uint32_t outs[2][2][1];
-	struct charsiu_joblist job[2][2];
-	size_t sbytes[2], pbytes[2], obytes[2];    /* this call's */
+	struct charsiu_bo q, s[LA_NH_MAX], p[LA_NH_MAX], o[LA_NH_MAX], reg[2][LA_NH_MAX];
+	struct charsiu_task *task[2][LA_NH_MAX];
+	unsigned taskcap[2][LA_NH_MAX], ntask[2][LA_NH_MAX];
+	uint32_t *ins[2][LA_NH_MAX];
+	unsigned inscap[2][LA_NH_MAX], nins;
+	uint32_t outs[2][LA_NH_MAX][1];
+	struct charsiu_joblist job[2][LA_NH_MAX];
+	size_t sbytes[LA_NH_MAX], pbytes[LA_NH_MAX], obytes[LA_NH_MAX];    /* this call's */
 };
 
 struct la {
 	unsigned nl, nkv, hd, ks, nbmax, slots, ncores, ns, mt, qk;
 	unsigned soft, sq, pf, lean;      /* LATTN_SOFT, _SQ, _PF, _LEAN */
+	unsigned parts, fexp;             /* LATTN_PARTS (PIPE=0: 1), LATTN_FEXP */
 	size_t kbytes, slotbytes;
 	struct charsiu_bo *blk;           /* [nl][nbmax][ncores] */
 	unsigned *filled;                 /* [nl] */
@@ -4963,7 +4965,7 @@ static void la_free(struct npu3588 *r)
 		struct la_core *k = &la->c[c];
 
 		hw_free(r, &r->core[c], &k->q);
-		for (unsigned h = 0; h < 2; h++) {
+		for (unsigned h = 0; h < LA_NH_MAX; h++) {
 			hw_free(r, &r->core[c], &k->s[h]);
 			hw_free(r, &r->core[c], &k->p[h]);
 			hw_free(r, &r->core[c], &k->o[h]);
@@ -5013,10 +5015,17 @@ static struct la *la_get(struct npu3588 *r, unsigned n_layer, unsigned nkv,
 	la->qk = r->lattn_qk;
 	/* the softmax's and the sum's shape (see la_soft2_items); same bits */
 	la->soft = charsiu_env_flag("CHARSIU_NPU3588_LATTN_SOFT", 1);
-	la->sq = env_uint("CHARSIU_NPU3588_LATTN_SQ", 4, 1, LA_SQ_MAX, 1);
+	la->sq = env_uint("CHARSIU_NPU3588_LATTN_SQ", 2, 1, LA_SQ_MAX, 1);
 	la->pf = env_uint("CHARSIU_NPU3588_LATTN_PF", 8, 0, 64, 1);
 	/* the end-of-call syncs (see npu3588_lattn); =0 is r503's every sync */
 	la->lean = (unsigned)charsiu_env_flag("CHARSIU_NPU3588_LATTN_LEAN", r->lean);
+	/* how many parts the kv heads are pipelined in (above la_qbusy) */
+	la->parts = charsiu_env_flag("CHARSIU_NPU3588_LATTN_PIPE", 1)
+		    ? env_uint("CHARSIU_NPU3588_LATTN_PARTS", 4, 1, LA_NH_MAX, 1) : 1;
+	if (la->parts > nkv)
+		la->parts = nkv;
+	/* NOT EXACT, opt-in: the softmax's exp in fewer operations (la_fexpq) */
+	la->fexp = (unsigned)charsiu_env_flag("CHARSIU_NPU3588_LATTN_FEXP", 0);
 	la->ks = la_qk_cols(la->qk, hd);
 	la->ncores = r->ncores;
 	la->nbmax = (n_ctx + LA_KB - 1) / LA_KB;
@@ -5042,11 +5051,12 @@ static struct la *la_get(struct npu3588 *r, unsigned n_layer, unsigned nkv,
 	fprintf(stderr, "charsiu: rk3588 NPU long-prompt attention: key blocks of %u positions, "
 		"%u-row tasks, scores %u positions a task, q . k in %u columns (QK %u), "
 		"from a context of %u; the mirror takes %.0f MB at %u positions; softmax and sum "
-		"%s (LATTN_SOFT %u, SQ %u, PF %u), end-of-call syncs %s (LATTN_LEAN)\n", LA_KB,
+		"%s (LATTN_SOFT %u, SQ %u, PF %u, FEXP %u), end-of-call syncs %s (LATTN_LEAN), "
+		"%u parts (LATTN_PARTS)\n", LA_KB,
 		la->mt, la->ns, la->ks, la->qk, r->lattn_min,
 		(double)n_layer * la->nbmax * la->ncores * la->slots * la->slotbytes / 1048576.0,
-		la->nbmax * LA_KB, la->soft ? "r504" : "r503", la->soft, la->sq, la->pf,
-		la->lean ? "off" : "on");
+		la->nbmax * LA_KB, la->soft ? "r504" : "r503", la->soft, la->sq, la->pf, la->fexp,
+		la->lean ? "off" : "on", la->parts);
 	return la;
 }
 
@@ -5437,7 +5447,10 @@ static void la_sum_items(void *v, uint64_t i0, uint64_t n)
  * sum read the values' outputs the same way, nb lines a column group, every
  * one in its own page.
  *
- *   softmax  an item is LATTN_SQ quads (default 4, 16 rows): each page visit
+ *   softmax  an item is LATTN_SQ quads (default 2, 8 rows; r506 on the
+ *            TaishanPi 4M, Qwen3-4B at 3842 tokens: softmax 12771 ms with
+ *            r503's, 11580 at SQ 4, 10684 at SQ 2, 13332 at SQ 4 without the
+ *            prefetch): each page visit
  *            reads 16 * 4 * SQ contiguous bytes, the line LATTN_PF position
  *            groups ahead is prefetched (default 8, 0 off), the max is taken
  *            while gathering (the same elements: whole groups of four up to
@@ -5450,6 +5463,76 @@ static void la_sum_items(void *v, uint64_t i0, uint64_t n)
  *            to back into a 16 KiB accumulator, added block after block from
  *            zero as before, then written out a row at a time.
  */
+#if LA_NEON
+/*
+ * THE FAST EXP (CHARSIU_NPU3588_LATTN_FEXP=1, opt-in, NOT EXACT). After r506
+ * the softmax was still 10.7 s of a 51 s 3842-token Qwen3-4B prompt, about
+ * 1.3 ns an element of wall time on four threads, and charsiu_vexpq is most
+ * of its arithmetic: 26 vector operations for four exponentials, because its
+ * multiply-adds are written vmlaq and -std=c11 keeps them two instructions.
+ * This is the same reduction (n = round(x log2 e), r = x - n ln 2 in two
+ * fused steps) with a degree-5 Taylor polynomial in five fused multiply-adds:
+ * 14 operations, relative error under 3e-6 on [-ln 2 / 2, ln 2 / 2] -- 160
+ * times below the fp16 rounding every probability gets afterwards. x is
+ * s - max, so never above 0; below -87 it is clamped (e^-87 is below fp16's
+ * smallest step relative to the row's largest term, 1).
+ */
+static inline float32x4_t la_fexpq(float32x4_t x)
+{
+	float32x4_t n, r, y;
+
+	x = vmaxq_f32(x, vdupq_n_f32(-87.0f));
+	n = vrndnq_f32(vmulq_n_f32(x, 1.44269504088896341f));
+	r = vfmaq_n_f32(x, n, -0.693359375f);
+	r = vfmaq_n_f32(r, n, 2.12194440e-4f);
+	y = vfmaq_n_f32(vdupq_n_f32(1.0f / 24.0f), r, 1.0f / 120.0f);
+	y = vfmaq_f32(vdupq_n_f32(1.0f / 6.0f), y, r);
+	y = vfmaq_f32(vdupq_n_f32(0.5f), y, r);
+	y = vfmaq_f32(vdupq_n_f32(1.0f), y, r);
+	y = vfmaq_f32(vdupq_n_f32(1.0f), y, r);
+	return vmulq_f32(y, vreinterpretq_f32_s32(vshlq_n_s32(
+		vaddq_s32(vcvtq_s32_f32(n), vdupq_n_s32(127)), 23)));
+}
+
+/*
+ * e[t] = exp(e[t] - max) for t < n (a multiple of four), returning the four
+ * lanes' running sums. Four exponentials an iteration, the sum still added
+ * one vector after the other (the order r503 added them in); fast selects
+ * la_fexpq and is a constant at both call sites.
+ */
+static inline __attribute__((always_inline)) float32x4_t
+la_exp_row(float *e, int n, float32x4_t vmx, int fast)
+{
+	float32x4_t vs = vdupq_n_f32(0.0f);
+	int t;
+
+#define LA_EXPQ(v) (fast ? la_fexpq(v) : charsiu_vexpq(v))
+	for (t = 0; t + 16 <= n; t += 16) {
+		float32x4_t e0 = LA_EXPQ(vsubq_f32(vld1q_f32(e + t), vmx));
+		float32x4_t e1 = LA_EXPQ(vsubq_f32(vld1q_f32(e + t + 4), vmx));
+		float32x4_t e2 = LA_EXPQ(vsubq_f32(vld1q_f32(e + t + 8), vmx));
+		float32x4_t e3 = LA_EXPQ(vsubq_f32(vld1q_f32(e + t + 12), vmx));
+
+		vst1q_f32(e + t, e0);
+		vst1q_f32(e + t + 4, e1);
+		vst1q_f32(e + t + 8, e2);
+		vst1q_f32(e + t + 12, e3);
+		vs = vaddq_f32(vs, e0);
+		vs = vaddq_f32(vs, e1);
+		vs = vaddq_f32(vs, e2);
+		vs = vaddq_f32(vs, e3);
+	}
+	for (; t < n; t += 4) {
+		float32x4_t ev = LA_EXPQ(vsubq_f32(vld1q_f32(e + t), vmx));
+
+		vst1q_f32(e + t, ev);
+		vs = vaddq_f32(vs, ev);
+	}
+#undef LA_EXPQ
+	return vs;
+}
+#endif
+
 static void la_soft2_items(void *v, uint64_t i0, uint64_t n)
 {
 	const struct la_ctx *x = v;
@@ -5540,34 +5623,15 @@ static void la_soft2_items(void *v, uint64_t i0, uint64_t n)
 				continue;
 #if LA_NEON
 			{
-				float32x4_t vs = vdupq_n_f32(0.0f), vmx;
+				float32x4_t vs, vmx;
 
 				mx = vmaxvq_f32(vm[i]);
 				for (t = (p + 1) & ~3; t <= p; t++)
 					if (e[t] > mx)
 						mx = e[t];
 				vmx = vdupq_n_f32(mx);
-				for (t = 0; t + 16 <= p + 1; t += 16) {
-					float32x4_t e0 = charsiu_vexpq(vsubq_f32(vld1q_f32(e + t), vmx));
-					float32x4_t e1 = charsiu_vexpq(vsubq_f32(vld1q_f32(e + t + 4), vmx));
-					float32x4_t e2 = charsiu_vexpq(vsubq_f32(vld1q_f32(e + t + 8), vmx));
-					float32x4_t e3 = charsiu_vexpq(vsubq_f32(vld1q_f32(e + t + 12), vmx));
-
-					vst1q_f32(e + t, e0);
-					vst1q_f32(e + t + 4, e1);
-					vst1q_f32(e + t + 8, e2);
-					vst1q_f32(e + t + 12, e3);
-					vs = vaddq_f32(vs, e0);
-					vs = vaddq_f32(vs, e1);
-					vs = vaddq_f32(vs, e2);
-					vs = vaddq_f32(vs, e3);
-				}
-				for (; t + 4 <= p + 1; t += 4) {
-					float32x4_t ev = charsiu_vexpq(vsubq_f32(vld1q_f32(e + t), vmx));
-
-					vst1q_f32(e + t, ev);
-					vs = vaddq_f32(vs, ev);
-				}
+				t = (p + 1) & ~3;
+				vs = la->fexp ? la_exp_row(e, t, vmx, 1) : la_exp_row(e, t, vmx, 0);
 				sum = vaddvq_f32(vs);
 			}
 #else
@@ -5846,24 +5910,31 @@ static void la_ppoint(struct la_ctx *x, unsigned h)
 }
 
 /*
- * CHARSIU_NPU3588_LATTN_PIPE=1 (default): the kv heads in two halves, so the
- * CPU's softmax of one half runs while the NPU computes the other's scores,
- * and its sums while the NPU computes the other's values:
+ * CHARSIU_NPU3588_LATTN_PIPE=1 (default): the kv heads in parts, so the
+ * CPU's softmax of one part runs while the NPU computes the scores of the
+ * next and the values of the one before, and its sums while the NPU computes
+ * the values of the next:
  *
- *   NPU  S0 S1 .. V0 .. V1
- *   CPU        soft0 soft1 sum0 sum1
+ *   NPU  S0 S1 .. S(n-1) V0 V1 .. V(n-1)
+ *   CPU     soft0 soft1 .. soft(n-1) sum0 .. sum(n-1)
  *
- * Each half has its own outputs and probabilities; the arithmetic of a task
- * does not depend on the split, so =0 (one half, the plain two rounds) gives
- * the same bits.
+ * What is never hidden is the last part's values (the CPU has nothing left
+ * to do but wait for them) and the first part's scores. r503 ran two halves
+ * (r504's LATTN_PARTS=2); r506 showed the cost of that tail once the sum got
+ * fast: "values" 896 -> 1843 ms on Qwen3-4B at 3842 tokens (TaishanPi 4M),
+ * because the old 4 s sum of half 0 had covered all of V1, and a 1 s one
+ * does not. CHARSIU_NPU3588_LATTN_PARTS (default 4, at most 8 and the kv
+ * heads) makes the tail a quarter. Each part has its own outputs and
+ * probabilities; the arithmetic of a task does not depend on the split, so
+ * any number of parts, and =0 (one part, the plain two rounds), gives the
+ * same bits.
  */
-static int la_pipe(void)
+static int la_qbusy(const struct la_core *k, unsigned nh)
 {
-	static int v = -1;
-
-	if (v < 0)
-		v = charsiu_env_flag("CHARSIU_NPU3588_LATTN_PIPE", 1);
-	return v;
+	for (unsigned h = 0; h < nh; h++)
+		if (k->ntask[0][h])
+			return 1;
+	return 0;
 }
 
 int npu3588_lattn(struct npu3588 *r, const struct npu3588_attn_job *a,
@@ -5894,7 +5965,7 @@ int npu3588_lattn(struct npu3588 *r, const struct npu3588_attn_job *a,
 	x.R = (x.Mq + la->mt - 1) / la->mt;
 	x.nsub = LA_KB / la->ns;
 	x.qsurf = (size_t)la->mt * la->ks;
-	x.nh = la_pipe() && la->nkv >= 2 ? 2 : 1;
+	x.nh = la->parts;
 	/* a chunk below the mark rewrites what is above it */
 	if (la->filled[layer] > (unsigned)a->pos0)
 		la->filled[layer] = (unsigned)a->pos0;
@@ -6025,7 +6096,7 @@ int npu3588_lattn(struct npu3588 *r, const struct npu3588_attn_job *a,
 	for (unsigned c = 0; c < la->ncores; c++) {
 		struct la_core *k = &la->c[c];
 
-		if (!k->ntask[0][0] && !k->ntask[0][1])
+		if (!la_qbusy(k, x.nh))
 			continue;
 		memcpy(k->q.map, la->qh, (size_t)la->nkv * x.R * x.qsurf * 2);
 		hw_fini(r, &r->core[c], &k->q);
@@ -6092,7 +6163,7 @@ int npu3588_lattn(struct npu3588 *r, const struct npu3588_attn_job *a,
 		struct la_core *k = &la->c[c];
 		struct r88_core *rc_ = &r->core[c];
 
-		if (k->ntask[0][0] || k->ntask[0][1])
+		if (la_qbusy(k, x.nh))
 			hw_prep(r, rc_, &k->q, WAIT_NS);
 		for (unsigned h = 0; h < x.nh; h++) {
 			if (k->ntask[1][h])

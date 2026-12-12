@@ -12,7 +12,9 @@
  *   default 4 3800 256 32 8 7: the last chunk of a 3800-token Qwen3-4B prompt.
  *
  * It includes src/npu3588.c to reach its static functions; the environment
- * knobs (CHARSIU_NPU3588_LATTN_SQ, _PF) apply to the r504 side.
+ * knobs (CHARSIU_NPU3588_LATTN_SQ, _PF, _FEXP) apply to the r504 side. Under
+ * FEXP=1 (not exact) the two are not compared for equality: the largest
+ * probability difference, in fp16 steps of the larger, is printed instead.
  */
 #include "../src/npu3588.c"
 
@@ -59,7 +61,8 @@ int main(int argc, char **argv)
 	la.hd = hd;
 	la.mt = LA_MT;
 	la.ns = LA_KB;
-	la.sq = env_uint("CHARSIU_NPU3588_LATTN_SQ", 4, 1, LA_SQ_MAX, 1);
+	la.sq = env_uint("CHARSIU_NPU3588_LATTN_SQ", 2, 1, LA_SQ_MAX, 1);
+	la.fexp = (unsigned)charsiu_env_flag("CHARSIU_NPU3588_LATTN_FEXP", 0);
 	la.pf = env_uint("CHARSIU_NPU3588_LATTN_PF", 8, 0, 64, 1);
 	a.m = m;
 	a.pos0 = (int)(T - m);
@@ -151,6 +154,22 @@ int main(int argc, char **argv)
 			if (t2 - t1 < best[v * 2 + 1])
 				best[v * 2 + 1] = t2 - t1;
 		}
+		if (la.fexp && !failed) {
+			unsigned worst = 0;
+			size_t nz = 0;
+
+			for (size_t i = 0; i < pbytes / 2; i++) {
+				unsigned d = P[0][i] > P[1][i] ? P[0][i] - P[1][i] : P[1][i] - P[0][i];
+
+				nz += d != 0;
+				if (d > worst)
+					worst = d;
+			}
+			if (rep == reps - 1)
+				printf("lattn_soft_bench: FEXP: %zu of %zu probabilities differ, by at most "
+				       "%u fp16 steps\n", nz, pbytes / 2, worst);
+			continue;
+		}
 		if (failed || memcmp(P[0], P[1], pbytes) || memcmp(out[0], out[1], cells * 4)) {
 			printf("lattn_soft_bench: rep %u: r503 and r504 DIFFER%s\n", rep,
 			       failed ? " (scratch failed)" : "");
@@ -158,7 +177,8 @@ int main(int argc, char **argv)
 		}
 	}
 	printf("lattn_soft_bench: best of %u, ms: softmax r503 %.2f r504 %.2f (%.2fx), "
-	       "sum r503 %.2f r504 %.2f (%.2fx); probabilities and outputs identical\n",
-	       reps, best[0], best[2], best[0] / best[2], best[1], best[3], best[1] / best[3]);
+	       "sum r503 %.2f r504 %.2f (%.2fx)%s\n",
+	       reps, best[0], best[2], best[0] / best[2], best[1], best[3], best[1] / best[3],
+	       la.fexp ? "" : "; probabilities and outputs identical");
 	return 0;
 }
