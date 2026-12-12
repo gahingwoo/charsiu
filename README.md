@@ -66,7 +66,7 @@ then. An install from the installer switches with `charsiu update release`,
 | `CHARSIU_SPEC=0` | speculation off |
 | `CHARSIU_NPU3588_W4=0` / `=1` | RK3588: int8 weights (w8a8) / int4 weights (W4A8) on any model (default: int4 only for Qwen3-0.6B and Qwen3-1.7B Q8_0 with their step table) |
 | `CHARSIU_KV16=0` | fp32 KV cache for decode attention (default: an fp16 copy) |
-| `CHARSIU_ATTN_PV_FMA=0` / `=1` | the exact two-rounding / the fused prompt attention values (default: fused on the RK3588, exact on the RK3576) |
+| `CHARSIU_ATTN_PV_FMA=0` / `=1` | the exact two-rounding / the fused prompt attention values (default: fused on both boards; exact on the desk) |
 | `CHARSIU_NPU3588_LATTN=0` | RK3588: prompt attention on the CPU at any length (default: on the NPU once the context reaches 1024 tokens, `CHARSIU_NPU3588_LATTN_MIN`) |
 | `CHARSIU_CPU_HOLD=0` | leave the CPU clock to the governor (default: held at max while the NPU is open) |
 | `CHARSIU_NPU_INT8_LAYERS=` | all int4 (default on Qwen3-0.6B Q8_0 with its table: eight bits in `ffn_down` 0-6 and attention 14-27) |

@@ -4091,16 +4091,16 @@ static void aclip_auto(const char *path)
 /*
  * PER-SoC DEFAULTS, the same rule: a knob is on only where a board's chat
  * check passed with it. pv_fma is CHARSIU_ATTN_PV_FMA (attn_pv_fma): RK3588
- * chat 30/30 on 0.6B and 1.7B (r488); RK3576 off until the 0.6B + table +
- * int8 mix + FMA chat check (r490 had 1.7B 30/30, 0.6B without the mix
- * 25/30). Flip the RK3576 row's 0 to 1 once that passes. Any other SoC (and
- * the desk) keeps the exact form.
+ * chat 30/30 on 0.6B and 1.7B (r488); RK3576 chat 30/30 on 1.7B (r490) and
+ * 29/30 on 0.6B + table + int8 mix (r500, the one MISS a sampled reply
+ * still thinking at 128 tokens; FMA=0 30/30), decode at 520 tokens +8%.
+ * Any other SoC (and the desk) keeps the exact form.
  */
 static const struct {
 	enum charsiu_soc soc;
 	int pv_fma;
 } soc_defaults[] = {
-	{ CHARSIU_SOC_RK3576, 0 },
+	{ CHARSIU_SOC_RK3576, 1 },
 	{ CHARSIU_SOC_RK3588, 1 },
 };
 
@@ -7116,7 +7116,7 @@ static void attn_qk_flush(struct attn_qk_tile *T, const float *k0, size_t ks,
  */
 #define PV_MUL(P, X, W, L)						\
 	__asm__("fmul %0.4s, %1.4s, %2.s[" #L "]" : "=w"(P) : "w"(X), "w"(W))
-/* the fused form (CHARSIU_ATTN_PV_FMA, default on the RK3588): one rounding, not two */
+/* the fused form (CHARSIU_ATTN_PV_FMA, default on both boards): one rounding, not two */
 #define PV_FMA(O, X, W, L)						\
 	__asm__("fmla %0.4s, %1.4s, %2.s[" #L "]" : "+w"(O) : "w"(X), "w"(W))
 
@@ -7185,7 +7185,7 @@ attn_pv_rows(float *const *os, const float *const *ps, unsigned M,
 #undef PV_FMA
 
 /*
- * CHARSIU_ATTN_PV_FMA (NOT EXACT; DEFAULT ON THE RK3588 ONLY, soc_defaults;
+ * CHARSIU_ATTN_PV_FMA (NOT EXACT; DEFAULT ON THE RK3588 AND RK3576, soc_defaults;
  * CHARSIU_ATTN_PV_FMA=0 is the exact two-rounding form): the values half of
  * the prompt's attention as one fused multiply-add a product instead of a
  * multiply and an add. Above, the values half "may not fuse" because every
@@ -7198,7 +7198,8 @@ attn_pv_rows(float *const *os, const float *const *ps, unsigned M,
  * kv unit); the token loop and the grouped verify kernel do not, so a prompt
  * and its own decode differ by those ulps under this flag. RK3588: prompt
  * -4..-5% at 127 tokens, -17% at 2049, chat 30/30 on Qwen3-0.6B and 1.7B
- * (r488).
+ * (r488). RK3576: decode at 520 tokens 20.0 -> 21.8 tok/s, chat 29/30 and
+ * 30/30 (r500, r490).
  */
 static int attn_pv_fma(void)
 {
