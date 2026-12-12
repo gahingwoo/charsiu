@@ -322,7 +322,7 @@ above): decode 34.7 -> 44.8 tok/s on 0.6B and 14.6 -> 21.3 on 1.7B, the
 hashes above; tests/chat_quality.sh 29/30 (0.6B) and 30/30 (1.7B).
 
 So W4A8 is the RK3588 default, for those two files only. The rule lives in
-src/llama.c (`r88_w4_models`, `charsiu_r88_w4_pick`, `r88_weights_auto`):
+src/llama.c (`model_defaults`, `charsiu_r88_w4_pick`, `r88_weights_auto`):
 
 - `CHARSIU_NPU3588_W4=0` gives w8a8 on any model; `=1` gives W4 on any
   model (it fills in W4V, group and K slice 1024, and the table when one
@@ -345,6 +345,11 @@ Board scripts whose w8a8 arm was "the default" now name
 `CHARSIU_NPU3588_W4=0`. Tests: tests/r88_w4_pick.c (make test, every branch
 of the rule) and tests/host_w4_default.sh (the simulator end to end, ppl
 hashes against the r486 references).
+
+Under W4 the decode CPU share defaults to 0.25 (npu3588.c, after `r->w4`;
+w8a8 keeps 0.35; a caller's CHARSIU_NPU3588_CPU_FRAC wins). r491, 0.6B W4:
+46.8-46.9 tok/s at 0.25 against 44.7-45.0 at 0.35, same text and ppl fnv64;
+0.45 loses 2%. 1.7B at 0.25 is not measured yet.
 
 Not validated on the board: the weight cache with W4 on 1.7B (the board ran
 CHARSIU_NO_WCACHE=1; 0.6B's mix turns the cache off anyway).

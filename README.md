@@ -64,6 +64,25 @@ then. An install from the installer switches with `charsiu update release`,
 |---|---|
 | `CHARSIU_NPU=0` | CPU only |
 | `CHARSIU_SPEC=0` | speculation off |
+| `CHARSIU_NPU3588_W4=0` / `=1` | RK3588: int8 weights (w8a8) / int4 weights (W4A8) on any model (default: int4 only for Qwen3-0.6B and Qwen3-1.7B Q8_0 with their step table) |
+| `CHARSIU_KV16=0` | fp32 KV cache for decode attention (default: an fp16 copy) |
+| `CHARSIU_ATTN_PV_FMA=0` / `=1` | the exact two-rounding / the fused prompt attention values (default: fused on the RK3588, exact on the RK3576) |
+| `CHARSIU_CPU_HOLD=0` | leave the CPU clock to the governor (default: held at max while the NPU is open) |
+| `CHARSIU_NPU_INT8_LAYERS=` | all int4 (default on Qwen3-0.6B Q8_0 with its table: eight bits in `ffn_down` 0-6 and attention 14-27) |
+
+Defaults that changed the numbers, each measured on a board before it was
+turned on (2026-12-12): the fp16 KV cache gives the same text on the RK3576 at
+148 and 520 tokens and +5..16% decode, and on the RK3588 +20..29% decode at
+1754-3407 tokens for +0.5..1.1% ppl, chat 29/30 and 30/30 (r489); the fused
+attention values take 4-5% off a 127-token prompt and 17% off a 2049-token one
+on the RK3588, chat 30/30 on 0.6B and 1.7B (r488), and stay off on the RK3576
+until its 0.6B chat check passes with them; the CPU clock hold is exact
+and +2..8% decode (r487); on the RK3576 Qwen3-0.6B Q8_0 with its table keeps
+eight bits in `ffn_down` of blocks 0-6 and attention of blocks 14-27, ppl -7..-14%, chat 30/30 against
+26/30, decode -10% (r487). The clock hold needs
+`62-charsiu-cpufreq.rules` (installed with charsiu) when not run as root;
+without it the governor keeps the clock. Tables below that predate these name
+their date and round.
 
 `charsiu serve` answers on port 11434 (ollama's), one request at a time. It
 reads `messages`, `system`, `stream`, `max_tokens`, `temperature`, `top_p`,
@@ -149,7 +168,10 @@ files it was validated on: Qwen3-0.6B Q8_0 (with eight bits kept for
 | Qwen3-1.7B | w8a8 | 14.6 | 420 ms | 3493 | 21.67 |
 | | **W4A8** | **21.3** | **390 ms** | **2693** | 22.23 (+2.6%) |
 
-Decode is 1.29x and 1.46x, and the price is perplexity: +7.5% on 0.6B and
+Under W4 the CPU's share of a decode call defaults to 0.25 instead of
+w8a8's 0.35 (`CHARSIU_NPU3588_CPU_FRAC`): 0.6B then decodes 46.8-46.9 tok/s
+against 44.7-45.0, same text and ppl hash (r491; 1.7B at 0.25 not yet
+measured). Decode is 1.29x and 1.46x in the table, and the price is perplexity: +7.5% on 0.6B and
 +2.6% on 1.7B against w8a8. Every board perplexity hash equals the desk's
 W4A8 reference. `tests/chat_quality.sh` passes on both (0.6B 29/30, 1.7B
 30/30). Plain int4 without a table is 1.68x the w8a8 perplexity on 0.6B

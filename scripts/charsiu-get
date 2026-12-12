@@ -244,7 +244,7 @@ REC=$(rec_fit)
 # it does without one. These are the zoo files a table is published for.
 # Missing or unreachable, the model runs with the plain steps on the RK3576,
 # and with int8 weights (w8a8) on the RK3588, which takes int4 by default only
-# for Qwen3-0.6B and Qwen3-1.7B Q8_0 with their table (llama.c, r88_w4_models).
+# for Qwen3-0.6B and Qwen3-1.7B Q8_0 with their table (llama.c, model_defaults).
 #
 #   CHARSIU_ACLIP_URL   where the tables are (default: the charsiu release)
 #   CHARSIU_NPU_W4_ACLIP=0 at run time turns a fetched table off.

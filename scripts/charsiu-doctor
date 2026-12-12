@@ -211,10 +211,23 @@ fi
 # table, w8a8 for the rest), anything else stays on the CPU.
 SOC=$(charsiu_soc)
 case "${SOC:-}" in
-rk3576) ok "the SoC is an RK3576: int4 on two NPU cores" ;;
+rk3576) ok "the SoC is an RK3576: int4 on two NPU cores (Qwen3-0.6B Q8_0 with its step table keeps eight bits in ffn_down 0-6 and attention 14-27)" ;;
 rk3588) ok "the SoC is an RK3588: three NPU cores; int4 weights (W4A8) for Qwen3-0.6B and Qwen3-1.7B Q8_0 with their step table, w8a8 for every other model; speculation on" ;;
 "")     warn "could not tell which SoC this is (no rocket core and no /proc/device-tree); charsiu will not use the NPU" ;;
 *)      bad "the SoC is ${SOC}, not an RK3576 or RK3588: charsiu runs on the CPU here whatever [npu] enable says" ;;
+esac
+# WHAT IS ON BY DEFAULT that moves numerics, so a hash compared against an old
+# reference is not a surprise (README, "Defaults").
+case "${SOC:-}" in rk3576|rk3588)
+	_d=
+	[ "${CHARSIU_KV16-}" = 0 ] || _d="$_d, fp16 KV cache for decode attention (CHARSIU_KV16=0: fp32)"
+	if [ "$SOC" = rk3588 ]; then
+		[ "${CHARSIU_ATTN_PV_FMA-}" = 0 ] || _d="$_d, fused prompt attention values (CHARSIU_ATTN_PV_FMA=0: exact)"
+	elif [ "${CHARSIU_ATTN_PV_FMA-0}" != 0 ]; then
+		_d="$_d, fused prompt attention values (CHARSIU_ATTN_PV_FMA set)"
+	fi
+	[ "${CHARSIU_CPU_HOLD-}" = 0 ] || _d="$_d, the CPU clock held up while the NPU is open (CHARSIU_CPU_HOLD=0)"
+	if [ -n "$_d" ]; then info "on by default: ${_d#, }"; fi ;;
 esac
 
 case "${SOC:-}" in
@@ -404,6 +417,38 @@ case "${SOC:-}" in rk3576|rk3588)
 	else
 		warn "$ME cannot open /dev/cpu_dma_latency, so the CPUs drop into deep idle between NPU jobs: decode 6-19% slower"
 		perm_fix "$DMA" 60-charsiu-cpu-dma-latency.rules --sysname-match=cpu_dma_latency
+	fi ;;
+esac
+
+# THE CPU CLOCK HOLD (CHARSIU_CPU_HOLD, on by default, src/cpuhold.h):
+# while the NPU is open charsiu raises every policy's scaling_min_freq to its
+# maximum and gives it back at close, on a signal and on a crash. The file is
+# root's unless 62-charsiu-cpufreq.rules hands it to group render. Decode
+# +2..8% (r487). Only SIGKILL leaves a pin up; say so when one is up and no
+# charsiu holds the NPU.
+case "${SOC:-}" in rk3576|rk3588)
+	_pol=$(ls -d "$CPUS"/cpufreq/policy* 2>/dev/null | head -1)
+	if [ "${CHARSIU_CPU_HOLD-}" = 0 ]; then
+		info "CHARSIU_CPU_HOLD=0: charsiu leaves the CPU clock to the governor"
+	elif [ -z "$_pol" ] || [ ! -e "$_pol/scaling_min_freq" ]; then
+		info "no cpufreq scaling_min_freq here, so charsiu does not hold the CPU clock"
+	elif [ "$ISROOT" = 1 ] || [ -w "$_pol/scaling_min_freq" ]; then
+		ok "charsiu can hold the CPU clock at its maximum while the NPU is open (CHARSIU_CPU_HOLD=0 to leave it to the governor)"
+	else
+		info "$ME cannot raise the CPU clock's minimum, so the governor keeps it while charsiu runs: decode 2-8% slower (r487)"
+		perm_fix "$_pol/scaling_min_freq" 62-charsiu-cpufreq.rules --subsystem-match=cpu
+	fi
+	_pinned=
+	for p in "$CPUS"/cpufreq/policy*; do
+		[ -r "$p/scaling_min_freq" ] && [ -r "$p/scaling_max_freq" ] || continue
+		[ "$(cat "$p/scaling_min_freq")" = "$(cat "$p/scaling_max_freq")" ] && \
+			[ "$(cat "$p/scaling_governor" 2>/dev/null)" != performance ] && \
+			_pinned="$_pinned ${p##*/}"
+	done
+	if [ -n "$_pinned" ] && ! pgrep -x charsiu_run >/dev/null 2>&1 && \
+	   ! pgrep -x charsiu_serve >/dev/null 2>&1; then
+		info "the CPU clock minimum is pinned at the maximum on$_pinned and no charsiu is running (a charsiu killed with SIGKILL leaves it; harmless but costs idle power)"
+		fix "reboot, or: for p in$_pinned; do cat /sys/devices/system/cpu/cpufreq/\$p/cpuinfo_min_freq | sudo tee /sys/devices/system/cpu/cpufreq/\$p/scaling_min_freq; done"
 	fi ;;
 esac
 
