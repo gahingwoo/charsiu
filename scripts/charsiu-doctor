@@ -261,6 +261,15 @@ if [ -d "$R/sys/bus/platform/drivers/rocket" ]; then
 	else
 		info "rocket is built into the kernel"
 	fi
+elif [ "${SOC:-}" = rk3576 ] && _kr=$(uname -r) && \
+     grep -qs '/rocket\.ko' "$R/lib/modules/$_kr/modules.dep" && \
+     [ -r "$R/lib/modules/$_kr/modules.alias" ] && \
+     ! grep -qs 'rk3576-rknn-core' "$R/lib/modules/$_kr/modules.alias"; then
+	# THE INSTALLER'S RULE (npu_why in charsiu-install.sh): mainline rocket
+	# has no RK3576 compatible, so it never auto-loads and modprobe would
+	# load a driver that takes nothing. modules.alias says which chips it knows.
+	bad "this kernel's rocket driver ($_kr) has no RK3576 support, so it is not loaded and would not take the NPU if it were"
+	fix "a kernel with the RK3576 rocket series: charsiu-install.sh --kernel"
 elif [ -n "${SOC:-}" ] && [ "$SOC" != other ]; then
 	warn "the rocket driver is not loaded"
 	fix "sudo modprobe rocket; if that fails, this kernel does not have it"

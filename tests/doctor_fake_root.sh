@@ -138,6 +138,25 @@ rm -rf "$T/76/sys/bus/platform/devices/27708000.npu"
 o=$(run "$T/76")
 has "$o" "only 1 of the 2 NPU cores are bound" rk3576-onecore
 
+# --- RK3576, rocket built but not loaded ----------------------------------
+# a rocket without the RK3576 series (no rk3576-rknn-core in modules.alias)
+# is not a modprobe away: the same rule as the installer's npu_why
+r="$T/76k"; kr=$(uname -r)
+mkdir -p "$r/proc/device-tree"
+printf 'radxa,rock-4d\0rockchip,rk3576\0' > "$r/proc/device-tree/compatible"
+w "$r/lib/modules/$kr/modules.dep" "kernel/drivers/accel/rocket/rocket.ko:"
+w "$r/lib/modules/$kr/modules.alias" "alias of:N*T*Crockchip,rk3588-rknn-coreC* rocket"
+o=$(run "$r")
+has "$o" "the SoC is an RK3576" rk3576-norocket
+has "$o" "has no RK3576 support" rk3576-norocket
+has "$o" "charsiu-install.sh --kernel" rk3576-norocket
+hasnt "$o" "sudo modprobe rocket" rk3576-norocket
+# the same kernel with the series: one modprobe is the fix
+printf 'alias of:N*T*Crockchip,rk3576-rknn-coreC* rocket\n' >> "$r/lib/modules/$kr/modules.alias"
+o=$(run "$r")
+has "$o" "sudo modprobe rocket" rk3576-rocket-unloaded
+hasnt "$o" "has no RK3576 support" rk3576-rocket-unloaded
+
 # --- -q hides a fix whose line it hid --------------------------------------
 o=$(CHARSIU_SOC_ROOT="$T/76" CHARSIU_CONFIG="$T/none.ini" ${DOCSH:-sh} "$DOC" -q 2>&1 || true)
 hasnt "$o" "[INFO]" quiet
