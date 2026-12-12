@@ -67,9 +67,8 @@ then. An install from the installer switches with `charsiu update release`,
 reads `messages`, `system`, `stream`, `max_tokens`, `temperature`, `top_p`,
 `seed` and `stop`, and ignores the rest; `charsiu serve --help` has the list.
 It feeds the prompt one token at a time and does not speculate, so a long
-prompt is slower than in `charsiu`, and so can decode on the RK3588, where
-speculation gives `charsiu` up to 2.4x on Qwen3-0.6B and about 1.3x on
-Llama-3.2-1B, and nothing on Qwen3-1.7B (r472).
+prompt is slower than in `charsiu`. Speculation matters little there: in a
+chat turn it gives 0-7% (r477, below).
 
 It loads llama, qwen2, qwen3, gemma3, gemma4 and phi3 gguf files (smollm3 loads
 but has never been run), llama.cpp `mmproj` files for vision and whisper.cpp
@@ -127,14 +126,19 @@ medians of three from one boot (2026-12-12, rk3588/llm 91f9b4c, r468). llama.cpp
 
 The NPU wins the prompt on every model (2.2x at 0.6B, 2.9x at 1B, 3.3x at
 1.7B). With speculation off, llama.cpp's CPU Q4_0 path decodes 1.3x to 1.6x
-faster: the RK3588 NPU has no int4, so charsiu streams int8 weights, twice
-Q4_0's bytes.
+faster: charsiu streams int8 weights to the RK3588 NPU, twice Q4_0's bytes.
+The NPU's int4 mode runs bit-exact through rocket and is up to 2x faster a
+call at decode shapes (r479), but int4 weights are not yet accurate enough to
+use there.
 
 Speculation is on by default and gives the same text as without it
-(`CHARSIU_NPU3588_SPEC=0` turns it off). Over 128 tokens on Qwen3-0.6B it
-decodes an explain prompt at 85-88 tok/s, a story at 82-84, code at 56-57
-(36 without); Llama-3.2-1B on the explain prompt 27-31 (22); Qwen3-1.7B
-accepts 6% of its drafts and loses about 1% (r472, `taskset -c 4-7`).
+(`CHARSIU_NPU3588_SPEC=0` turns it off). It only pays when the text repeats
+what is already in the context. In a chat turn, where Qwen3 thinks first,
+it gives 0-7% on Qwen3-0.6B and nothing on Qwen3-1.7B, sampled or greedy
+(r477). As a plain completion it gives 1.5x on the Q8_0 file; the 2.6x
+measured on the Q4_0 file (r472) is that file's greedy text looping, which
+speculation copies. Under `--temp`, `CHARSIU_SPEC_SAMPLE=1` speculates
+losslessly: the same text as plain sampling for the same seed (r477).
 
 Against Rockchip's own runtime (a citation from its benchmark.md, not run
 here: Qwen3-0.6B w8a8, 32.9 tok/s decode, 128 tokens in 199 ms) charsiu's
