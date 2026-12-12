@@ -313,6 +313,42 @@ peak MB). Then ppl fnv64 token and --batch, checked against the desk hashes
 above. Then chat_quality.sh on the w4 arm. It stops at the first "failed on
 core".
 
+## The default (branch wf/w4-default)
+
+Board r486 (TaishanPi 4M, 3 cores, same boot, 3 interleaved reps, the kit
+above): decode 34.7 -> 44.8 tok/s on 0.6B and 14.6 -> 21.3 on 1.7B, the
+127-token prompt 208 -> 198 ms and 420 -> 390 ms, peak 1283 -> 1054 MB and
+3493 -> 2693 MB; every ppl fnv64 (token and --batch) equal to the desk
+hashes above; tests/chat_quality.sh 29/30 (0.6B) and 30/30 (1.7B).
+
+So W4A8 is the RK3588 default, for those two files only. The rule lives in
+src/llama.c (`r88_w4_models`, `charsiu_r88_w4_pick`, `r88_weights_auto`):
+
+- `CHARSIU_NPU3588_W4=0` gives w8a8 on any model; `=1` gives W4 on any
+  model (it fills in W4V, group and K slice 1024, and the table when one
+  validates; no INT8_LAYERS default is added).
+- Unset: W4 only when `<model>.gguf.aclip` validates for this gguf (the md5
+  and size check aclip_auto already did) AND the gguf's md5 is one of the two
+  validated files (ggml-org Qwen3-0.6B-Q8_0 18cb0a36..., unsloth
+  Qwen3-1.7B-Q8_0 92c73a7f...). The 0.6B then gets
+  `CHARSIU_NPU_INT8_LAYERS=0-6:ffn_down,14-27:attn` unless the caller set
+  that variable (even empty). A caller's CHARSIU_NPU_W4V, _W4_ACLIP,
+  CHARSIU_W4_FILE, or a group or K slice other than 1024, keeps w8a8 (W4V=1
+  alone keeps its old meaning).
+- One stderr line either way, e.g. `charsiu: rk3588 int4 weights (W4A8)
+  with the step table; CHARSIU_NPU3588_W4=0 for int8` or `charsiu: rk3588
+  int8 weights (w8a8): no step table (.aclip) beside the model;
+  CHARSIU_NPU3588_W4=1 for int4`.
+
+The runner and charsiu-serve no longer set CHARSIU_NPU_W4V=0 on an RK3588.
+Board scripts whose w8a8 arm was "the default" now name
+`CHARSIU_NPU3588_W4=0`. Tests: tests/r88_w4_pick.c (make test, every branch
+of the rule) and tests/host_w4_default.sh (the simulator end to end, ppl
+hashes against the r486 references).
+
+Not validated on the board: the weight cache with W4 on 1.7B (the board ran
+CHARSIU_NO_WCACHE=1; 0.6B's mix turns the cache off anyway).
+
 ## Earlier in this branch: the rotation bug
 
 The first CHARSIU_NPU_ROT patch set `t->rot` before the `memset` in

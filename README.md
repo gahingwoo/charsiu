@@ -7,7 +7,7 @@ no vendor library is in the execution path.
 | SoC | Channel | NPU weights | Kernel | Tested on |
 |---|---|---|---|---|
 | RK3576 | `stable` | int4, one scale per 1024 inputs | `rocket` with RK3576 support ([PATCH v18](https://lore.kernel.org/all/cover.1795478392.git.gahing@gahingwoo.com/), carried by Armbian edge) | ArmSoM CM5-IO, Radxa ROCK 4D, LCKFB TaishanPi 3M |
-| RK3588 | `dev` | int8 (w8a8) | mainline `rocket`; full speed needs NPU DVFS (below) | LCKFB TaishanPi 4M |
+| RK3588 | `dev` | int4 (W4A8) for Qwen3-0.6B and Qwen3-1.7B Q8_0 with their step table; int8 (w8a8) for every other model | mainline `rocket`; full speed needs NPU DVFS (below) | LCKFB TaishanPi 4M |
 
 The kernel and Mesa work is in
 [linux-rk3576-npu](https://github.com/gahingwoo/linux-rk3576-npu). charsiu also
@@ -37,7 +37,9 @@ Ubuntu, take the `.deb` from the releases page (RK3576 only).
 
 Then take the Q8_0 file of your model where it helps: on an RK3588 every
 model, on an RK3576 Qwen3-0.6B (`charsiu pull qwen3-0.6b-q8`): the same
-speed and lower perplexity, for more memory.
+speed and lower perplexity, for more memory. On an RK3588 the Qwen3-0.6B and
+Qwen3-1.7B Q8_0 files, with the step table `charsiu pull` fetches beside
+them, also run int4 weights there, which is faster (RK3588, below).
 
 Three channels: `release` is the newest tagged release (vX.Y.Z), `stable` the
 stable branch between releases, and `dev` adds RK3588, the board probes, the
@@ -125,11 +127,36 @@ medians of three from one boot (2026-12-12, rk3588/llm 91f9b4c, r468). llama.cpp
 648018d: `llama-bench -p 164 -n 64 -t 4 -r 3`, 2026-12-10 (r445).
 
 The NPU wins the prompt on every model (2.2x at 0.6B, 2.9x at 1B, 3.3x at
-1.7B). With speculation off, llama.cpp's CPU Q4_0 path decodes 1.3x to 1.6x
-faster: charsiu streams int8 weights to the RK3588 NPU, twice Q4_0's bytes.
-The NPU's int4 mode runs bit-exact through rocket and is up to 2x faster a
-call at decode shapes (r479), but int4 weights are not yet accurate enough to
-use there.
+1.7B). With speculation off and int8 weights, llama.cpp's CPU Q4_0 path
+decodes 1.3x to 1.6x faster: w8a8 streams int8 weights to the RK3588 NPU,
+twice Q4_0's bytes.
+
+### int4 weights (W4A8), the default for two models
+
+The NPU's int4 x int4 mode runs bit-exact through rocket (r479). With the
+step table from release `aclip-1` beside the gguf (`charsiu pull` fetches it)
+charsiu runs int4 weights and int8 activations on it, by default for the two
+files it was validated on: Qwen3-0.6B Q8_0 (with eight bits kept for
+`ffn_down` in blocks 0-6 and attention in blocks 14-27) and Qwen3-1.7B Q8_0
+(the table alone). TaishanPi 4M, three cores, 128 tokens decoded after a
+127-token prompt, three interleaved reps a arm from one boot, `--spec 0`
+(r486):
+
+| Model (Q8_0 file) | Weights | Decode tok/s | 127-token prompt | Peak MB | ppl, long.txt 300 tok |
+|---|---|---:|---:|---:|---:|
+| Qwen3-0.6B | w8a8 | 34.7 | 208 ms | 1283 | 37.16 |
+| | **W4A8** | **44.8** | **198 ms** | **1054** | 39.96 (+7.5%) |
+| Qwen3-1.7B | w8a8 | 14.6 | 420 ms | 3493 | 21.67 |
+| | **W4A8** | **21.3** | **390 ms** | **2693** | 22.23 (+2.6%) |
+
+Decode is 1.29x and 1.46x, and the price is perplexity: +7.5% on 0.6B and
++2.6% on 1.7B against w8a8. Every board perplexity hash equals the desk's
+W4A8 reference. `tests/chat_quality.sh` passes on both (0.6B 29/30, 1.7B
+30/30). Plain int4 without a table is 1.68x the w8a8 perplexity on 0.6B
+(docs/w4a8-acc-notes.md), so every other model, and these two without
+their table or from their Q4_0 file, stays on w8a8. The runtime prints one
+line saying which weights run and why. `CHARSIU_NPU3588_W4=0` forces w8a8,
+`=1` forces int4 on any model.
 
 Speculation is on by default and gives the same text as without it
 (`CHARSIU_NPU3588_SPEC=0` turns it off). It only pays when the text repeats
@@ -163,7 +190,7 @@ governor a prompt starts at 200 MHz, so charsiu raises the NPU's devfreq
 `min_freq` to the maximum while it holds the NPU and puts it back at exit
 (a third off the 0.6B prompt, r447). That file is root's: the installer and a `.deb` built from `dev` (the release
 `.deb` is RK3576 only) install `etc/udev/61-charsiu-npu-devfreq.rules` to give it to the `render` group. Weights are packed for the NPU at load (about 0.7 s for 0.6B, 1.4 s
-for 1B, 2.1 s for 1.7B, r468). int4 and AWQ stay on the CPU there.
+for 1B, 2.1 s for 1.7B, r468). AWQ stays on the CPU there.
 
 ## Quality (RK3576)
 
