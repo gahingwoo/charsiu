@@ -8033,11 +8033,12 @@ enum {
 	AN_R_EXTENT,     /* nothing to attend to, or past the K surface */
 	AN_R_KV,         /* past the V surface's reduction extent */
 	AN_R_UNPACKED,   /* the mirror does not hold the live positions yet */
+	AN_R_CEILING,    /* more KV positions than CHARSIU_ATTN_NPU_MAX */
 	AN_R_N
 };
 static const char *const an_reason[AN_R_N] = {
 	"shape", "head_dim", "layer index", "K extent", "V extent",
-	"not packed"
+	"not packed", "past the ceiling"
 };
 
 struct attn_npu {
@@ -8390,7 +8391,7 @@ static unsigned attn_npu_max_tokens(void)
 	if (v < 0) {
 		const char *e = getenv("CHARSIU_ATTN_NPU_MAX");
 
-		v = e && *e ? atol(e) : 1024;
+		v = e && *e ? atol(e) : 512;
 		if (v < 0)
 			v = 0;
 	}
@@ -8842,20 +8843,34 @@ static struct attn_npu *attn_npu_get(struct llama_state *s)
 					< attn_npu_min_for(m)))
 			return NULL;
 		/*
-		 * AND A CEILING, CHARSIU_ATTN_NPU_MAX (1024; 0 = none), until
-		 * the long end is explained. r484 and r487 (TaishanPi 3M,
-		 * Qwen3-0.6B): a 1754/1788-token prompt gave a different
-		 * greedy text on every run with this path on and the same text
-		 * every run with it off, while 445 and 878 tokens repeated.
-		 * 1024 is where the V surface's ladder steps from 1024 to 2048
-		 * positions, so the values matmul reduces over 2048 and its fp16
-		 * weight surface doubles to 512 KB a head -- a shape no
-		 * exactness check here has run. Above the ceiling the prompt's
-		 * attention is the CPU's fp32 arm, which repeats: r487 priced
-		 * that at 23.7-24.2 s against 11.7-12.1 s for the 1788-token
-		 * prompt, decode unchanged. tools/rk3576_squeeze_kit.sh parts G
-		 * and H decide whether the ceiling stays, moves, or becomes a
-		 * fix in the values matmul.
+		 * AND A CEILING, CHARSIU_ATTN_NPU_MAX (512 KV positions; 0 =
+		 * none), BECAUSE PAST IT THE ANSWER IS WRONG.
+		 *
+		 * r492 (TaishanPi 3M, Qwen3-0.6B, 1788-token prompt,
+		 * CHARSIU_ATTN_NPU_CHECK=2 on layers 14 and 0): every chunk
+		 * ending at or below 456 positions matched a CPU emulation of
+		 * the fp16 path to rms 1e-6 and repeated to the bit; every chunk
+		 * from 456..603 on had 3800-8600 cells that differed between two
+		 * runs on the same inputs and values like 887, 1001, 6539 where
+		 * the emulation says 1 or 2 -- 55 to 97 thousand cells a chunk
+		 * over 1% of their row. That is corruption, and it is why the
+		 * text never repeated past it (r484, r487; r492's 1014-token
+		 * prompt did not repeat either). The last good chunk kept the V
+		 * surface on its 512 rung and the scores under 464 columns; the
+		 * first bad one is the first on the 1024 rung (the values matmul
+		 * reduces over 1024 and its fp16 weight surface is 256 KB a head
+		 * against 128). The cause, read off the code: the row block was
+		 * sized with k in fp16 elements against a ceiling measured in
+		 * bytes, so that chunk asked the hardware for a 9472-entry input
+		 * surface where 5120 is the last value measured right -- see the
+		 * note where a->mmax is set, now fixed, and the guard in
+		 * charsiu_fp16_matmul_group_submit. The fix has not run on a
+		 * board; tools/rk3576_squeeze_kit.sh parts I and G decide, and
+		 * until they do the NPU arm takes only what was measured good: the gate here refuses a prompt longer than the
+		 * ceiling, so no mirror is built for it, and attn_npu_layer
+		 * refuses any chunk whose END passes it (a second turn on a long
+		 * context). r487 priced the CPU arm at 23.7-24.2 s against
+		 * 11.7-12.1 s for 1788 tokens -- that speed was a wrong answer.
 		 */
 		if (want == 2 && attn_npu_max_tokens() &&
 		    (unsigned)s->prompt_total > attn_npu_max_tokens()) {
@@ -8864,10 +8879,9 @@ static struct attn_npu *attn_npu_get(struct llama_state *s)
 			if (!said++)
 				fprintf(stderr, "charsiu: a %d-token prompt's "
 					"attention stays on the CPU, above the "
-					"fp16 path's ceiling of %u "
-					"(CHARSIU_ATTN_NPU_MAX=0 lifts it; the "
-					"long end does not repeat run to run, "
-					"r487)\n", s->prompt_total,
+					"fp16 path's ceiling of %u KV positions "
+					"(past it the NPU's answer is wrong, "
+					"r492; CHARSIU_ATTN_NPU_MAX=0 lifts it)\n", s->prompt_total,
 					attn_npu_max_tokens());
 			return NULL;
 		}
@@ -8891,11 +8905,22 @@ static struct attn_npu *attn_npu_get(struct llama_state *s)
 	a->rung[a->nrung++] = a->kv;
 	/*
 	 * THE SURFACE CEILING IS WHAT CAPS THE ROW BLOCK. The hardware takes
-	 * (k/32)*m up to 5120 -- measured, and the vendor's own file never
-	 * exceeds it -- and the values matmul's k is the context length, so a
-	 * 2048 context allows 80 rows a pass and a 4096 one allows 40.
+	 * an input surface of up to 5120 CBUF entries -- measured, and the
+	 * vendor's own file never exceeds it -- and the values matmul's k is
+	 * the V surface's extent.
+	 *
+	 * IN BYTES, AND AN fp16 ELEMENT IS TWO OF THEM. The ceiling was
+	 * measured on int8, where npudev writes it (k_bytes / 32) * m, and
+	 * this copied the formula with k in ELEMENTS: every row block was
+	 * allowed twice the surface the hardware takes. At a 512 rung that
+	 * was 320 rows and the 148-row chunk stayed at 4736 entries, inside
+	 * the line; at the 1024 rung it allowed 160 and the same chunk asked
+	 * for 9472, in the region npudev measured WRONG (6144 and up). r492
+	 * saw exactly that: exact to rms 1e-6 through the 304..455 chunk,
+	 * values of 887 to 8356 against an emulation of 1 to 2 from the
+	 * first chunk on the 1024 rung. (k * 2 / 32) * m is the surface.
 	 */
-	a->mmax = a->kv ? 5120u / (a->kv / 32u) : 0;
+	a->mmax = a->kv ? 5120u / (a->kv / 16u) : 0;
 	/*
 	 * A PROBE, AND IT ONLY EVER MAKES THINGS SMALLER. The fp16 attention
 	 * fence is 2881 us for a 32 task submit whose tasks are 2.3 MMAC each
@@ -9289,7 +9314,7 @@ static int attn_npu_fit(struct llama_state *s, struct attn_npu *a,
 	a->kv = kv;
 	if (a->nrung < sizeof(a->rung) / sizeof(a->rung[0]))
 		a->rung[a->nrung++] = kv;
-	a->mmax = 5120u / (kv / 32u);
+	a->mmax = 5120u / (kv / 16u);   /* fp16: two bytes an element, see the open */
 	if (attn_npu_mmax_cap() && a->mmax > attn_npu_mmax_cap())
 		a->mmax = attn_npu_mmax_cap();
 	if (!a->mmax)
@@ -9796,6 +9821,12 @@ static int attn_npu_layer(struct attn_block_job *j)
 	 */
 	if (T > a->kv) {
 		a->refused[AN_R_KV]++; return -1;
+	}
+	/* the ceiling counts the KV positions at the END of this chunk, not
+	 * the prompt: see the note at the gate in attn_npu_get */
+	if (attn_npu_want_for(hd) == 2 && attn_npu_max_tokens() &&
+	    T > attn_npu_max_tokens()) {
+		a->refused[AN_R_CEILING]++; return -1;
 	}
 	tl0 = attn_npu_now_ms();
 	tk0 = tl0;

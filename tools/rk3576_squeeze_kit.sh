@@ -59,6 +59,25 @@
 #      1e-3 of |v| on the desk). A wrong word shows as an emulation gap far
 #      above the yardstick; nondeterminism as a "rep" count or as lines that
 #      change between runs.
+#   I  (after r492: corruption from the chunk that takes the V surface to
+#      1024 positions) the unit alone, against a CPU reference, no model:
+#      npu_fp16_test K N --api 3 at CHARSIU_TEST_M=80 and 148, each shape
+#      in REPS_G separate processes. The attention's two shapes are the
+#      values matmul (K = the V rung, N = head_dim 128) and the scores
+#      matmul (K = 128, N = columns). Reading it:
+#      The cause found on the desk (4c2756a's successor): the attention
+#      sized its row blocks as (k / 32) * m <= 5120 with k in fp16
+#      ELEMENTS, while the 5120 CBUF-entry ceiling npudev measured is in
+#      bytes; past the 1024 rung a 148-row chunk asked for 9472 entries.
+#      The prediction this part tests, input surface (2k/32)*m entries:
+#        K=1024 m=80 -> 5120  EXACT        K=1024 m=148 -> 9472  WRONG
+#        K=512 m=148 -> 4736  EXACT        K=2048 m=80  -> 10240 WRONG
+#        K=128, any N, m <= 148 -> <= 1184 EXACT (the scores shape)
+#      (npu_fp16_test --api is the bare unit with no guard, so a WRONG
+#      cell here is the hardware answering an over-wide surface.) If the
+#      table comes out that way, G with CHARSIU_ATTN_NPU_MAX=0 on the
+#      fixed binary must show rep 0 and an emulation gap near 1e-6 on
+#      every chunk; then the ceiling can go.
 #   H  the length boundary: r484 repeated at 878 tokens (V surface rung 1024)
 #      and not at 1754 (rung 2048). Prompts of about 990 and 1100 tokens
 #      straddle the rung, REPS_G runs each, NPU default, -n 64: whichever
@@ -77,7 +96,7 @@ T06=$K/Qwen3-0.6B-Q8_0.gguf.aclip
 COOL_C=${COOL_C:-65}
 COOL_MAX_S=${COOL_MAX_S:-240}
 REPS=${REPS:-3}
-PARTS=${PARTS:-"G H E F A B C D"}
+PARTS=${PARTS:-"I G H E F A B C D"}
 REPS_G=${REPS_G:-3}
 REPS_F=${REPS_F:-3}
 W=${W:-$HOME/r76-squeeze-out}
@@ -142,6 +161,20 @@ E)
 		[ "$(cat $r/name 2>/dev/null)" = vdd_npu_s0 ] && echo "vdd_npu_s0 $(cat $r/microvolts 2>/dev/null) uV"
 	done
 	grep -h . /sys/class/devfreq/*/cur_freq 2>/dev/null | head -3 | sed 's/^/devfreq cur /'
+	;;
+I)
+	echo "== I: npu_fp16_test --api, K x N at m = 80 and 148, $REPS_G processes a shape"
+	for sh in "512 128" "1024 64" "1024 128" "2048 128" "128 464" "128 512" "128 608" "128 1024" "128 1792"; do
+		for mm in 80 148; do
+			for r in $(seq "$REPS_G"); do
+				cool
+				set -- $sh
+				out=$(CHARSIU_TEST_M=$mm "$K/npu_fp16_test" "$1" "$2" --api 3 2>&1)
+				echo "I K=$1 N=$2 m=$mm r$r: $(echo "$out" | grep -o 'worst |result - reference| [^ ]*\( *<== EXACT\)\?\|refused or wrote nothing' | head -1) | $(echo "$out" | grep -o '[0-9]* refused' | head -1)"
+			done
+		done
+	done
+	dmesg 2>/dev/null | grep -i "rocket\|iommu\|timed out" | tail -5
 	;;
 G)
 	LC=${LC:-$HOME/charsiu-longctx-kit/corpus.txt}
