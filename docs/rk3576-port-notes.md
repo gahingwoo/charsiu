@@ -30,7 +30,7 @@ RK3576 path already has the mechanism; read the code named.
 |---|---|---|---|---|---|---|
 | 1 | rocket keeps the IOMMU domain attached (r446: tiny job 70 -> 38 us, 0.6B decode +9%) | not charsiu: rfc-send-attach 0001/0002, written ON the RK3576 (ROCK 4D, +4% decode); the 3M's Armbian edge kernel does not carry it (r470 tiny job 44-49 us) | yes, same rocket job path | decode +3..5% (0.6B more: ~113 calls a token at ~30 us) | a module build for the 3M, mainline-shaped; kernel = user's call | do first, on the board |
 | 2 | prompt pipeline, half A on the NPU while half B's CPU stage runs (r463/r465: prompt -10..-15%) | partial: MM_PIPE (read d0 during hw d1), DEFER_READ (q/k/v, gate/up), r408 gather in the fence; no row-half pipeline | yes (async submit, two fds) | 1.7B prompt: the unhidden fence is 1.20 of 6.96 ms a row, so <= 17%, realistically 5-10% | high: async begin/end in npudev, a second output set per geometry (the whole-BO sync lesson), llama.c chunk split; exact by construction (rows do not depend on m, r471) but no RK3576 simulator, board-only | best prompt lever; next round's design work |
-| 3 | CPU share of decode (r462: +3..6%; r491: 0.25 under W4) | exists: CHARSIU_NPU_CPU_FRAC (single and group paths), default 0; r371 ran it on one thread: -42% at 0.10 | the split is; the arithmetic is not (int4 x fp16 in fp32 on the CPU is not the NPU's sum, so text moves; the RK3588's int32 is exact) | A72 int4 ~0.5 GB/s a thread (r371: 16x the NPU a row), NPU 18.5 GB/s: balance near f = 0.1 on four threads, ideal +5..8% on the big calls; the RK3588 kept about a quarter of its ideal, so 0..3% | low for the pool (done here); two costs stay: a split tensor refuses the batched path (prompt a row at a time) and loses early done | IMPLEMENTED: pool + price line + probe; decide from the price |
+| 3 | CPU share of decode (r462: +3..6%; r491: 0.25 under W4) | exists: CHARSIU_NPU_CPU_FRAC (single and group paths), default 0; r371 ran it on one thread: -42% at 0.10 | the split is; the arithmetic is not (int4 x fp16 in fp32 on the CPU is not the NPU's sum, so text moves; the RK3588's int32 is exact) | A72 int4 ~0.5 GB/s a thread (r371: 16x the NPU a row), NPU 18.5 GB/s: balance near f = 0.1 on four threads, ideal +5..8% on the big calls; the RK3588 kept about a quarter of its ideal, so 0..3% | low for the pool (done here); two costs stay: a split tensor refuses the batched path (prompt a row at a time) and loses early done | RAN, DEAD (r507): no arm beat f=0 on 0.6B or 1.7B; the weights already stream at 17-18 GB/s, so CPU rows only take bandwidth. Mechanism stays, default 0 |
 | 4 | staging 5.7x (r467: memcpy group packer on the pool, NEON int8 quantise, NEON row decode) | eager staging exists (rk3576_stage_all), quant_rows is pooled; where the 6-11 s goes is not printed | the RK3588 packer is its own layout; the row decode is shared gguf.c | unknown until split; it is the largest single time a one-shot `charsiu run` pays | instrument first (exact) | IMPLEMENTED: the split line; the packer port waits on it |
 | 5 | KDIAG, a K > 1024 decode row as one task (r446: +4% 0.6B) | one task per K slice (nmax 8192 already covers every channel) | the CBUF/surface rules differ (5120-entry fp16 surface, 16-bit task field) | per task is 16.5 us, 7% of the 1.7B hardware path: 2..4% | board register research, no simulator | later, with a probe |
 | 6 | DATA_REUSE, CNA_CBUF_CON0 bit 12 (r452: prompt -4..-6%) | not set (job.c) | same CNA block, but the RK3576 deal puts consecutive tasks on different K slices, so few tasks share an input; only same-slice group members would | <= 3% of the prompt | job.c emit + deal ordering; garbage if the bit is not honoured; board only | later |
@@ -93,22 +93,59 @@ CHARSIU_NPU_QUANT=1 CHARSIU_NPU_W4V=1, text produced, staging 2373 ms).
 
 ## Also found
 
-The wf/q4b merge into wf/general (3778ada) dropped the `test:` line with its
-conflict markers, so `make test` on wf/general did nothing and returned 0.
-db9d753 puts it back (the dev side's list, a superset).
+The wf/q4b merge into wf/general (3778ada) dropped the `test:` line, so
+`make test` there did nothing and returned 0; f3bbc2b on wf/general restores
+it.
 
-## Board (TaishanPi 3M)
+## r507: the CPU share, measured dead
 
-From the desk, after `make build/charsiu_run.aarch64`:
+| tok/s | f0 | p03 | p06 | p10 | s06 (1 thread) | h06 (+head) |
+|---|---|---|---|---|---|---|
+| 0.6B | 27.71, 28.07 | 27.50, 27.35 | 27.24, 27.24 | 27.46, 27.55 | 26.12, 26.20 | 27.60, 27.58 |
+| 1.7B | 14.65, 14.68 | 14.21, 14.22 | 14.41, 14.36 | 12.61, 12.69 | 8.84, 8.83 | 14.34, 14.28 |
 
+The NPU's own price line: 0.6B 49 us a call + 9.1 a task + 111.2 a MB, of
+2460 ms in the hardware path 489 per call, 143 per task, 1828 the weights at
+17.15 GB/s; 1.7B 74 + 12.1 + 111.3, of 7618 ms 1064 / 418 / 6136 at 18.09
+GB/s. Staging: 0.6B 4558 ms (quantise 1646, pack and upload 2873), 1.7B
+10670 ms (quantise 5510, pack and upload 5108).
+
+## Round 2: squeezing the 3M, ranked
+
+What a 0.6B token is (r507, 27.9 tok/s = 35.8 ms): 19.2 ms in the hardware
+path (14.3 weights, 3.8 per call, 1.1 per task) and 16.6 ms outside it (CPU:
+attention, norms, the activation pack, the reads; r458's stage table had
+decode attention at 20% of the token). The 1.7B is 87% hardware path. So
+"decode is at the DDR wall" is true of the 1.7B and half true of the 0.6B.
+
+| # | lever | evidence | expected gain | exact? | status |
+|---|---|---|---|---|---|
+| 1 | weight cache for a mixed-width model, CHARSIU_WCACHE=1 | the default 0.6B int8 mix switched the cache OFF (wcache_setup refused INT8_LAYERS), and the runner never passes --cache: every start pays quantise (r507: 1.6 s 0.6B, 5.5 s 1.7B). Desk, warm cache: staging 930 -> 139 ms, text and charsiu_ppl logits fnv64 equal | startup -1.5 s (0.6B), -5 s (1.7B) once warm | yes | IMPLEMENTED, opt-in (writes 0.36 / ~0.9 GB under ~/.cache) |
+| 2 | cheaper int8 mix on the 0.6B (fewer bytes) | the mix is +55 MB/token, 80% of it 14-27 attn; r487: mix -10% decode, chat 26 -> 30/30, ppl -7..14% | up to +8% decode if attn_k+attn_v or a shorter range keeps 30/30 | no | board arms (env only) |
+| 3 | rocket IOMMU attach + hardirq completion (kernel) | per call 49-74 us is 20% (0.6B) / 14% (1.7B) of the hardware path; r446 halved the tiny-job floor on the RK3588 | +3..5% decode | yes | not charsiu; the 3M kernel is the user's call |
+| 4 | pack and upload, by part | 2.9 s (0.6B) / 5.1 s (1.7B), three buffer objects a slice (~300 slices) | if BO allocation dominates, a register/coef slab saves most of it | yes | instrument IMPLEMENTED; slab next round |
+| 5 | prompt half-chunk pipeline | 1.7B: 1.20 ms of fence a row unhidden of 6.96 | 5-10% of the prompt | yes by construction | design; board-only (no RK3576 simulator) |
+| 6 | decode attention | r458: 7.6 ms a token (20%) at ~200 positions, before FMA; r500 FMA bought +8% at 520 | unknown until a fresh stage table | - | measure (CHARSIU_STAGES=1) |
+| 7 | fewer calls a token | q/k/v and gate/up already one call each; o and down depend on the CPU's norm and residual | none without a norm on the NPU | - | no lever |
+| 8 | smaller int4 groups where needed | a group is a K slice here: more tasks (9-12 us each) and more partial reads | likely a loss | no | not pursued |
+
+Not done here: an int4 head is already what the 0.6B runs (the INT8 spec
+does not match output); the embedding is a row lookup, read once a token.
+
+## Board (TaishanPi 3M), round 2
+
+From the desk (wf/port3576):
+
+    make build/charsiu_run.aarch64 build/charsiu_ppl.aarch64
     scp -O build/charsiu_run.aarch64 gahingwoo@<3M>:charsiu_run.port3576
-    scp -O tests/board_cpu_share_3576.sh gahingwoo@<3M>:
+    scp -O build/charsiu_ppl.aarch64 gahingwoo@<3M>:charsiu_ppl.port3576
+    scp -O tests/board_squeeze_3576.sh tests/chat_quality.sh tests/chat_quality.py \
+        tests/chat_quality.txt tests/corpus/long.txt gahingwoo@<3M>:sq/
 
 On the board:
 
-    sh ~/board_cpu_share_3576.sh ~/charsiu_run.port3576 /home/gahingwoo/zoo 2>&1 | tee ~/cpushare-3576.txt
+    sh ~/sq/board_squeeze_3576.sh 2>&1 | tee ~/squeeze-3576.txt
 
-About 25 runs of 128 tokens behind a 65 C cool gate. Read: decode tok/s per
-arm against f0, the "us a row" of p06 against s06 (the pool's speed-up), the
-text of p06 equal to s06, and refused-batched > 0 on every share arm. The
-staging split (quantise, pack and upload, prewarm) is printed at the end from each model's f0 run.
+Part A (startup, 12 short runs) must show one text hash per model across
+off/cold/warm; part B (0.6B, five mix specs) gives decode, ppl and chat for
+each. SKIP_A=1 / SKIP_B=1 run one part.
