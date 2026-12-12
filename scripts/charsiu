@@ -90,7 +90,7 @@ charsiu $VERSION, an open LLM runtime for the RK3576 and RK3588 NPUs
   $SELF                       the home screen: chat, models, settings, doctor
                               (the guided setup on a new board)
   $SELF chat                  a conversation, straight away
-                              (/new starts over, /quit leaves, Ctrl-C stops a reply)
+                              (type / for the commands, Ctrl-C stops a reply)
   $SELF "what is a bandgap"   ask once and exit
   $SELF -p "..."              print mode; reads a pipe:  cat f | $SELF -p "sum up"
   $SELF --image FILE "..."    ask about a picture; needs a model that sees,
