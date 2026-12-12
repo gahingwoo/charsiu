@@ -2061,6 +2061,28 @@ no_awq:
 		 */
 		const char *ac = aclip_env();
 
+		/*
+		 * NOT ON A ROTATED ROW, unless =1. The statistics are E[x*x]
+		 * and E[x] per input channel in the model's own basis, and a
+		 * table's steps were searched on unrotated rows; under
+		 * CHARSIU_NPU_ROT the row and the activation are H w and H x,
+		 * whose diagonal moments need the full covariance, which the
+		 * file does not hold. =1 weighs every coordinate the same and
+		 * means the same thing in either basis.
+		 */
+		if (bits == 4 && ac && t->rot && strcmp(ac, "1")) {
+			static int said_rot;
+
+			if (!said_rot) {
+				said_rot = 1;
+				fprintf(stderr, "charsiu: CHARSIU_NPU_W4_ACLIP "
+					"statistics and tables are in the "
+					"unrotated basis; under CHARSIU_NPU_ROT "
+					"only =1 is used, the rest keep the "
+					"plain scale\n");
+			}
+			ac = NULL;
+		}
 		if (bits == 4 && ac && !w4sym && !midrise) {
 			int amean = charsiu_env_flag("CHARSIU_NPU_W4_ACLIP_MEAN",
 						     0);
