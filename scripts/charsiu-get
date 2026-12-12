@@ -139,9 +139,11 @@ BAD
 #
 # charsiu re-quantises what it loads, so a Q4_0 file is rounded twice. On the
 # RK3588 (int8 weights) a Q8_0 file is better at the same speed for every model
-# measured (README, RK3588). On the RK3576 (int4) that holds for Qwen3-0.6B;
-# for Llama-3.2-1B and Qwen3-1.7B it moves the result by under 6% either way,
-# so the smaller download wins there.
+# measured (README, RK3588). On the RK3576 (int4) with the ACLIP step table
+# beside the file, the Q8_0 file is the better source for all three: desk ppl
+# on long/long2/heldout3, Q4_0+table vs Q8_0+table, Qwen3-0.6B 53.5/106.4/44.4
+# vs 44.2/79.5/37.9, Qwen3-1.7B 23.9/52.1/27.9 vs 21.9/47.5/26.9, Llama-3.2-1B
+# 22.2/43.2/23.3 vs 22.7/41.4/22.2 (the one cell the q4 wins, by 2%).
 #
 # RAM: staging builds a requantised copy of every routed tensor, so the peak
 # is a multiple of the file, and the multiple depends on the chip and on the
@@ -159,7 +161,7 @@ BAD
 rec_names() {
 	case "$1" in
 	rk3588) echo "qwen3-0.6b-q8 llama3.2-1b-q8 qwen3-1.7b-q8" ;;
-	rk3576) echo "qwen3-0.6b-q8 llama3.2-1b-q4 qwen3-1.7b-q4" ;;
+	rk3576) echo "qwen3-0.6b-q8 llama3.2-1b-q8 qwen3-1.7b-q8" ;;
 	*)      echo "" ;;
 	esac
 }
@@ -689,8 +691,8 @@ ZOOEOF
 	case "$SOC" in
 	rk3588) _why="On an RK3588 the q8 files give the NPU better weights than the
 q4 ones, at the same speed." ;;
-	rk3576) _why="On an RK3576 the q8 file is better for the 0.6B at the same
-speed; for the larger ones the q4 file is as good and smaller." ;;
+	rk3576) _why="On an RK3576 the q8 files give the NPU better weights than the
+q4 ones, at the same speed; a board short of memory gets the q4 instead." ;;
 	*)      _why="charsiu runs on the CPU here, so nothing is marked." ;;
 	esac
 	sel=$(ui_menu "Which model?   ($(board_line))

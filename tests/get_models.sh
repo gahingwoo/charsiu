@@ -171,7 +171,8 @@ echo "ok  a symlinked model has its target's size; the mark holds from inside th
 rec() { CHARSIU_SOC=$1 CHARSIU_RAM_MB=$2 sh "$G" | grep '\[recommended\]' | awk '{print $1}' | tr '\n' ' '; }
 r=$(rec rk3588 7800); [ "$r" = "llama3.2-1b-q8 qwen3-0.6b-q8 qwen3-1.7b-q8 " ] || fail "rk3588 8 GB: $r"
 r=$(rec rk3588 3900); [ "$r" = "llama3.2-1b-q8 qwen3-0.6b-q8 qwen3-1.7b-q4 " ] || fail "rk3588 4 GB: $r"
-r=$(rec rk3576 3900); [ "$r" = "llama3.2-1b-q4 qwen3-0.6b-q8 qwen3-1.7b-q4 " ] || fail "rk3576 4 GB: $r"
+r=$(rec rk3576 3900); [ "$r" = "llama3.2-1b-q8 qwen3-0.6b-q8 qwen3-1.7b-q8 " ] || fail "rk3576 4 GB: $r"
+r=$(rec rk3576 2800); [ "$r" = "llama3.2-1b-q8 qwen3-0.6b-q8 qwen3-1.7b-q4 " ] || fail "rk3576 3 GB: $r"
 r=$(rec rk3576 1900); [ "$r" = "qwen3-0.6b-q8 " ] || fail "rk3576 2 GB: $r"
 # THE 0.6B Q4_0 DOES NOT CHAT ON AN RK3576: never recommended there, even when
 # the q8 does not fit, and marked in the list
@@ -187,6 +188,6 @@ CHARSIU_SOC=rk3588 CHARSIU_RAM_MB=3000 sh "$G" | grep -q '^  qwen3-1.7b-q4 .*\[m
 	|| fail "an rk3588 q4 row was not sized at 2.75x"
 first=$(echo "" | CHARSIU_SOC=rk3588 CHARSIU_RAM_MB=7800 sh "$G" --wizard 2>&1 | sed -n 's/^ *1) \([^ ]*\) .*/\1/p')
 [ "$first" = qwen3-0.6b-q8 ] || fail "the wizard's first row on an rk3588 is $first"
-echo "ok  recommendations: q8 on rk3588, q8 0.6B and q4 else on rk3576, q4 when RAM is short, never the 0.6B q4 on rk3576"
+echo "ok  recommendations: q8 on rk3588, q8 on rk3576 too (with its step table), q4 when RAM is short, never the 0.6B q4 on rk3576"
 
 echo "GET_MODELS PASS"
