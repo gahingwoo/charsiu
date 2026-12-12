@@ -27,7 +27,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
@@ -127,7 +129,8 @@ static int open_any_accel(void)
 {
 	const char *e = getenv("CHARSIU_ACCEL");
 	char path[64];
-	int fd;
+	int fd, first = 0;
+	static int said;
 
 	if (e && *e)
 		return open(e, O_RDWR | O_CLOEXEC);
@@ -136,6 +139,31 @@ static int open_any_accel(void)
 		fd = open(path, O_RDWR | O_CLOEXEC);
 		if (fd >= 0)
 			return fd;
+		if (!i)
+			first = errno;
+	}
+	/*
+	 * SAY WHY, ONCE, IN THE WORDS OF THE FIX. The caller only says "no
+	 * NPU", and the two causes a user hits have different fixes: a
+	 * device that is there and is not theirs, and a device that is not
+	 * there at all. accel0's errno is the one that tells them apart; the
+	 * other fifteen are ENOENT on every board.
+	 */
+	if (!said++) {
+		if (first == EACCES || first == EPERM)
+			fprintf(stderr, "charsiu: this user cannot open "
+				"/dev/accel/accel0 (%s); add it to that file's "
+				"group (usually render: sudo usermod -aG render "
+				"$USER) and log in again\n", strerror(first));
+		else if (first == ENOENT)
+			/* not "the driver is not loaded": a board booted
+			 * on Rockchip's rknpu has a driver and no node */
+			fprintf(stderr, "charsiu: no /dev/accel node (rocket "
+				"driver not bound), so the NPU is not used; "
+				"charsiu doctor says what is missing\n");
+		else if (first)
+			fprintf(stderr, "charsiu: /dev/accel/accel0: %s\n",
+				strerror(first));
 	}
 	return -1;
 }
@@ -249,6 +277,86 @@ struct charsiu_device *charsiu_open_rk3588(const char *path)
 	return open_on(path, CHARSIU_SOC_RK3588);
 }
 
+/*
+ * ONE PROCESS ON THE NPU AT A TIME.
+ *
+ * Two charsiu processes driving the NPU together give wrong numbers, not an
+ * error: a chat opened on a TaishanPi 3M while a test was running printed
+ * gibberish and "the NPU is SLOW", and an earlier board session saw a
+ * correctness check report three models inconsistent for the same reason.
+ * rocket accepts both clients; the result is what breaks. So the first
+ * device open of a process takes an exclusive flock on a lock file and holds
+ * it until the process exits. A second process says who holds it and waits.
+ *
+ * The lock is per process, not per fd: one process opens the device two or
+ * three times (one per core, the fp16 mirror), and an flock on each fd would
+ * wait on itself. The file, not the device node, carries it for the same
+ * reason. /run/lock is shared by every user on Debian and Armbian; the file
+ * is made world-writable so a second user can wait on it too. If no lock file
+ * can be opened charsiu says so once and runs unlocked, as before.
+ *
+ *   CHARSIU_NPU_LOCK=0      no lock (two processes on purpose)
+ *   CHARSIU_NPU_LOCK_FILE   another lock file (tests)
+ */
+int charsiu_npu_lock_holder(const char *file)
+{
+	char buf[32] = { 0 };
+	int fd = open(file, O_RDONLY | O_CLOEXEC);
+	ssize_t n;
+
+	if (fd < 0)
+		return 0;
+	n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	return n > 0 ? atoi(buf) : 0;
+}
+
+int charsiu_npu_lock(void)
+{
+	static int lockfd = -2;
+	const char *e = getenv("CHARSIU_NPU_LOCK");
+	const char *file = getenv("CHARSIU_NPU_LOCK_FILE");
+	char pid[32];
+	int n;
+
+	if (lockfd != -2)
+		return lockfd >= 0 ? 0 : -1;
+	lockfd = -1;
+	if (e && !strcmp(e, "0"))
+		return 0;
+	if (!file || !*file)
+		file = "/run/lock/charsiu-npu.lock";
+	lockfd = open(file, O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+	if (lockfd < 0) {
+		fprintf(stderr, "charsiu: cannot open %s (%s), so nothing stops a "
+			"second charsiu sharing the NPU and garbling both\n",
+			file, strerror(errno));
+		return -1;
+	}
+	(void)fchmod(lockfd, 0666);	/* only its owner can; others need not */
+	if (flock(lockfd, LOCK_EX | LOCK_NB)) {
+		int h = charsiu_npu_lock_holder(file);
+
+		if (h > 0)
+			fprintf(stderr, "charsiu: the NPU is in use by another "
+				"charsiu (pid %d); waiting for it to finish "
+				"(Ctrl-C to give up)\n", h);
+		else
+			fprintf(stderr, "charsiu: the NPU is in use by another "
+				"charsiu; waiting for it to finish (Ctrl-C to "
+				"give up)\n");
+		while (flock(lockfd, LOCK_EX) && errno == EINTR)
+			;
+		fprintf(stderr, "charsiu: the NPU is free; going on\n");
+	}
+	n = snprintf(pid, sizeof(pid), "%d\n", (int)getpid());
+	if (ftruncate(lockfd, 0) == 0)
+		if (pwrite(lockfd, pid, (size_t)n, 0) < 0) {
+			/* the pid is a courtesy for the next waiter */
+		}
+	return 0;
+}
+
 static struct charsiu_device *open_on(const char *path, enum charsiu_soc want)
 {
 	charsiu_note_install();
@@ -268,6 +376,7 @@ static struct charsiu_device *open_on(const char *path, enum charsiu_soc want)
 				charsiu_soc_name(want), charsiu_soc_name(want));
 		return NULL;
 	}
+	charsiu_npu_lock();
 	fd = path ? open(path, O_RDWR | O_CLOEXEC) : open_any_accel();
 	if (fd < 0)
 		return NULL;

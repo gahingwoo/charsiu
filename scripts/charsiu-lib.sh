@@ -16,7 +16,7 @@
 CHARSIU_HOME="${CHARSIU_HOME:-$HOME/.charsiu}"
 CHARSIU_SYS_LIB=/opt/charsiu
 CHARSIU_SYS_MODELS=/opt/charsiu/models
-CHARSIU_SYS_CONF=/etc/charsiu/config.ini
+CHARSIU_SYS_CONF="${CHARSIU_SYS_CONF:-/etc/charsiu/config.ini}"
 
 # --- the config -----------------------------------------------------------
 #
@@ -59,6 +59,67 @@ ini_get() {
 		t { if (match($0,/^[ \t]*[^=]*=/)) { n=substr($0,1,RLENGTH-1); gsub(/^[ \t]+|[ \t]+$/,"",n);
 		    if (n==k) { v=substr($0,RLENGTH+1); sub(/[ \t]#.*$/,"",v); gsub(/^[ \t]+|[ \t]+$/,"",v); print v; exit } } }
 	' "$_f" 2>/dev/null || true
+}
+
+# --- update channels ------------------------------------------------------
+#
+# THREE CHANNELS, and only one place says what each is (this one; the
+# installer's bootstrap has a copy of release_max and newest_release because
+# it runs before this file exists on the machine):
+#   release  the newest tagged release, vX.Y.Z, installed from the tag
+#   stable   the head of the stable branch
+#   dev      the head of the dev branch, with the board probes
+#
+# A RELEASE IS A TAG OF THE FORM vX.Y.Z, nothing else: no -rc, no suffix.
+# The newest is the highest version, compared as numbers (v0.10.0 is newer
+# than v0.9.0), not the tag made last and not the one GitHub lists first.
+
+# release_max: read tag names (or refs/tags/NAME lines) on stdin, print the
+# highest vX.Y.Z, or nothing.
+release_max() {
+	awk '{ t = $NF; sub(/^refs\/tags\//, "", t); sub(/\^\{\}$/, "", t) }
+	     t ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ {
+		split(substr(t, 2), p, ".")
+		k = sprintf("%09d.%09d.%09d", p[1], p[2], p[3])
+		if (best == "" || k > best) { best = k; bt = t }
+	     }
+	     END { if (bt != "") print bt }'
+}
+
+# release_newer A B: true when release tag A is a higher version than B.
+release_newer() {
+	[ "$(printf '%s\n%s\n' "$1" "$2" | release_max)" = "$1" ] && [ "$1" != "$2" ]
+}
+
+# newest_release: the newest release tag of CHARSIU_SRC_REPO, or nothing
+# (offline, no git and no curl, or no release yet). One request: git
+# ls-remote when there is git, else GitHub's tag list. Nothing is sent but
+# the request itself.
+newest_release() {
+	_rr=${CHARSIU_SRC_REPO:-https://github.com/gahingwoo/charsiu}
+	if command -v git >/dev/null 2>&1; then
+		git ls-remote --tags --refs "$_rr" 'v*' 2>/dev/null | release_max
+		return 0
+	fi
+	case "$_rr" in
+	https://github.com/*)
+		_sl=${_rr#https://github.com/}; _sl=${_sl%.git}
+		_api=${CHARSIU_UPDATE_API:-https://api.github.com/repos/$_sl}
+		{ curl -fsSL --max-time 15 "$_api/tags?per_page=100" 2>/dev/null \
+		  || wget -qO- -T 15 "$_api/tags?per_page=100" 2>/dev/null; } \
+		| tr ',{' '\n\n' | sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\(v[^"]*\)".*/\1/p' | release_max ;;
+	esac
+	return 0
+}
+
+# installed_release FILE: the release a COMMIT file's `git describe` names
+# (v0.2.0 for v0.2.0 itself and for v0.2.0-5-gabc, a tree past it), or
+# nothing for a dirty or unknown tree.
+installed_release() {
+	[ -r "$1" ] || return 0
+	_ir=$(head -1 "$1")
+	case "$_ir" in *-dirty|unknown|"") return 0 ;; esac
+	printf '%s\n' "$_ir" | sed -n 's/^\(v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)\(-[0-9][0-9]*-g[0-9a-f]*\)\{0,1\}$/\1/p'
 }
 
 # --- finding what was installed -------------------------------------------
@@ -115,11 +176,14 @@ need_bin() {
 # So try stat, and fall back to ls -ln rather than to wc. ls is in every shell
 # environment there is, its fifth field is the size whatever the file is
 # called, and it never opens the file.
+# THROUGH A SYMLINK (-L): a models directory of links to a shared store is
+# common, and `charsiu list` printed 0M for every one of them because it
+# sized the link, a few bytes, and not the file.
 file_bytes() {
 	[ -f "$1" ] || { echo 0; return; }
-	_sz=$(stat -c %s "$1" 2>/dev/null) || _sz=""
+	_sz=$(stat -L -c %s "$1" 2>/dev/null) || _sz=""
 	case "$_sz" in
-	''|*[!0-9]*) _sz=$(ls -ln "$1" 2>/dev/null | awk 'NR==1 {print $5}') ;;
+	''|*[!0-9]*) _sz=$(ls -lnL "$1" 2>/dev/null | awk 'NR==1 {print $5}') ;;
 	esac
 	case "$_sz" in
 	''|*[!0-9]*) _sz=0 ;;
@@ -156,8 +220,20 @@ all_models() {
 # ALWAYS RETURNS 0. Under set -e an assignment from a failing command
 # substitution kills the caller, so a lookup that finds nothing must not be a
 # failure -- it is an empty answer.
+# A FILE FOUND FROM THE CURRENT DIRECTORY COMES BACK AS A FULL PATH. A
+# config of `path = a.gguf` read from inside the models directory resolved to
+# the bare "a.gguf", which then compared unequal to the same file listed as
+# /opt/charsiu/models/a.gguf: `charsiu list` dropped its mark, and `charsiu
+# show` said "charsiu runs a.gguf; for this one: charsiu run a.gguf".
 resolve_model() {
-	if [ -f "$1" ]; then echo "$1"; return 0; fi
+	if [ -f "$1" ]; then
+		case "$1" in
+		/*) echo "$1" ;;
+		*)  _rd=$(cd "$(dirname "$1")" 2>/dev/null && pwd) \
+			&& echo "$_rd/$(basename "$1")" || echo "$1" ;;
+		esac
+		return 0
+	fi
 	model_dirs | while IFS= read -r _d; do
 		for _c in "$_d/$1" "$_d/$1.gguf"; do
 			if [ -f "$_c" ]; then echo "$_c"; break 2; fi
@@ -168,6 +244,38 @@ resolve_model() {
 
 # current_model: what the config names, or empty.
 current_model() { ini_get model path; }
+
+# active_model: the file a bare `charsiu` would run, or empty.
+#
+# NOT THE SAME AS current_model. The config may name a bare file name, which
+# resolve_model finds in the model directories, or a file that is gone, in
+# which case charsiu-runner falls back to the only model on disk. `charsiu
+# list` compared the raw config string against full paths and so marked no
+# model at all on a config that said `path = Qwen3-0.6B-Q4_0.gguf`. This is
+# the runner's rule, minus CHARSIU_MODEL and minus its messages.
+active_model() {
+	_am=$(current_model)
+	[ -n "$_am" ] && _am=$(resolve_model "$_am")
+	if [ -z "$_am" ] && [ "$(all_models | wc -l)" -eq 1 ]; then
+		_am=$(all_models | head -1)
+	fi
+	echo "$_am"
+}
+
+# board_ram_mb: MemTotal in MiB, or empty. CHARSIU_RAM_MB overrides (tests).
+board_ram_mb() {
+	if [ -n "${CHARSIU_RAM_MB:-}" ]; then echo "$CHARSIU_RAM_MB"; return; fi
+	awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || true
+}
+
+# mb_human N: 92M, 1.3G. One decimal is all a download size needs.
+mb_human() {
+	if [ "$1" -ge 1024 ]; then
+		awk -v m="$1" 'BEGIN { printf "%.1fG\n", m / 1024 }'
+	else
+		echo "${1}M"
+	fi
+}
 
 # AN EXPORTED VARIABLE WINS OVER THE CONFIG FILE, and it did not.
 #
@@ -186,6 +294,58 @@ current_model() { ini_get model path; }
 # order every other tool uses, and --show now names anything it deferred to.
 #
 # Appends to the caller's $E, and names what it skipped in $INHERITED.
+# The SoC, as src/device.c's charsiu_soc_detect reads it: the compatible of a
+# core bound to rocket, else the machine's; CHARSIU_SOC overrides and
+# CHARSIU_SOC_ROOT is the test hook. Prints rk3576, rk3588, other or nothing.
+charsiu_soc() {
+	if [ -n "${CHARSIU_SOC:-}" ]; then echo "$CHARSIU_SOC"; return; fi
+	_r="${CHARSIU_SOC_ROOT:-}"
+	for _c in "$_r"/sys/bus/platform/drivers/rocket/*/of_node/compatible; do
+		[ -r "$_c" ] || continue
+		_s=$(tr '\0' '\n' < "$_c" | sed -n 's/^rockchip,\(rk35[0-9]*\)-rknn-core$/\1/p' | head -1)
+		echo "${_s:-other}"; return
+	done
+	[ -r "$_r/proc/device-tree/compatible" ] || return 0
+	for _e in $(tr '\0' ' ' < "$_r/proc/device-tree/compatible"); do
+		case "$_e" in
+		rockchip,rk3576) echo rk3576; return ;;
+		rockchip,rk3588|rockchip,rk3588s) echo rk3588; return ;;
+		esac
+	done
+	echo other
+}
+
+# small_q4_rk3576 MODEL [SOC]: true when MODEL is a Q4_0 file of a model under
+# 1B parameters and the SoC is an RK3576.
+#
+# THAT COMBINATION DOES NOT CHAT. The RK3576 runs int4, and a Q4_0 file is
+# rounded twice: Qwen3-0.6B from its Q4_0 file loops or turns to gibberish,
+# greedy and sampled alike, while the same model from its Q8_0 file answers.
+# "Under 1B" is counted from the shapes charsiu_run --info prints (embedding
+# plus every layer's attention and three FFN matrices), and the line is drawn
+# at 0.95B so a model sold as 1B (gemma3-1b, 1.00B by this count) is not in it:
+# only the 0.6B has been seen to fail. Quiet and false when charsiu_run is
+# not there to ask.
+small_q4_rk3576() {
+	_ss=${2:-$(charsiu_soc)}
+	[ "$_ss" = rk3576 ] || return 1
+	_sr=$(find_bin charsiu_run)
+	[ -n "$_sr" ] && [ -f "$1" ] || return 1
+	"$_sr" "$1" --info 2>/dev/null | awk '
+		$1 == "n_embd"  { e = $2 }
+		$1 == "n_layer" { l = $2 }
+		$1 == "n_head"  { h = $2; kv = $4; sub(/,/, "", kv); hd = $6; sub(/\)/, "", hd) }
+		$1 == "n_ff"    { f = $2 }
+		$1 == "n_vocab" { v = $2 }
+		$1 == "attn_q[0]" { t = $2 }
+		END {
+			if (!e || !l || !v || t != "q4_0") exit 1
+			if (!hd) hd = e / (h ? h : 1)
+			p = v * e + l * (e * hd * (h + 2 * kv) + h * hd * e + 3 * e * f)
+			exit !(p < 950000000)
+		}'
+}
+
 env_default() {
 	eval "_set=\${$1+yes}"
 	if [ "${_set:-}" = yes ]; then

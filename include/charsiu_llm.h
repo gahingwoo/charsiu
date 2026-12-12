@@ -1470,6 +1470,14 @@ struct llama_spec {
 	unsigned long n_nodraft, n_gate, n_hold, n_stops, n_probe;
 	double ms_spec, ms_plain;
 	int n_prompt;            /* history length at the first step */
+	/*
+	 * SAMPLING (llama_spec_sampling). 0 is greedy, as it always was;
+	 * 1 and 2 are the two forms of the lossless rule in src/samplerow.h
+	 * (match, residual), drawing from the caller's rng at temp / top_p.
+	 */
+	int sample;
+	float temp, top_p;
+	uint64_t *rng;
 };
 /* k < 0 is the policy with up to -k drafts; k > 0 is forced k */
 int  llama_spec_init(struct llama_spec *sp, const struct llama_model *m, int k,
@@ -1487,6 +1495,13 @@ int  llama_spec_step(struct llama_spec *sp, struct llama_state *s,
 		     const struct llama_model *m, int32_t tok, int32_t *out,
 		     int max_out);
 void llama_spec_report(const struct llama_spec *sp, FILE *out);
+/*
+ * Sample instead of greedy: mode 1 (match) or 2 (residual), at temp / top_p,
+ * from *rng -- the plain loop's own seed, so the two share one stream.
+ * mode 0 or temp <= 0 is greedy.
+ */
+void llama_spec_sampling(struct llama_spec *sp, int mode, float temp,
+			 float top_p, uint64_t *rng);
 
 /* argmax, which is the only sampler an oracle is allowed. */
 /*

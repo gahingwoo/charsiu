@@ -20,13 +20,52 @@ done
 command -v ini_get >/dev/null 2>&1 \
 	|| { echo "$(basename "$0"): charsiu-lib.sh not found" >&2; exit 1; }
 
+case "${1:-}" in -h|--help)
+	echo "usage: charsiu show [MODEL]   what a model is and whether it can run here;"
+	echo "       no MODEL means the one the config points at"
+	exit 0 ;;
+esac
+# No name: the file a bare `charsiu` would run, which is not always the
+# config string (a bare name, or a config naming a file that is gone while
+# one model is on disk).
+CUR=$(active_model)
 M="${1:-}"
-[ -n "$M" ] || M=$(current_model)
-[ -n "$M" ] || { echo "charsiu show: no model set and none named" >&2; exit 2; }
+[ -n "$M" ] || M=$CUR
+if [ -z "$M" ]; then
+	_cfg=$(current_model)
+	if [ -n "$_cfg" ]; then
+		echo "charsiu show: the config names $_cfg, which is not here (charsiu list)" >&2
+	else
+		echo "charsiu show: no model set and none named (charsiu list)" >&2
+	fi
+	exit 2
+fi
+_asked=$M
 M=$(resolve_model "$M")
-[ -n "$M" ] || { echo "charsiu show: no such model: ${1:-$(current_model)}" >&2; exit 2; }
+[ -n "$M" ] || { echo "charsiu show: no such model: $_asked (charsiu list)" >&2; exit 2; }
 
-R=$(find_bin charsiu_run);   [ -n "$R" ] && "$R" "$M" --info 2>/dev/null
+# HOW BIG, AND WHETHER IT IS THE ONE IN USE: `charsiu show` with no name
+# printed a model card without saying it was the active model.
+R=$(find_bin charsiu_run)
+if [ -n "$R" ]; then "$R" "$M" --info 2>/dev/null || echo "file        $M"
+else echo "file        $M"; fi
+echo "size        $(( $(file_bytes "$M") / 1048576 )) MB"
+if [ "$M" = "$CUR" ]; then
+	echo "in use      yes, a bare \`charsiu\` runs this one"
+elif [ -n "$CUR" ]; then
+	echo "in use      no; charsiu runs ${CUR##*/} (charsiu run ${M##*/} for this one)"
+else
+	echo "in use      no model is set (charsiu run ${M##*/} for this one)"
+fi
+
+# THE ONE COMBINATION THAT LOADS AND THEN DOES NOT CHAT: see
+# small_q4_rk3576 in charsiu-lib.sh.
+if small_q4_rk3576 "$M"; then
+	_q8=$(basename "$M" | sed 's/Q4_0/Q8_0/')
+	_q8r=$(G=$(find_bin charsiu-get) && grep "|$_q8|" "$G" 2>/dev/null | head -1 | cut -d'|' -f1)
+	echo "warning     on an RK3576 a Q4_0 file this small loops or gives gibberish;"
+	echo "            take the Q8_0 file: charsiu pull ${_q8r:-$_q8}"
+fi
 C=$(find_bin charsiu_check)
 if [ -n "$C" ]; then
 	echo

@@ -19,16 +19,65 @@ done
 command -v ini_get >/dev/null 2>&1 \
 	|| { echo "$(basename "$0"): charsiu-lib.sh not found" >&2; exit 1; }
 
-CUR=$(current_model)
+# THE MARK IS ON THE FILE A BARE `charsiu` WOULD RUN, by the runner's own
+# rule (active_model), not on the config string: a config that named a bare
+# file name marked nothing. And the footer says it in words, with the reason,
+# because a `*` in a column is easy to miss and says nothing about why.
+CFG=$(current_model)
+CUR=$(active_model)
 CK=$(find_bin charsiu_check)
 
 printf '%-44s %8s  %-9s %s\n' NAME SIZE RUNS WHERE
 all_models | while IFS= read -r f; do
 	mb=$(( $(file_bytes "$f") / 1048576 ))
 	runs="?"
-	[ -n "$CK" ] && { "$CK" -q "$f" >/dev/null 2>&1 && runs="yes" || runs="NO"; }
+	if [ -n "$CK" ]; then
+		_rc=0; "$CK" -q "$f" >/dev/null 2>&1 || _rc=$?
+		case "$_rc" in
+		0) runs="yes" ;;
+		3) runs="not chat" ;;   # a vision tower or CLIP file: runnable, by another tool
+		*) runs="NO" ;;
+		esac
+	fi
 	mark=""; [ "$f" = "$CUR" ] && mark=" *"
 	printf '%-44s %7sM  %-9s %s%s\n' "$(basename "$f")" "$mb" "$runs" "$(dirname "$f")" "$mark"
 done
-[ -n "$(all_models | head -1)" ] || printf '\n  nothing yet. `charsiu pull` fetches one.\n'
+
+# AN INTERRUPTED DOWNLOAD WAS INVISIBLE: a .part of a gigabyte sat in the
+# models directory and nothing listed it, so nobody knew to resume or remove it.
+model_dirs | while IFS= read -r d; do
+	for p in "$d"/*.part; do
+		[ -f "$p" ] || continue
+		printf '%-44s %7sM  %-9s %s\n' "$(basename "$p")" \
+			"$(( $(file_bytes "$p") / 1048576 ))" "partial" "$d"
+	done
+done
+
+if [ -z "$(all_models | head -1)" ]; then
+	printf '\n  nothing yet. `charsiu pull` fetches one.\n'
+	exit 0
+fi
+echo
+if [ -n "$CUR" ]; then
+	if [ -n "$CFG" ] && [ "$(resolve_model "$CFG")" = "$CUR" ]; then
+		echo "* charsiu runs $(basename "$CUR") ($(( $(file_bytes "$CUR") / 1048576 ))M), set in $(charsiu_conf)"
+	else
+		echo "* charsiu runs $(basename "$CUR"), the only model here; the config names ${CFG:-nothing}"
+	fi
+elif [ -n "$CFG" ]; then
+	echo "the config names $CFG, which is not here. charsiu run NAME picks one;"
+	echo "charsiu-config sets it for good."
+else
+	echo "no model is set. charsiu run NAME picks one; charsiu-config sets it for good."
+fi
+_d=$(model_dirs | head -1)
+[ -n "$_d" ] && _fm=$(df -Pm "$_d" 2>/dev/null | awk 'NR==2 {print $4}') && [ -n "$_fm" ] \
+	&& echo "$_fm MB free in $_d"
+model_dirs | while IFS= read -r d; do
+	for p in "$d"/*.part; do
+		[ -f "$p" ] || continue
+		echo "partial: the same charsiu pull resumes it, or charsiu rm $(basename "$p") deletes it"
+		exit 0
+	done
+done
 exit 0
