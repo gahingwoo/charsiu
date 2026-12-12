@@ -12800,10 +12800,12 @@ int32_t llama_sample(const float *logits, uint32_t n, float temp, float top_p,
  * the one with no model to get wrong; the pass itself does not care where the
  * drafts come from.
  *
- * WHAT THIS DOES NOT DO. Sampling at a temperature is left to the plain
- * loop: lossless speculative SAMPLING exists (accept with p_target(d), else
- * draw from the residual) and is not written here, so with --temp the runner
- * says so once and does not speculate. And the argument that a pass costs
+ * SAMPLING AT A TEMPERATURE speculates too, under CHARSIU_SPEC_SAMPLE
+ * (llama_spec_sampling): a draft is accepted with its probability under the
+ * plain sampler's distribution and a rejection draws from the rest, which is
+ * lossless; src/samplerow.h (charsiu_spec_commit) has the rule and the two
+ * forms of it, and tests/spec_sample.c the distributions. Without it a
+ * sampled run does not speculate, as before. And the argument that a pass costs
  * about one decode step was an argument about bytes, and the board says
  * otherwise: the fence and the read back both grow with m, and a pass costs
  * between two and three plain steps (the cost policy below has the numbers).
@@ -13211,7 +13213,10 @@ int llama_spec_step(struct llama_spec *sp, struct llama_state *s,
 		lg = llama_forward(s, tok, s->pos);
 		if (!lg)
 			return -1;
-		out[0] = llama_argmax(lg, m->n_vocab);
+		out[0] = sp->sample
+			 ? llama_sample(lg, m->n_vocab, sp->temp, sp->top_p,
+					sp->rng)
+			 : llama_argmax(lg, m->n_vocab);
 		dt = now_ms() - t0;
 		spec_mean(&sp->t_plain, &sp->n_tplain, dt);
 		sp->ms_plain += dt;
@@ -13253,7 +13258,8 @@ int llama_spec_step(struct llama_spec *sp, struct llama_state *s,
 
 	t0 = now_ms();
 	s->in_verify = 1;
-	vrc = spec_argmax()
+	/* a sampler reads the logits themselves, so never the fused head */
+	vrc = spec_argmax() && !sp->sample
 		  ? llama_verify_batch_argmax(s, m, rows, n, pos0,
 					      sp->logits_all, best)
 		  : llama_verify_batch(s, m, rows, n, pos0, sp->logits_all);
@@ -13279,6 +13285,22 @@ int llama_spec_step(struct llama_spec *sp, struct llama_state *s,
 #define ROW_BEST(i) (spec_argmax() ? best[i]                                 \
 		     : llama_argmax(sp->logits_all + (size_t)(i) * m->n_vocab, \
 				    m->n_vocab))
+	/*
+	 * SAMPLING COMMITS BY THE LOSSLESS RULE, src/samplerow.h has it and
+	 * why: each committed token is distributed as the plain loop's, and
+	 * under match (mode 1) it IS the plain loop's for the same seed.
+	 */
+	if (sp->sample) {
+		int32_t got[8];
+
+		nc = charsiu_spec_commit(sp->logits_all, m->n_vocab, drafts, d,
+					 sp->sample, sp->temp, sp->top_p,
+					 sp->rng, llama_sample, got, &a);
+		if (nc > max_out)       /* never, at d <= 5: as greedy cuts */
+			nc = max_out;
+		memcpy(out, got, (size_t)nc * sizeof(*out));
+		goto committed;
+	}
 	a = 0;
 	for (int i = 0; i < d; i++) {
 		int32_t x = ROW_BEST(i);
@@ -13299,6 +13321,7 @@ int llama_spec_step(struct llama_spec *sp, struct llama_state *s,
 	if (nc < max_out)
 		out[nc++] = ROW_BEST(a);
 #undef ROW_BEST
+committed:
 	dt = now_ms() - t0;
 	sp->ms_spec += dt;
 	wi = spec_wi(d);
@@ -13360,6 +13383,17 @@ int llama_spec_step(struct llama_spec *sp, struct llama_state *s,
 	return nc;
 }
 
+void llama_spec_sampling(struct llama_spec *sp, int mode, float temp,
+			 float top_p, uint64_t *rng)
+{
+	sp->sample = mode == 1 || mode == 2 ? mode : 0;
+	if (!(temp > 0.0f) || !rng)
+		sp->sample = 0;
+	sp->temp = temp;
+	sp->top_p = top_p;
+	sp->rng = rng;
+}
+
 void llama_spec_report(const struct llama_spec *sp, FILE *out)
 {
 	unsigned long spec_passes = sp->passes - sp->plain;
@@ -13380,6 +13414,10 @@ void llama_spec_report(const struct llama_spec *sp, FILE *out)
 			   : 0.0,
 		sp->off ? ", REFUSED by the batched forward" : "",
 		sp->junk ? ", JUNK drafts (control)" : "");
+	if (sp->sample)
+		fprintf(out, "; sampled (%s) at temp %g top_p %g",
+			sp->sample == 1 ? "match" : "residual", sp->temp,
+			sp->top_p);
 	/*
 	 * THE FORCED LINE IS THE OLD LINE, closed where it always closed:
 	 * board_verify.sh and spec_identity.sh read it, and its costs go on a
