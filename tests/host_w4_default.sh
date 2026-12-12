@@ -56,7 +56,7 @@ run() {
 	name=$1 m=$2 line=$3 want=$4; shift 4
 	env -i PATH="$PATH" HOME="$T" CHARSIU_SOC=rk3588 CHARSIU_NPU=1 CHARSIU_NPU_QUANT=1 \
 		CHARSIU_NPU3588_CORES=3 CHARSIU_NPU_KMAX=1024 CHARSIU_NPU_W4_GROUP=1024 \
-		CHARSIU_NO_WCACHE=1 CHARSIU_NPU_LOCK=0 CHARSIU_KV16=0 CHARSIU_ATTN_PV_FMA=0 "$@" \
+		CHARSIU_NO_WCACHE=1 CHARSIU_NPU_LOCK=0 CHARSIU_KV16=0 CHARSIU_ATTN_PV_FMA=0 CHARSIU_NPU3588_LATTN=0 "$@" \
 		"$PPL" "$m" "$TXT" -n 300 > "$T/out" 2>&1
 	got=$(grep -o 'fnv64 [0-9a-f]*' "$T/out" | head -1 | cut -d' ' -f2)
 	wl=$(grep -c 'charsiu: rk3588 int[48] weights' "$T/out")

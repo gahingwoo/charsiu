@@ -7,6 +7,12 @@
 # Run on the 4M, no taskset, one job on the board at a time: sh ~/kit-p128/p128-stages.sh
 # Every arm names every knob. CHARSIU_STAGES turns the pipeline off (its stages overlap), so the
 # stages arm is a separate table, never a timing arm.
+# KV16, ATTN_PV_FMA (RK3588) AND NPU3588_LATTN (RK3588, from 1024 tokens) ARE
+# ON BY DEFAULT since wf/w4-default and move the logits; every reference and
+# equality here was taken without them, so the arms name them (an arm's own
+# VAR=value still wins).
+export CHARSIU_KV16="${CHARSIU_KV16-0}" CHARSIU_ATTN_PV_FMA="${CHARSIU_ATTN_PV_FMA-0}" \
+	CHARSIU_NPU3588_LATTN="${CHARSIU_NPU3588_LATTN-0}"
 K=~/kit-p128; mkdir -p ~/p128 && cd ~/p128
 M=~/r440/Qwen3-0.6B-Q4_0.gguf
 P="$(head -c 540 $K/long.txt)"   # 127 tokens on Qwen3-0.6B (r476 pb540)

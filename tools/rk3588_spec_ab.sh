@@ -27,10 +27,12 @@
 # CHARSIU_SPEC_SAMPLE=2 (residual) is the same distribution with a different
 # draw, so its hash is its own and only has to repeat across reps.
 set -u
-# KV16 AND ATTN_PV_FMA ARE ON BY DEFAULT (since wf/w4-default) and move the
-# logits; every reference and equality here was taken without them, so the
-# arms name them. Set either in the environment to measure it.
-export CHARSIU_KV16="${CHARSIU_KV16-0}" CHARSIU_ATTN_PV_FMA="${CHARSIU_ATTN_PV_FMA-0}"
+# KV16, ATTN_PV_FMA (RK3588) AND NPU3588_LATTN (RK3588, from 1024 tokens) ARE
+# ON BY DEFAULT since wf/w4-default and move the logits; every reference and
+# equality here was taken without them, so the arms name them. Set any of
+# them in the environment to measure it.
+export CHARSIU_KV16="${CHARSIU_KV16-0}" CHARSIU_ATTN_PV_FMA="${CHARSIU_ATTN_PV_FMA-0}" \
+	CHARSIU_NPU3588_LATTN="${CHARSIU_NPU3588_LATTN-0}"
 KIT=$(cd "$(dirname "$0")" && pwd)
 MODEL=${1:?usage: run-spec-ab.sh MODEL REPS ARM...}
 REPS=${2:?usage: run-spec-ab.sh MODEL REPS ARM...}

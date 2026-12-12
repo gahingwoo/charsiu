@@ -25,6 +25,12 @@
 #     v alone, ...) moves it +1.4..2.2%, so that is the size to expect here, not 0.
 #  5. chat_quality.sh, cpu and npu (MIN 0, so even these short prompts take the arm): 0 FAIL,
 #     at most 2 MISS each.
+# KV16, ATTN_PV_FMA (RK3588) AND NPU3588_LATTN (RK3588, from 1024 tokens) ARE
+# ON BY DEFAULT since wf/w4-default and move the logits; every reference and
+# equality here was taken without them, so the arms name them (an arm's own
+# VAR=value still wins).
+export CHARSIU_KV16="${CHARSIU_KV16-0}" CHARSIU_ATTN_PV_FMA="${CHARSIU_ATTN_PV_FMA-0}" \
+	CHARSIU_NPU3588_LATTN="${CHARSIU_NPU3588_LATTN-0}"
 K=${K:-$HOME/kit-lattn}; mkdir -p ${W:-$HOME/lattn} && cd ${W:-$HOME/lattn}
 M=${M:-$HOME/r440/Qwen3-0.6B-Q4_0.gguf}
 C=3584                          # context: the longest prompt plus room

@@ -6,10 +6,12 @@
 # a refuted number with an unmeasured one.  It is on the board list."  This is
 # that round.  Both arms are the same md5; only the environment moves.
 set -u
-# KV16 AND ATTN_PV_FMA ARE ON BY DEFAULT (since wf/w4-default) and move the
-# logits; every reference and equality here was taken without them, so the
-# arms name them. Set either in the environment to measure it.
-export CHARSIU_KV16="${CHARSIU_KV16-0}" CHARSIU_ATTN_PV_FMA="${CHARSIU_ATTN_PV_FMA-0}"
+# KV16, ATTN_PV_FMA (RK3588) AND NPU3588_LATTN (RK3588, from 1024 tokens) ARE
+# ON BY DEFAULT since wf/w4-default and move the logits; every reference and
+# equality here was taken without them, so the arms name them. Set any of
+# them in the environment to measure it.
+export CHARSIU_KV16="${CHARSIU_KV16-0}" CHARSIU_ATTN_PV_FMA="${CHARSIU_ATTN_PV_FMA-0}" \
+	CHARSIU_NPU3588_LATTN="${CHARSIU_NPU3588_LATTN-0}"
 # the plain loop, by name: charsiu_run speculates by default now (board_clk.sh)
 CHARSIU_SPEC="${CHARSIU_SPEC-0}"; export CHARSIU_SPEC
 BIN="${1:-/opt/charsiu/charsiu_run_minmac}"

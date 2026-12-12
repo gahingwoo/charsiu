@@ -13,10 +13,12 @@
 # anything else is a number that cannot be put beside them. Pass your own only
 # when the question is about the corpus.
 set -e
-# KV16 AND ATTN_PV_FMA ARE ON BY DEFAULT (since wf/w4-default) and move the
-# logits; every reference and equality here was taken without them, so the
-# arms name them. Set either in the environment to measure it.
-export CHARSIU_KV16="${CHARSIU_KV16-0}" CHARSIU_ATTN_PV_FMA="${CHARSIU_ATTN_PV_FMA-0}"
+# KV16, ATTN_PV_FMA (RK3588) AND NPU3588_LATTN (RK3588, from 1024 tokens) ARE
+# ON BY DEFAULT since wf/w4-default and move the logits; every reference and
+# equality here was taken without them, so the arms name them. Set any of
+# them in the environment to measure it.
+export CHARSIU_KV16="${CHARSIU_KV16-0}" CHARSIU_ATTN_PV_FMA="${CHARSIU_ATTN_PV_FMA-0}" \
+	CHARSIU_NPU3588_LATTN="${CHARSIU_NPU3588_LATTN-0}"
 D=$(dirname "$0")
 M=${1:?model} C=${2:-$D/corpus/calib.txt} E=${3:-$D/corpus/long.txt}
 # ON THE BOARD THERE IS NO build/. The binaries sit beside this script in

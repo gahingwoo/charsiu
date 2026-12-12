@@ -13,6 +13,12 @@
 # Run on the 4M, no taskset, nothing else on the NPU: sh ~/kit-p128/p128-split.sh > r483.txt 2>&1
 # Same model file, prompt and fixed knobs as r482 (p128-stages.sh); every arm names every knob it
 # varies, and the arms interleave rep by rep in one boot. Rep 1 is cold: read reps 2-4.
+# KV16, ATTN_PV_FMA (RK3588) AND NPU3588_LATTN (RK3588, from 1024 tokens) ARE
+# ON BY DEFAULT since wf/w4-default and move the logits; every reference and
+# equality here was taken without them, so the arms name them (an arm's own
+# VAR=value still wins).
+export CHARSIU_KV16="${CHARSIU_KV16-0}" CHARSIU_ATTN_PV_FMA="${CHARSIU_ATTN_PV_FMA-0}" \
+	CHARSIU_NPU3588_LATTN="${CHARSIU_NPU3588_LATTN-0}"
 K=~/kit-p128; mkdir -p ~/p128s && cd ~/p128s
 M=~/r440/Qwen3-0.6B-Q4_0.gguf
 P="$(head -c 540 $K/long.txt)"   # 127 tokens on Qwen3-0.6B (r476 pb540, r482)
