@@ -37,6 +37,7 @@
 #include "argmaxrow.h"
 #include "kslice.h"
 #include "overlap.h"
+#include "cpuhold.h"
 #include "charsiu.h"
 #include "charsiu_llm.h"
 
@@ -361,6 +362,8 @@ struct charsiu_npu {
 	 * board and it is not a kernel patch. -1 when not held.
 	 */
 	int qos_fd;
+	/* CHARSIU_CPU_HOLD: what cpuhold_take raised, see src/cpuhold.h */
+	struct cpuhold cpuhold;
 	struct charsiu_bo in[2];      /* one per device: they cannot be shared */
 	unsigned in_stride, out_stride, max_slices, maxtask;
 	/*
@@ -1861,6 +1864,8 @@ struct charsiu_npu *charsiu_npu_open(unsigned max_k, unsigned max_n,
  */
 /* defined after charsiu_npu_close, where the hold is dropped too */
 static void qos_hold(struct charsiu_npu *g, int say);
+static void cpu_hold(struct charsiu_npu *g, int say);
+static void cpu_release(struct charsiu_npu *g);
 
 /*
  * A SECOND, EIGHT BIT DEVICE FOR CHARSIU_NPU_INT8_LAYERS (see `alt`), unless
@@ -2514,6 +2519,7 @@ struct charsiu_npu *charsiu_npu_open_mode(unsigned max_k, unsigned max_n,
 	 * board has; without it this says so once and carries on.
 	 */
 	qos_hold(g, 1);
+	cpu_hold(g, 1);
 	/* see the note over `alt` in struct charsiu_npu */
 	if (g->w4 && mixed_alt_wanted()) {
 		g->alt = charsiu_npu_open_mode(max_k, max_n, max_tensors, 0);
@@ -2590,6 +2596,18 @@ static void qos_hold(struct charsiu_npu *g, int say)
 	}
 }
 
+/* CHARSIU_CPU_HOLD, see src/cpuhold.h; off unless asked for */
+static void cpu_hold(struct charsiu_npu *g, int say)
+{
+	if (charsiu_env_flag("CHARSIU_CPU_HOLD", 0))
+		cpuhold_take(&g->cpuhold, say);
+}
+
+static void cpu_release(struct charsiu_npu *g)
+{
+	cpuhold_give(&g->cpuhold);
+}
+
 /*
  * A server holds the device for days and sits at accept() between requests;
  * the hold is for a request, not for the process. See charsiu_llm.h.
@@ -2604,8 +2622,10 @@ void charsiu_npu_idle(struct charsiu_npu *g, int idle)
 			close(g->qos_fd);      /* the CPUs may sleep deeply again */
 			g->qos_fd = -1;
 		}
+		cpu_release(g);
 	} else {
 		qos_hold(g, 0);
+		cpu_hold(g, 0);
 	}
 }
 
@@ -2738,6 +2758,7 @@ void charsiu_npu_close(struct charsiu_npu *g)
 		return;
 	charsiu_npu_close(g->alt);
 	g->alt = NULL;
+	cpu_release(g);
 	/* a deferred gather owns a buffer this is about to free, and the
 	 * caller's Y is still unwritten. Finish it before anything goes. */
 	npu_flush_pending(g);
