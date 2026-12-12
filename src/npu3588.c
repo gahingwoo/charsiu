@@ -438,7 +438,8 @@ struct npu3588 {
 	/* PROF: kv pack, kv copy to the cores, q pack, scores round, softmax, values round, unpack */
 	double attn_pt[7];
 	/*
-	 * CHARSIU_NPU3588_LATTN=1 (default 0, NOT EXACT): a long prompt's
+	 * CHARSIU_NPU3588_LATTN (default 1 since r493, NOT EXACT; =0 is the CPU
+	 * arm): a long prompt's
 	 * attention on the NPU over a mirror kept across chunks; see
 	 * npu3588_lattn. lattn_min: the context T = pos0 + m from which a
 	 * chunk goes there (CHARSIU_NPU3588_LATTN_MIN). lattn_qk: how q . k
@@ -1096,7 +1097,14 @@ struct npu3588 *npu3588_open(void)
 	r->fuse_deq = charsiu_env_flag("CHARSIU_NPU3588_FUSE_DEQ", 1);
 	r->data_reuse = charsiu_env_flag("CHARSIU_NPU3588_DATA_REUSE", 1);
 	r->attn = charsiu_env_flag("CHARSIU_NPU3588_ATTN", 0);
-	r->lattn = charsiu_env_flag("CHARSIU_NPU3588_LATTN", 0);
+	/*
+	 * ON BY DEFAULT from 1024 tokens of context. r493, TaishanPi 4M,
+	 * Qwen3-0.6B: a 2049-token prompt 10.6 -> 7.0 s, 3407 tokens 26.5 ->
+	 * 13.1 s, ppl +0.01% (2048 positions) and +0.3% (3407), text repeating
+	 * in every rep, chat_quality PASS even with the threshold at 0. Below
+	 * the threshold nothing changes. CHARSIU_NPU3588_LATTN=0 is the CPU arm.
+	 */
+	r->lattn = charsiu_env_flag("CHARSIU_NPU3588_LATTN", 1);
 	r->lattn_min = env_uint("CHARSIU_NPU3588_LATTN_MIN", 1024, 0, 1u << 20, 1);
 	r->lattn_qk = env_uint("CHARSIU_NPU3588_LATTN_QK", 1, 1, 3, 1);
 	r->fuse = charsiu_env_flag("CHARSIU_NPU3588_FUSE", 0);

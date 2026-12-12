@@ -10562,8 +10562,8 @@ static int attn_npu3588(struct attn_block_job *j)
 }
 
 /*
- * THE RK3588'S LONG-PROMPT ATTENTION (CHARSIU_NPU3588_LATTN=1, default off,
- * not exact): a chunk whose context pos0 + n reaches
+ * THE RK3588'S LONG-PROMPT ATTENTION (CHARSIU_NPU3588_LATTN, default on from
+ * r493, not exact; =0 for the CPU arm): a chunk whose context pos0 + n reaches
  * CHARSIU_NPU3588_LATTN_MIN. Below it, and on a window layer, nothing here
  * runs and the CPU arm is the same code it was. The mirror is indexed by the
  * cache's layer (j->l), so a layer that reads an earlier layer's cache
