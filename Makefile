@@ -417,6 +417,25 @@ rk3588-w4ab-kit: $(BUILD)/charsiu_run.aarch64 $(BUILD)/charsiu_ppl.aarch64
 		chat_quality.py chat_quality.txt Qwen3-0.6B-Q8_0.gguf.aclip Qwen3-1.7B-Q8_0.gguf.aclip \
 		> SHA256SUMS
 
+# Qwen3-4B W4A8 (and w8a8 if it fits) on the TaishanPi 4M, for the
+# same-model table against open_rknpu2_lm_infer (docs/qwen3-4b-notes.md).
+# The table, the two prompts and wiki.test.raw come from Q4B_DATA / WIKITEXT,
+# not from git.
+Q4BKIT ?= $(HOME)/Desktop/charsiu-rk3588-kit-q4b
+Q4B_DATA ?= $(HOME)/Desktop/charsiu-wf/q4b-data
+WIKITEXT ?= $(HOME)/Desktop/charsiu-models-src/wikitext-2-raw/wikitext-2-raw/wiki.test.raw
+rk3588-q4b-kit: $(BUILD)/charsiu_run.aarch64 $(BUILD)/charsiu_ppl.aarch64
+	rm -rf $(Q4BKIT) && mkdir -p $(Q4BKIT)
+	cp $(BUILD)/charsiu_run.aarch64 $(Q4BKIT)/charsiu_run
+	cp $(BUILD)/charsiu_ppl.aarch64 $(Q4BKIT)/charsiu_ppl
+	cp tools/rk3588_q4b.sh $(Q4BKIT)/run-q4b.sh
+	cp tests/corpus/long.txt tests/chat_quality.sh tests/chat_quality.py tests/chat_quality.txt $(Q4BKIT)/
+	cp $(Q4B_DATA)/Qwen3-4B-Q8_0.gguf.aclip $(Q4B_DATA)/prompts/p512.txt $(Q4B_DATA)/prompts/p3800.txt $(WIKITEXT) $(Q4BKIT)/
+	chmod 755 $(Q4BKIT)/run-q4b.sh
+	cd $(Q4BKIT) && sha256sum charsiu_run charsiu_ppl run-q4b.sh long.txt chat_quality.sh \
+		chat_quality.py chat_quality.txt Qwen3-4B-Q8_0.gguf.aclip p512.txt p3800.txt wiki.test.raw \
+		> SHA256SUMS
+
 # The RK3588 stream as text, one write a line, for diffing against another
 # encoder (tools/rk3588_rku_diff.sh). Links no device.
 $(BUILD)/rk3588_emit_dump: tools/rk3588_emit_dump.c src/job_rk3588.c | $(BUILD)
@@ -800,7 +819,7 @@ $(BUILD)/even_ks: tests/even_ks.c src/kslice.h | $(BUILD)
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all board test clean rk3588-kit rk3588-w4-kit rk3588-w4ab-kit
+.PHONY: all board test clean rk3588-kit rk3588-w4-kit rk3588-w4ab-kit rk3588-q4b-kit
 
 # THE POOL'S OWN PRICE, a dispatch with nothing in it. Named charsiu_run_pool*
 # on the board so the shared board's lock check sees it.
