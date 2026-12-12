@@ -765,7 +765,13 @@ static void chat(FILE *f, int fd, const char *body, size_t blen, int anth)
 	if (v && !strncmp(v, "true", 4)) stream = 1;
 	v = j_find(body, end, "max_tokens");
 	if (!v) v = j_find(body, end, "max_completion_tokens");
-	if (v && *v >= '0' && *v <= '9') n_gen = atoi(v);
+	/* strtol, not atoi: a 20-digit max_tokens overflowed int into a
+	 * negative or arbitrary count; strtol saturates and the clamp holds */
+	if (v && *v >= '0' && *v <= '9') {
+		long l = strtol(v, NULL, 10);
+
+		n_gen = l > 4096 ? 4096 : (int)l;
+	}
 	if (n_gen < 1) n_gen = 1;
 	if (n_gen > 4096) n_gen = 4096;
 	float temp = TEMP, top_p = TOP_P;
@@ -1007,9 +1013,17 @@ static void serve_one(int fd)
 	if (!f) { close(fd); return; }
 	setvbuf(f, NULL, _IONBF, 0);
 
+	/*
+	 * A LINE LONGER THAN THE BUFFER IS REFUSED, not split: fgets returned
+	 * its first 8191 bytes, and when the rest was just the CRLF the next
+	 * fgets read a bare line and the headers ended early, so a header
+	 * after it (Content-Length) was taken as body.
+	 */
 	if (!fgets(line, sizeof(line), f)) { fclose(f); return; }
+	if (!strchr(line, '\n')) goto too_long;
 	sscanf(line, "%15s %255s", method, path);
 	while (fgets(line, sizeof(line), f)) {
+		if (!strchr(line, '\n')) goto too_long;
 		if (line[0] == '\r' || line[0] == '\n') break;
 		if (!strncasecmp(line, "Content-Length:", 15)) {
 			clen = (size_t)strtoull(line + 15, NULL, 10);
@@ -1091,6 +1105,13 @@ static void serve_one(int fd)
 		send_err(f, "404 Not Found", anth, "not_found_error", NULL,
 			 "no %s %s here; GET / lists what there is", method, path);
 	}
+	fclose(f);
+	return;
+too_long:
+	send_err(f, "431 Request Header Fields Too Large", 0,
+		 "invalid_request_error", NULL,
+		 "a request line or header is longer than %zu bytes",
+		 sizeof(line) - 2);
 	fclose(f);
 }
 
