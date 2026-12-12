@@ -1,9 +1,9 @@
-# CHARSIU_CPU_HOLD=1 (off by default, src/cpuhold.h) raises each cpufreq
+# CHARSIU_CPU_HOLD (on by default, src/cpuhold.h) raises each cpufreq
 # policy's scaling_min_freq to its scaling_max_freq while charsiu holds the
 # NPU and gives it back at close, so a run gets the performance governor's
 # clock without a governor switch (which on Armbian drops the boot's ondemand
 # tuning for every later run). scaling_min_freq is root-only by default; give
 # it to the group that can open the NPU. Nothing changes until charsiu writes
-# it. NOT INSTALLED by charsiu-install.sh or the .deb: an opt-in knob's rule,
-# untested on a board as a udev rule (the kit runs as root).
+# it. Installed by charsiu-install.sh and the .deb, removed by their
+# uninstall; without it a user run leaves the clock to the governor.
 SUBSYSTEM=="cpu", KERNEL=="cpu[0-9]*", RUN+="/bin/sh -c 'f=/sys/devices/system/cpu/%k/cpufreq/scaling_min_freq; [ -e $f ] && chgrp render $f && chmod g+w $f'"

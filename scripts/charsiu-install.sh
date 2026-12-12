@@ -659,8 +659,8 @@ entry in the boot menu instead, then remove it by hand." defaultno || exit 0
 	for f in "$BIN"/*; do
 		[ -f "$f" ] && as_root rm -f "$f"
 	done
-	# the two udev rules too, which outlived every uninstall before this
-	for f in 60-charsiu-cpu-dma-latency.rules 61-charsiu-npu-devfreq.rules; do
+	# the udev rules too, which outlived every uninstall before this
+	for f in 60-charsiu-cpu-dma-latency.rules 61-charsiu-npu-devfreq.rules 62-charsiu-cpufreq.rules; do
 		[ -f "$PREFIX/usr/lib/udev/rules.d/$f" ] && as_root rm -f "$PREFIX/usr/lib/udev/rules.d/$f"
 	done
 	# and udev forgets them now, not at the next boot; the nodes keep
@@ -1720,10 +1720,17 @@ as_root cp "$SRC/etc/udev/60-charsiu-cpu-dma-latency.rules" "$UDEV/"
 # while it holds the NPU (a prompt about a third faster on Qwen3-0.6B, r447)
 # and min_freq is root's. The rule matches nothing on an RK3576.
 as_root cp "$SRC/etc/udev/61-charsiu-npu-devfreq.rules" "$UDEV/"
+# THE CPU CLOCK, THE SAME AGAIN: charsiu raises every cpufreq policy's
+# scaling_min_freq to its maximum while it holds the NPU (CHARSIU_CPU_HOLD, on
+# by default; decode +2..8%, r487) and gives it back at close, and the file
+# is root's. A tree from before the rule existed has no file to copy.
+[ -f "$SRC/etc/udev/62-charsiu-cpufreq.rules" ] && \
+	as_root cp "$SRC/etc/udev/62-charsiu-cpufreq.rules" "$UDEV/"
 if [ -z "$PREFIX" ] && command -v udevadm >/dev/null 2>&1; then
 	as_root udevadm control --reload 2>/dev/null || true
 	as_root udevadm trigger --sysname-match=cpu_dma_latency 2>/dev/null || true
 	as_root udevadm trigger --subsystem-match=devfreq 2>/dev/null || true
+	as_root udevadm trigger --subsystem-match=cpu 2>/dev/null || true
 fi
 # A RULE THAT IS INSTALLED IS NOT A RULE THAT TOOK, AND A DEVICE THAT EXISTS
 # IS NOT ONE THIS USER CAN OPEN. /dev/accel is root and group render (systemd's
