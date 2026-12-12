@@ -36,6 +36,7 @@ neon_control.sh:takes a binary and a board directory
 pad_identity.sh:takes a binary, a model and a text
 prefill_control.sh:needs a board directory of models
 spec_identity.sh:takes a binary and a board directory
+spec_sample.sh:takes a model file (tests/spec_sample.c is the model-free half)
 vattn_sweep.sh:a timing sweep, not a pass or fail
 vendor_quality.sh:needs the vendor .rkllm and an f16 gguf
 whisper_transcribe.sh:takes a tool, a model and a .wav"
