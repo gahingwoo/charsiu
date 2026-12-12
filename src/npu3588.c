@@ -4898,6 +4898,8 @@ out:
 #define LA_KB 512u          /* positions a key block */
 #define LA_MT 256u          /* rows a task, at most */
 #define LA_NKV_MAX 64u
+#define LA_SQ_MAX 8u        /* quads a softmax item, at most (LATTN_SQ) */
+#define LA_SD 4u            /* column groups of four a sum item */
 
 /*
  * A core's buffers. [p][h]: round p (0 scores, 1 values) of half h of the kv
@@ -4918,6 +4920,7 @@ struct la_core {
 
 struct la {
 	unsigned nl, nkv, hd, ks, nbmax, slots, ncores, ns, mt, qk;
+	unsigned soft, sq, pf, lean;      /* LATTN_SOFT, _SQ, _PF, _LEAN */
 	size_t kbytes, slotbytes;
 	struct charsiu_bo *blk;           /* [nl][nbmax][ncores] */
 	unsigned *filled;                 /* [nl] */
@@ -5008,6 +5011,12 @@ static struct la *la_get(struct npu3588 *r, unsigned n_layer, unsigned nkv,
 	la->nkv = nkv;
 	la->hd = hd;
 	la->qk = r->lattn_qk;
+	/* the softmax's and the sum's shape (see la_soft2_items); same bits */
+	la->soft = charsiu_env_flag("CHARSIU_NPU3588_LATTN_SOFT", 1);
+	la->sq = env_uint("CHARSIU_NPU3588_LATTN_SQ", 4, 1, LA_SQ_MAX, 1);
+	la->pf = env_uint("CHARSIU_NPU3588_LATTN_PF", 8, 0, 64, 1);
+	/* the end-of-call syncs (see npu3588_lattn); =0 is r503's every sync */
+	la->lean = (unsigned)charsiu_env_flag("CHARSIU_NPU3588_LATTN_LEAN", r->lean);
 	la->ks = la_qk_cols(la->qk, hd);
 	la->ncores = r->ncores;
 	la->nbmax = (n_ctx + LA_KB - 1) / LA_KB;
@@ -5032,10 +5041,12 @@ static struct la *la_get(struct npu3588 *r, unsigned n_layer, unsigned nkv,
 	r->la = la;
 	fprintf(stderr, "charsiu: rk3588 NPU long-prompt attention: key blocks of %u positions, "
 		"%u-row tasks, scores %u positions a task, q . k in %u columns (QK %u), "
-		"from a context of %u; the mirror takes %.0f MB at %u positions\n", LA_KB,
+		"from a context of %u; the mirror takes %.0f MB at %u positions; softmax and sum "
+		"%s (LATTN_SOFT %u, SQ %u, PF %u), end-of-call syncs %s (LATTN_LEAN)\n", LA_KB,
 		la->mt, la->ns, la->ks, la->qk, r->lattn_min,
 		(double)n_layer * la->nbmax * la->ncores * la->slots * la->slotbytes / 1048576.0,
-		la->nbmax * LA_KB);
+		la->nbmax * LA_KB, la->soft ? "r504" : "r503", la->soft, la->sq, la->pf,
+		la->lean ? "off" : "on");
 	return la;
 }
 
@@ -5405,6 +5416,247 @@ static void la_sum_items(void *v, uint64_t i0, uint64_t n)
 						dst[i][d + j] = acc;
 				}
 #endif
+		}
+	}
+}
+
+/*
+ * THE SAME SOFTMAX AND SUM, READ IN THE ORDER THE MEMORY LIES (r504, the
+ * default; CHARSIU_NPU3588_LATTN_SOFT=0 is the two functions above, kept as
+ * the control). Same bits: every row's max, exponentials, sum and
+ * probabilities are the same operations on the same values in the same order,
+ * and tools/lattn_bench.c hashes the outputs of both.
+ *
+ * What r503 measured is why: at 3800 positions the softmax was 13.8 s of a
+ * 26 s attention on the TaishanPi 4M, and on the desk it did not get faster
+ * from one thread to four at 3800 positions (it did, 2.7x, at 2048). The
+ * scores lie ((tl / 4) Mt + y) 4: a quad's next four positions are Mt * 16
+ * bytes (4 KiB) away, so a quad walks one line in each of T / 4 pages and the
+ * next touch of each page is one quad later -- no stream prefetcher follows
+ * that, and at 3800 positions it is about 950 pages a quad, past the TLB. The
+ * sum read the values' outputs the same way, nb lines a column group, every
+ * one in its own page.
+ *
+ *   softmax  an item is LATTN_SQ quads (default 4, 16 rows): each page visit
+ *            reads 16 * 4 * SQ contiguous bytes, the line LATTN_PF position
+ *            groups ahead is prefetched (default 8, 0 off), the max is taken
+ *            while gathering (the same elements: whole groups of four up to
+ *            the last whole one under pos in vector, the rest after them in
+ *            scalar), and the exponentials go four vectors at a time with the
+ *            sum still added one vector after the other (the in-order A55s
+ *            wait out each one's latency otherwise);
+ *   sum      an item is (g, slab, sixteen columns): the four column groups of
+ *            each block's output are 4 * Mt * 16 contiguous bytes, read front
+ *            to back into a 16 KiB accumulator, added block after block from
+ *            zero as before, then written out a row at a time.
+ */
+static void la_soft2_items(void *v, uint64_t i0, uint64_t n)
+{
+	const struct la_ctx *x = v;
+	struct la *la = x->la;
+	const struct npu3588_attn_job *a = x->a;
+	unsigned nb = x->nb, ns = la->ns, sq = la->sq, nit = (la->mt + LA_Q * sq - 1) / (LA_Q * sq);
+	/* a row's scratch is 16 KiB at 3800 positions: pad each one by 80
+	 * floats, so sixteen rows do not fall into the same L1 sets */
+	size_t row = (size_t)nb * LA_KB + 80, need = row * LA_Q * sq;
+	size_t pfd = (size_t)la->pf;
+
+	if (la_ecap < need) {
+		free(la_e);
+		la_e = malloc(need * sizeof(float));
+		la_ecap = la_e ? need : 0;
+		if (!la_e) {
+			__atomic_store_n(x->failed, 1, __ATOMIC_RELAXED);
+			return;
+		}
+	}
+	for (uint64_t it = i0; it < i0 + n; it++) {
+		unsigned gr = x->gr0 + (unsigned)(it / nit), y0 = (unsigned)(it % nit) * LA_Q * sq;
+		unsigned rs = gr % x->R, Mt = la_rows(x, rs), nr;
+		int pos[LA_Q * LA_SQ_MAX], top = -1;
+		float inv[LA_Q * LA_SQ_MAX];
+#if LA_NEON
+		float32x4_t vm[LA_Q * LA_SQ_MAX];
+#endif
+
+		if (y0 >= Mt)
+			continue;
+		nr = Mt - y0 < LA_Q * sq ? Mt - y0 : LA_Q * sq;
+		for (unsigned i = 0; i < nr; i++) {
+			unsigned r = (rs * la->mt + y0 + i) % x->Mp;
+
+			pos[i] = r < a->m ? a->pos0 + (int)r : -1;
+			if (pos[i] > top)
+				top = pos[i];
+#if LA_NEON
+			vm[i] = vdupq_n_f32(-3.0e38f);
+#endif
+		}
+		/* gather the rows' scores, scaled, and the max of every whole group */
+		for (unsigned b = 0; b < nb && top >= 0; b++) {
+			unsigned t0 = b * LA_KB;
+
+			if ((int)t0 > top)
+				break;
+			for (unsigned sub = 0; sub < x->nsub; sub++) {
+				unsigned s0 = t0 + sub * ns, lim;
+				const float *S = x->sp[((size_t)gr * nb + b) * x->nsub + sub];
+
+				if ((int)s0 > top)
+					break;
+				lim = (unsigned)top + 1 - s0;
+				if (lim > ns)
+					lim = ns;
+				for (unsigned tl = 0; tl < lim; tl += 4) {
+					const float *line = S + ((size_t)(tl / 4) * Mt + y0) * 4;
+					int t = (int)(s0 + tl);
+
+					if (pfd)
+						for (unsigned i = 0; i < nr; i += 4)
+							__builtin_prefetch(line + pfd * Mt * 4 + i * 4);
+					for (unsigned i = 0; i < nr; i++) {
+						float *e = la_e + i * row + t;
+#if LA_NEON
+						float32x4_t s = vmulq_n_f32(vld1q_f32(line + i * 4), a->scale);
+
+						vst1q_f32(e, s);
+						if (t + 4 <= pos[i] + 1)
+							vm[i] = vmaxq_f32(vm[i], s);
+#else
+						for (unsigned j = 0; j < 4; j++)
+							e[j] = line[i * 4 + j] * a->scale;
+#endif
+					}
+				}
+			}
+		}
+		/* each row: the rest of the max, then exp and sum over [0, pos] */
+		for (unsigned i = 0; i < nr; i++) {
+			float *e = la_e + i * row, mx = -3.0e38f, sum = 0.0f;
+			int t = 0, p = pos[i];
+
+			inv[i] = 0.0f;
+			if (p < 0)
+				continue;
+#if LA_NEON
+			{
+				float32x4_t vs = vdupq_n_f32(0.0f), vmx;
+
+				mx = vmaxvq_f32(vm[i]);
+				for (t = (p + 1) & ~3; t <= p; t++)
+					if (e[t] > mx)
+						mx = e[t];
+				vmx = vdupq_n_f32(mx);
+				for (t = 0; t + 16 <= p + 1; t += 16) {
+					float32x4_t e0 = charsiu_vexpq(vsubq_f32(vld1q_f32(e + t), vmx));
+					float32x4_t e1 = charsiu_vexpq(vsubq_f32(vld1q_f32(e + t + 4), vmx));
+					float32x4_t e2 = charsiu_vexpq(vsubq_f32(vld1q_f32(e + t + 8), vmx));
+					float32x4_t e3 = charsiu_vexpq(vsubq_f32(vld1q_f32(e + t + 12), vmx));
+
+					vst1q_f32(e + t, e0);
+					vst1q_f32(e + t + 4, e1);
+					vst1q_f32(e + t + 8, e2);
+					vst1q_f32(e + t + 12, e3);
+					vs = vaddq_f32(vs, e0);
+					vs = vaddq_f32(vs, e1);
+					vs = vaddq_f32(vs, e2);
+					vs = vaddq_f32(vs, e3);
+				}
+				for (; t + 4 <= p + 1; t += 4) {
+					float32x4_t ev = charsiu_vexpq(vsubq_f32(vld1q_f32(e + t), vmx));
+
+					vst1q_f32(e + t, ev);
+					vs = vaddq_f32(vs, ev);
+				}
+				sum = vaddvq_f32(vs);
+			}
+#else
+			for (t = 0; t <= p; t++)
+				if (e[t] > mx)
+					mx = e[t];
+			t = 0;
+#endif
+			for (; t <= p; t++) {
+				e[t] = expf(e[t] - mx);
+				sum += e[t];
+			}
+			inv[i] = 1.0f / sum;
+		}
+		/* the probabilities of every block, zero past each row's pos */
+		for (unsigned b = 0; b < nb; b++) {
+			uint16_t *P = x->pp[(size_t)gr * nb + b];
+			unsigned t0 = b * LA_KB;
+
+			for (unsigned tl = 0; tl < LA_KB; tl += 8) {
+				uint16_t *line = P + ((size_t)(tl / 8) * Mt + y0) * 8;
+				int t = (int)(t0 + tl);
+
+				for (unsigned i = 0; i < nr; i++) {
+					const float *e = la_e + i * row;
+					uint16_t *dst = line + i * 8;
+
+					if (t + 7 <= pos[i]) {
+#if LA_NEON
+						float16x4_t lo = vcvt_f16_f32(vmulq_n_f32(vld1q_f32(e + t), inv[i]));
+						float16x4_t hi = vcvt_f16_f32(vmulq_n_f32(vld1q_f32(e + t + 4),
+											  inv[i]));
+
+						vst1q_u16(dst, vreinterpretq_u16_f16(vcombine_f16(lo, hi)));
+#else
+						for (unsigned j = 0; j < 8; j++)
+							dst[j] = la_h(e[t + j] * inv[i]);
+#endif
+					} else if (t > pos[i]) {
+						memset(dst, 0, 16);
+					} else {
+						for (unsigned j = 0; j < 8; j++)
+							dst[j] = t + (int)j <= pos[i] ? la_h(e[t + j] * inv[i]) : 0;
+					}
+				}
+			}
+		}
+	}
+}
+
+/* (g, slab, sixteen columns): out = the sum over blocks of the values */
+static void la_sum2_items(void *v, uint64_t i0, uint64_t n)
+{
+	const struct la_ctx *x = v;
+	struct la *la = x->la;
+	const struct npu3588_attn_job *a = x->a;
+	unsigned nb = x->nb, hd = la->hd, nd = hd / (4 * LA_SD);
+	float acc[LA_SD * LA_MT * 4];
+
+	for (uint64_t it = i0; it < i0 + n; it++) {
+		unsigned gr = x->gr0 + (unsigned)(it / nd), d0 = (unsigned)(it % nd) * 4 * LA_SD;
+		unsigned g = gr / x->R, rs = gr % x->R, Mt = la_rows(x, rs);
+		size_t run = (size_t)LA_SD * Mt * 4;
+
+		/* columns d0 .. d0 + 15 of every row: one run of the output */
+		for (unsigned b = 0; b < nb; b++) {
+			const float *src = x->op[(size_t)gr * nb + b] + (size_t)(d0 / 4) * Mt * 4;
+
+#if LA_NEON
+			if (!b)
+				for (size_t j = 0; j < run; j += 4)
+					vst1q_f32(acc + j, vaddq_f32(vdupq_n_f32(0.0f), vld1q_f32(src + j)));
+			else
+				for (size_t j = 0; j < run; j += 4)
+					vst1q_f32(acc + j, vaddq_f32(vld1q_f32(acc + j), vld1q_f32(src + j)));
+#else
+			for (size_t j = 0; j < run; j++)
+				acc[j] = (b ? acc[j] : 0.0f) + src[j];
+#endif
+		}
+		for (unsigned y = 0; y < Mt; y++) {
+			unsigned yy = rs * la->mt + y, hh = yy / x->Mp, r = yy % x->Mp;
+			float *dst;
+
+			if (r >= a->m)
+				continue;
+			dst = a->out + (size_t)r * a->ostride + (size_t)(g * x->gqa + hh) * hd + d0;
+			for (unsigned j = 0; j < LA_SD; j++)
+				memcpy(dst + 4 * j, acc + ((size_t)j * Mt + y) * 4, 16);
 		}
 	}
 }
@@ -5794,7 +6046,12 @@ int npu3588_lattn(struct npu3588 *r, const struct npu3588_attn_job *a,
 		LPT(2);
 		la_ppoint(&x, h);
 		x.gr0 = g0 * x.R;
-		charsiu_parallel_for(la_soft_items, &x, (uint64_t)(g1 - g0) * x.R * (la->mt / LA_Q));
+		if (la->soft)
+			charsiu_parallel_for(la_soft2_items, &x, (uint64_t)(g1 - g0) * x.R *
+					     ((la->mt + LA_Q * la->sq - 1) / (LA_Q * la->sq)));
+		else
+			charsiu_parallel_for(la_soft_items, &x,
+					     (uint64_t)(g1 - g0) * x.R * (la->mt / LA_Q));
 		if (failed) {
 			why = "no memory for the softmax's row";
 			goto fail;
@@ -5812,11 +6069,26 @@ int npu3588_lattn(struct npu3588 *r, const struct npu3588_attn_job *a,
 			goto fail;
 		LPT(4);
 		x.gr0 = g0 * x.R;
-		charsiu_parallel_for(la_sum_items, &x, (uint64_t)(g1 - g0) * x.R * (la->mt / LA_Q));
+		if (la->soft)
+			charsiu_parallel_for(la_sum2_items, &x,
+					     (uint64_t)(g1 - g0) * x.R * (la->hd / (4 * LA_SD)));
+		else
+			charsiu_parallel_for(la_sum_items, &x,
+					     (uint64_t)(g1 - g0) * x.R * (la->mt / LA_Q));
 		LPT(5);
 	}
-	/* every input and stream back to the CPU for the next call */
-	for (unsigned c = 0; c < la->ncores; c++) {
+	/*
+	 * every input and stream back to the CPU for the next call -- unless
+	 * CHARSIU_NPU3588_LATTN_LEAN (default: CHARSIU_NPU3588_LEAN_SYNC, on),
+	 * the projections' rule (r440): the
+	 * NPU never writes q, the probabilities or the streams, and every job
+	 * that read them is known finished (its output was waited on above), so
+	 * on a non-coherent arm64 these syncs move no data. They were each a
+	 * PREP_BO over the whole buffer, and the probabilities are 2 bytes a
+	 * score (64 MB a layer call at 3800 positions on Qwen3-4B), charged to
+	 * "sum" in the stage line.
+	 */
+	for (unsigned c = 0; c < la->ncores && !la->lean; c++) {
 		struct la_core *k = &la->c[c];
 		struct r88_core *rc_ = &r->core[c];
 

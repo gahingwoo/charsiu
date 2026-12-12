@@ -537,6 +537,15 @@ $(BUILD)/charsiu_ppl_r88sim: tools/charsiu_ppl.c src/npu3588_sim.c $(LLM) | $(BU
 $(BUILD)/lattn_host: tests/lattn_host.c src/npu3588_sim.c $(LLM) | $(BUILD)
 	$(CC) $(CFLAGS) -DCHARSIU_RK3588_SIM -o $@ $^ -lm -lpthread
 
+# the softmax and the sum alone, r503's against r504's, by hand
+$(BUILD)/lattn_soft_bench: tools/lattn_soft_bench.c src/npu3588.c src/npu3588_sim.c $(LLM) | $(BUILD)
+	$(CC) $(CFLAGS) -DCHARSIU_RK3588_SIM -o $@ tools/lattn_soft_bench.c src/npu3588_sim.c \
+		$(filter-out src/npu3588.c,$(LLM)) -lm -lpthread
+
+# the same arm timed by stage at a model's shape, by hand (tools/lattn_bench.c)
+$(BUILD)/lattn_bench: tools/lattn_bench.c src/npu3588_sim.c $(LLM) | $(BUILD)
+	$(CC) $(CFLAGS) -DCHARSIU_RK3588_SIM -o $@ $^ -lm -lpthread
+
 # charsiu_run on the simulator, by hand: the text of a run (speculation on the
 # rk3588 backend, CHARSIU_NPU3588_SPEC) against the same binary's plain run.
 $(BUILD)/charsiu_run_r88sim: tools/charsiu_run.c tools/chatcmd.c tools/lineedit.c src/vision.c src/image.c src/npu3588_sim.c $(LLM) | $(BUILD)
