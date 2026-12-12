@@ -67,6 +67,7 @@ then. An install from the installer switches with `charsiu update release`,
 | `CHARSIU_NPU3588_W4=0` / `=1` | RK3588: int8 weights (w8a8) / int4 weights (W4A8) on any model (default: int4 only for Qwen3-0.6B and Qwen3-1.7B Q8_0 with their step table) |
 | `CHARSIU_KV16=0` | fp32 KV cache for decode attention (default: an fp16 copy) |
 | `CHARSIU_ATTN_PV_FMA=0` / `=1` | the exact two-rounding / the fused prompt attention values (default: fused on the RK3588, exact on the RK3576) |
+| `CHARSIU_NPU3588_LATTN=0` | RK3588: prompt attention on the CPU at any length (default: on the NPU once the context reaches 1024 tokens, `CHARSIU_NPU3588_LATTN_MIN`) |
 | `CHARSIU_CPU_HOLD=0` | leave the CPU clock to the governor (default: held at max while the NPU is open) |
 | `CHARSIU_NPU_INT8_LAYERS=` | all int4 (default on Qwen3-0.6B Q8_0 with its table: eight bits in `ffn_down` 0-6 and attention 14-27) |
 
@@ -77,7 +78,8 @@ turned on (2026-12-12): the fp16 KV cache gives the same text on the RK3576 at
 attention values take 4-5% off a 127-token prompt and 17% off a 2049-token one
 on the RK3588, chat 30/30 on 0.6B and 1.7B (r488), and stay off on the RK3576
 until its 0.6B chat check passes with them; the CPU clock hold is exact
-and +2..8% decode (r487); on the RK3576 Qwen3-0.6B Q8_0 with its table keeps
+and +2..8% decode (r487); the RK3588's NPU attention for long prompts
+(below) halves a 3407-token prompt for +0.3% ppl (r493); on the RK3576 Qwen3-0.6B Q8_0 with its table keeps
 eight bits in `ffn_down` of blocks 0-6 and attention of blocks 14-27, ppl -7..-14%, chat 30/30 against
 26/30, decode -10% (r487). The clock hold needs
 `62-charsiu-cpufreq.rules` (installed with charsiu) when not run as root;
@@ -149,6 +151,24 @@ The NPU wins the prompt on every model (2.2x at 0.6B, 2.9x at 1B, 3.3x at
 1.7B). With speculation off and int8 weights, llama.cpp's CPU Q4_0 path
 decodes 1.3x to 1.6x faster: w8a8 streams int8 weights to the RK3588 NPU,
 twice Q4_0's bytes.
+
+### Long prompts
+
+From 1024 tokens of context on, the RK3588 runs the prompt's attention on
+the NPU as well (fp16, not exact; `CHARSIU_NPU3588_LATTN=0` keeps it on the
+CPU). TaishanPi 4M, Qwen3-0.6B Q4_0 file at w8a8, three cores, three
+interleaved reps from one boot (r493):
+
+| Prompt | CPU attention | NPU attention | ppl, CPU -> NPU |
+|---|---:|---:|---:|
+| 512 tokens | 1.11-1.13 s | the same (below 1024) | |
+| 1023 tokens | 3.21-3.23 s | 2.83-2.87 s | |
+| 2049 tokens | 10.6-10.8 s | **7.0-7.2 s** | 32.4912 -> 32.4940 (+0.01%) |
+| 3407 tokens | 26.2-27.4 s | **13.0-13.1 s** | 28.1085 -> 28.2026 (+0.3%) |
+
+The text repeats in every rep and `tests/chat_quality.sh` passes with the
+threshold at 0, where every chat prompt takes this path. Measured before the
+fp16 KV cache and the fused attention values were defaults.
 
 ### int4 weights (W4A8), the default for two models
 

@@ -227,6 +227,9 @@ case "${SOC:-}" in rk3576|rk3588)
 		_d="$_d, fused prompt attention values (CHARSIU_ATTN_PV_FMA set)"
 	fi
 	[ "${CHARSIU_CPU_HOLD-}" = 0 ] || _d="$_d, the CPU clock held up while the NPU is open (CHARSIU_CPU_HOLD=0)"
+	if [ "$SOC" = rk3588 ] && [ "${CHARSIU_NPU3588_LATTN-}" != 0 ]; then
+		_d="$_d, prompt attention on the NPU from 1024 tokens (CHARSIU_NPU3588_LATTN=0: CPU)"
+	fi
 	if [ -n "$_d" ]; then info "on by default: ${_d#, }"; fi ;;
 esac
 
