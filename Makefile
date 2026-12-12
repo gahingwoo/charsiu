@@ -315,8 +315,8 @@ $(BUILD)/charsiu_check.aarch64: tools/charsiu_check.c src/gguf.c | $(BUILD)
 
 # An OpenAI compatible endpoint, so every chat front end that already exists
 # works against this board without anyone writing a GUI first.
-$(BUILD)/charsiu_serve: tools/charsiu_serve.c $(LLM) | $(BUILD)
-	$(CC) $(CFLAGS) -o $@ $^ -lm -lpthread
+$(BUILD)/charsiu_serve: tools/charsiu_serve.c $(LLM) src/peergone.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^) -lm -lpthread
 
 $(BUILD)/bench_batch: tools/bench_batch.c $(LLM) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ -lm -lpthread
@@ -488,7 +488,7 @@ $(BUILD)/tokenizer_roundtrip: tools/tokenizer_roundtrip.c $(LLM) | $(BUILD)
 $(BUILD)/charsiu_serve.aarch64: tools/charsiu_serve.c $(LLM) | $(BUILD)
 	$(CROSS)gcc $(CFLAGS) -static -o $@ $^ -lm -lpthread
 
-test: $(BUILD)/pack_int4 $(BUILD)/reuse_key $(BUILD)/argmax_fused $(BUILD)/sample_fast $(BUILD)/overlap_guard $(BUILD)/pack_stride $(BUILD)/even_ks $(BUILD)/pack_f16w $(BUILD)/pack_w8 $(BUILD)/patch_waddr $(BUILD)/softmax_half $(BUILD)/pack_f16run $(BUILD)/sentinel $(BUILD)/coef_scales $(BUILD)/fp16_plan $(BUILD)/fp16_regrow $(BUILD)/fp16_regrow_fuzz $(BUILD)/pack_groups $(BUILD)/pack2 $(BUILD)/axpy8 $(BUILD)/attn_two_thresholds $(BUILD)/dattn_exact $(BUILD)/attn_tile $(BUILD)/acc_index_check $(BUILD)/vattn_bench $(BUILD)/charsiu_run_scalar $(BUILD)/soc_guard $(BUILD)/rk3588_i32_host $(BUILD)/rk3588_pack_group $(BUILD)/rk3588_f16_host $(BUILD)/npu3588_host $(BUILD)/rk3588_gemm_bench_sim $(BUILD)/act_q1_neon $(BUILD)/quant8_neon $(BUILD)/row_f32_neon $(BUILD)/sdot_exact $(BUILD)/act_blocks_neon
+test: $(BUILD)/pack_int4 $(BUILD)/reuse_key $(BUILD)/argmax_fused $(BUILD)/sample_fast $(BUILD)/overlap_guard $(BUILD)/pack_stride $(BUILD)/even_ks $(BUILD)/pack_f16w $(BUILD)/pack_w8 $(BUILD)/patch_waddr $(BUILD)/softmax_half $(BUILD)/pack_f16run $(BUILD)/sentinel $(BUILD)/coef_scales $(BUILD)/fp16_plan $(BUILD)/fp16_regrow $(BUILD)/fp16_regrow_fuzz $(BUILD)/pack_groups $(BUILD)/pack2 $(BUILD)/axpy8 $(BUILD)/attn_two_thresholds $(BUILD)/dattn_exact $(BUILD)/attn_tile $(BUILD)/acc_index_check $(BUILD)/vattn_bench $(BUILD)/charsiu_run_scalar $(BUILD)/soc_guard $(BUILD)/rk3588_i32_host $(BUILD)/rk3588_pack_group $(BUILD)/rk3588_f16_host $(BUILD)/npu3588_host $(BUILD)/rk3588_gemm_bench_sim $(BUILD)/act_q1_neon $(BUILD)/quant8_neon $(BUILD)/row_f32_neon $(BUILD)/sdot_exact $(BUILD)/act_blocks_neon $(BUILD)/peer_gone
 #
 # THE WIDTH LAW, WHICH NOTHING RAN. tools/acc_index_check.c says of itself
 # that it ASSERTS the law rather than only printing it, and that it is the
@@ -511,6 +511,7 @@ test: $(BUILD)/pack_int4 $(BUILD)/reuse_key $(BUILD)/argmax_fused $(BUILD)/sampl
 	./$(BUILD)/softmax_half
 	./$(BUILD)/pack_f16run
 	./$(BUILD)/sentinel
+	./$(BUILD)/peer_gone
 	./$(BUILD)/coef_scales
 	./$(BUILD)/fp16_plan
 	./$(BUILD)/fp16_regrow
@@ -621,6 +622,11 @@ $(BUILD)/pack_f16run: tests/pack_f16run.c include/charsiu.h | $(BUILD)
 # the output sentinel, driven through all three verdicts. It is a header rule
 # for the same reason overlap.h and reusekey.h are: a check that has never
 # been seen to fire is not a check, and the hardware will not fire this one
+# charsiu serve's hang-up check on loopback sockets: a half-closed client
+# (nc -N) is still waiting for its answer, a reset one is gone
+$(BUILD)/peer_gone: tests/peer_gone.c src/peergone.h | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc -o $@ $<
+
 $(BUILD)/sentinel: tests/sentinel.c src/sentinel.h | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc -o $@ $<
 

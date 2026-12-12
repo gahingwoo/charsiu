@@ -40,6 +40,7 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include "charsiu_llm.h"
+#include "../src/peergone.h"
 
 static struct llama_model M;
 static struct llama_state *ST;
@@ -517,19 +518,10 @@ static void send_health(FILE *f)
 		MODEL_NAME, N_CTX);
 }
 
-/*
- * HAS THE CLIENT HUNG UP. Nothing is written during a prompt or during a reply
- * that is not streamed, so a write failure cannot say so; a socket whose peer
- * closed reads as end of file. A client that gave up used to keep the NPU busy
- * to the last token while everyone behind it waited.
- */
+/* end of file is a half-close, not a hang-up: see src/peergone.h */
 static int client_gone(int fd)
 {
-	char c;
-	ssize_t r = recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
-
-	return r == 0 ||
-	       (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
+	return charsiu_peer_gone(fd);
 }
 
 /* Anthropic clients ask how big a conversation is before sending it. */
