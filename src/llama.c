@@ -73,8 +73,13 @@ static int attn_npu_check(void)
 {
 	static int v = -1;
 
-	if (v < 0)
-		v = charsiu_env_flag("CHARSIU_ATTN_NPU_CHECK", 0);
+	if (v < 0) {
+		const char *e = getenv("CHARSIU_ATTN_NPU_CHECK");
+
+		v = e && *e ? atoi(e) : 0;
+		if (v < 0)
+			v = 0;
+	}
 	return v;
 }
 
@@ -100,27 +105,31 @@ static int kv_v_chan(void);
 
 /*
  * CHARSIU_KV16: AN fp16 COPY OF THE KV CACHE FOR THE CPU ATTENTION OF DECODE
- * AND OF THE VERIFY ROWS. OFF, because it changes numerics: every K and V
- * element goes through one round to nearest even into fp16 on the way in, and
- * the arithmetic after that is the fp32 arithmetic of today, exactly. What that
- * rounding costs in quality is a perplexity question and only the board's
- * measurement of it can turn this on. See attn_gqa_group for the kernel and
- * for why this is a second cache and not the NPU's fp16 mirror.
+ * AND OF THE VERIFY ROWS. ON by default since the board measured it: every K
+ * and V element goes through one round to nearest even into fp16 on the way
+ * in, and the arithmetic after that is the fp32 arithmetic of before,
+ * exactly. RK3576: the same text at 148 and 520 tokens, decode +5..16%;
+ * RK3588: +20..29% at 1754-3407 tokens, ppl +0.5..1.1%. CHARSIU_KV16=0 is the
+ * exact fp32 cache (every hash reference recorded before the default moved
+ * was taken that way). See attn_gqa_group for the kernel and for why this is
+ * a second cache and not the NPU's fp16 mirror.
  *
  * It refuses CHARSIU_KV_V_AXIS=chan, which rewrites EARLIER positions of the
  * float V cache when a channel's scale grows; nothing copies those rewrites
- * into the half cache, so the two would silently disagree.
+ * into the half cache, so the two would silently disagree. Said only when the
+ * caller asked for KV16 by name; the default just steps aside.
  */
 static int kv16_on(void)
 {
 	static int v = -1;
 
 	if (v < 0) {
-		v = charsiu_env_flag("CHARSIU_KV16", 0);
+		v = charsiu_env_flag("CHARSIU_KV16", 1);
 		if (v && kv_v_chan()) {
-			fprintf(stderr, "charsiu: CHARSIU_KV16 refused: "
-				"CHARSIU_KV_V_AXIS=chan rewrites earlier V "
-				"positions the half cache does not follow\n");
+			if (getenv("CHARSIU_KV16"))
+				fprintf(stderr, "charsiu: CHARSIU_KV16 refused: "
+					"CHARSIU_KV_V_AXIS=chan rewrites earlier V "
+					"positions the half cache does not follow\n");
 			v = 0;
 		}
 	}
@@ -3915,6 +3924,71 @@ static int model_md5(const char *path, char out[33])
 	}
 	return 0;
 }
+/*
+ * Read the header of a step table: 0 and the md5 and size of the gguf it was
+ * recorded on, or -1 when the file is not a charsiu table.
+ */
+static int aclip_header(const char *sib, char want[33],
+			unsigned long long *want_size)
+{
+	char text[512], magic[8];
+	uint32_t tl;
+	FILE *f = fopen(sib, "rb");
+
+	want[0] = '\0';
+	*want_size = 0;
+	if (!f)
+		return -1;
+	if (fread(magic, 1, sizeof(magic), f) != sizeof(magic) ||
+	    memcmp(magic, "CSACLIP2", sizeof(magic)) ||
+	    fread(&tl, sizeof(tl), 1, f) != 1) {
+		fclose(f);
+		return -1;
+	}
+	if (tl >= sizeof(text))
+		tl = sizeof(text) - 1;
+	tl = (uint32_t)fread(text, 1, tl, f);
+	text[tl] = '\0';
+	fclose(f);
+	{
+		const char *p = strstr(text, "md5=");
+		const char *q = strstr(text, "size=");
+
+		if (p)
+			sscanf(p + 4, "%32[0-9a-f]", want);
+		if (q)
+			*want_size = strtoull(q + 5, NULL, 10);
+	}
+	return 0;
+}
+
+/*
+ * Does <path>.aclip validate for the gguf at path? One of
+ * CHARSIU_ACLIP_TABLE_*; md5 gets the gguf's md5 when it is MATCH. The md5 of
+ * the table's header is compared first and the gguf is hashed only when the
+ * size agrees (model_md5 remembers it, so that is once per file).
+ */
+static int aclip_table_state(const char *path, char sib[1100], char md5[33])
+{
+	char want[33];
+	unsigned long long want_size;
+	struct stat sb;
+	int len = snprintf(sib, 1100, "%s.aclip", path);
+
+	md5[0] = '\0';
+	if (len < 0 || len >= 1100 || stat(sib, &sb))
+		return CHARSIU_ACLIP_TABLE_NONE;
+	if (aclip_header(sib, want, &want_size))
+		return CHARSIU_ACLIP_TABLE_BAD;
+	if (stat(path, &sb) || strlen(want) != 32 ||
+	    want_size != (unsigned long long)sb.st_size)
+		return CHARSIU_ACLIP_TABLE_OTHER;
+	if (model_md5(path, md5) || strcmp(md5, want)) {
+		md5[0] = '\0';
+		return CHARSIU_ACLIP_TABLE_OTHER;
+	}
+	return CHARSIU_ACLIP_TABLE_MATCH;
+}
 
 int charsiu_model_md5(const char *path, char out[33])
 {
@@ -3943,13 +4017,7 @@ int charsiu_model_md5(const char *path, char out[33])
 static void aclip_auto(const char *path)
 {
 	const char *w4 = getenv("CHARSIU_NPU_W4V"), *w4b = getenv("CHARSIU_NPU_W4");
-	char sib[1100], text[512], md5[33], want[40] = "";
-	unsigned long long want_size = 0;
-	char magic[8];
-	uint32_t tl;
-	struct stat sb;
-	FILE *f;
-	int len;
+	char sib[1100], md5[33];
 
 	if (getenv("CHARSIU_NPU_W4_ACLIP"))
 		return;
@@ -3958,50 +4026,264 @@ static void aclip_auto(const char *path)
 		return;
 	if (!((w4 && *w4 && *w4 != '0') || (w4b && *w4b && *w4b != '0')))
 		return;
-	len = snprintf(sib, sizeof(sib), "%s.aclip", path);
-	if (len < 0 || (size_t)len >= sizeof(sib))
-		return;
-	if (!(f = fopen(sib, "rb"))) {
-		/* no published table: this model's own (src/aclipcal.c) */
+	switch (aclip_table_state(path, sib, md5)) {
+	case CHARSIU_ACLIP_TABLE_NONE:
+		/* no published table: this model's own (src/aclipcal.c). It
+		 * sets only the int4 steps, never the RK3588 W4 decision or
+		 * the per-model mix, which r88_weights_auto and the switch
+		 * below take from the published table alone */
 		charsiu_aclip_selfcal(path);
 		return;
-	}
-	if (fread(magic, 1, sizeof(magic), f) != sizeof(magic) ||
-	    memcmp(magic, "CSACLIP2", sizeof(magic)) ||
-	    fread(&tl, sizeof(tl), 1, f) != 1) {
-		fclose(f);
+	case CHARSIU_ACLIP_TABLE_BAD:
 		fprintf(stderr, "charsiu: %s is not a charsiu calibration "
 			"file; the int4 steps stay plain\n", sib);
 		return;
-	}
-	if (tl >= sizeof(text))
-		tl = sizeof(text) - 1;
-	tl = (uint32_t)fread(text, 1, tl, f);
-	text[tl] = '\0';
-	fclose(f);
-	{
-		const char *p = strstr(text, "md5=");
-		const char *q = strstr(text, "size=");
-
-		if (p)
-			sscanf(p + 4, "%32[0-9a-f]", want);
-		if (q)
-			want_size = strtoull(q + 5, NULL, 10);
-	}
-	if (stat(path, &sb) || strlen(want) != 32 ||
-	    want_size != (unsigned long long)sb.st_size) {
-		fprintf(stderr, "charsiu: %s was recorded on another file "
-			"(size); the int4 steps stay plain\n", sib);
-		return;
-	}
-	if (model_md5(path, md5) || strcmp(md5, want)) {
-		fprintf(stderr, "charsiu: %s was recorded on another file "
-			"(md5); the int4 steps stay plain\n", sib);
+	case CHARSIU_ACLIP_TABLE_OTHER:
+		fprintf(stderr, "charsiu: %s was recorded on another file; "
+			"the int4 steps stay plain\n", sib);
 		return;
 	}
 	setenv("CHARSIU_NPU_W4_ACLIP", sib, 1);
+	/* the RK3576's per-model mix (model_defaults), on the NPU only: the
+	 * desk's CPU reference keeps measuring what it is told to */
+	{
+		const char *mix = charsiu_env_flag("CHARSIU_NPU", 0) &&
+				  charsiu_soc(NULL, 0) == CHARSIU_SOC_RK3576
+				  ? charsiu_r76_int8_default(md5) : NULL;
+
+		if (mix) {
+			setenv("CHARSIU_NPU_INT8_LAYERS", mix, 1);
+			fprintf(stderr, "charsiu: int4 steps chosen by "
+				"calibration (%s), eight bits on %s; "
+				"CHARSIU_NPU_INT8_LAYERS= for all int4, "
+				"CHARSIU_NPU_W4_ACLIP=0 for the plain steps\n",
+				sib, mix);
+			return;
+		}
+	}
 	fprintf(stderr, "charsiu: int4 steps chosen by calibration (%s); "
 		"CHARSIU_NPU_W4_ACLIP=0 for the plain ones\n", sib);
+}
+
+/*
+ * THE PER-MODEL DEFAULTS, ONLY WHERE A BOARD VALIDATED THEM. One table, keyed
+ * by the md5 of the gguf (which is also the md5 the shipped step table's
+ * header names), so a file is matched exactly and never by its name. Every
+ * entry here applies only when <model>.gguf.aclip validates for that file.
+ *
+ * r88_w4, r88_int8: the RK3588 runs int4 weights (W4A8) by default, with this
+ * CHARSIU_NPU_INT8_LAYERS mix. r486, TaishanPi 4M, 3 cores, release aclip-1
+ * tables, KMAX/group 1024, every ppl fnv64 equal to the desk:
+ *   Qwen3-0.6B Q8_0 (ggml-org)  decode 34.7 -> 44.8 tok/s, ppl +7.5%,
+ *                               chat 29/30, with the mix
+ *   Qwen3-1.7B Q8_0 (unsloth)   decode 14.6 -> 21.3 tok/s, ppl +2.6%,
+ *                               chat 30/30, table alone
+ * r76_int8: the RK3576 (int4 already) takes this mix by default. r487,
+ * TaishanPi 3M, Qwen3-0.6B Q8_0 + table: ppl -7..-14%, chat 30/30 against
+ * 26/30, decode -10%.
+ *
+ * A model goes in only after a board ppl hash and a chat check on its own
+ * file; plain RTN int4 without a table is 1.68x ppl on 0.6B
+ * (docs/w4a8-acc-notes.md), so a model that is merely "Qwen3 at another
+ * size" does not qualify, and neither does the Q4_0 file of the same model.
+ * A caller's CHARSIU_NPU_INT8_LAYERS (even empty) always wins.
+ */
+/*
+ * PER-SoC DEFAULTS, the same rule: a knob is on only where a board's chat
+ * check passed with it. pv_fma is CHARSIU_ATTN_PV_FMA (attn_pv_fma): RK3588
+ * chat 30/30 on 0.6B and 1.7B (r488); RK3576 off until the 0.6B + table +
+ * int8 mix + FMA chat check (r490 had 1.7B 30/30, 0.6B without the mix
+ * 25/30). Flip the RK3576 row's 0 to 1 once that passes. Any other SoC (and
+ * the desk) keeps the exact form.
+ */
+static const struct {
+	enum charsiu_soc soc;
+	int pv_fma;
+} soc_defaults[] = {
+	{ CHARSIU_SOC_RK3576, 0 },
+	{ CHARSIU_SOC_RK3588, 1 },
+};
+
+static int soc_default_pv_fma(void)
+{
+	enum charsiu_soc soc = charsiu_soc(NULL, 0);
+	size_t i;
+
+	for (i = 0; i < sizeof(soc_defaults) / sizeof(soc_defaults[0]); i++)
+		if (soc_defaults[i].soc == soc)
+			return soc_defaults[i].pv_fma;
+	return 0;
+}
+
+#define MIX_Q06 "0-6:ffn_down,14-27:attn"
+static const struct {
+	const char *md5, *name;
+	int r88_w4;
+	const char *r88_int8, *r76_int8;
+} model_defaults[] = {
+	{ "18cb0a3651e57aba6743882c7bfd09b0", "Qwen3-0.6B Q8_0", 1,
+	  MIX_Q06, MIX_Q06 },
+	{ "92c73a7fca33bef2890a40a45f703f8c", "Qwen3-1.7B Q8_0", 1,
+	  NULL, NULL },
+};
+#undef MIX_Q06
+
+static int model_defaults_find(const char *md5)
+{
+	size_t i;
+
+	for (i = 0; md5 && i < sizeof(model_defaults) / sizeof(model_defaults[0]);
+	     i++)
+		if (!strcmp(md5, model_defaults[i].md5))
+			return (int)i;
+	return -1;
+}
+
+const char *charsiu_r76_int8_default(const char *md5)
+{
+	int i = model_defaults_find(md5);
+
+	return i < 0 || getenv("CHARSIU_NPU_INT8_LAYERS") ? NULL
+						       : model_defaults[i].r76_int8;
+}
+
+/*
+ * The rule, without I/O, so tests/r88_w4_pick.c can drive every branch:
+ * `table` is a CHARSIU_ACLIP_TABLE_* for <model>.gguf.aclip and `md5` the
+ * gguf's md5 when it is MATCH. Reads the environment, sets nothing.
+ *
+ *   CHARSIU_NPU3588_W4=0         int8 (w8a8), whatever the model
+ *   CHARSIU_NPU3588_W4=<not 0>   int4 on any model (the caller's choice;
+ *                                no INT8_LAYERS default is added)
+ *   unset                        int4 only when the table validates for
+ *                                this gguf AND the gguf is an r88_w4 entry of
+ *                                model_defaults,
+ *                                and nothing the caller set (CHARSIU_NPU_W4V,
+ *                                _W4_ACLIP, CHARSIU_W4_FILE, a group or
+ *                                K slice other than 1024) says otherwise.
+ *                                CHARSIU_NPU_W4V=1 alone keeps its old meaning
+ *                                (w4 = -1: nothing decided here).
+ */
+void charsiu_r88_w4_pick(int table, const char *md5, struct charsiu_r88_w4 *p)
+{
+	const char *knob = getenv("CHARSIU_NPU3588_W4");
+	const char *w4v = getenv("CHARSIU_NPU_W4V");
+	const char *grp = getenv("CHARSIU_NPU_W4_GROUP");
+	const char *kmax = getenv("CHARSIU_NPU_KMAX");
+	const char *wf = getenv("CHARSIU_W4_FILE");
+	int mi;
+
+	memset(p, 0, sizeof(*p));
+	p->w4 = 0;
+	mi = model_defaults_find(md5);
+	if (mi >= 0 && model_defaults[mi].r88_w4)
+		p->model = model_defaults[mi].name;
+	if (knob) {
+		if (!charsiu_env_flag("CHARSIU_NPU3588_W4", 0)) {
+			snprintf(p->why, sizeof(p->why), "CHARSIU_NPU3588_W4=%s",
+				 knob);
+			return;
+		}
+		p->w4 = 1;
+		p->forced = 1;
+		p->table = table == CHARSIU_ACLIP_TABLE_MATCH;
+		snprintf(p->why, sizeof(p->why), "forced by CHARSIU_NPU3588_W4=%s",
+			 knob);
+		return;
+	}
+	if (w4v) {
+		if (charsiu_env_flag("CHARSIU_NPU_W4V", 0))
+			p->w4 = -1;
+		else
+			snprintf(p->why, sizeof(p->why), "CHARSIU_NPU_W4V=%s",
+				 w4v);
+		return;
+	}
+	if (getenv("CHARSIU_NPU_W4_ACLIP") || (wf && *wf)) {
+		snprintf(p->why, sizeof(p->why), "%s is set, and the default "
+			 "takes only the table beside the model",
+			 getenv("CHARSIU_NPU_W4_ACLIP") ? "CHARSIU_NPU_W4_ACLIP"
+							: "CHARSIU_W4_FILE");
+		return;
+	}
+	if ((grp && strcmp(grp, "1024")) || (kmax && strcmp(kmax, "1024"))) {
+		snprintf(p->why, sizeof(p->why), "the step tables are for "
+			 "group and K slice 1024, not %s",
+			 grp && strcmp(grp, "1024") ? grp : kmax);
+		return;
+	}
+	switch (table) {
+	case CHARSIU_ACLIP_TABLE_NONE:
+		snprintf(p->why, sizeof(p->why), "no step table (.aclip) "
+			 "beside the model");
+		return;
+	case CHARSIU_ACLIP_TABLE_BAD:
+		snprintf(p->why, sizeof(p->why), "the .aclip beside the model "
+			 "is not a charsiu step table");
+		return;
+	case CHARSIU_ACLIP_TABLE_OTHER:
+		snprintf(p->why, sizeof(p->why), "the .aclip beside the model "
+			 "was recorded on another file");
+		return;
+	}
+	if (!p->model) {
+		snprintf(p->why, sizeof(p->why), "int4 is validated only on "
+			 "Qwen3-0.6B and Qwen3-1.7B Q8_0");
+		return;
+	}
+	p->w4 = 1;
+	p->table = 1;
+	if (!getenv("CHARSIU_NPU_INT8_LAYERS"))
+		p->int8_layers = model_defaults[mi].r88_int8;
+	snprintf(p->why, sizeof(p->why), "the step table validates for %s",
+		 p->model);
+}
+
+/*
+ * Apply charsiu_r88_w4_pick on an RK3588 with the NPU on: set what the int4
+ * path needs and say in one line which weights run and why. Once a process.
+ */
+static void r88_weights_auto(const char *path)
+{
+	static int done;
+	struct charsiu_r88_w4 p;
+	char sib[1100], md5[33];
+	int table;
+
+	if (done++ || !charsiu_env_flag("CHARSIU_NPU", 0) ||
+	    !charsiu_env_flag("CHARSIU_NPU_QUANT", 0) ||
+	    charsiu_soc(NULL, 0) != CHARSIU_SOC_RK3588)
+		return;
+	table = aclip_table_state(path, sib, md5);
+	charsiu_r88_w4_pick(table, table == CHARSIU_ACLIP_TABLE_MATCH ? md5 : NULL,
+			    &p);
+	if (p.w4 < 0)
+		return;
+	if (!p.w4) {
+		if (getenv("CHARSIU_NPU3588_W4"))
+			fprintf(stderr, "charsiu: rk3588 int8 weights (w8a8): "
+				"%s\n", p.why);
+		else
+			fprintf(stderr, "charsiu: rk3588 int8 weights (w8a8): "
+				"%s; CHARSIU_NPU3588_W4=1 for int4\n", p.why);
+		return;
+	}
+	setenv("CHARSIU_NPU3588_W4", "1", 0);
+	setenv("CHARSIU_NPU_W4V", "1", 1);
+	setenv("CHARSIU_NPU_W4_GROUP", "1024", 0);
+	setenv("CHARSIU_NPU_KMAX", "1024", 0);
+	if (p.table && !getenv("CHARSIU_NPU_W4_ACLIP") &&
+	    !(getenv("CHARSIU_W4_FILE") && *getenv("CHARSIU_W4_FILE")))
+		setenv("CHARSIU_NPU_W4_ACLIP", sib, 1);
+	if (p.int8_layers)
+		setenv("CHARSIU_NPU_INT8_LAYERS", p.int8_layers, 1);
+	if (!p.forced)
+		fprintf(stderr, "charsiu: rk3588 int4 weights (W4A8) with the "
+			"step table; CHARSIU_NPU3588_W4=0 for int8\n");
+	else
+		fprintf(stderr, "charsiu: rk3588 int4 weights (W4A8), %s, %s\n",
+			p.why, p.table ? "with the step table"
+				       : "without a step table for this file");
 }
 
 int llama_load(struct llama_model *m, const char *path)
@@ -4044,6 +4326,7 @@ int llama_load(struct llama_model *m, const char *path)
 		}
 	}
 
+	r88_weights_auto(path);
 	aclip_auto(path);
 
 	gguf_get_str(&m->gguf, "general.architecture", arch, sizeof(arch));
@@ -6833,10 +7116,13 @@ static void attn_qk_flush(struct attn_qk_tile *T, const float *k0, size_t ks,
  */
 #define PV_MUL(P, X, W, L)						\
 	__asm__("fmul %0.4s, %1.4s, %2.s[" #L "]" : "=w"(P) : "w"(X), "w"(W))
+/* the fused form (CHARSIU_ATTN_PV_FMA, default on the RK3588): one rounding, not two */
+#define PV_FMA(O, X, W, L)						\
+	__asm__("fmla %0.4s, %1.4s, %2.s[" #L "]" : "+w"(O) : "w"(X), "w"(W))
 
 static inline __attribute__((always_inline)) void
 attn_pv_rows(float *const *os, const float *const *ps, unsigned M,
-	     const float *v, size_t vs, int c, uint32_t hd)
+	     const float *v, size_t vs, int c, uint32_t hd, int fused)
 {
 	unsigned g;
 	uint32_t i;
@@ -6860,6 +7146,11 @@ attn_pv_rows(float *const *os, const float *const *ps, unsigned M,
 			for (g = 0; g < M; g++) {			\
 				float32x4_t p0, p1;			\
 									\
+				if (fused) {				\
+					PV_FMA(o0[g], x0, w[g], L);	\
+					PV_FMA(o1[g], x1, w[g], L);	\
+					continue;			\
+				}					\
 				PV_MUL(p0, x0, w[g], L);		\
 				PV_MUL(p1, x1, w[g], L);		\
 				o0[g] = vaddq_f32(o0[g], p0);		\
@@ -6891,6 +7182,33 @@ attn_pv_rows(float *const *os, const float *const *ps, unsigned M,
 	}
 }
 #undef PV_MUL
+#undef PV_FMA
+
+/*
+ * CHARSIU_ATTN_PV_FMA (NOT EXACT; DEFAULT ON THE RK3588 ONLY, soc_defaults;
+ * CHARSIU_ATTN_PV_FMA=0 is the exact two-rounding form): the values half of
+ * the prompt's attention as one fused multiply-add a product instead of a
+ * multiply and an add. Above, the values half "may not fuse" because every
+ * output must be the same o += a * v, rounded twice, that attn_axpy8 and the
+ * token loop compute; fused it is rounded once, so the outputs move by about
+ * an ulp of fp32 and charsiu_ppl's fnv64 moves with them. What it buys is the
+ * floor named above: two FP operations for four products become one, on a
+ * stage that is about 55% of the kernel (tests/attn_tile.c --bench, one
+ * thread). Only the batched prompt's tiles take it (attn_block_heads and the
+ * kv unit); the token loop and the grouped verify kernel do not, so a prompt
+ * and its own decode differ by those ulps under this flag. RK3588: prompt
+ * -4..-5% at 127 tokens, -17% at 2049, chat 30/30 on Qwen3-0.6B and 1.7B
+ * (r488).
+ */
+static int attn_pv_fma(void)
+{
+	static int v = -1;
+
+	if (v < 0)
+		v = charsiu_env_flag("CHARSIU_ATTN_PV_FMA",
+				     soc_default_pv_fma());
+	return v;
+}
 
 static void attn_pv_tile(float *const *os, const float *const *ps,
 			 unsigned m, const float *v, size_t vs, int c,
@@ -6898,11 +7216,21 @@ static void attn_pv_tile(float *const *os, const float *const *ps,
 {
 	if (c <= 0)
 		return;
+	if (attn_pv_fma()) {
+		switch (m) {
+		case 4: attn_pv_rows(os, ps, 4, v, vs, c, hd, 1); break;
+		case 3: attn_pv_rows(os, ps, 3, v, vs, c, hd, 1); break;
+		case 2: attn_pv_rows(os, ps, 2, v, vs, c, hd, 1); break;
+		case 1: attn_pv_rows(os, ps, 1, v, vs, c, hd, 1); break;
+		default: break;
+		}
+		return;
+	}
 	switch (m) {
-	case 4: attn_pv_rows(os, ps, 4, v, vs, c, hd); break;
-	case 3: attn_pv_rows(os, ps, 3, v, vs, c, hd); break;
-	case 2: attn_pv_rows(os, ps, 2, v, vs, c, hd); break;
-	case 1: attn_pv_rows(os, ps, 1, v, vs, c, hd); break;
+	case 4: attn_pv_rows(os, ps, 4, v, vs, c, hd, 0); break;
+	case 3: attn_pv_rows(os, ps, 3, v, vs, c, hd, 0); break;
+	case 2: attn_pv_rows(os, ps, 2, v, vs, c, hd, 0); break;
+	case 1: attn_pv_rows(os, ps, 1, v, vs, c, hd, 0); break;
 	default: break;
 	}
 }
@@ -7338,6 +7666,49 @@ static void attn_kv_qk_tile(const float *const *qs, unsigned M,
 #undef KVQK_1
 #undef KVQK_P
 
+/*
+ * CHARSIU_ATTN_EMU16=mask (DIAGNOSTIC, default 0, NOT EXACT when set): the
+ * prompt's CPU attention (attn_kv_units) with the roundings an fp16 NPU
+ * attention would make, one bit each, so a perplexity can name which of them
+ * costs quality: 1 the q rows, 2 the keys, 4 the values, 8 the probabilities
+ * (after the fp32 softmax). Every product and sum stays fp32, which is what
+ * the RK3588's fp16 matmul does (exact to fp32 on silicon, r450). 16 rounds
+ * the SCORES (scaled, before the softmax) to fp16, which no planned arm
+ * does; it is there to price an fp16 score output. Everything else in the
+ * kernel is as it is with the mask 0, and 0 is the same code as before.
+ */
+static int attn_emu16(void)
+{
+	static int v = -1;
+
+	if (v < 0) {
+		const char *e = getenv("CHARSIU_ATTN_EMU16");
+
+		v = e && *e ? atoi(e) & 31 : 0;
+		if (v)
+			fprintf(stderr, "charsiu: CHARSIU_ATTN_EMU16=%d: the prompt's "
+				"CPU attention rounds%s%s%s%s%s to fp16 (diagnostic)\n", v,
+				v & 1 ? " q" : "", v & 2 ? " k" : "",
+				v & 4 ? " v" : "", v & 8 ? " p" : "",
+				v & 16 ? " scores" : "");
+	}
+	return v;
+}
+
+static void emu16_round(float *x, size_t n)
+{
+	size_t i = 0;
+#if defined(__aarch64__)
+	for (; i + 4 <= n; i += 4)
+		vst1q_f32(x + i, vcvt_f32_f16(vcvt_f16_f32(vld1q_f32(x + i))));
+#endif
+	for (; i < n; i++)
+		x[i] = (float)(__fp16)x[i];
+}
+
+static __thread float *attn_emu_q;
+static __thread size_t attn_emu_qcap;
+
 /* the thread's scores scratch, kept for the next unit */
 static __thread float *attn_kv_sc;
 static __thread size_t attn_kv_cap;
@@ -7361,7 +7732,8 @@ static void attn_kv_units(void *ctx, uint64_t u0, uint64_t nu)
 	size_t qstride = (size_t)j->n_head * hd;
 	size_t need = (size_t)RB * gqa * S;
 	int timed = stage_on > 0 && !attn_block_pool();
-	int pack = attn_kv_pack(), KB = ATTN_KV_P * 4;
+	int emu = attn_emu16();
+	int pack = attn_kv_pack() || (emu & 6), KB = ATTN_KV_P * 4;
 	size_t PS = (size_t)hd + 8;
 	size_t kpneed = (size_t)(TB > KB ? TB : KB) * PS;
 	struct attn_kv_q Q[ATTN_KV_QMAX];
@@ -7372,6 +7744,15 @@ static void attn_kv_units(void *ctx, uint64_t u0, uint64_t nu)
 		attn_kv_sc = malloc(need * sizeof(float));
 		attn_kv_cap = attn_kv_sc ? need : 0;
 		if (!attn_kv_sc) {
+			__atomic_store_n(&j->kv_failed, 1, __ATOMIC_RELAXED);
+			return;
+		}
+	}
+	if ((emu & 1) && attn_emu_qcap < (size_t)ATTN_KV_QMAX * hd) {
+		free(attn_emu_q);
+		attn_emu_q = malloc((size_t)ATTN_KV_QMAX * hd * sizeof(float));
+		attn_emu_qcap = attn_emu_q ? (size_t)ATTN_KV_QMAX * hd : 0;
+		if (!attn_emu_q) {
 			__atomic_store_n(&j->kv_failed, 1, __ATOMIC_RELAXED);
 			return;
 		}
@@ -7427,6 +7808,13 @@ static void attn_kv_units(void *ctx, uint64_t u0, uint64_t nu)
 				Q[nq].out = j->out + (size_t)r * qstride + h * hd;
 				Q[nq].tlo = tlo;
 				Q[nq].pos = pos;
+				if (emu & 1) {
+					float *qe = attn_emu_q + (size_t)nq * hd;
+
+					memcpy(qe, Q[nq].q, hd * sizeof(float));
+					emu16_round(qe, hd);
+					Q[nq].q = qe;
+				}
 			}
 		}
 
@@ -7448,6 +7836,9 @@ static void attn_kv_units(void *ctx, uint64_t u0, uint64_t nu)
 				memcpy(attn_kv_kp + (size_t)c * PS,
 				       kb + (size_t)c * kstride,
 				       hd * sizeof(float));
+			if (emu & 2)
+				for (int c = 0; c <= kb1 - kb0; c++)
+					emu16_round(attn_kv_kp + (size_t)c * PS, hd);
 			kb = attn_kv_kp;
 			kst = PS;
 		}
@@ -7477,7 +7868,13 @@ static void attn_kv_units(void *ctx, uint64_t u0, uint64_t nu)
 		}
 		if (timed) { t1 = now_ms(); battn_ms[0] += t1 - t0; t0 = t1; }
 		for (a = 0; a < nq; a++) {
+			if (emu & 16)
+				emu16_round(Q[a].sr + Q[a].tlo,
+					    (size_t)(Q[a].pos + 1 - Q[a].tlo));
 			softmax(Q[a].sr + Q[a].tlo, Q[a].pos + 1 - Q[a].tlo);
+			if (emu & 8)
+				emu16_round(Q[a].sr + Q[a].tlo,
+					    (size_t)(Q[a].pos + 1 - Q[a].tlo));
 			memset(Q[a].out, 0, hd * sizeof(float));
 		}
 		if (timed) { t1 = now_ms(); battn_ms[1] += t1 - t0; t0 = t1; }
@@ -7499,6 +7896,9 @@ static void attn_kv_units(void *ctx, uint64_t u0, uint64_t nu)
 					memcpy(attn_kv_kp + (size_t)c * PS,
 					       vb + (size_t)c * kstride,
 					       hd * sizeof(float));
+				if (emu & 4)
+					for (int c = 0; c <= b1 - b0; c++)
+						emu16_round(attn_kv_kp + (size_t)c * PS, hd);
 				vb = attn_kv_kp;
 				vst = PS;
 			}
@@ -7647,11 +8047,12 @@ enum {
 	AN_R_EXTENT,     /* nothing to attend to, or past the K surface */
 	AN_R_KV,         /* past the V surface's reduction extent */
 	AN_R_UNPACKED,   /* the mirror does not hold the live positions yet */
+	AN_R_CEILING,    /* more KV positions than CHARSIU_ATTN_NPU_MAX */
 	AN_R_N
 };
 static const char *const an_reason[AN_R_N] = {
 	"shape", "head_dim", "layer index", "K extent", "V extent",
-	"not packed"
+	"not packed", "past the ceiling"
 };
 
 struct attn_npu {
@@ -7993,6 +8394,21 @@ static unsigned attn_npu_kv_step(void)
 		v = e && *e ? atol(e) : 200;
 		if (v < 110)
 			v = 110;
+	}
+	return (unsigned)v;
+}
+
+static unsigned attn_npu_max_tokens(void)
+{
+	static long v = -1;
+
+	if (v < 0) {
+		const char *e = getenv("CHARSIU_ATTN_NPU_MAX");
+
+		/* 0, no ceiling, since r494 confirmed the surface fix */
+		v = e && *e ? atol(e) : 0;
+		if (v < 0)
+			v = 0;
 	}
 	return (unsigned)v;
 }
@@ -8409,6 +8825,19 @@ static struct attn_npu *attn_npu_get(struct llama_state *s)
 		if (!want)
 			return NULL;
 		/*
+		 * NO NPU MEANS NO NPU. Without the pool's device this used to
+		 * open one of its own (the probes' path below), so a run with
+		 * CHARSIU_NPU unset or 0 -- the CPU arm of every comparison --
+		 * still put a long prompt's attention on the hardware in fp16.
+		 * r487 found it that way: the "CPU only" arm varied run to run
+		 * exactly like the NPU arm, and CHARSIU_ATTN_NPU=0 was the only
+		 * arm that repeated. `auto` now needs CHARSIU_NPU on; an
+		 * explicit CHARSIU_ATTN_NPU=1 still opens its own device, which
+		 * is what the probes ask for.
+		 */
+		if (want == 2 && !charsiu_env_flag("CHARSIU_NPU", 0))
+			return NULL;
+		/*
 		 * THE DECISION IS HERE, BEFORE THE MIRROR EXISTS, AND THAT
 		 * IS THE WHOLE POINT. r401 put the length test inside
 		 * attn_npu_layer instead and measured it: at 202 tokens every
@@ -8428,6 +8857,52 @@ static struct attn_npu *attn_npu_get(struct llama_state *s)
 				  (unsigned)s->prompt_total
 					< attn_npu_min_for(m)))
 			return NULL;
+		/*
+		 * AND A CEILING, CHARSIU_ATTN_NPU_MAX (KV positions; default 0 =
+		 * none since r494), WHICH WAS 512 WHILE PAST IT THE ANSWER WAS WRONG.
+		 *
+		 * r492 (TaishanPi 3M, Qwen3-0.6B, 1788-token prompt,
+		 * CHARSIU_ATTN_NPU_CHECK=2 on layers 14 and 0): every chunk
+		 * ending at or below 456 positions matched a CPU emulation of
+		 * the fp16 path to rms 1e-6 and repeated to the bit; every chunk
+		 * from 456..603 on had 3800-8600 cells that differed between two
+		 * runs on the same inputs and values like 887, 1001, 6539 where
+		 * the emulation says 1 or 2 -- 55 to 97 thousand cells a chunk
+		 * over 1% of their row. That is corruption, and it is why the
+		 * text never repeated past it (r484, r487; r492's 1014-token
+		 * prompt did not repeat either). The last good chunk kept the V
+		 * surface on its 512 rung and the scores under 464 columns; the
+		 * first bad one is the first on the 1024 rung (the values matmul
+		 * reduces over 1024 and its fp16 weight surface is 256 KB a head
+		 * against 128). The cause, read off the code: the row block was
+		 * sized with k in fp16 elements against a ceiling measured in
+		 * bytes, so that chunk asked the hardware for a 9472-entry input
+		 * surface where 5120 is the last value measured right -- see the
+		 * note where a->mmax is set, now fixed, and the guard in
+		 * charsiu_fp16_matmul_group_submit. r494 (TaishanPi 3M) ran the
+		 * fix: bare matmuls exact within 5120 surface entries, all 72
+		 * chunks of a 1788-token prompt identical across NPU runs (gap
+		 * to the fp16 emulation 0.054), 1014- and 1125-token prompts
+		 * repeating. So the default ceiling is 0, none; the knob and
+		 * the submit-time guard stay. With a ceiling set, the gate here refuses a prompt longer than the
+		 * ceiling, so no mirror is built for it, and attn_npu_layer
+		 * refuses any chunk whose END passes it (a second turn on a long
+		 * context). r487 priced the CPU arm at 23.7-24.2 s against
+		 * 11.7-12.1 s for 1788 tokens -- that speed was a wrong answer.
+		 */
+		if (want == 2 && attn_npu_max_tokens() &&
+		    (unsigned)s->prompt_total > attn_npu_max_tokens()) {
+			static int said;
+
+			if (!said++)
+				fprintf(stderr, "charsiu: a %d-token prompt's "
+					"attention stays on the CPU, above the "
+					"ceiling CHARSIU_ATTN_NPU_MAX=%u KV "
+					"positions sets (0 or unset: none)\n",
+					s->prompt_total,
+					attn_npu_max_tokens());
+			return NULL;
+		}
 	}
 	a = calloc(1, sizeof(*a));
 	if (!a)
@@ -8448,11 +8923,22 @@ static struct attn_npu *attn_npu_get(struct llama_state *s)
 	a->rung[a->nrung++] = a->kv;
 	/*
 	 * THE SURFACE CEILING IS WHAT CAPS THE ROW BLOCK. The hardware takes
-	 * (k/32)*m up to 5120 -- measured, and the vendor's own file never
-	 * exceeds it -- and the values matmul's k is the context length, so a
-	 * 2048 context allows 80 rows a pass and a 4096 one allows 40.
+	 * an input surface of up to 5120 CBUF entries -- measured, and the
+	 * vendor's own file never exceeds it -- and the values matmul's k is
+	 * the V surface's extent.
+	 *
+	 * IN BYTES, AND AN fp16 ELEMENT IS TWO OF THEM. The ceiling was
+	 * measured on int8, where npudev writes it (k_bytes / 32) * m, and
+	 * this copied the formula with k in ELEMENTS: every row block was
+	 * allowed twice the surface the hardware takes. At a 512 rung that
+	 * was 320 rows and the 148-row chunk stayed at 4736 entries, inside
+	 * the line; at the 1024 rung it allowed 160 and the same chunk asked
+	 * for 9472, in the region npudev measured WRONG (6144 and up). r492
+	 * saw exactly that: exact to rms 1e-6 through the 304..455 chunk,
+	 * values of 887 to 8356 against an emulation of 1 to 2 from the
+	 * first chunk on the 1024 rung. (k * 2 / 32) * m is the surface.
 	 */
-	a->mmax = a->kv ? 5120u / (a->kv / 32u) : 0;
+	a->mmax = a->kv ? 5120u / (a->kv / 16u) : 0;
 	/*
 	 * A PROBE, AND IT ONLY EVER MAKES THINGS SMALLER. The fp16 attention
 	 * fence is 2881 us for a 32 task submit whose tasks are 2.3 MMAC each
@@ -8846,7 +9332,7 @@ static int attn_npu_fit(struct llama_state *s, struct attn_npu *a,
 	a->kv = kv;
 	if (a->nrung < sizeof(a->rung) / sizeof(a->rung[0]))
 		a->rung[a->nrung++] = kv;
-	a->mmax = 5120u / (kv / 32u);
+	a->mmax = 5120u / (kv / 16u);   /* fp16: two bytes an element, see the open */
 	if (attn_npu_mmax_cap() && a->mmax > attn_npu_mmax_cap())
 		a->mmax = attn_npu_mmax_cap();
 	if (!a->mmax)
@@ -9353,6 +9839,12 @@ static int attn_npu_layer(struct attn_block_job *j)
 	 */
 	if (T > a->kv) {
 		a->refused[AN_R_KV]++; return -1;
+	}
+	/* the ceiling counts the KV positions at the END of this chunk, not
+	 * the prompt: see the note at the gate in attn_npu_get */
+	if (attn_npu_want_for(hd) == 2 && attn_npu_max_tokens() &&
+	    T > attn_npu_max_tokens()) {
+		a->refused[AN_R_CEILING]++; return -1;
 	}
 	tl0 = attn_npu_now_ms();
 	tk0 = tl0;
@@ -10073,13 +10565,11 @@ static double verify_attn_ms;
  * written, -1 leaves it to the CPU arm, which is always safe because the
  * float cache it reads is written either way. Window layers stay on the CPU.
  */
-static int attn_npu3588(struct attn_block_job *j)
+static void attn_npu3588_job(struct attn_block_job *j, struct npu3588_attn_job *ap)
 {
 	struct llama_state *s = j->s;
 	struct npu3588_attn_job a;
 
-	if (!s->r88 || !npu3588_attn_on(s->r88) || j->swa || j->n <= 0)
-		return -1;
 	memset(&a, 0, sizeof(a));
 	a.m = (unsigned)j->n;
 	a.n_head = j->n_head;
@@ -10106,14 +10596,204 @@ static int attn_npu3588(struct attn_block_job *j)
 		a.kvt = j->hdmax;
 		a.kvh = (size_t)s->n_ctx * j->hdmax;
 	}
+	*ap = a;
+}
+
+static int attn_npu3588(struct attn_block_job *j)
+{
+	struct llama_state *s = j->s;
+	struct npu3588_attn_job a;
+
+	if (!s->r88 || !npu3588_attn_on(s->r88) || j->swa || j->n <= 0)
+		return -1;
+	attn_npu3588_job(j, &a);
 	return npu3588_attn(s->r88, &a);
+}
+
+/*
+ * THE RK3588'S LONG-PROMPT ATTENTION (CHARSIU_NPU3588_LATTN, default on from
+ * r493, not exact; =0 for the CPU arm): a chunk whose context pos0 + n reaches
+ * CHARSIU_NPU3588_LATTN_MIN. Below it, and on a window layer, nothing here
+ * runs and the CPU arm is the same code it was. The mirror is indexed by the
+ * cache's layer (j->l), so a layer that reads an earlier layer's cache
+ * re-mirrors the same positions, which is redundant and correct.
+ */
+static int attn_lattn3588(struct attn_block_job *j)
+{
+	struct llama_state *s = j->s;
+	struct npu3588_attn_job a;
+
+	if (!s->r88 || j->swa || j->n <= 0 ||
+	    !npu3588_lattn_wants(s->r88, (unsigned)(j->pos0 + j->n)))
+		return -1;
+	attn_npu3588_job(j, &a);
+	return npu3588_lattn(s->r88, &a, j->l, s->m->n_layer, (unsigned)s->n_ctx);
 }
 
 static int attn_npu_any(struct attn_block_job *j)
 {
+	if (!attn_lattn3588(j))
+		return 0;
 	if (!attn_npu_layer(j))
 		return 0;
 	return attn_npu3588(j);
+}
+
+
+/*
+ * CHARSIU_ATTN_NPU_CHECK=2: IS THE fp16 ATTENTION WRONG, OR ONLY NOT REPEATABLE?
+ *
+ * r487 (TaishanPi 3M): a 1788-token prompt gave a different greedy text on
+ * every run while CHARSIU_ATTN_NPU=0 repeated, and so did CHARSIU_NPU=0,
+ * which left this path on. =1 above compares against the fp32 CPU arm, which
+ * cannot tell an fp16 rounding from a wrong word: the two arms differ by
+ * fp16 everywhere. This compares against a CPU EMULATION of what the NPU
+ * path computes -- q and K rounded to fp16, the scores in double rounded to
+ * float, the same softmax_scaled, the probabilities and V rounded to fp16,
+ * the values in double -- so what is left is the hardware's own accumulation,
+ * and runs the NPU arm a SECOND time on the same inputs to see whether it
+ * agrees with itself. One line a layer a chunk:
+ *
+ *   rep    cells that differ between the two NPU runs, and the largest gap
+ *   emu    the largest gap to the emulation, the rms gap, the largest
+ *          |value|, and cells over 1e-2 of their row's largest |value|
+ *          (an accumulation-order difference is ~1e-6 of it; a wrong word
+ *          is not), with the worst cell's row, head and channel
+ *   nan    non-finite cells in either NPU run
+ *
+ * The CPU's fp32 answer is what the run keeps, so the text is the CPU arm's.
+ * Only the default cache layout and full-attention layers are checked, and
+ * only CHARSIU_ATTN_NPU_CHECK_LAYER (14 unless set); a model with fewer
+ * layers than that is simply not checked.
+ */
+static int attn_npu_check2(struct attn_block_job *j)
+{
+	struct llama_state *s = j->s;
+	size_t cells = (size_t)j->n * j->n_head * j->hd;
+	size_t qstride = (size_t)j->n_head * j->hd;
+	float *o1 = malloc(cells * sizeof(float));
+	float *o2 = malloc(cells * sizeof(float));
+	float *emu = malloc(cells * sizeof(float));
+	float *sc = malloc((size_t)(j->pos0 + j->n) * sizeof(float));
+	float *k16 = NULL, *v16 = NULL;
+	size_t T = (size_t)(j->pos0 + j->n), nrep = 0, nnan = 0, nbig = 0;
+	double repmax = 0, emax = 0, esq = 0, vmax = 0;
+	size_t wr = 0, wh = 0, wc = 0;
+	float *cpu = NULL;
+	double cmax = 0;
+	int rc = -1, have = 0;
+
+	if (!o1 || !o2 || !emu || !sc || kv_posmajor())
+		goto out;
+	/* the CPU arm FIRST, so its distance to the emulation says whether
+	 * the emulation itself is sane -- on a desk with no NPU that is the
+	 * only line there is, and it is what tests the emulation */
+	memset(j->out, 0, cells * sizeof(float));
+	if (attn_block_cpu(j))
+		goto out;
+	cpu = malloc(cells * sizeof(float));
+	if (!cpu)
+		goto out;
+	memcpy(cpu, j->out, cells * sizeof(float));
+	if (!attn_npu_any(j)) {
+		memcpy(o1, j->out, cells * sizeof(float));
+		if (!attn_npu_any(j)) {
+			memcpy(o2, j->out, cells * sizeof(float));
+			have = 2;
+		} else {
+			memcpy(o2, o1, cells * sizeof(float));
+			have = 1;
+		}
+	} else {
+		memcpy(o1, cpu, cells * sizeof(float));   /* no NPU: emu vs cpu only */
+		memcpy(o2, cpu, cells * sizeof(float));
+	}
+	k16 = malloc(T * j->hd * sizeof(float));
+	v16 = malloc(T * j->hd * sizeof(float));
+	if (!k16 || !v16)
+		goto out;
+	for (uint32_t h = 0; h < j->n_head; h++) {
+		uint32_t kvh = h / j->gqa;
+		size_t b = (size_t)(j->l * j->nkv + kvh) * s->n_ctx * j->hdmax;
+
+		for (size_t t = 0; t < T; t++)
+			for (uint32_t c = 0; c < j->hd; c++) {
+				k16[t * j->hd + c] = charsiu_half_to_float(
+					charsiu_float_to_half(
+					s->kcache[b + t * j->hdmax + c]));
+				v16[t * j->hd + c] = charsiu_half_to_float(
+					charsiu_float_to_half(
+					s->vcache[b + t * j->hdmax + c]));
+			}
+		for (int r = 0; r < j->n; r++) {
+			int pos = j->pos0 + r;
+			const float *q = j->q + (size_t)r * qstride + h * j->hd;
+			float *e = emu + (size_t)r * qstride + h * j->hd;
+			double rowmax = 0;
+
+			for (int t = 0; t <= pos; t++) {
+				double d = 0;
+
+				for (uint32_t c = 0; c < j->hd; c++)
+					d += (double)charsiu_half_to_float(
+						charsiu_float_to_half(q[c]))
+					   * k16[(size_t)t * j->hd + c];
+				sc[t] = (float)d;
+			}
+			softmax_scaled(sc, pos + 1, j->scale);
+			for (uint32_t c = 0; c < j->hd; c++) {
+				double d = 0;
+
+				for (int t = 0; t <= pos; t++)
+					d += (double)charsiu_half_to_float(
+						charsiu_float_to_half(sc[t]))
+					   * v16[(size_t)t * j->hd + c];
+				e[c] = (float)d;
+				if (fabs(d) > rowmax)
+					rowmax = fabs(d);
+			}
+			for (uint32_t c = 0; c < j->hd; c++) {
+				size_t i = (size_t)r * qstride + h * j->hd + c;
+				double g = fabs((double)o1[i] - (double)e[c]);
+
+				if (!isfinite(o1[i]) || !isfinite(o2[i]))
+					nnan++;
+				if (memcmp(&o1[i], &o2[i], sizeof(float))) {
+					double rg = fabs((double)o1[i] - o2[i]);
+
+					nrep++;
+					if (rg > repmax || rg != rg)
+						repmax = rg;
+				}
+				if (fabs((double)cpu[i] - e[c]) > cmax)
+					cmax = fabs((double)cpu[i] - e[c]);
+				esq += g * g;
+				if (g > 1e-2 * (rowmax > 0 ? rowmax : 1))
+					nbig++;
+				if (g > emax) {
+					emax = g;
+					wr = (size_t)r; wh = h; wc = c;
+				}
+				if (fabs(e[c]) > vmax)
+					vmax = fabs(e[c]);
+			}
+		}
+	}
+	fprintf(stderr, "charsiu: attn check layer %u rows %d..%d: %s rep "
+		"%zu/%zu differ (max %.3g) | emu max %.3g rms %.3g of |v| %.3g, "
+		"%zu over 1e-2 of row, worst row %zu head %zu ch %zu (npu %.6g "
+		"emu %.6g) | nan %zu | cpu-fp32 to emu max %.3g\n", j->l,
+		j->pos0, j->pos0 + j->n - 1,
+		have == 2 ? "npu x2" : have ? "npu x1" : "NO NPU (cpu as npu)",
+		nrep, cells, repmax, emax, sqrt(esq / (double)cells), vmax, nbig,
+		wr, wh, wc, (double)o1[wr * qstride + wh * j->hd + wc],
+		(double)emu[wr * qstride + wh * j->hd + wc], nnan, cmax);
+	memcpy(j->out, cpu, cells * sizeof(float));
+	rc = 0;
+out:
+	free(o1); free(o2); free(emu); free(sc); free(k16); free(v16);
+	free(cpu);
+	return rc;
 }
 
 static int attn_block(struct attn_block_job *j)
@@ -10148,6 +10828,23 @@ static int attn_block(struct attn_block_job *j)
 	 * or is it noise"; comparing the sentences alone cannot tell a
 	 * rounding difference from a cache written in the wrong order.
 	 */
+	if (attn_npu_check() >= 2) {
+		/* one layer, CHARSIU_ATTN_NPU_CHECK_LAYER (default 14): the
+		 * emulation is a double loop over every position of every row,
+		 * seconds a chunk at 1700 tokens; the other layers run the
+		 * ordinary path so the run is the run being diagnosed */
+		const char *e = getenv("CHARSIU_ATTN_NPU_CHECK_LAYER");
+		uint32_t cl = e && *e ? (uint32_t)atoi(e) : 14u;
+
+		if (j->l == cl && !j->swa) {
+			if (attn_npu_check2(j) == 0)
+				return 0;
+			return attn_block_cpu(j);
+		}
+		if (!attn_npu_any(j))
+			return 0;
+		return attn_block_cpu(j);
+	}
 	if (attn_npu_check()) {
 		size_t cells = (size_t)n * j->n_head * j->hd;
 		float *mine = malloc(cells * sizeof(float));
@@ -11213,6 +11910,35 @@ static int prefill_pipe_one(void)
 	return v;
 }
 
+/*
+ * CHARSIU_PREFILL_PIPE_SPLIT=p (default 0, the even split): where a chunk the
+ * pipeline splits on its own is cut, as the percent of its rows that go to the
+ * first half, rounded to a multiple of 4 rows. Causal attention makes the
+ * second half's attention the larger one (rows 64..126 read about three times
+ * the positions rows 0..63 do), and LAG 1 puts that stage against the first
+ * half's gate+up round, where it is the one left exposed. Moving the cut
+ * later shrinks it and grows the first half's, which runs against the
+ * second's down round. tools/kit-p128/split_model.py is the desk model of the
+ * trade; the board decides (r482: attention 50 ms of a 209 ms unsplit chunk).
+ *
+ * NOTHING HERE CHANGES A NUMBER, for pipe_split's reason: every row is
+ * quantised alone and its int32 sums are exact at any row count, and the CPU
+ * stages are per row. A caller's own split (llama_prefill_pipe_at) wins.
+ */
+static int prefill_pipe_split_pct(void)
+{
+	static int v = -1;
+
+	if (v < 0) {
+		const char *e = getenv("CHARSIU_PREFILL_PIPE_SPLIT");
+
+		v = e && *e ? atoi(e) : 0;
+		if (v < 0 || v >= 100)
+			v = 0;
+	}
+	return v;
+}
+
 int llama_prefill_pipe_on(const struct llama_state *s)
 {
 	return s && s->r88 && prefill_pipe();
@@ -11257,6 +11983,21 @@ static int pipe_split(struct llama_state *s, const struct llama_model *m, int n)
 		if (n <= mj && (!prefill_pipe_one() || n < prefill_pipe_one() || n < 8))
 			return 0;
 		h = ((n / 2) + 3) & ~3;
+		if (prefill_pipe_split_pct()) {
+			static int told;
+
+			h = ((n * prefill_pipe_split_pct() + 50) / 100 + 2) & ~3;
+			/* a two-job chunk: both halves must still fit a job */
+			if (h > mj)
+				h = mj & ~3;
+			if (n - h > mj)
+				h = (n - mj + 3) & ~3;
+			if (!told++)
+				fprintf(stderr, "charsiu: the prompt pipeline "
+					"cuts %d rows at %d "
+					"(CHARSIU_PREFILL_PIPE_SPLIT=%d)\n", n,
+					h, prefill_pipe_split_pct());
+		}
 	}
 	if (h < 2 || n - h < 2 || h > mj || n - h > mj)
 		return 0;
@@ -11777,6 +12518,13 @@ static int batch_layers(struct llama_state *s, const struct llama_model *m,
 	{
 		int h = pipe_split(s, m, n);
 
+		/*
+		 * A chunk the long-prompt attention takes runs unsplit: its
+		 * attention is an NPU round of its own and cannot run while a
+		 * half's projections are in flight (pend_busy refuses it).
+		 */
+		if (h && npu3588_lattn_wants(s->r88, (unsigned)(pos0 + n)))
+			h = 0;
 		if (h) {
 			struct pipe_ctx pc = {
 				s, m, n, pos0, { 0, h }, { h, n - h },
@@ -12430,6 +13178,7 @@ void llama_cache_truncate(struct llama_state *s, int pos)
 		s->pos = pos;
 	/* not attn_npu_get: an "off" mirror can still hold marks, and one
 	 * that failed half way through being built has no array yet */
+	npu3588_lattn_truncate(s->r88, pos);
 	a = s->anpu;
 	if (!a || !a->packed)
 		return;

@@ -4,7 +4,7 @@
  * The RK3588 stream as text, one 64-bit word a line, for diffing it against
  * another encoder's (tools/rk3588_rku_diff.sh does rocket-userspace's).
  *
- *   rk3588_emit_dump [--i32] [--slack S] [--w W] [--stream] [--f16] M K N
+ *   rk3588_emit_dump [--i32] [--slack S] [--w W] [--stream] [--f16] [--w4|--w4-out32] M K N
  *
  * --stream lets the weights stream through the CBUF (rk3588_mm.stream), so
  * the one task covers up to RK3588_STREAM_NMAX channels.
@@ -49,13 +49,17 @@ int main(int argc, char **argv)
 			mm.stream = 1;
 		else if (!strcmp(argv[a], "--f16"))
 			mm.f16 = 1;
+		else if (!strcmp(argv[a], "--w4"))
+			mm.w4 = 1;
+		else if (!strcmp(argv[a], "--w4-out32"))
+			mm.w4 = mm.w4_out32 = 1;
 		else if (!strcmp(argv[a], "--w") && a + 1 < argc)
 			w = (unsigned)atoi(argv[++a]);
 		else
 			break;
 	}
 	if (argc - a != 3 || !w) {
-		fprintf(stderr, "usage: rk3588_emit_dump [--i32] [--slack S] [--w W] [--stream] [--f16] M K N\n");
+		fprintf(stderr, "usage: rk3588_emit_dump [--i32] [--slack S] [--w W] [--stream] [--f16] [--w4|--w4-out32] M K N\n");
 		return 2;
 	}
 	m = (unsigned)atoi(argv[a]);

@@ -206,14 +206,31 @@ else
 fi
 
 # WHICH CHIP. The runtime reads the same two places (charsiu_soc_detect in
-# src/device.c): the RK3576 runs int4 on two cores, the RK3588 its w8a8
-# backend on three, anything else stays on the CPU.
+# src/device.c): the RK3576 runs int4 on two cores, the RK3588 its own
+# backend on three (int4 W4A8 for the models validated on it, with their step
+# table, w8a8 for the rest), anything else stays on the CPU.
 SOC=$(charsiu_soc)
 case "${SOC:-}" in
-rk3576) ok "the SoC is an RK3576: int4 on two NPU cores" ;;
-rk3588) ok "the SoC is an RK3588: w8a8 on three NPU cores, speculation on (int4 and AWQ stay on the CPU)" ;;
+rk3576) ok "the SoC is an RK3576: int4 on two NPU cores (Qwen3-0.6B Q8_0 with its step table keeps eight bits in ffn_down 0-6 and attention 14-27)" ;;
+rk3588) ok "the SoC is an RK3588: three NPU cores; int4 weights (W4A8) for Qwen3-0.6B and Qwen3-1.7B Q8_0 with their step table, w8a8 for every other model; speculation on" ;;
 "")     warn "could not tell which SoC this is (no rocket core and no /proc/device-tree); charsiu will not use the NPU" ;;
 *)      bad "the SoC is ${SOC}, not an RK3576 or RK3588: charsiu runs on the CPU here whatever [npu] enable says" ;;
+esac
+# WHAT IS ON BY DEFAULT that moves numerics, so a hash compared against an old
+# reference is not a surprise (README, "Defaults").
+case "${SOC:-}" in rk3576|rk3588)
+	_d=
+	[ "${CHARSIU_KV16-}" = 0 ] || _d="$_d, fp16 KV cache for decode attention (CHARSIU_KV16=0: fp32)"
+	if [ "$SOC" = rk3588 ]; then
+		[ "${CHARSIU_ATTN_PV_FMA-}" = 0 ] || _d="$_d, fused prompt attention values (CHARSIU_ATTN_PV_FMA=0: exact)"
+	elif [ "${CHARSIU_ATTN_PV_FMA-0}" != 0 ]; then
+		_d="$_d, fused prompt attention values (CHARSIU_ATTN_PV_FMA set)"
+	fi
+	[ "${CHARSIU_CPU_HOLD-}" = 0 ] || _d="$_d, the CPU clock held up while the NPU is open (CHARSIU_CPU_HOLD=0)"
+	if [ "$SOC" = rk3588 ] && [ "${CHARSIU_NPU3588_LATTN-}" != 0 ]; then
+		_d="$_d, prompt attention on the NPU from 1024 tokens (CHARSIU_NPU3588_LATTN=0: CPU)"
+	fi
+	if [ -n "$_d" ]; then info "on by default: ${_d#, }"; fi ;;
 esac
 
 case "${SOC:-}" in
@@ -406,6 +423,38 @@ case "${SOC:-}" in rk3576|rk3588)
 	fi ;;
 esac
 
+# THE CPU CLOCK HOLD (CHARSIU_CPU_HOLD, on by default, src/cpuhold.h):
+# while the NPU is open charsiu raises every policy's scaling_min_freq to its
+# maximum and gives it back at close, on a signal and on a crash. The file is
+# root's unless 62-charsiu-cpufreq.rules hands it to group render. Decode
+# +2..8% (r487). Only SIGKILL leaves a pin up; say so when one is up and no
+# charsiu holds the NPU.
+case "${SOC:-}" in rk3576|rk3588)
+	_pol=$(ls -d "$CPUS"/cpufreq/policy* 2>/dev/null | head -1)
+	if [ "${CHARSIU_CPU_HOLD-}" = 0 ]; then
+		info "CHARSIU_CPU_HOLD=0: charsiu leaves the CPU clock to the governor"
+	elif [ -z "$_pol" ] || [ ! -e "$_pol/scaling_min_freq" ]; then
+		info "no cpufreq scaling_min_freq here, so charsiu does not hold the CPU clock"
+	elif [ "$ISROOT" = 1 ] || [ -w "$_pol/scaling_min_freq" ]; then
+		ok "charsiu can hold the CPU clock at its maximum while the NPU is open (CHARSIU_CPU_HOLD=0 to leave it to the governor)"
+	else
+		info "$ME cannot raise the CPU clock's minimum, so the governor keeps it while charsiu runs: decode 2-8% slower (r487)"
+		perm_fix "$_pol/scaling_min_freq" 62-charsiu-cpufreq.rules --subsystem-match=cpu
+	fi
+	_pinned=
+	for p in "$CPUS"/cpufreq/policy*; do
+		[ -r "$p/scaling_min_freq" ] && [ -r "$p/scaling_max_freq" ] || continue
+		[ "$(cat "$p/scaling_min_freq")" = "$(cat "$p/scaling_max_freq")" ] && \
+			[ "$(cat "$p/scaling_governor" 2>/dev/null)" != performance ] && \
+			_pinned="$_pinned ${p##*/}"
+	done
+	if [ -n "$_pinned" ] && ! pgrep -x charsiu_run >/dev/null 2>&1 && \
+	   ! pgrep -x charsiu_serve >/dev/null 2>&1; then
+		info "the CPU clock minimum is pinned at the maximum on$_pinned and no charsiu is running (a charsiu killed with SIGKILL leaves it; harmless but costs idle power)"
+		fix "reboot, or: for p in$_pinned; do cat /sys/devices/system/cpu/cpufreq/\$p/cpuinfo_min_freq | sudo tee /sys/devices/system/cpu/cpufreq/\$p/scaling_min_freq; done"
+	fi ;;
+esac
+
 # THE NPU INTERRUPTS. rocket registers each core's IRQ under its device
 # name. They sit on cpu0 by default, and the right place differs by chip:
 # RK3588 (r446): on cpu0, an A55, they cost about 3% of decode; on an A76
@@ -540,6 +589,24 @@ else
 	else
 		warn "charsiu_check not found, so the file was not verified"
 	fi
+	# WHICH WEIGHTS THE RK3588 RUNS. The runtime decides at load
+	# (llama.c, r88_weights_auto, which holds the list of validated
+	# files by md5) and prints one line saying which and why. Here only
+	# the half a shell can see: is a step table beside the model.
+	if [ "${SOC:-}" = rk3588 ]; then
+		if [ "${CHARSIU_NPU3588_W4-}" = 0 ]; then
+			info "CHARSIU_NPU3588_W4=0: int8 weights (w8a8) whatever the model"
+		elif [ -f "$M.aclip" ]; then
+			ok "a step table is beside the model ($(basename "$M").aclip): on Qwen3-0.6B or Qwen3-1.7B Q8_0 it runs int4 weights (W4A8, ppl +7.5% / +2.6%, decode +29% / +46%, r486), on others w8a8"
+		else
+			case "$(basename "$M")" in
+			Qwen3-0.6B-Q8_0.gguf|Qwen3-1.7B-Q8_0.gguf)
+				info "no step table beside the model, so it runs int8 weights (w8a8); with $(basename "$M").aclip it would run int4 (W4A8), about 1.3-1.5x the decode"
+				fix "charsiu pull again fetches it (release aclip-1)" ;;
+			*)	info "int8 weights (w8a8): int4 on the RK3588 is validated only on Qwen3-0.6B and Qwen3-1.7B Q8_0" ;;
+			esac
+		fi
+	fi
 	# A Q4_0 FILE IS ROUNDED TWICE. The Q8_0 file of the same model gives
 	# better weights at the same speed where it was measured: Qwen3-0.6B,
 	# Llama-3.2-1B and Qwen3-1.7B on an RK3588 (r466), Qwen3-0.6B on an
@@ -556,10 +623,16 @@ else
 		bad "on an RK3576 a Q4_0 file of a model this small loops or gives gibberish (int4 rounds it twice)"
 		fix "charsiu pull ${_q8:-the model's Q8_0 file}   (the Q8_0 file; the same speed)"
 	elif case "${SOC:-}:$_q8" in
-	     rk3588:qwen3-0.6b-q8|rk3588:llama3.2-1b-q8|rk3588:qwen3-1.7b-q8|rk3576:qwen3-0.6b-q8) true ;;
+	     rk3588:llama3.2-1b-q8|rk3576:qwen3-0.6b-q8) true ;;
 	     *) false ;;
 	     esac; then
 		info "the Q8_0 file of this model gives better text on this NPU at the same speed, for more memory"
+		fix "charsiu pull $_q8"
+	elif case "${SOC:-}:$_q8" in
+	     rk3588:qwen3-0.6b-q8|rk3588:qwen3-1.7b-q8) true ;;
+	     *) false ;;
+	     esac; then
+		info "the Q8_0 file of this model runs int4 weights (W4A8) on this NPU with its step table: decode 44.8 against 34.7 tok/s on 0.6B, 21.3 against 14.6 on 1.7B (r486); this Q4_0 file runs w8a8"
 		fix "charsiu pull $_q8"
 	fi
 	# Staging builds a second, requantised copy of every routed tensor, so

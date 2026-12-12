@@ -123,28 +123,139 @@ static int w4_env(void)
 }
 
 /*
- * "0-2", or "4": is this tensor's block inside that range?
+ * "0-2", or "4", or a comma list of those ("1,3-4,27"): is this tensor's
+ * block inside one of the ranges?
  *
  * UNSET OR EMPTY MEANS NO, NOT YES. Two knobs read this and both would be
  * dangerous if an unparseable range quietly meant "everything": one of them
- * decides a tensor's WIDTH.
+ * decides a tensor's WIDTH. A list item that does not parse ends the list
+ * there, so it can only ever select fewer layers, never more.
  *
  * A tensor with no "blk.<n>." in its name is not a layer and is never in range.
  */
 static int layer_in_range(const char *spec, const char *name)
 {
 	const char *b = name ? strstr(name, "blk.") : NULL;
+	const char *p = spec;
 	char *end;
 	long lo, hi, ln;
 
 	if (!spec || !*spec || !b)
 		return 0;
-	lo = strtol(spec, &end, 10);
-	if (end == spec)
-		return 0;
-	hi = *end == '-' ? strtol(end + 1, NULL, 10) : lo;
 	ln = strtol(b + 4, NULL, 10);
-	return ln >= lo && ln <= hi;
+	for (;;) {
+		lo = strtol(p, &end, 10);
+		if (end == p)
+			return 0;
+		hi = lo;
+		if (*end == '-') {
+			p = end + 1;
+			hi = strtol(p, &end, 10);
+			if (end == p)
+				return 0;
+		}
+		if (ln >= lo && ln <= hi)
+			return 1;
+		if (*end != ',')
+			return 0;
+		p = end + 1;
+	}
+}
+
+/*
+ * CHARSIU_NPU_INT8_LAYERS, the whole spec: a comma list of items, each a
+ * block range with an optional ":name+name" that narrows that item to the
+ * tensors whose name contains one of those substrings.
+ *
+ *   "0-1"                      every tensor of blocks 0 and 1, as always
+ *   "0-6:ffn_down,14-27:attn"  down in 0-6, all four attention matrices in
+ *                              14-27
+ *
+ * Without a ':' anywhere this is exactly layer_in_range's answer, so every
+ * spec written before it means what it meant. An item that does not parse
+ * ends the list there: it can only select fewer tensors, never more.
+ */
+static int int8_spec_match(const char *spec, const char *name)
+{
+	const char *b = name ? strstr(name, "blk.") : NULL;
+	const char *p = spec;
+	char *end;
+	long lo, hi, ln;
+
+	if (!spec || !*spec || !b)
+		return 0;
+	ln = strtol(b + 4, NULL, 10);
+	for (;;) {
+		int in;
+
+		lo = strtol(p, &end, 10);
+		if (end == p)
+			return 0;
+		hi = lo;
+		if (*end == '-') {
+			p = end + 1;
+			hi = strtol(p, &end, 10);
+			if (end == p)
+				return 0;
+		}
+		in = ln >= lo && ln <= hi;
+		p = end;
+		if (*p == ':') {
+			int hit = 0;
+
+			p++;
+			while (*p && *p != ',') {
+				size_t n = strcspn(p, "+,");
+				char buf[64];
+
+				if (n > 0 && n < sizeof(buf)) {
+					memcpy(buf, p, n);
+					buf[n] = 0;
+					if (strstr(name, buf))
+						hit = 1;
+				}
+				p += n;
+				if (*p == '+')
+					p++;
+			}
+			in = in && hit;
+		}
+		if (in)
+			return 1;
+		if (*p != ',')
+			return 0;
+		p++;
+	}
+}
+
+/*
+ * CHARSIU_NPU_INT8_ONLY narrows CHARSIU_NPU_INT8_LAYERS to the tensors whose
+ * name contains one of a comma list of substrings ("attn_v,ffn_down"), so a
+ * budget can be spent on projections rather than on whole blocks. Unset or
+ * empty: every tensor in range, which is what INT8_LAYERS always meant.
+ */
+static int name_in_list(const char *list, const char *name)
+{
+	const char *p = list;
+
+	if (!list || !*list)
+		return 1;
+	while (*p) {
+		const char *c = strchr(p, ',');
+		size_t n = c ? (size_t)(c - p) : strlen(p);
+		char buf[64];
+
+		if (n > 0 && n < sizeof(buf)) {
+			memcpy(buf, p, n);
+			buf[n] = 0;
+			if (strstr(name, buf))
+				return 1;
+		}
+		if (!c)
+			break;
+		p = c + 1;
+	}
+	return 0;
 }
 
 int npu_q_packed(void)
@@ -499,9 +610,11 @@ static void wcache_setup(unsigned bits, uint64_t grp)
 	 * safe the moment they do not, so a mixed model does not use the cache
 	 * at all rather than use it carefully.
 	 */
-	if (getenv("CHARSIU_NPU_INT8_LAYERS") || getenv("CHARSIU_NPU_W4_ONLY")) {
+	if (getenv("CHARSIU_NPU_INT8_LAYERS") || getenv("CHARSIU_NPU_W4_ONLY") ||
+	    getenv("CHARSIU_NPU_ROT")) {
 		fprintf(stderr, "charsiu: the weight cache is off -- this model "
-			"mixes widths and the cache header describes one\n");
+			"mixes widths or rotates K, and the cache header "
+			"describes neither\n");
 		return;
 	}
 
@@ -715,6 +828,65 @@ struct qrows {
 	 * used in place of the search, NULL when there is none */
 	const float *dtab;
 };
+
+/*
+ * CHARSIU_NPU_ROT=B: A CALIBRATION-FREE ROTATION OF K, int4 tensors only, on
+ * the CPU reference (no device path reads it; the RK3588 backend refuses
+ * int4 and the RK3576 one never sees t->rot set without this variable).
+ *
+ * y = W x = (W H)(H^T x) for any orthonormal H. With H block diagonal, each
+ * block a B x B Hadamard scaled by 1 / sqrt(B) (symmetric, its own inverse),
+ * a weight row's outliers are spread over the block before it is quantised
+ * to int4, and the activation's before it is quantised to int8. A block
+ * never crosses a quantisation group, so a K slice of the group's width is
+ * still a whole number of blocks and the slices stay independent: the block
+ * is B where B divides the group and K, else rotation is off for the
+ * tensor. The idea is QuaRot/QQQ's (an AGPL project runs its W4A8 on a
+ * checkpoint rotated offline); this is a load-time, per-tensor version of
+ * it, written here, with no calibration and no change to the model file.
+ */
+static unsigned rot_block(uint64_t k, uint64_t grp)
+{
+	static long b = -1;
+
+	if (b < 0) {
+		const char *e = getenv("CHARSIU_NPU_ROT");
+
+		b = e ? atol(e) : 0;
+		if (b < 2 || (b & (b - 1)))
+			b = 0;
+		/* THE CPU REFERENCE ONLY, AND ONLY ITS w4a8 ARM: no device path
+		 * rotates the activation, and the A16 loop reads a->f as it is */
+		if (b && (charsiu_env_flag("CHARSIU_NPU", 1) ||
+			  charsiu_env_flag("CHARSIU_NPU_A16", 0))) {
+			fprintf(stderr, "charsiu: CHARSIU_NPU_ROT is the CPU reference's "
+				"w4a8 only (CHARSIU_NPU=0, no CHARSIU_NPU_A16); off\n");
+			b = 0;
+		}
+	}
+	return b && grp % (uint64_t)b == 0 && k % (uint64_t)b == 0 ? (unsigned)b : 0;
+}
+
+/* x[0 .. n) through n / b orthonormal Hadamard blocks of b, in place */
+static void rot_apply(float *x, uint64_t n, unsigned b)
+{
+	const float s = 1.0f / sqrtf((float)b);
+
+	for (uint64_t o = 0; o < n; o += b) {
+		float *v = x + o;
+
+		for (unsigned h = 1; h < b; h <<= 1)
+			for (unsigned i = 0; i < b; i += 2 * h)
+				for (unsigned j = i; j < i + h; j++) {
+					float a = v[j], c = v[j + h];
+
+					v[j] = a + c;
+					v[j + h] = a - c;
+				}
+		for (unsigned i = 0; i < b; i++)
+			v[i] *= s;
+	}
+}
 
 /*
  * THE OUTPUT ERROR OF ONE GROUP AT ONE SCALE, under the calibration
@@ -937,6 +1109,8 @@ static void quant_rows(void *vc, uint64_t r0, uint64_t nr)
 		if (t->kscale)
 			for (uint64_t i = 0; i < k; i++)
 				row[i] /= t->kscale[i];
+		if (t->rot)
+			rot_apply(row, k, t->rot);
 #if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
 		/*
 		 * EIGHT BITS, ONE SCALE A ROW, NO DIAGNOSTIC: the RK3588's every
@@ -1284,6 +1458,7 @@ int npu_tensor_build(struct npu_tensor *t, const struct gguf_tensor *w)
 	 */
 	t->kscale = NULL;
 	t->kshash = 0;
+	t->rot = 0;
 
 	/*
 	 * THE ACCURACY QUESTION int4 HAS TO ANSWER BEFORE IT IS WORTH WIRING
@@ -1323,8 +1498,9 @@ int npu_tensor_build(struct npu_tensor *t, const struct gguf_tensor *w)
 	 * CHARSIU_NPU_W4_ONLY expresses the same mix but unpacks EVERY tensor,
 	 * so it costs a byte a code throughout, which is what all int8 costs.
 	 */
-	if (bits == 4 && layer_in_range(getenv("CHARSIU_NPU_INT8_LAYERS"),
-					w->name))
+	if (bits == 4 && int8_spec_match(getenv("CHARSIU_NPU_INT8_LAYERS"),
+					 w->name) &&
+	    name_in_list(getenv("CHARSIU_NPU_INT8_ONLY"), w->name))
 		bits = 8;
 	uint64_t grp = getenv("CHARSIU_NPU_W4_GROUP")
 		? (uint64_t)atoi(getenv("CHARSIU_NPU_W4_GROUP")) : k;
@@ -1659,6 +1835,13 @@ int npu_tensor_build(struct npu_tensor *t, const struct gguf_tensor *w)
 	t->kgroup = grp;
 	/* the width is this tensor's, decided by its own bits */
 	t->packed = (bits == 4);
+	/*
+	 * HERE AND NOT WITH grp ABOVE: the memset a few lines up clears every
+	 * field, and the first version of CHARSIU_NPU_ROT set t->rot before it,
+	 * so the weights were never rotated and the arm read equal to the
+	 * control to the last digit.
+	 */
+	t->rot = bits == 4 ? rot_block(k, grp) : 0;
 	t->q = malloc((size_t)n * npu_q_stride_t(t));
 	t->scale = malloc((size_t)n * ngrp * sizeof(float));
 	t->wsum = malloc((size_t)n * sizeof(int32_t));
@@ -1993,6 +2176,34 @@ no_awq:
 		 */
 		const char *ac = aclip_env();
 
+		/*
+		 * NOT ON A ROTATED ROW, unless =1. The statistics are E[x*x]
+		 * and E[x] per input channel in the model's own basis, and a
+		 * table's steps were searched on unrotated rows; under
+		 * CHARSIU_NPU_ROT the row and the activation are H w and H x,
+		 * whose diagonal moments need the full covariance, which the
+		 * file does not hold. =1 weighs every coordinate the same and
+		 * means the same thing in either basis. A statistics file
+		 * recorded under ROT=B (npu_calib_note then sees H x) is in the
+		 * right basis: CHARSIU_NPU_W4_ACLIP_ROT=B says so, and is
+		 * honoured only for tensors rotated in blocks of B.
+		 */
+		if (bits == 4 && ac && t->rot && strcmp(ac, "1") &&
+		    (!getenv("CHARSIU_NPU_W4_ACLIP_ROT") ||
+		     strtoul(getenv("CHARSIU_NPU_W4_ACLIP_ROT"), NULL, 10)
+			     != t->rot)) {
+			static int said_rot;
+
+			if (!said_rot) {
+				said_rot = 1;
+				fprintf(stderr, "charsiu: CHARSIU_NPU_W4_ACLIP "
+					"statistics and tables are in the "
+					"unrotated basis; under CHARSIU_NPU_ROT "
+					"only =1 is used, the rest keep the "
+					"plain scale\n");
+			}
+			ac = NULL;
+		}
 		if (bits == 4 && ac && !w4sym && !midrise) {
 			int amean = charsiu_env_flag("CHARSIU_NPU_W4_ACLIP_MEAN",
 						     0);
@@ -2327,15 +2538,34 @@ static int32_t qdot(const int8_t *row, const int8_t *x, uint64_t lo,
  */
 void npu_calib_note(struct npu_tensor *t, const struct charsiu_act *a)
 {
+	/*
+	 * UNDER CHARSIU_NPU_ROT THE STATISTICS ARE OF H x, the activation the
+	 * rotated weights actually meet, so a file recorded with ROT=B is in
+	 * the basis an ACLIP search under ROT=B needs (see
+	 * CHARSIU_NPU_W4_ACLIP_ROT). Without ROT, x as it is.
+	 */
+	const float *xf = a->f;
+	float *rx = NULL;
+
+	if (t->rot) {
+		rx = malloc((size_t)t->k * sizeof(*rx));
+		if (!rx)
+			return;
+		memcpy(rx, a->f, (size_t)t->k * sizeof(*rx));
+		rot_apply(rx, t->k, t->rot);
+		xf = rx;
+	}
 	if (!t->astat) {
 		t->astat = calloc(t->k, sizeof(*t->astat));
-		if (!t->astat)
+		if (!t->astat) {
+			free(rx);
 			return;
+		}
 	}
 	if (!t->asq)
 		t->asq = calloc(2 * t->k, sizeof(*t->asq));
 	for (uint64_t i = 0; i < t->k; i++) {
-		double v = a->f[i];
+		double v = xf[i];
 
 		t->astat[i] += fabs(v);
 		if (t->asq) {
@@ -2380,11 +2610,12 @@ void npu_calib_note(struct npu_tensor *t, const struct charsiu_act *a)
 				float *dst = t->xcal + (size_t)t->nxcal * t->k;
 
 				for (uint64_t i = 0; i < t->k; i++)
-					dst[i] = a->f[i];
+					dst[i] = xf[i];
 				t->nxcal++;
 			}
 		}
 	}
+	free(rx);
 }
 
 void npu_matvec(const struct npu_tensor *t, const struct charsiu_act *a,
@@ -2422,26 +2653,31 @@ void npu_matvec(const struct npu_tensor *t, const struct charsiu_act *a,
 
 	if (getenv("CHARSIU_CALIB") && row0 == 0)
 		npu_calib_note((struct npu_tensor *)t, a);
-	if (t->kscale) {
+	if (t->kscale || t->rot) {
 		int8_t *tmp = malloc((size_t)t->k);
+		float *xf = malloc((size_t)t->k * sizeof(float));
 		float amax = 0.0f;
 
-		if (!tmp)
+		if (!tmp || !xf) {
+			free(tmp);
+			free(xf);
 			return;
-		for (uint64_t i = 0; i < t->k; i++) {
-			float v = a->f[i] * t->kscale[i];
-
-			if (fabsf(v) > amax) amax = fabsf(v);
 		}
+		for (uint64_t i = 0; i < t->k; i++)
+			xf[i] = t->kscale ? a->f[i] * t->kscale[i] : a->f[i];
+		if (t->rot)
+			rot_apply(xf, t->k, t->rot);
+		for (uint64_t i = 0; i < t->k; i++)
+			if (fabsf(xf[i]) > amax) amax = fabsf(xf[i]);
 		ad = amax / 127.0f;
 		for (uint64_t i = 0; i < t->k; i++) {
-			int v = (int)lrintf(a->f[i] * t->kscale[i]
-					    / (ad != 0.0f ? ad : 1.0f));
+			int v = (int)lrintf(xf[i] / (ad != 0.0f ? ad : 1.0f));
 
 			if (v > 127) v = 127;
 			if (v < -127) v = -127;
 			tmp[i] = (int8_t)v;
 		}
+		free(xf);
 		aq = tmp;
 		free_after = tmp;
 	}
@@ -2470,7 +2706,15 @@ void npu_matvec(const struct npu_tensor *t, const struct charsiu_act *a,
 		 * at all, since spreading an eight bit activation's range is
 		 * what destroyed it here.
 		 */
-		if (charsiu_env_flag("CHARSIU_NPU_A16", 0)) {
+		/*
+		 * CHARSIU_NPU_A16_W4 (desk only) is A16 for the four bit
+		 * tensors and the plain eight bit activation for the rest,
+		 * which is what the board computes under INT8_LAYERS: its int4
+		 * device reads a 16 bit activation and the second, eight bit
+		 * device runs exact8 on charsiu_act_q1's codes.
+		 */
+		if (charsiu_env_flag("CHARSIU_NPU_A16", 0) ||
+		    (pk && charsiu_env_flag("CHARSIU_NPU_A16_W4", 0))) {
 			for (uint64_t g = 0; g < ngrp; g++) {
 				uint64_t lo = g * grp;
 				uint64_t len = lo + grp < t->k ? grp : t->k - lo;

@@ -363,6 +363,18 @@ $(BUILD)/rk3588_gemm_bench.aarch64: tools/rk3588_gemm_bench.c src/job_rk3588.c s
 $(BUILD)/rk3588_gemm_bench_sim: tools/rk3588_gemm_bench.c src/job_rk3588.c src/npu3588_sim.c | $(BUILD)
 	$(CC) $(CFLAGS) -DCHARSIU_RK3588_SIM -o $@ $^ -lm
 
+# The int4 arm (rk3588_mm.w4) on one matmul: exact against the CPU, and timed
+# (tools/rk3588_w4_probe.c). The _sim build is in `make test`
+# (tests/rk3588_w4_probe_sim.sh); the .aarch64 one is for the board.
+$(BUILD)/rk3588_w4_probe: tools/rk3588_w4_probe.c src/job_rk3588.c src/device.c | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ -lm
+
+$(BUILD)/rk3588_w4_probe.aarch64: tools/rk3588_w4_probe.c src/job_rk3588.c src/device.c | $(BUILD)
+	$(CROSS)gcc $(CFLAGS) -static -o $@ $^ -lm
+
+$(BUILD)/rk3588_w4_probe_sim: tools/rk3588_w4_probe.c src/job_rk3588.c src/npu3588_sim.c | $(BUILD)
+	$(CC) $(CFLAGS) -DCHARSIU_RK3588_SIM -o $@ $^ -lm
+
 # THE RK3588 BOARD KIT: what tools/rk3588_day_one.sh runs, in one directory.
 # KIT is outside the tree; the model is not copied (it is large).
 KIT ?= $(HOME)/Desktop/charsiu-rk3588-kit
@@ -388,6 +400,35 @@ rk3588-kit: $(BUILD)/rk3588_gemm_test.aarch64 $(BUILD)/rk3588_gemm_bench.aarch64
 		charsiu-doctor charsiu-lib.sh long.txt run-day-one.sh \
 		run-bench-sweep.sh run-decode-ab.sh run-decode-bench.sh run-prompt-ab.sh \
 		run-spec-ab.sh > SHA256SUMS
+
+# The int4 arm's first board contact (tools/rk3588_w4_probe.sh), in one
+# directory: the probe, the int8 bench it is priced against, the script.
+W4KIT ?= $(HOME)/Desktop/charsiu-rk3588-kit-w4
+rk3588-w4-kit: $(BUILD)/rk3588_w4_probe.aarch64 $(BUILD)/rk3588_gemm_bench.aarch64
+	rm -rf $(W4KIT) && mkdir -p $(W4KIT)
+	cp $(BUILD)/rk3588_w4_probe.aarch64 $(W4KIT)/rk3588_w4_probe
+	cp $(BUILD)/rk3588_gemm_bench.aarch64 $(W4KIT)/rk3588_gemm_bench
+	cp tools/rk3588_w4_probe.sh $(W4KIT)/run-w4-probe.sh
+	chmod 755 $(W4KIT)/run-w4-probe.sh
+	cd $(W4KIT) && sha256sum rk3588_w4_probe rk3588_gemm_bench run-w4-probe.sh > SHA256SUMS
+
+# W4A8 decode (CHARSIU_NPU3588_W4) against w8a8 on the TaishanPi 4M
+# (tools/rk3588_w4_ab.sh), in one directory: the two binaries, the script,
+# long.txt, the chat-quality check and the two Qwen3 Q8_0 step tables. The
+# models are not copied.
+W4ABKIT ?= $(HOME)/Desktop/charsiu-rk3588-kit-w4ab
+ACLIP_DIR ?= $(HOME)/Desktop/charsiu-wf/r76-ship-data/release-aclip-1
+rk3588-w4ab-kit: $(BUILD)/charsiu_run.aarch64 $(BUILD)/charsiu_ppl.aarch64
+	rm -rf $(W4ABKIT) && mkdir -p $(W4ABKIT)
+	cp $(BUILD)/charsiu_run.aarch64 $(W4ABKIT)/charsiu_run
+	cp $(BUILD)/charsiu_ppl.aarch64 $(W4ABKIT)/charsiu_ppl
+	cp tools/rk3588_w4_ab.sh $(W4ABKIT)/run-w4-ab.sh
+	cp tests/corpus/long.txt tests/chat_quality.sh tests/chat_quality.py tests/chat_quality.txt $(W4ABKIT)/
+	cp $(ACLIP_DIR)/Qwen3-0.6B-Q8_0.gguf.aclip $(ACLIP_DIR)/Qwen3-1.7B-Q8_0.gguf.aclip $(W4ABKIT)/
+	chmod 755 $(W4ABKIT)/run-w4-ab.sh
+	cd $(W4ABKIT) && sha256sum charsiu_run charsiu_ppl run-w4-ab.sh long.txt chat_quality.sh \
+		chat_quality.py chat_quality.txt Qwen3-0.6B-Q8_0.gguf.aclip Qwen3-1.7B-Q8_0.gguf.aclip \
+		> SHA256SUMS
 
 # THE ZOO SWEEP, for either board: the installed charsiu's defaults on every
 # family in the zoo, download included (tools/zoo_sweep.sh says what it
@@ -459,7 +500,18 @@ $(BUILD)/sdot_exact.aarch64: tests/sdot_exact.c $(LLM) | $(BUILD)
 $(BUILD)/npu3588_host: tests/npu3588_host.c src/npu3588_sim.c $(LLM) | $(BUILD)
 	$(CC) $(CFLAGS) -DCHARSIU_RK3588_SIM -o $@ $^ -lm -lpthread
 
+# the int4 arm (CHARSIU_NPU3588_W4) against the CPU W4A8 reference, in `make test`
+$(BUILD)/r88_w4_pick: tests/r88_w4_pick.c $(LLM) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ -lm -lpthread
+
+$(BUILD)/npu3588_w4_host: tests/npu3588_w4_host.c src/npu3588_sim.c $(LLM) | $(BUILD)
+	$(CC) $(CFLAGS) -DCHARSIU_RK3588_SIM -o $@ $^ -lm -lpthread
+
 $(BUILD)/charsiu_ppl_r88sim: tools/charsiu_ppl.c src/npu3588_sim.c $(LLM) | $(BUILD)
+	$(CC) $(CFLAGS) -DCHARSIU_RK3588_SIM -o $@ $^ -lm -lpthread
+
+# the long-prompt attention (CHARSIU_NPU3588_LATTN) against a double reference
+$(BUILD)/lattn_host: tests/lattn_host.c src/npu3588_sim.c $(LLM) | $(BUILD)
 	$(CC) $(CFLAGS) -DCHARSIU_RK3588_SIM -o $@ $^ -lm -lpthread
 
 # charsiu_run on the simulator, by hand: the text of a run (speculation on the
@@ -520,7 +572,7 @@ $(BUILD)/tokenizer_roundtrip: tools/tokenizer_roundtrip.c $(LLM) | $(BUILD)
 $(BUILD)/charsiu_serve.aarch64: tools/charsiu_serve.c $(LLM) | $(BUILD)
 	$(CROSS)gcc $(CFLAGS) -static -o $@ $^ -lm -lpthread
 
-test: $(BUILD)/pack_int4 $(BUILD)/reuse_key $(BUILD)/argmax_fused $(BUILD)/sample_fast $(BUILD)/spec_sample $(BUILD)/overlap_guard $(BUILD)/pack_stride $(BUILD)/even_ks $(BUILD)/pack_f16w $(BUILD)/pack_w8 $(BUILD)/patch_waddr $(BUILD)/softmax_half $(BUILD)/pack_f16run $(BUILD)/sentinel $(BUILD)/coef_scales $(BUILD)/fp16_plan $(BUILD)/fp16_regrow $(BUILD)/fp16_regrow_fuzz $(BUILD)/pack_groups $(BUILD)/pack2 $(BUILD)/axpy8 $(BUILD)/attn_two_thresholds $(BUILD)/dattn_exact $(BUILD)/attn_tile $(BUILD)/acc_index_check $(BUILD)/vattn_bench $(BUILD)/charsiu_run_scalar $(BUILD)/soc_guard $(BUILD)/rk3588_i32_host $(BUILD)/rk3588_pack_group $(BUILD)/rk3588_f16_host $(BUILD)/npu3588_host $(BUILD)/rk3588_gemm_bench_sim $(BUILD)/act_q1_neon $(BUILD)/quant8_neon $(BUILD)/row_f32_neon $(BUILD)/sdot_exact $(BUILD)/act_blocks_neon $(BUILD)/lineedit_drive $(BUILD)/charsiu_run $(BUILD)/peer_gone $(BUILD)/npu_lock $(BUILD)/aclip_selfcal $(BUILD)/charsiu_calibrate
+test: $(BUILD)/pack_int4 $(BUILD)/reuse_key $(BUILD)/argmax_fused $(BUILD)/sample_fast $(BUILD)/spec_sample $(BUILD)/overlap_guard $(BUILD)/cpu_hold $(BUILD)/pack_stride $(BUILD)/even_ks $(BUILD)/pack_f16w $(BUILD)/pack_w8 $(BUILD)/patch_waddr $(BUILD)/softmax_half $(BUILD)/pack_f16run $(BUILD)/sentinel $(BUILD)/coef_scales $(BUILD)/fp16_plan $(BUILD)/fp16_regrow $(BUILD)/fp16_regrow_fuzz $(BUILD)/pack_groups $(BUILD)/pack2 $(BUILD)/axpy8 $(BUILD)/attn_two_thresholds $(BUILD)/dattn_exact $(BUILD)/attn_tile $(BUILD)/acc_index_check $(BUILD)/vattn_bench $(BUILD)/charsiu_run_scalar $(BUILD)/soc_guard $(BUILD)/rk3588_i32_host $(BUILD)/rk3588_pack_group $(BUILD)/rk3588_f16_host $(BUILD)/npu3588_host $(BUILD)/lattn_host $(BUILD)/npu3588_w4_host $(BUILD)/r88_w4_pick $(BUILD)/rk3588_gemm_bench_sim $(BUILD)/rk3588_w4_probe_sim $(BUILD)/act_q1_neon $(BUILD)/quant8_neon $(BUILD)/row_f32_neon $(BUILD)/sdot_exact $(BUILD)/act_blocks_neon $(BUILD)/lineedit_drive $(BUILD)/charsiu_run $(BUILD)/peer_gone $(BUILD)/npu_lock $(BUILD)/aclip_selfcal $(BUILD)/charsiu_calibrate
 #
 # THE WIDTH LAW, WHICH NOTHING RAN. tools/acc_index_check.c says of itself
 # that it ASSERTS the law rather than only printing it, and that it is the
@@ -535,6 +587,7 @@ test: $(BUILD)/pack_int4 $(BUILD)/reuse_key $(BUILD)/argmax_fused $(BUILD)/sampl
 	./$(BUILD)/sample_fast
 	./$(BUILD)/spec_sample
 	./$(BUILD)/overlap_guard
+	./$(BUILD)/cpu_hold
 	./$(BUILD)/pack_stride
 	CHARSIU_NPU_PLAIN=1 ./$(BUILD)/pack_stride
 	./$(BUILD)/even_ks
@@ -570,13 +623,18 @@ test: $(BUILD)/pack_int4 $(BUILD)/reuse_key $(BUILD)/argmax_fused $(BUILD)/sampl
 	CHARSIU_CPU_SDOT=0 ./$(BUILD)/sdot_exact
 	./$(BUILD)/npu3588_host
 	CHARSIU_NPU3588_NEON=0 ./$(BUILD)/npu3588_host
+	./$(BUILD)/lattn_host
 	CHARSIU_NPU3588_FUSE_DEQ=0 ./$(BUILD)/npu3588_host
 	CHARSIU_NPU3588_DATA_REUSE=0 ./$(BUILD)/npu3588_host
 	CHARSIU_NPU3588_SIZED=0 ./$(BUILD)/npu3588_host
 	CHARSIU_NPU3588_CPU_FRAC=0 ./$(BUILD)/npu3588_host
 	CHARSIU_NPU3588_CPU_FRAC=0.5 ./$(BUILD)/npu3588_host
 	CHARSIU_NPU3588_CPU_FRAC=0.3 CHARSIU_NPU3588_CPU_FRAC_HEAD=1 CHARSIU_NPU3588_CPU_SDOT=0 ./$(BUILD)/npu3588_host
+	./$(BUILD)/npu3588_w4_host
+	./$(BUILD)/r88_w4_pick
+	CHARSIU_NPU3588_PACK_REF=1 CHARSIU_NPU3588_CPU_SDOT=0 CHARSIU_NPU3588_NEON=0 ./$(BUILD)/npu3588_w4_host
 	./tests/rk3588_gemm_bench_sim.sh ./$(BUILD)/rk3588_gemm_bench_sim
+	./tests/rk3588_w4_probe_sim.sh ./$(BUILD)/rk3588_w4_probe_sim
 	./tests/corpus_fixed.sh
 	./tests/probe_list.sh
 	./tests/arch_list.sh
@@ -743,6 +801,9 @@ $(BUILD)/dattn_bench.aarch64: tools/dattn_bench.c $(LLM) | $(BUILD)
 $(BUILD)/overlap_guard: tests/overlap_guard.c src/overlap.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $<
 
+$(BUILD)/cpu_hold: tests/cpu_hold.c src/cpuhold.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $<
+
 $(BUILD)/reuse_key: tests/reuse_key.c src/reusekey.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $<
 
@@ -778,7 +839,7 @@ $(BUILD)/even_ks: tests/even_ks.c src/kslice.h | $(BUILD)
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all board test clean rk3588-kit zoo-kit
+.PHONY: all board test clean rk3588-kit rk3588-w4-kit rk3588-w4ab-kit zoo-kit
 
 # THE POOL'S OWN PRICE, a dispatch with nothing in it. Named charsiu_run_pool*
 # on the board so the shared board's lock check sees it.

@@ -96,26 +96,28 @@ struct arm {
  * are that agreement.
  */
 static const struct arm arms[] = {
-	/* ---- which threshold, from the head counts alone ---- */
+	/* ---- which threshold, from the head counts alone ----
+	 * (at 500 tokens: past both thresholds; the optional ceiling is
+	 * checked by its own rows at the end) */
 	{ "gqa 4:1 takes the shared threshold",
-	  NULL, NULL, NULL, 32, 8, 852, GQA_MIN, ENGAGE },
+	  NULL, NULL, NULL, 32, 8, 500, GQA_MIN, ENGAGE },
 	{ "gqa 2:1 takes the shared threshold",
-	  NULL, NULL, NULL, 16, 8, 852, GQA_MIN, ENGAGE },
+	  NULL, NULL, NULL, 16, 8, 500, GQA_MIN, ENGAGE },
 	{ "gqa 4:1 with four heads takes the shared threshold",
-	  NULL, NULL, NULL, 4, 1, 852, GQA_MIN, ENGAGE },
+	  NULL, NULL, NULL, 4, 1, 500, GQA_MIN, ENGAGE },
 	{ "one kv head under many takes the shared threshold",
-	  NULL, NULL, NULL, 32, 1, 852, GQA_MIN, ENGAGE },
+	  NULL, NULL, NULL, 32, 1, 500, GQA_MIN, ENGAGE },
 	/* the boundary itself, from both sides and exactly on it */
 	{ "n_head_kv one below n_head is still GQA",
-	  NULL, NULL, NULL, 32, 31, 852, GQA_MIN, ENGAGE },
+	  NULL, NULL, NULL, 32, 31, 500, GQA_MIN, ENGAGE },
 	{ "n_head_kv == n_head exactly takes the MHA threshold",
-	  NULL, NULL, NULL, 32, 32, 852, MHA_MIN, ENGAGE },
+	  NULL, NULL, NULL, 32, 32, 500, MHA_MIN, ENGAGE },
 	{ "n_head_kv above n_head takes the MHA threshold",
-	  NULL, NULL, NULL, 32, 33, 852, MHA_MIN, ENGAGE },
+	  NULL, NULL, NULL, 32, 33, 500, MHA_MIN, ENGAGE },
 	{ "one head, one kv head, takes the MHA threshold",
-	  NULL, NULL, NULL, 1, 1, 852, MHA_MIN, ENGAGE },
+	  NULL, NULL, NULL, 1, 1, 500, MHA_MIN, ENGAGE },
 	{ "n_head_kv unset takes the MHA threshold",
-	  NULL, NULL, NULL, 32, 0, 852, MHA_MIN, ENGAGE },
+	  NULL, NULL, NULL, 32, 0, 500, MHA_MIN, ENGAGE },
 
 	/* ---- the length, against the shared threshold ---- */
 	{ "gqa, one token below 272, refuses",
@@ -248,6 +250,34 @@ static const struct arm arms[] = {
 	  NULL, NULL, "", 32, 32, 447, MHA_MIN, REFUSE },
 	{ "CHARSIU_ATTN_NPU set empty is auto, and engages at 448",
 	  NULL, NULL, "", 32, 32, 448, MHA_MIN, ENGAGE },
+
+	/*
+	 * ---- NO NPU MEANS NO NPU, AND THE CEILING ----
+	 *
+	 * Every row above runs with CHARSIU_NPU=1, as the front door does. r487
+	 * found `auto` opening the hardware for a run with CHARSIU_NPU=0, the
+	 * CPU arm of every comparison; a row whose name starts "NPU off:" runs
+	 * with CHARSIU_NPU unset. CHARSIU_ATTN_NPU_MAX has no default ceiling
+	 * since r494 confirmed the surface fix (it was 512 after r492); a row
+	 * whose name starts "ceiling 512:" sets it to 512, and auto then stays
+	 * on the CPU above it.
+	 */
+	{ "NPU off: auto refuses a prompt past both thresholds",
+	  NULL, NULL, NULL, 32, 8, 852, GQA_MIN, REFUSE },
+	{ "NPU off: CHARSIU_ATTN_NPU=1 still engages, the probes' path",
+	  NULL, NULL, "1", 32, 8, 852, GQA_MIN, ENGAGE },
+	{ "no ceiling by default: auto engages at r492's 1014",
+	  NULL, NULL, NULL, 32, 8, 1014, GQA_MIN, ENGAGE },
+	{ "no ceiling by default: auto engages at r487's 1788",
+	  NULL, NULL, NULL, 32, 8, 1788, GQA_MIN, ENGAGE },
+	{ "ceiling 512: auto engages at the ceiling, 512",
+	  NULL, NULL, NULL, 32, 8, 512, GQA_MIN, ENGAGE },
+	{ "ceiling 512: auto refuses one above the ceiling, 513",
+	  NULL, NULL, NULL, 32, 8, 513, GQA_MIN, REFUSE },
+	{ "ceiling 512: auto refuses 1788",
+	  NULL, NULL, NULL, 32, 8, 1788, GQA_MIN, REFUSE },
+	{ "ceiling 512: CHARSIU_ATTN_NPU=1 ignores the ceiling",
+	  NULL, NULL, "1", 32, 8, 1788, GQA_MIN, ENGAGE },
 };
 
 static void set_or_clear(const char *name, const char *v)
@@ -269,6 +299,10 @@ static int run_arm(const struct arm *a)
 	set_or_clear("CHARSIU_ATTN_NPU_MIN", a->e_min);
 	set_or_clear("CHARSIU_ATTN_NPU_MHA_MIN", a->e_mha);
 	set_or_clear("CHARSIU_ATTN_NPU", a->e_npu);
+	set_or_clear("CHARSIU_NPU",
+		     strncmp(a->what, "NPU off:", 8) ? "1" : NULL);
+	set_or_clear("CHARSIU_ATTN_NPU_MAX",
+		     strncmp(a->what, "ceiling 512:", 12) ? NULL : "512");
 
 	memset(&m, 0, sizeof(m));
 	m.n_head = a->n_head;

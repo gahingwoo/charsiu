@@ -9,7 +9,7 @@
 #
 # An ARM is NAME:VAR=V,VAR=V (no spaces), or NAME: for the defaults. Every
 # arm runs charsiu_run MODEL -n 64 -t 4 --spec 0 under taskset -c 4-7 with
-# CHARSIU_NPU=1 CHARSIU_NPU_QUANT=1 CHARSIU_NPU_W4V=0 CHARSIU_NPU3588_CORES=3
+# CHARSIU_NPU=1 CHARSIU_NPU_QUANT=1 CHARSIU_NPU_W4V=0 CHARSIU_NPU3588_W4=0 CHARSIU_NPU3588_CORES=3
 # and CHARSIU_NPU3588_PROF=$PROF (default 0), then the arm's own variables. PROMPT (env)
 # overrides the prompt. One line an arm a rep:
 #
@@ -20,6 +20,12 @@
 # whole stderr (the per-call profile, the knobs it read) is kept in
 # ab-NAME-REP.err beside this script's output.
 set -u
+# KV16, ATTN_PV_FMA (RK3588) AND NPU3588_LATTN (RK3588, from 1024 tokens) ARE
+# ON BY DEFAULT since wf/w4-default and move the logits; every reference and
+# equality here was taken without them, so the arms name them. Set any of
+# them in the environment to measure it.
+export CHARSIU_KV16="${CHARSIU_KV16-0}" CHARSIU_ATTN_PV_FMA="${CHARSIU_ATTN_PV_FMA-0}" \
+	CHARSIU_NPU3588_LATTN="${CHARSIU_NPU3588_LATTN-0}"
 KIT=$(cd "$(dirname "$0")" && pwd)
 MODEL=${1:?usage: run-decode-ab.sh MODEL REPS ARM...}
 REPS=${2:?usage: run-decode-ab.sh MODEL REPS ARM...}
@@ -31,7 +37,7 @@ for rep in $(seq "$REPS"); do
 		name=${arm%%:*}
 		vars=$(echo "${arm#*:}" | tr ',' ' ')
 		# shellcheck disable=SC2086
-		env CHARSIU_NPU=1 CHARSIU_NPU_QUANT=1 CHARSIU_NPU_W4V=0 CHARSIU_NPU3588_CORES=3 \
+		env CHARSIU_NPU=1 CHARSIU_NPU_QUANT=1 CHARSIU_NPU_W4V=0 CHARSIU_NPU3588_W4=0 CHARSIU_NPU3588_CORES=3 \
 			CHARSIU_NPU3588_PROF="${PROF:-0}" $vars \
 			taskset -c 4-7 "$KIT/charsiu_run" "$MODEL" -n 64 -t 4 --spec 0 -p "$PROMPT" \
 			> "ab-$name-$rep.out" 2> "ab-$name-$rep.err"

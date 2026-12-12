@@ -11,7 +11,7 @@
 # through CHARSIU_SPEC (0, a number of drafts, or auto); there is no --spec
 # on the command line, so the arm's value is the one that runs. Every arm
 # runs charsiu_run MODEL -n $N (default 128) -t 4 under taskset -c 4-7 with
-# CHARSIU_NPU=1 CHARSIU_NPU_QUANT=1 CHARSIU_NPU_W4V=0 CHARSIU_NPU3588_CORES=3
+# CHARSIU_NPU=1 CHARSIU_NPU_QUANT=1 CHARSIU_NPU_W4V=0 CHARSIU_NPU3588_W4=0 CHARSIU_NPU3588_CORES=3
 # CHARSIU_NPU3588_SPEC=1, then the arm's own variables. PROMPT (env)
 # overrides the prompt; ARGS (env) is added to every command line, e.g.
 # ARGS="--chat --temp 0.7 --top-p 0.8 --seed 7" for a sampled chat turn.
@@ -27,6 +27,12 @@
 # CHARSIU_SPEC_SAMPLE=2 (residual) is the same distribution with a different
 # draw, so its hash is its own and only has to repeat across reps.
 set -u
+# KV16, ATTN_PV_FMA (RK3588) AND NPU3588_LATTN (RK3588, from 1024 tokens) ARE
+# ON BY DEFAULT since wf/w4-default and move the logits; every reference and
+# equality here was taken without them, so the arms name them. Set any of
+# them in the environment to measure it.
+export CHARSIU_KV16="${CHARSIU_KV16-0}" CHARSIU_ATTN_PV_FMA="${CHARSIU_ATTN_PV_FMA-0}" \
+	CHARSIU_NPU3588_LATTN="${CHARSIU_NPU3588_LATTN-0}"
 KIT=$(cd "$(dirname "$0")" && pwd)
 MODEL=${1:?usage: run-spec-ab.sh MODEL REPS ARM...}
 REPS=${2:?usage: run-spec-ab.sh MODEL REPS ARM...}
@@ -38,7 +44,7 @@ for rep in $(seq "$REPS"); do
 		name=${arm%%:*}
 		vars=$(echo "${arm#*:}" | tr ',' ' ')
 		# shellcheck disable=SC2086
-		env CHARSIU_NPU=1 CHARSIU_NPU_QUANT=1 CHARSIU_NPU_W4V=0 CHARSIU_NPU3588_CORES=3 \
+		env CHARSIU_NPU=1 CHARSIU_NPU_QUANT=1 CHARSIU_NPU_W4V=0 CHARSIU_NPU3588_W4=0 CHARSIU_NPU3588_CORES=3 \
 			CHARSIU_NPU3588_SPEC=1 $vars \
 			taskset -c 4-7 "$KIT/charsiu_run" "$MODEL" -n "${N:-128}" -t 4 -p "$PROMPT" ${ARGS:-} \
 			> "sab-$name-$rep.out" 2> "sab-$name-$rep.err"

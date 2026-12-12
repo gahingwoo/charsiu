@@ -226,6 +226,9 @@ struct npu_tensor {
 	float *scale;      /* n * ngroup, per output channel per k group */
 	uint64_t kgroup;   /* k per scale; 0 or k means one scale a row */
 	float *kscale;     /* k, a factor shared by every channel; NULL when off */
+	unsigned rot;      /* CHARSIU_NPU_ROT: K rotated in blocks of rot by an
+			    * orthonormal Hadamard, weights at build and the
+			    * activation per call; 0 when off (desk only) */
 	uint64_t kshash;   /* a hash of kscale, so a group can compare factors
 			    * in one integer instead of memcmp-ing 32 KB a
 			    * tensor a call; 0 when kscale is NULL */
@@ -1363,6 +1366,34 @@ int charsiu_aclip_cache_path(const char *model, const char *md5, char *out,
 int charsiu_aclip_sealed_for(const char *table, const char *md5,
 			     unsigned long long size);
 void charsiu_aclip_selfcal(const char *model);
+
+/*
+ * RK3588 int4 weights (W4A8) by default, only for a model W4A8 was validated
+ * on and only with its step table beside it (llama.c, model_defaults).
+ * `table` says what <model>.gguf.aclip is, `md5` is the gguf's md5 when the
+ * table validates for it (else NULL). Reads the environment, sets nothing.
+ */
+enum {
+	CHARSIU_ACLIP_TABLE_NONE,       /* no <model>.gguf.aclip */
+	CHARSIU_ACLIP_TABLE_BAD,        /* not a charsiu step table */
+	CHARSIU_ACLIP_TABLE_OTHER,      /* recorded on another gguf (size/md5) */
+	CHARSIU_ACLIP_TABLE_MATCH,      /* recorded on this gguf */
+};
+struct charsiu_r88_w4 {
+	int w4;                 /* 1 int4 (W4A8), 0 int8 (w8a8), -1 not decided */
+	int forced;             /* CHARSIU_NPU3588_W4 set non-zero */
+	int table;              /* use the table beside the model */
+	const char *model;      /* validated model the md5 names, or NULL */
+	const char *int8_layers;/* CHARSIU_NPU_INT8_LAYERS to set, or NULL */
+	char why[160];
+};
+void charsiu_r88_w4_pick(int table, const char *md5, struct charsiu_r88_w4 *p);
+/*
+ * The RK3576's CHARSIU_NPU_INT8_LAYERS default for the gguf with this md5
+ * (llama.c, model_defaults), NULL when it has none or the caller set the
+ * variable. Applied only when the step table validates for that gguf.
+ */
+const char *charsiu_r76_int8_default(const char *md5);
 /* 1 when the q4_0, q8_0 and q6_K matvecs take the SDOT kernels: the core has
  * dotprod (HWCAP) and CHARSIU_CPU_SDOT is not 0. Same bits either way. */
 int charsiu_cpu_sdot(void);

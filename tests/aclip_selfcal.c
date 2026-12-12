@@ -53,6 +53,7 @@ static void clear_env(void)
 	unsetenv("CHARSIU_ACLIP_SELFCAL");
 	unsetenv("CHARSIU_NPU_W4_GROUP");
 	unsetenv("CHARSIU_NPU_KMAX");
+	unsetenv("CHARSIU_NPU3588_W4");
 }
 
 int main(void)
@@ -117,6 +118,14 @@ int main(void)
 	setenv("CHARSIU_CALIBRATE", "/bin/false", 1);
 	charsiu_aclip_selfcal(model);
 	CHECK(!getenv("CHARSIU_NPU_W4_ACLIP"), "group 2048 chose steps");
+
+	/* an RK3588 not on int4 (no CHARSIU_NPU3588_W4): nothing to make */
+	clear_env();
+	setenv("CHARSIU_NPU", "1", 1);
+	setenv("CHARSIU_SOC", "rk3588", 1);
+	charsiu_aclip_selfcal(model);
+	CHECK(!getenv("CHARSIU_NPU_W4_ACLIP"), "rk3588 w8a8 chose steps");
+	unsetenv("CHARSIU_SOC");
 
 	/* a calibrator that fails: plain steps, no table */
 	clear_env();

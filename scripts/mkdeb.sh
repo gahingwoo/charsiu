@@ -122,6 +122,7 @@ if [ "$1" = configure ] && command -v udevadm >/dev/null 2>&1; then
 	udevadm control --reload || true
 	udevadm trigger --sysname-match=cpu_dma_latency || true
 	udevadm trigger --subsystem-match=devfreq || true
+	udevadm trigger --subsystem-match=cpu || true
 fi
 if [ "$1" = configure ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
 	case " $(id -nG "$SUDO_USER" 2>/dev/null) " in
@@ -132,6 +133,15 @@ if [ "$1" = configure ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; 
 fi
 EOF
 chmod 0755 "$PKG/DEBIAN/postinst"
+# dpkg removes the rules files; tell udev now, not at the next boot
+cat > "$PKG/DEBIAN/postrm" <<'EOF'
+#!/bin/sh
+set -e
+if { [ "$1" = remove ] || [ "$1" = purge ]; } && command -v udevadm >/dev/null 2>&1; then
+	udevadm control --reload || true
+fi
+EOF
+chmod 0755 "$PKG/DEBIAN/postrm"
 (cd "$PKG" && find . -path ./DEBIAN -prune -o -type f -print \
 	| sed 's|^\./||' | sort | xargs md5sum) > "$PKG/DEBIAN/md5sums"
 

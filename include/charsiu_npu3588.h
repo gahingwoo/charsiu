@@ -70,6 +70,8 @@ struct charsiu_act;
  */
 struct npu3588 *npu3588_open(void);
 void npu3588_close(struct npu3588 *r);
+/* 1: give the CPU and NPU clock holds back (a server between requests); 0: take them again */
+void npu3588_idle(struct npu3588 *r, int idle);
 /*
  * Two lines on stderr: calls, rows, tasks, refusals, time on the device; then
  * the jobs and tasks each core ran.
@@ -184,6 +186,20 @@ struct npu3588_attn_job {
 };
 int npu3588_attn_on(const struct npu3588 *r);
 int npu3588_attn(struct npu3588 *r, const struct npu3588_attn_job *a);
+
+/*
+ * THE LONG-PROMPT ATTENTION (CHARSIU_NPU3588_LATTN=1, off by default, NOT
+ * EXACT): one layer of a prompt chunk whose context T = pos0 + m reaches
+ * CHARSIU_NPU3588_LATTN_MIN, on the NPU over an fp16 mirror of the cache kept
+ * in key blocks across chunks (npu3588.c says what it rounds and why).
+ * `layer` and `n_layer` name the mirror, `n_ctx` bounds it. The same contract
+ * as npu3588_attn: 0 with out written, -1 leaves out to the CPU arm.
+ */
+int npu3588_lattn_wants(const struct npu3588 *r, unsigned T);
+int npu3588_lattn(struct npu3588 *r, const struct npu3588_attn_job *a,
+		  unsigned layer, unsigned n_layer, unsigned n_ctx);
+/* the cache ends at pos: no mirrored position at or above it is valid */
+void npu3588_lattn_truncate(struct npu3588 *r, int pos);
 
 /* ---- the simulator's side, present only under CHARSIU_RK3588_SIM ---- */
 

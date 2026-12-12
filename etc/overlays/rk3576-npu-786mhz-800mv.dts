@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * RK3576 NPU at 786.432 MHz with the NPU rail floor at 800 mV.
+ *
+ * PREPARED, NOT INSTALLED, NOT RUN ON A TAISHANPI 3M. A boot-time hardware
+ * change is the user's call. If it is made, it goes in the way
+ * feedback "a boot-time change needs a clean next boot" says: blacklist
+ * rocket first (echo "blacklist rocket" > /etc/modprobe.d/rocket-786.conf),
+ * add the overlay, reboot, read the clock and the rail, then
+ * `modprobe rocket` by hand. Revert: remove it from user_overlays= in
+ * /boot/armbianEnv.txt and delete the blacklist file.
+ *
+ * WHAT THE 3M RUNS TODAY. Armbian's rk3576-npu-v14.patch assigns
+ * CLK_RKNN_DSU0 = 594 MHz (GPLL 1188 / 2) on both rknn cores, and the rail is
+ * whatever the RK806 left, 750 mV (r458 read both from debugfs and the DT).
+ * CLK_RKNN_DSU0 is the NPU's compute clock AND, through the ACLK_RKNN0/1 and
+ * ACLK_RKNN_CBUF gates, its bus clock. Its parents are GPLL 1188, CPLL 1000,
+ * AUPLL 786.432 and SPLL; with an integer divider the reachable rates near
+ * the top are 1188, 1000, 786.432 and 594. 950 MHz IS NOT ONE OF THEM: the
+ * vendor kernel's 950 comes from the firmware's NPU PVTPLL over SCMI (clock
+ * 238), with the CRU side parked at 198 MHz, and on mainline that route hung
+ * a ROCK 4D at boot when asked for through assigned-clock-rates
+ * (2026-09-04); it needs rocket to set the rate from its runtime resume with
+ * the power domains on, which is a driver change, not a device-tree one.
+ *
+ * WHY 800 mV. At 786 MHz and 750 mV two cores running together write wrong
+ * words, 11 to 25 a pass of 5400 rows (ROCK 4D, src/overlap.h); at 800 mV,
+ * 0 in four passes, and 800 mV is Rockchip's own worst-bin voltage for its
+ * 800 MHz OPP. charsiu's overlap guard reads the rail and the clock and
+ * serialises the two cores if this pair is outside that table, so a missing
+ * rail floor costs speed, not answers -- but only where debugfs is mounted;
+ * as a user it assumes 800 MHz.
+ *
+ * WHAT IT IS WORTH, from the record and not measured on this board:
+ * r388 (ROCK 4D, 2026-09-12) measured 594 -> 786 at +4.0..+4.2% of decode on
+ * two cores (+23% on one core: one core's weight fetch follows the clock, two
+ * cores' does not), TTFT -1.5%. r458's stage table puts the fence at 10% of a
+ * 128-token prompt on today's binary, so the prompt can move at most ~3%.
+ * The price: about 1.5x the NPU's dynamic power (1.32 x (800/750)^2) on a
+ * board with no fan whose big cores already sit at 86-88 C in a run.
+ * ALSO: AUPLL is the audio PLL. A driver that re-rates it for a sample rate
+ * moves the NPU clock with it; the 3M's codec has not been checked for that.
+ *
+ * Install on Armbian:   armbian-add-overlay rk3576-npu-786mhz-800mv.dts
+ */
+/dts-v1/;
+/plugin/;
+
+&rknn_core_0 {
+	assigned-clock-rates = <786432000>;
+};
+
+&rknn_core_1 {
+	assigned-clock-rates = <786432000>;
+};
+
+&vdd_npu_s0 {
+	regulator-min-microvolt = <800000>;
+};

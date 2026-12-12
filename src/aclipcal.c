@@ -14,9 +14,11 @@
  *   ~/.cache/charsiu/aclip, then <model basename>.<model md5>.aclip
  *
  * NOT beside the model. <model>.gguf.aclip stays the published table and
- * nothing else: the RK3588 int4 default (wf/w4-default) turns on only when
- * that file validates for a model it lists, and a table made here must not
- * look like one it validated.
+ * nothing else: the RK3588 int4 default (r88_weights_auto) and the per-model
+ * int8 mix (model_defaults) turn on only when that file validates for a model
+ * they list, and a table made here must not look like one they validated. A
+ * self-made table sets the int4 steps of a run that is int4 already: the
+ * RK3576, or an RK3588 with CHARSIU_NPU3588_W4 on.
  *
  * The table is made by charsiu_calibrate, a separate program, so the search
  * runs in a fresh process in exactly the desk's configuration (the CPU
@@ -41,6 +43,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "charsiu.h"
 #include "charsiu_llm.h"
 
 int charsiu_aclip_cache_path(const char *model, const char *md5, char *out,
@@ -149,6 +152,12 @@ void charsiu_aclip_selfcal(const char *model)
 	/* the desk's simulations keep meaning what they always meant: only
 	 * a run that drives the NPU calibrates by itself */
 	if (!charsiu_env_flag("CHARSIU_NPU", 0))
+		return;
+	/* on an RK3588 int4 runs only where r88_weights_auto chose it or the
+	 * caller forced it (CHARSIU_NPU3588_W4); CHARSIU_NPU_W4V alone keeps
+	 * that backend on int8, so there are no int4 steps to make */
+	if (charsiu_soc(NULL, 0) == CHARSIU_SOC_RK3588 &&
+	    !charsiu_env_flag("CHARSIU_NPU3588_W4", 0))
 		return;
 	if (stat(model, &sb) || charsiu_model_md5(model, md5))
 		return;

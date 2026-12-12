@@ -19,6 +19,12 @@
 #
 # Every output goes to a log directory beside the script, one file a command.
 set -u
+# KV16, ATTN_PV_FMA (RK3588) AND NPU3588_LATTN (RK3588, from 1024 tokens) ARE
+# ON BY DEFAULT since wf/w4-default and move the logits; every reference and
+# equality here was taken without them, so the arms name them. Set any of
+# them in the environment to measure it.
+export CHARSIU_KV16="${CHARSIU_KV16-0}" CHARSIU_ATTN_PV_FMA="${CHARSIU_ATTN_PV_FMA-0}" \
+	CHARSIU_NPU3588_LATTN="${CHARSIU_NPU3588_LATTN-0}"
 
 KIT=$(cd "$(dirname "$0")" && pwd)
 MODEL=${1:?usage: run-day-one.sh MODEL [CORPUS]}
@@ -137,7 +143,7 @@ say "== 3. charsiu_ppl, CPU and NPU, logits fnv64 against $WANT"
 arm() {   # tag, CHARSIU_NPU value, extra args
 	out="$LOG/3-$1.txt"
 	# one core: CHARSIU_NPU3588_CORES 2 and 3 are the doc's step 4, by hand
-	env CHARSIU_NPU_QUANT=1 CHARSIU_NPU_W4V=0 CHARSIU_NPU="$2" CHARSIU_NPU3588_CORES=1 \
+	env CHARSIU_NPU_QUANT=1 CHARSIU_NPU_W4V=0 CHARSIU_NPU3588_W4=0 CHARSIU_NPU="$2" CHARSIU_NPU3588_CORES=1 \
 		"$KIT/charsiu_ppl" "$MODEL" "$CORPUS" -n 64 $3 > "$out" 2>&1
 	rc=$?
 	[ $rc -eq 0 ] || stop 3 "$1 exited $rc ($out)"
