@@ -1532,6 +1532,104 @@ static int act_codes(const float *x, int n, float id, int8_t *q)
 }
 #endif
 
+/*
+ * THE OUTLIER SPLIT (a->osplit): which channels leave the one scale.
+ *
+ * WHY. SmolLM2-1.7B on the RK3588 w8a8 path answered every prompt with
+ * "controvers controvers ...", and the desk's CPU reference of that path did
+ * the same, so it was the number format and not the device. At the first
+ * token of a prompt -- the attention sink -- the input of blk.7.ffn_down has
+ * one channel at 2006 against an RMS of 22, and blk.22.ffn_gate's has one at
+ * 30 against 0.66: under one scale for the vector 99.9% and 99.7% of the
+ * channels round to zero. Every later token attends to that position, so
+ * the damage is everywhere, and no single layer or tensor carries it (taking
+ * gate and up of all 24 layers off the int8 format cures it; of any half of
+ * them, it does not). The gguf's own blocks of 32 never meet this, and
+ * neither does RK3576's A16, which is why the same file talks on both.
+ *
+ * THE RULE, ONE PASS AND NO TABLE. Take the CHARSIU_ACT_OMAX + 1 largest
+ * |x| and the sum of squares. Walking down that list, a channel leaves when
+ * it is more than T times the RMS of everything not yet taken out (itself
+ * included), T = CHARSIU_NPU_ASPLIT_T, default 16, far past where a
+ * Gaussian vector of any width this runs ever reaches (about 4.5 at k =
+ * 16384), so an ordinary vector keeps every bit it had. Returns the absmax
+ * of what is left, and fills a->no, a->oi, a->ov.
+ */
+static float act_split_t(void)
+{
+	static float t = -1.0f;
+
+	if (t < 0.0f) {
+		const char *e = getenv("CHARSIU_NPU_ASPLIT_T");
+
+		t = e && *e ? (float)atof(e) : 16.0f;
+		if (!(t > 1.0f))
+			t = 16.0f;
+	}
+	return t;
+}
+
+static float act_split(struct charsiu_act *a, const float *x, int n, float amax)
+{
+	float mag[CHARSIU_ACT_OMAX + 1];
+	int idx[CHARSIU_ACT_OMAX + 1];
+	int nl = 0, cap = CHARSIU_ACT_OMAX + 1, j;
+	double ss = 0.0;
+	const float t = act_split_t();
+
+	a->no = 0;
+	/*
+	 * The sum of squares first, vectorised, and the quick out on it: most
+	 * vectors have no outlier and pay one pass for asking.
+	 */
+	{
+		int i = 0;
+#if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
+		float64x2_t acc = vdupq_n_f64(0.0);
+
+		for (; i + 4 <= n; i += 4) {
+			float32x4_t v = vld1q_f32(x + i);
+			float32x4_t p = vmulq_f32(v, v);
+
+			acc = vaddq_f64(acc, vcvt_f64_f32(vget_low_f32(p)));
+			acc = vaddq_f64(acc, vcvt_high_f64_f32(p));
+		}
+		ss = vaddvq_f64(acc);
+#endif
+		for (; i < n; i++)
+			ss += (double)x[i] * x[i];
+	}
+	if (!(ss > 0.0) || (double)amax * amax <= (double)t * t * ss / n)
+		return amax;
+	for (int i = 0; i < n; i++) {
+		float v = x[i] < 0.0f ? -x[i] : x[i];
+
+		if (nl == cap && v <= mag[nl - 1])
+			continue;
+		j = nl < cap ? nl++ : nl - 1;
+		while (j > 0 && mag[j - 1] < v) {
+			mag[j] = mag[j - 1];
+			idx[j] = idx[j - 1];
+			j--;
+		}
+		mag[j] = v;
+		idx[j] = i;
+	}
+	for (j = 0; j < CHARSIU_ACT_OMAX && j < nl - 1; j++) {
+		double rest = ss / (double)(n - j);
+
+		if ((double)mag[j] * mag[j] <= (double)t * t * rest)
+			break;
+		a->oi[j] = idx[j];
+		a->ov[j] = x[idx[j]];
+		ss -= (double)mag[j] * mag[j];
+		if (ss < 0.0)
+			ss = 0.0;
+	}
+	a->no = j;
+	return j ? mag[j] : amax;
+}
+
 void charsiu_act_q1(struct charsiu_act *a)
 {
 	const float *x = a->f;
@@ -1551,6 +1649,9 @@ void charsiu_act_q1(struct charsiu_act *a)
 			amax = av;
 	}
 #endif
+	a->no = 0;
+	if (a->osplit && n > CHARSIU_ACT_OMAX + 1)
+		amax = act_split(a, x, n, amax);
 	d = amax / 127.0f;
 	id = d != 0.0f ? 1.0f / d : 0.0f;
 	a->d1 = d;
@@ -1566,6 +1667,9 @@ void charsiu_act_q1(struct charsiu_act *a)
 		if (v < -127) v = -127;
 		a->q1[i] = (int8_t)v;
 	}
+	/* the outliers are the float half's; their codes would be +-127 */
+	for (int j = 0; j < a->no; j++)
+		a->q1[a->oi[j]] = 0;
 	a->q1_valid = 1;
 }
 
@@ -1591,6 +1695,7 @@ void charsiu_act_set(struct charsiu_act *a, const float *x, int n)
 	a->nb = (n + 31) / 32;
 	a->quantised = 0;
 	a->q1_valid = 0;
+	a->no = 0;
 	a->npu_ok = npu && !off && a->q1 != NULL;
 	if (off || !a->q)
 		return;

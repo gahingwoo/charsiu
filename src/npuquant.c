@@ -2469,6 +2469,7 @@ void npu_tensor_free(struct npu_tensor *t)
 	free(t->acov);
 	free(t->xcal);
 	free(t->wsum);
+	free(t->ocol);
 	memset(t, 0, sizeof(*t));
 }
 
@@ -2657,6 +2658,96 @@ void npu_calib_note(struct npu_tensor *t, const struct charsiu_act *a)
 	free(rx);
 }
 
+static int osplit_v = -1;
+
+int npu_osplit_on(void)
+{
+	int v = osplit_v;
+
+	if (v < 0) {
+		const char *e = getenv("CHARSIU_NPU_ASPLIT");
+
+		if (e && *e)
+			v = *e != '0';
+		else
+			v = charsiu_soc(NULL, 0) != CHARSIU_SOC_RK3576;
+		/* the output step's statistics would see the half-sum */
+		if (npu_out8_mode() > 0)
+			v = 0;
+		osplit_v = v;
+	}
+	return v;
+}
+
+void npu_osplit_off(const char *why)
+{
+	if (npu_osplit_on())
+		fprintf(stderr, "charsiu: int8 activation outliers stay in the one "
+			"scale (no float half): %s\n", why);
+	osplit_v = 0;
+}
+
+void npu_outlier_prepare(struct npu_tensor *t, unsigned no, const int *oi)
+{
+	const size_t stride = npu_q_stride_t(t);
+
+	for (unsigned j = 0; j < no; j++) {
+		unsigned i;
+
+		for (i = 0; i < t->nocol; i++)
+			if (t->ochan[i] == oi[j])
+				break;
+		if (i < t->nocol || t->nocol == NPU_OCOLS)
+			continue;
+		if (!t->ocol && !(t->ocol = malloc((size_t)NPU_OCOLS * t->n)))
+			return;
+		for (uint64_t r = 0; r < t->n; r++)
+			t->ocol[(size_t)t->nocol * t->n + r] =
+				(int8_t)q_at(t->q + r * stride, (uint64_t)oi[j], t->packed);
+		t->ochan[t->nocol++] = oi[j];
+	}
+}
+
+void npu_outlier_add(const struct npu_tensor *t, unsigned no, const int *oi,
+		     const float *ov, float *y, uint64_t row0, uint64_t nrows)
+{
+	const int pk = t->packed;
+	const double mr = midrise_grid() ? 0.5 : 0.0;
+	const size_t stride = npu_q_stride_t(t);
+	const uint64_t grp = t->kgroup ? t->kgroup : t->k;
+	const uint64_t ngrp = (t->k + grp - 1) / grp;
+	const int8_t *col[CHARSIU_ACT_OMAX];
+
+	if (!no)
+		return;
+	if (no > CHARSIU_ACT_OMAX)
+		no = CHARSIU_ACT_OMAX;
+	for (unsigned j = 0; j < no; j++) {
+		col[j] = NULL;
+		for (unsigned i = 0; i < t->nocol; i++)
+			if (t->ochan[i] == oi[j]) {
+				col[j] = t->ocol + (size_t)i * t->n;
+				break;
+			}
+	}
+	/*
+	 * ONE SUM FOR EVERY ROW, cached column or not: the code is the same
+	 * byte either way, so the answer does not depend on which channels
+	 * the cache happened to keep.
+	 */
+	for (uint64_t r = row0; r < row0 + nrows; r++) {
+		double acc = 0.0;
+
+		for (unsigned j = 0; j < no; j++) {
+			uint64_t c = (uint64_t)oi[j];
+			int code = col[j] ? col[j][r] : q_at(t->q + r * stride, c, pk);
+
+			acc += ((double)code + mr) * t->scale[r * ngrp + c / grp] * ov[j];
+		}
+		y[r] += (float)acc;
+	}
+}
+
 void npu_matvec(const struct npu_tensor *t, const struct charsiu_act *a,
 		float *y, uint64_t row0, uint64_t nrows)
 {
@@ -2800,6 +2891,9 @@ void npu_matvec(const struct npu_tensor *t, const struct charsiu_act *a,
 		}
 		y[n] = (float)(acc * ad);
 	}
+	/* the split's float half, only where q1 itself was the operand */
+	if (aq == a->q1)
+		npu_outlier_add(t, (unsigned)a->no, a->oi, a->ov, y, row0, nrows);
 	/* ONCE, AFTER THE LOOP. It used to be freed at the bottom of every
 	 * iteration, which was consistent with allocating at the top of every
 	 * iteration and is a double free the moment either one moves. */

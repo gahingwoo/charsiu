@@ -32,9 +32,11 @@
 # reference:
 #
 #   RK3576 int4 (board-identical; without the GROUP/KMAX pair the host runs
-#   one scale a row, which the board never does)
+#   one scale a row, which the board never does; ASPLIT=0 because the
+#   RK3576 int8 device does not split the activation's outliers out)
 #     CHARSIU_NPU=0 CHARSIU_NPU_QUANT=1 CHARSIU_NPU_W4V=1 \
-#     CHARSIU_NPU_KMAX=1024 CHARSIU_NPU_W4_GROUP=1024 CHARSIU_NPU_A16=1
+#     CHARSIU_NPU_KMAX=1024 CHARSIU_NPU_W4_GROUP=1024 CHARSIU_NPU_A16=1 \
+#     CHARSIU_NPU_ASPLIT=0
 #   RK3588 w8a8
 #     CHARSIU_NPU=0 CHARSIU_NPU_QUANT=1 CHARSIU_NPU_W4V=0
 #   the plain gguf path, the healthy reference to compare against

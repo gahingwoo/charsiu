@@ -16,6 +16,13 @@
  * row. No tolerance: the only difference between the two paths is where the
  * int32 dot product is computed, and an int32 dot is exact.
  *
+ * THE REFERENCE'S ACTIVATION IS llama.c's: osplit = npu_osplit_on(), so
+ * the outliers act_value plants (one value in 256 at twelve times) are split
+ * out on both sides and their float half is part of what has to be equal. A
+ * batched call quantises its own rows by that policy (q1_items); a reference
+ * that left osplit 0 compared the device against an activation llama.c never
+ * builds. CHARSIU_NPU_ASPLIT=0 runs the old arithmetic on both sides.
+ *
  * AND IT MUST BE ABLE TO FAIL. Every shape also scores the backend against
  * the reference with its outputs shifted by one channel, which has to come
  * out mostly different, and the outputs must carry many distinct values, so
@@ -191,6 +198,7 @@ static void one(struct npu3588 *r, const struct npu_tensor *t, unsigned m, int v
 		a.nb = (int)nb;
 		a.q1 = q1 + (size_t)y * nb * 32;
 		a.npu_ok = 1;
+		a.osplit = npu_osplit_on();     /* as llama.c's s->act */
 		charsiu_act_q1(&a);
 		npu_matvec(t, &a, R + (size_t)y * n, 0, n);
 		if (via_matvec) {
@@ -267,6 +275,7 @@ static void grp(struct npu3588 *r, const struct npu_tensor *const *g, unsigned n
 		a.nb = (int)nb;
 		a.q1 = q1 + (size_t)y * nb * 32;
 		a.npu_ok = 1;
+		a.osplit = npu_osplit_on();     /* as llama.c's s->act */
 		charsiu_act_q1(&a);
 		for (unsigned i = 0; i < ng; i++) {
 			ys[i] = Y[i] + (size_t)y * g[i]->n;

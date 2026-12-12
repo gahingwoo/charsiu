@@ -144,6 +144,8 @@ const char *ggml_type_name(uint32_t type);
  * input_scale and an input_zero_point for exactly this -- so the CPU path and
  * the NPU path can take the same operand.
  */
+#define CHARSIU_ACT_OMAX 8
+
 struct charsiu_act {
 	const float *f;      /* the f32 original, always valid */
 	int n;
@@ -171,6 +173,22 @@ struct charsiu_act {
 	 * are different questions and only one of them gates routing.
 	 */
 	int npu_ok;
+	/*
+	 * OUTLIER CHANNELS, TAKEN OUT OF THE ONE SCALE (osplit, set by the
+	 * owner; 0 leaves q1 exactly as it always was). A few channels many
+	 * times the vector's RMS -- the "massive activations" most LLMs grow
+	 * at their attention sink tokens -- set d1 alone and every other
+	 * channel rounds to zero. With osplit on, charsiu_act_q1 takes up to
+	 * CHARSIU_ACT_OMAX such channels out: their codes are 0, d1 is set by
+	 * what is left, and their float values are in ov at channels oi[0..no).
+	 * Whoever multiplies q1 then adds W[:, oi] * ov in float
+	 * (npu_outlier_add), so the outliers lose nothing and the rest keep
+	 * their bits. See charsiu_act_q1 for the rule.
+	 */
+	int osplit;
+	int no;
+	int oi[CHARSIU_ACT_OMAX];
+	float ov[CHARSIU_ACT_OMAX];
 };
 
 /* `max_n` is the widest vector this will ever hold: one allocation serves
@@ -249,8 +267,19 @@ struct npu_tensor {
 	double out_clip;   /* how much of the output the frozen scale clipped */
 	uint64_t out_calls;
 	float amax_lo, amax_hi;   /* the spread of |y| across calls: the outliers */
+	/*
+	 * The columns of q that split activations have asked for
+	 * (npu_outlier_prepare), one byte a code, n a column: a strided walk
+	 * down k-byte rows is a cache miss a row, and the same few channels
+	 * come back every token. NPU_OCOLS at most; a channel past that is
+	 * read in place.
+	 */
+	int8_t *ocol;
+	int ochan[16];
+	unsigned nocol;
 	char name[80];
 };
+#define NPU_OCOLS 16
 
 /*
  * Run fn over [0, n) split across the decode's thread pool, and wait. The
@@ -333,6 +362,30 @@ void charsiu_mem_report(const char *when);
 unsigned npu_w4file_count(unsigned *missed);
 /* tensors this process read back from the weight cache instead of building */
 unsigned npu_wcache_hits(void);
+/*
+ * y[r] += W[r][oi[j]] * ov[j] over the j < no outliers charsiu_act_q1 took out
+ * of an activation, for rows row0 .. row0 + nrows of t, with W as t holds it
+ * (its codes times their scales). The float half of a split activation.
+ */
+void npu_outlier_add(const struct npu_tensor *t, unsigned no, const int *oi,
+		     const float *ov, float *y, uint64_t row0, uint64_t nrows);
+/*
+ * Copy out t's columns oi[0..no) for npu_outlier_add, if not yet. Call on the
+ * calling thread, before any fan out over t's rows (it writes t).
+ */
+void npu_outlier_prepare(struct npu_tensor *t, unsigned no, const int *oi);
+/*
+ * Whether an activation multiplied in the NPU's int8 format splits its
+ * outliers out (charsiu_act's osplit). CHARSIU_NPU_ASPLIT=0/1; unset, on
+ * except on an RK3576, whose int8 device does not add the float half back.
+ */
+int npu_osplit_on(void);
+/*
+ * Turn the split off for the rest of the process, saying why once. For a
+ * plan that frees the host codes (npu_tensor_release_q), which the float
+ * half reads. Before the first forward pass.
+ */
+void npu_osplit_off(const char *why);
 void npu_matvec(const struct npu_tensor *t, const struct charsiu_act *a,
 		float *y, uint64_t row0, uint64_t nrows);
 
