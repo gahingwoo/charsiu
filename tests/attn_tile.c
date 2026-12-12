@@ -220,7 +220,35 @@ static void rig_free(struct rig *r)
 	free(r->s.batt);
 }
 
-static unsigned cases, kvcases, bad;
+static unsigned cases, kvcases, bad, moved;
+
+/*
+ * memcmp, except under CHARSIU_ATTN_PV_FMA=1, which is not exact by design:
+ * there every output must sit within 1e-5 of the largest reference output,
+ * and the cases that moved at all are counted, because an arm that never
+ * moves a bit is not testing the fused path (a null arm is not a null result).
+ */
+static int differs(const float *ref, const float *got, size_t nf)
+{
+	double worst = 0, big = 0;
+	size_t i;
+
+	if (!attn_pv_fma())
+		return memcmp(ref, got, nf * sizeof(float)) != 0;
+	if (memcmp(ref, got, nf * sizeof(float)))
+		moved++;
+	for (i = 0; i < nf; i++) {
+		double d = fabs((double)ref[i] - (double)got[i]);
+
+		if (d != d)
+			return 1;
+		if (d > worst)
+			worst = d;
+		if (fabs((double)ref[i]) > big)
+			big = fabs((double)ref[i]);
+	}
+	return worst > 1e-5 * (big > 0 ? big : 1.0);
+}
 
 static void one(struct rig *r, uint32_t hd, uint32_t hdmax, uint32_t gqa,
 		uint32_t nkv, int pos0, int n, int swa, int n_swa, int R)
@@ -242,7 +270,7 @@ static void one(struct rig *r, uint32_t hd, uint32_t hdmax, uint32_t gqa,
 	attn_block_heads(&bj, 0, cut);
 	attn_block_heads(&bj, cut, nu - cut);
 	cases++;
-	if (memcmp(r->ref, r->mine, ob)) {
+	if (differs(r->ref, r->mine, ob / sizeof(float))) {
 		if (bad < 10)
 			printf("  differs: hd %u gqa %u nkv %u pos0 %d n %d "
 			       "swa %d/%d R %d n_ctx %d\n", hd, gqa, nkv, pos0,
@@ -264,7 +292,7 @@ static void one(struct rig *r, uint32_t hd, uint32_t hdmax, uint32_t gqa,
 		attn_kv_units(&bj, c1, c2 - c1);
 		attn_kv_units(&bj, c2, ku - c2);
 		kvcases++;
-		if (bj.kv_failed || memcmp(r->ref, r->mine, ob)) {
+		if (bj.kv_failed || differs(r->ref, r->mine, ob / sizeof(float))) {
 			if (bad < 10)
 				printf("  kv unit differs: hd %u gqa %u nkv %u "
 				       "pos0 %d n %d swa %d/%d n_ctx %d\n", hd,
@@ -285,6 +313,12 @@ static int sweep(const char *arm)
 	for (ci = 0; ci < sizeof(ctxs) / sizeof(ctxs[0]); ci++) {
 		N_CTX = ctxs[ci];
 		sweep_ctx();
+	}
+	if (attn_pv_fma()) {
+		printf("attn_tile: %-28s %u of %u cases (%u kv unit) past "
+		       "1e-5, %u moved\n", arm, bad, cases + kvcases, kvcases,
+		       moved);
+		return bad != 0 || moved == 0;
 	}
 	printf("attn_tile: %-28s %u of %u cases (%u kv unit) differ in a "
 	       "single bit\n", arm, bad, cases + kvcases, kvcases);
@@ -485,6 +519,7 @@ int main(int argc, char **argv)
 		{ "CHARSIU_ATTN_KV_TB=7", "CHARSIU_ATTN_KV_TB" },
 		{ "CHARSIU_ATTN_KV_TB=4", "CHARSIU_ATTN_KV_TB=4" },
 		{ "CHARSIU_ATTN_KV_PACK=0", "CHARSIU_ATTN_KV_PACK=0" },
+		{ "CHARSIU_ATTN_PV_FMA=1", "CHARSIU_ATTN_PV_FMA=1" },
 	};
 #define NARM (sizeof(arms) / sizeof(arms[0]))
 	pid_t pid[NARM];
