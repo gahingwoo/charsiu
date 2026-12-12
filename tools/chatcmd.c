@@ -420,9 +420,12 @@ static void restart(struct chat *c, const char *model, int ctx)
 	 * closed, so a failed exec leaves this conversation working.
 	 */
 	{
+		long most = sysconf(_SC_OPEN_MAX);
 		int fd;
 
-		for (fd = 3; fd < 1024; fd++)
+		if (most < 0 || most > 65536)
+			most = 65536;
+		for (fd = 3; fd < most; fd++)
 			fcntl(fd, F_SETFD, FD_CLOEXEC);
 	}
 	fflush(stdout);
