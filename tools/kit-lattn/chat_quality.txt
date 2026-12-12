@@ -1,0 +1,31 @@
+# tests/chat_quality.txt -- the question set for tests/chat_quality.sh.
+#
+# One prompt a line: ID <TAB> EXPECT <TAB> PROMPT. Blank lines and lines
+# starting with # are skipped.
+#
+# EXPECT is what the reply must contain, case-insensitive:
+#   any:a|b|c     at least one of the alternatives
+#   N:a|b|c|d     at least N different alternatives (a list)
+#   -             no answer token; the generic checks still apply
+# Alternatives are matched as whole words ("hi" is not in "think"); a
+# trailing * matches a prefix ("help*" is help, helpful, helping). CJK
+# alternatives are plain substrings.
+#
+# The answers are ones a 0.6B model gets right when it is healthy: the point
+# is to catch a model that has stopped talking, not to grade a small one.
+# Editing a line changes what every recorded run was measured against.
+hi	any:hello|hi|hey|help*|assist*|greet*|friend*	Hi
+howareyou	any:good|well|fine|great|help*|assist*|thank*|doing|friend*|greet*	Hello! How are you today?
+cap_france	any:paris	What is the capital of France?
+cap_japan	any:tokyo	What is the capital of Japan?
+cap_germany	any:berlin	What is the capital of Germany?
+cap_italy	any:rome	What is the capital of Italy?
+add	any:4|four	What is 2 + 2? Answer with just the number.
+mul	any:56|fifty-six|fifty six	What is 7 times 8? Answer with just the number.
+sub	any:9|nine	What is 15 minus 6? Answer with just the number.
+water	any:h2o|h₂o	What is the chemical formula of water?
+week	any:7|seven	How many days are in a week?
+merci	any:merci	Translate "thank you" into French.
+cold	any:cold	What is the opposite of "hot"? Answer in one word.
+zh_capital	any:北京|beijing	中国的首都是哪里？
+colors	2:red|blue|yellow|green	List three primary colors.
