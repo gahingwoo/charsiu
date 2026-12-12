@@ -317,7 +317,7 @@ struct npu3588 {
 	int prof;
 	double pt[6];
 	/*
-	 * CHARSIU_NPU3588_CPU_FRAC=f (default 0.35, 0.25 under W4; 0 is off; 0 .. 1): a decode call's
+	 * CHARSIU_NPU3588_CPU_FRAC=f (default 0.35, 0.15 under W4; 0 is off; 0 .. 1): a decode call's
 	 * tensors give about f of every core's channels, in groups of 32, to
 	 * the CPU, which computes them on the pool between the submits and the
 	 * waits -- the time the A76s otherwise spend blocked on the fence.
@@ -1153,9 +1153,17 @@ struct npu3588 *npu3588_open(void)
 	 * mix): 46.8-46.9 tok/s at 0.25 against 44.7-45.0 at 0.35, same text and
 	 * the same ppl fnv64; 0.45 loses 2%. 1.7B at 0.25 not yet measured. A
 	 * CHARSIU_NPU3588_CPU_FRAC the caller set wins.
+	 *
+	 * AND 0.15 SINCE r508 (TaishanPi 4M, Qwen3-4B W4, 512 tokens of history,
+	 * two reps interleaved, text identical): 0.25 8.82-9.04 tok/s (with the
+	 * old attention kernel; 9.17-9.47 with the quad one), 0 9.16-9.33, 0.15
+	 * 9.49-9.45, 0.35 8.85-8.99. On the 4B the int4 CPU share was the
+	 * critical path of every decode round: 450 us a call against an NPU that
+	 * had finished by then (the wait after it 5.6 us on q k v). A constant
+	 * for now; the adaptive share is another branch's.
 	 */
 	if (r->w4 && !getenv("CHARSIU_NPU3588_CPU_FRAC"))
-		r->cpu_frac = 0.25;
+		r->cpu_frac = 0.15;
 	if (r->w4)
 		r->mmax = r->mmax / 2 / 2 * 2;
 #ifdef CHARSIU_RK3588_SIM
