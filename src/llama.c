@@ -11160,16 +11160,21 @@ static int attn_lattn3588(struct attn_block_job *j)
 
 /*
  * CHARSIU_NPU3588_DATTN=1 (NOT EXACT, default off): a DECODE row's attention
- * through the long-prompt arm above, one row (its gqa heads stacked as the
- * rows of one surface, as a chunk's are), over the same fp16 mirror; the mirror
- * catches up from the float cache, which decode writes, by the one position
- * this token added. Only from CHARSIU_NPU3588_LATTN_MIN positions on (the
- * arm's own rule) and on a full layer; anything it refuses runs on the CPU.
- * The question it puts to the board: open_rknpu2_lm_infer runs its decode
- * attention on the NPU and reads Qwen3-4B's fp16 cache at about 20 GB/s
- * (7.3 us a position across 36 layers), where the CPU kernel is compute
- * bound with four queries a kv head. What the CPU gets back is the mirror's
- * sync of one block a core and two rounds a layer.
+ * split between the NPU and the CPU, both at once. Kv heads [0, g) go to
+ * npu3588_dattn_begin/_mid/_end (decode's own path over the long-prompt arm's
+ * fp16 mirror; npu3588.c says what it rounds), the rest to the CPU's kernel,
+ * which runs in two halves around the NPU's softmax step. From
+ * CHARSIU_NPU3588_DATTN_MIN positions on (default 1024) and on full layers.
+ * g is CHARSIU_NPU3588_DATTN_KV (default half the kv heads, rounded down; 0
+ * is every head on the CPU, which is the exact arm).
+ *
+ * WHY BOTH. r508 put Qwen3-4B's decode attention at 3800 tokens on the CPU's
+ * four-query kernel at 47 ms a token, compute bound (one A76 3.2 GB/s of the
+ * half cache, four 12 GB/s, against 26 GB/s the four can read), and on the
+ * NPU through the prompt arm at about 4.5 ms a layer (a loss). rocket raises
+ * an interrupt a task, so the NPU's side carries a fixed cost a key block
+ * whatever the bytes; the two engines are limited by different things, so
+ * heads split between them add their rates rather than share one.
  */
 static int dattn_npu_on(void)
 {
@@ -11180,42 +11185,104 @@ static int dattn_npu_on(void)
 	return v;
 }
 
-static int attn_decode3588(const struct attn_job *aj, uint32_t n_head)
+static unsigned dattn_min(void)
+{
+	static int v = -1;
+
+	if (v < 0) {
+		const char *e = getenv("CHARSIU_NPU3588_DATTN_MIN");
+
+		v = e && *e ? atoi(e) : 1024;
+		if (v < 1)
+			v = 1;
+	}
+	return (unsigned)v;
+}
+
+static unsigned dattn_kv(unsigned nkv)
+{
+	static int v = -2;
+
+	if (v == -2) {
+		const char *e = getenv("CHARSIU_NPU3588_DATTN_KV");
+
+		v = e && *e ? atoi(e) : -1;
+	}
+	if (v < 0)
+		return nkv / 2;
+	return (unsigned)v < nkv ? (unsigned)v : nkv;
+}
+
+static void attn_range(void (*fn)(void *, uint64_t, uint64_t), void *aj,
+		       uint64_t h0, uint64_t h1, int pos, unsigned grain);
+
+static void attn_decode_job(const struct attn_job *aj, uint32_t n_head,
+			    struct npu3588_attn_job *a)
 {
 	struct llama_state *s = aj->s;
-	struct npu3588_attn_job a;
 
-	if (!dattn_npu_on() || !s->r88 || aj->t0 != 0 ||
-	    !npu3588_lattn_wants(s->r88, (unsigned)aj->pos + 1))
-		return -1;
-	memset(&a, 0, sizeof(a));
-	a.m = 1;
-	a.n_head = n_head;
-	a.nkv = aj->nkv;
-	a.hd = aj->hd;
-	a.pos0 = aj->pos;
-	a.scale = aj->scale;
-	a.q = aj->q;
-	a.qstride = (size_t)n_head * aj->hd;
-	a.out = s->xb;
-	a.ostride = (size_t)n_head * aj->hd;
+	memset(a, 0, sizeof(*a));
+	a->m = 1;
+	a->n_head = n_head;
+	a->nkv = aj->nkv;
+	a->hd = aj->hd;
+	a->pos0 = aj->pos;
+	a->scale = aj->scale;
+	a->q = aj->q;
+	a->qstride = (size_t)n_head * aj->hd;
+	a->out = s->xb;
+	a->ostride = (size_t)n_head * aj->hd;
 	if (kv_posmajor()) {
 		size_t b = (size_t)aj->l * s->n_ctx * aj->kvdim;
 
-		a.k = s->kcache + b;
-		a.v = s->vcache + b;
-		a.kvt = aj->kvdim;
-		a.kvh = aj->hd;
+		a->k = s->kcache + b;
+		a->v = s->vcache + b;
+		a->kvt = aj->kvdim;
+		a->kvh = aj->hd;
 	} else {
 		size_t b = (size_t)aj->l * aj->nkv * s->n_ctx * aj->hdmax;
 
-		a.k = s->kcache + b;
-		a.v = s->vcache + b;
-		a.kvt = aj->hdmax;
-		a.kvh = (size_t)s->n_ctx * aj->hdmax;
+		a->k = s->kcache + b;
+		a->v = s->vcache + b;
+		a->kvt = aj->hdmax;
+		a->kvh = (size_t)s->n_ctx * aj->hdmax;
 	}
-	return npu3588_lattn(s->r88, &a, aj->l, s->m->n_layer,
-			     (unsigned)s->n_ctx);
+}
+
+/*
+ * The split decode attention; 0 when every head was computed (NPU and CPU),
+ * -1 when the NPU took nothing (the caller runs the CPU over every head).
+ */
+static int attn_decode3588(void (*fn)(void *, uint64_t, uint64_t),
+			   struct attn_job *aj, uint32_t n_head, unsigned grain)
+{
+	struct llama_state *s = aj->s;
+	struct npu3588_attn_job a;
+	unsigned g, gqa = aj->gqa;
+	uint64_t h0, mid;
+
+	if (!dattn_npu_on() || !s->r88 || aj->t0 != 0 || !gqa ||
+	    (unsigned)aj->pos + 1 < dattn_min())
+		return -1;
+	g = dattn_kv(aj->nkv);
+	if (!g)
+		return -1;
+	attn_decode_job(aj, n_head, &a);
+	if (npu3588_dattn_begin(s->r88, &a, aj->l, s->m->n_layer,
+				(unsigned)s->n_ctx, 0, g))
+		return -1;
+	h0 = (uint64_t)g * gqa;
+	mid = h0 + (n_head - h0) / gqa / 2 * gqa;
+	attn_range(fn, aj, h0, mid, aj->pos, grain);
+	if (npu3588_dattn_mid(s->r88)) {
+		attn_range(fn, aj, mid, n_head, aj->pos, grain);
+		attn_range(fn, aj, 0, h0, aj->pos, grain);
+		return 0;
+	}
+	attn_range(fn, aj, mid, n_head, aj->pos, grain);
+	if (npu3588_dattn_end(s->r88))
+		attn_range(fn, aj, 0, h0, aj->pos, grain);
+	return 0;
 }
 
 static int attn_npu_any(struct attn_block_job *j)
@@ -14286,7 +14353,7 @@ const float *llama_forward(struct llama_state *s, int32_t token, int pos)
 
 			act_set_timed(&s->act, s->xb, (int)L->wo->ne[0]);
 			wo_id = -1;
-			if (!attn_decode3588(&aj, m->n_head)) {
+			if (!attn_decode3588(fn, &aj, m->n_head, grain)) {
 				charsiu_note("attention: on the NPU",
 					     cur_layer, (unsigned long)pos);
 			} else if ((wo_id = wo_parts_id(s, L, m->n_head, hd,
