@@ -40,6 +40,7 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include "charsiu_llm.h"
+#include "charsiu_npu3588.h"
 #include "../src/peergone.h"
 
 static struct llama_model M;
@@ -817,6 +818,7 @@ static void chat(FILE *f, int fd, const char *body, size_t blen, int anth)
 		return;
 	}
 	charsiu_npu_idle(ST->pool.dev, 0);   /* the hold is back before the first token */
+	npu3588_idle(ST->r88, 0);
 
 	int n_ids = rc == P_OK ? tokenizer_encode(M.tk, PROMPT, 1, IDS, IDS_MAX) : -1;
 	if (n_ids < 1 || n_ids + 8 >= ST->n_ctx) {
@@ -1256,7 +1258,7 @@ int main(int argc, char **argv)
 	 * an idle board that cannot idle is a heater. Dropped here and around
 	 * every request below; the hold is back before the first token.
 	 */
-	if (ST) charsiu_npu_idle(ST->pool.dev, 1);
+	if (ST) { charsiu_npu_idle(ST->pool.dev, 1); npu3588_idle(ST->r88, 1); }
 
 	int s = socket(AF_INET, SOCK_STREAM, 0);
 	int one = 1;
@@ -1280,7 +1282,7 @@ int main(int argc, char **argv)
 		if (c < 0) { if (errno == EINTR) continue; break; }
 		serve_one(c);
 		/* the request is answered: let the CPUs sleep until the next */
-		if (ST) charsiu_npu_idle(ST->pool.dev, 1);
+		if (ST) { charsiu_npu_idle(ST->pool.dev, 1); npu3588_idle(ST->r88, 1); }
 	}
 	return 0;
 }

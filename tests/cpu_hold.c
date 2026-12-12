@@ -13,11 +13,20 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <signal.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include "../src/cpuhold.h"
 
 static int bad, n;
+static volatile sig_atomic_t got_int;
+
+static void own_int(int sig)
+{
+	(void)sig;
+	got_int = 1;
+}
 static char root[128];
 
 static void put(const char *pol, const char *file, const char *val, int mode)
@@ -67,6 +76,36 @@ int main(void)
 	put("ondemand", "scaling_max_freq", "1", 0644);         /* not a policy */
 	put("ondemand", "scaling_min_freq", "0", 0644);
 	setenv("CHARSIU_CPUFREQ_ROOT", root, 1);
+
+	/* first, before this process has installed anything: a child whose
+	 * SIGINT handler is its own (charsiu_run's Ctrl-C) keeps the hold */
+	{
+		pid_t pid = fork();
+		int st = 0;
+
+		if (pid == 0) {
+			struct cpuhold c = { 0 };
+			char got[24];
+			char p[400];
+
+			signal(SIGINT, own_int);
+			cpuhold_take(&c, 0);
+			raise(SIGINT);
+			snprintf(p, sizeof(p), "%s/policy0/scaling_min_freq", root);
+			cpuhold_read(p, got, sizeof(got));
+			_exit(strcmp(got, "2016000") ? 4 : 0);
+		}
+		waitpid(pid, &st, 0);
+		n++;
+		if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+			printf("FAIL a caller's SIGINT handler: the hold was given back (status %d)\n", st);
+			bad++;
+		}
+		/* that child exited without a give: put the minimum back by hand */
+		put("policy0", "scaling_min_freq", "408000", 0644);
+		put("policy4", "scaling_min_freq", "408000", 0644);
+	}
+
 
 	k = cpuhold_take(&h, 0);
 	n++;
@@ -128,6 +167,36 @@ int main(void)
 		expect("policy0", "408000", "given back after a partial take");
 	}
 
+	/*
+	 * A PROCESS THAT DIES HOLDING IT GIVES IT BACK: a child takes the hold
+	 * and is ended by SIGTERM (default action) and by SIGSEGV (a crash);
+	 * the parent then reads the old minimum.
+	 */
+	{
+		static const int sigs[] = { SIGTERM, SIGSEGV, SIGINT };
+		unsigned i;
+
+		for (i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) {
+			pid_t pid = fork();
+			int st = 0;
+
+			if (pid == 0) {
+				struct cpuhold c = { 0 };
+
+				cpuhold_take(&c, 0);
+				raise(sigs[i]);
+				_exit(3);
+			}
+			waitpid(pid, &st, 0);
+			n++;
+			if (!WIFSIGNALED(st) || WTERMSIG(st) != sigs[i]) {
+				printf("FAIL signal %d: child status %d\n", sigs[i], st);
+				bad++;
+			}
+			expect("policy0", "408000", "given back by a dying process");
+			expect("policy4", "408000", "given back by a dying process");
+		}
+	}
 	/* no tree at all: nothing taken, nothing printed as an error */
 	setenv("CHARSIU_CPUFREQ_ROOT", "/nonexistent-charsiu-cpufreq", 1);
 	n++;

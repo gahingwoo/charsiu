@@ -70,6 +70,8 @@ struct charsiu_act;
  */
 struct npu3588 *npu3588_open(void);
 void npu3588_close(struct npu3588 *r);
+/* 1: give the CPU and NPU clock holds back (a server between requests); 0: take them again */
+void npu3588_idle(struct npu3588 *r, int idle);
 /*
  * Two lines on stderr: calls, rows, tasks, refusals, time on the device; then
  * the jobs and tasks each core ran.

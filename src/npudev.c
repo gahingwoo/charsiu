@@ -2596,11 +2596,11 @@ static void qos_hold(struct charsiu_npu *g, int say)
 	}
 }
 
-/* CHARSIU_CPU_HOLD, see src/cpuhold.h; off unless asked for */
+/* CHARSIU_CPU_HOLD, see src/cpuhold.h; on unless CHARSIU_CPU_HOLD=0 */
 static void cpu_hold(struct charsiu_npu *g, int say)
 {
-	if (charsiu_env_flag("CHARSIU_CPU_HOLD", 0))
-		cpuhold_take(&g->cpuhold, say);
+	if (charsiu_env_flag("CHARSIU_CPU_HOLD", 1))
+		cpuhold_take(&g->cpuhold, say ? 1 + charsiu_diag() : 0);
 }
 
 static void cpu_release(struct charsiu_npu *g)

@@ -68,6 +68,9 @@
 #include "charsiu_llm.h"
 #include "charsiu_rk3588.h"
 #include "charsiu_npu3588.h"
+#ifndef CHARSIU_RK3588_SIM
+#include "cpuhold.h"
+#endif
 
 /*
  * CHARSIU_NPU3588_NEON=0: the scalar slice sums and dequant, for an A/B. The
@@ -309,7 +312,7 @@ struct npu3588 {
 	int prof;
 	double pt[6];
 	/*
-	 * CHARSIU_NPU3588_CPU_FRAC=f (default 0.35; 0 is off; 0 .. 1): a decode call's
+	 * CHARSIU_NPU3588_CPU_FRAC=f (default 0.35, 0.25 under W4; 0 is off; 0 .. 1): a decode call's
 	 * tensors give about f of every core's channels, in groups of 32, to
 	 * the CPU, which computes them on the pool between the submits and the
 	 * waits -- the time the A76s otherwise spend blocked on the fence.
@@ -505,6 +508,10 @@ struct npu3588 {
 	 */
 	char clk_path[160];
 	char clk_min[32];
+#ifndef CHARSIU_RK3588_SIM
+	/* CHARSIU_CPU_HOLD (default on): the CPU clocks, see src/cpuhold.h */
+	struct cpuhold cpuhold;
+#endif
 	long spin_us;
 	unsigned long rc_hits, rc_miss;
 	/* CHARSIU_NPU3588_FUSE: slabs given to the device by npu3588_flush and at a submit */
@@ -1106,6 +1113,16 @@ struct npu3588 *npu3588_open(void)
 	 * depend on the chunk.
 	 */
 	r->w4 = charsiu_env_flag("CHARSIU_NPU3588_W4", 0);
+	/*
+	 * THE CPU SHARE UNDER W4 IS 0.25, NOT 0.35: an int4 round reads half the
+	 * bytes, so the NPU's side of a decode call finishes sooner and the CPU
+	 * should take less of it. r491, TaishanPi 4M, Qwen3-0.6B W4 (the default
+	 * mix): 46.8-46.9 tok/s at 0.25 against 44.7-45.0 at 0.35, same text and
+	 * the same ppl fnv64; 0.45 loses 2%. 1.7B at 0.25 not yet measured. A
+	 * CHARSIU_NPU3588_CPU_FRAC the caller set wins.
+	 */
+	if (r->w4 && !getenv("CHARSIU_NPU3588_CPU_FRAC"))
+		r->cpu_frac = 0.25;
 	if (r->w4)
 		r->mmax = r->mmax / 2 / 2 * 2;
 #ifdef CHARSIU_RK3588_SIM
@@ -1156,6 +1173,8 @@ struct npu3588 *npu3588_open(void)
 		fprintf(stderr, "charsiu: NPU on, %u core%s\n",
 			r->ncores, r->ncores == 1 ? "" : "s");
 	clock_hold(r);
+	if (charsiu_env_flag("CHARSIU_CPU_HOLD", 1))
+		cpuhold_take(&r->cpuhold, 1 + charsiu_diag());
 #endif
 	if (!charsiu_diag())
 		return r;
@@ -1183,12 +1202,34 @@ struct npu3588 *npu3588_open(void)
 	return r;
 }
 
+/*
+ * A server sits at accept() between requests: the CPU and NPU clock holds
+ * are for a request, not for the process (charsiu_npu_idle on the RK3576).
+ */
+void npu3588_idle(struct npu3588 *r, int idle)
+{
+	if (!r)
+		return;
+	(void)idle;
+#ifndef CHARSIU_RK3588_SIM
+	if (idle) {
+		clock_release(r);
+		cpuhold_give(&r->cpuhold);
+	} else {
+		clock_hold(r);
+		if (charsiu_env_flag("CHARSIU_CPU_HOLD", 1))
+			cpuhold_take(&r->cpuhold, 0);
+	}
+#endif
+}
+
 void npu3588_close(struct npu3588 *r)
 {
 	if (!r)
 		return;
 #ifndef CHARSIU_RK3588_SIM
 	clock_release(r);
+	cpuhold_give(&r->cpuhold);
 #endif
 	for (unsigned i = 0; i < r->ne; i++) {
 		for (unsigned c = 0; c < r->ncores; c++)
