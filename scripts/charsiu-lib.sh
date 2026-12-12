@@ -186,6 +186,27 @@ current_model() { ini_get model path; }
 # order every other tool uses, and --show now names anything it deferred to.
 #
 # Appends to the caller's $E, and names what it skipped in $INHERITED.
+# The SoC, as src/device.c's charsiu_soc_detect reads it: the compatible of a
+# core bound to rocket, else the machine's; CHARSIU_SOC overrides and
+# CHARSIU_SOC_ROOT is the test hook. Prints rk3576, rk3588, other or nothing.
+charsiu_soc() {
+	if [ -n "${CHARSIU_SOC:-}" ]; then echo "$CHARSIU_SOC"; return; fi
+	_r="${CHARSIU_SOC_ROOT:-}"
+	for _c in "$_r"/sys/bus/platform/drivers/rocket/*/of_node/compatible; do
+		[ -r "$_c" ] || continue
+		_s=$(tr '\0' '\n' < "$_c" | sed -n 's/^rockchip,\(rk35[0-9]*\)-rknn-core$/\1/p' | head -1)
+		echo "${_s:-other}"; return
+	done
+	[ -r "$_r/proc/device-tree/compatible" ] || return 0
+	for _e in $(tr '\0' ' ' < "$_r/proc/device-tree/compatible"); do
+		case "$_e" in
+		rockchip,rk3576) echo rk3576; return ;;
+		rockchip,rk3588|rockchip,rk3588s) echo rk3588; return ;;
+		esac
+	done
+	echo other
+}
+
 env_default() {
 	eval "_set=\${$1+yes}"
 	if [ "${_set:-}" = yes ]; then

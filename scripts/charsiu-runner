@@ -174,10 +174,9 @@ case "$NPU" in
 yes|1|true|on)
 	env_default CHARSIU_NPU 1
 	env_default CHARSIU_NPU_QUANT 1
-	# THE RK3588 HAS NO INT4: its backend is w8a8 on three cores, and
-	# W4V=1 there is refused, which sent every decode to the CPU while
-	# the board numbers were taken with W4V=0 and three cores.
-	if tr -d '\0' < /proc/device-tree/compatible 2>/dev/null | grep -q 'rockchip,rk3588'; then
+	if [ "$(charsiu_soc)" = rk3588 ]; then
+		# The RK3588 backend is w8a8 and refuses int4; three cores were
+		# exact on a TaishanPi 4M and faster than one (docs/rk3588-day-one.md).
 		env_default CHARSIU_NPU_W4V 0
 		env_default CHARSIU_NPU3588_CORES 3
 	else
@@ -341,6 +340,25 @@ if [ "$BENCH" = 1 ]; then
 	esac
 	printf '\n'
 	exit 0
+fi
+
+# A CONVERSATION SAMPLES. Greedy decoding loops: on a TaishanPi 3M,
+# Qwen3-0.6B int4 answered "Hi" with "introducing myself" sixteen times,
+# and Qwen3's own model card says not to decode it greedily for exactly
+# that reason (it recommends temperature 0.7, top_p 0.8 without thinking).
+# So a chat turn -- interactive or a one-shot question, which both carry
+# the chat template -- samples at [run] temperature / top_p (0.7 / 0.8)
+# unless the command names --temp. --temp 0 is greedy again, and only
+# greedy speculates, so it is also the fast mode. A completion (-p
+# without the chat template) and every script stay greedy.
+_chat=0
+[ "$INTERACTIVE" = 1 ] && _chat=1
+case " $* " in *" --chat "*) _chat=1 ;; esac
+case " $* " in *" --temp "*) _chat=0 ;; esac
+if [ "$_chat" = 1 ]; then
+	TEMP=$(ini_get run temperature); : "${TEMP:=0.7}"
+	TOPP=$(ini_get run top_p);       : "${TOPP:=0.8}"
+	set -- "$@" --temp "$TEMP" --top-p "$TOPP"
 fi
 
 if [ "$SHOW" = 1 ]; then

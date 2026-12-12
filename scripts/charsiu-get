@@ -139,21 +139,81 @@ fetcher() {
 
 # GET url outfile. Resumable, because a gigabyte over a board's link is not
 # a single uninterrupted event.
+#
+# A CONNECTION THAT STOPS DELIVERING NEVER ENDS BY ITSELF. curl's --retry
+# fires on an error, and a transfer that hangs with the socket still open is
+# not one, so `charsiu pull` sat at the same megabyte for good after a Wi-Fi
+# blip. Each attempt now gives up below CHARSIU_STALL_BPS (1024) bytes a
+# second for CHARSIU_STALL_SECS (30) seconds, and the loop here resumes it
+# with a range request. A stall and a dropped or refused connection are
+# the same to it: it keeps going until no new byte has arrived for
+# CHARSIU_GET_GIVEUP_SECS (300) seconds, waiting 1, 2, 4, ... seconds
+# between attempts, at most CHARSIU_GET_BACKOFF_SECS (20). Giving up after
+# 5 attempts in a row with nothing new, about a minute, ended a pull on a
+# home network that dropped out for longer.
+#
+# NOT curl --retry: curl's own retry throws away what the failed attempt
+# wrote and starts that attempt over, so a stall at 600 MB of a resumed
+# download cost the whole 600 MB again.
 get_url() {
+	_gu_tool=$(fetcher)
+	[ -n "$_gu_tool" ] || die "neither curl nor wget is installed"
 	# a progress bar on a terminal, silence in a log. curl's default meter
 	# redraws with \r and a captured log turns into one unreadable line.
-	if [ -t 2 ]; then P="--progress-bar"; else P="-sS"; fi
-	case "$(fetcher)" in
-	curl) curl -fL $P --retry 3 --connect-timeout 15 -C - -o "$2" "$1" ;;
-	wget) if [ -t 2 ]; then wget -c -O "$2" "$1"; else wget -q -c -O "$2" "$1"; fi ;;
-	*)    die "neither curl nor wget is installed" ;;
-	esac
+	if [ -t 2 ]; then _gu_p="--progress-bar"; _gu_q=""; else _gu_p="-sS"; _gu_q="-q"; fi
+	# GNU wget has a read timeout of its own; busybox wget has only -T,
+	# which is the same thing there.
+	_gu_gnu=0
+	if [ "$_gu_tool" = wget ] && wget --version 2>/dev/null | grep -q 'GNU Wget'; then _gu_gnu=1; fi
+	_gu_secs=${CHARSIU_STALL_SECS:-30}
+	_gu_dry=0; _gu_try=1
+	_gu_prev=$(file_bytes "$2")
+	_gu_giveup=${CHARSIU_GET_GIVEUP_SECS:-300}; _gu_cap=${CHARSIU_GET_BACKOFF_SECS:-20}
+	_gu_since=$(date +%s)
+	while :; do
+		_gu_rc=0
+		case "$_gu_tool" in
+		curl) curl -fL $_gu_p --connect-timeout 15 \
+			--speed-limit "${CHARSIU_STALL_BPS:-1024}" --speed-time "$_gu_secs" \
+			-C - -o "$2" "$1" || _gu_rc=$? ;;
+		wget) if [ "$_gu_gnu" = 1 ]; then
+			wget $_gu_q -c --connect-timeout=15 --read-timeout="$_gu_secs" --tries=1 \
+				-O "$2" "$1" || _gu_rc=$?
+		      else
+			wget $_gu_q -c -T "$_gu_secs" -O "$2" "$1" || _gu_rc=$?
+		      fi ;;
+		esac
+		[ "$_gu_rc" = 0 ] && return 0
+		# only what a retry can mend: a 404 does not get better
+		case "$_gu_tool:$_gu_rc" in
+		curl:5|curl:6|curl:7|curl:16|curl:18|curl:28|curl:35|curl:52|curl:55|curl:56|curl:92) ;;
+		wget:4) ;;
+		wget:*) [ "$_gu_gnu" = 1 ] && return "$_gu_rc" ;;
+		*) return "$_gu_rc" ;;
+		esac
+		_gu_now=$(file_bytes "$2")
+		if [ "$_gu_now" -gt "$_gu_prev" ]; then _gu_dry=0; _gu_since=$(date +%s); else _gu_dry=$((_gu_dry + 1)); fi
+		_gu_prev=$_gu_now
+		_gu_wait=1; _gu_i=1
+		while [ "$_gu_i" -lt "$_gu_dry" ] && [ "$_gu_wait" -lt "$_gu_cap" ]; do _gu_wait=$((_gu_wait * 2)); _gu_i=$((_gu_i + 1)); done
+		[ "$_gu_wait" -gt "$_gu_cap" ] && _gu_wait=$_gu_cap
+		_gu_idle=$(( $(date +%s) - _gu_since ))
+		if [ $((_gu_idle + _gu_wait)) -ge "$_gu_giveup" ]; then
+			say "nothing new for $_gu_idle s ($_gu_tool $_gu_rc): giving up" >&2
+			return "$_gu_rc"
+		fi
+		_gu_try=$((_gu_try + 1))
+		if [ "$_gu_rc" = 28 ] || [ "$_gu_tool" = wget ]; then _gu_why="connection stalled"
+		else _gu_why="connection dropped ($_gu_tool $_gu_rc)"; fi
+		say "$_gu_why, resuming at $((_gu_now / 1048576)) MB in $_gu_wait s (attempt $_gu_try, nothing new for $_gu_idle s of $_gu_giveup)" >&2
+		sleep "$_gu_wait"
+	done
 }
 
 api() {
 	case "$(fetcher)" in
-	curl) curl -fsL --connect-timeout 15 "$1" ;;
-	wget) wget -qO- "$1" ;;
+	curl) curl -fsL --connect-timeout 15 --max-time 120 "$1" ;;
+	wget) wget -qO- -T 30 "$1" ;;
 	*)    die "neither curl nor wget is installed" ;;
 	esac
 }

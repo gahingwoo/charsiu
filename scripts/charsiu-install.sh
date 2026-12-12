@@ -423,18 +423,71 @@ would() {
   $*"
 }
 
+# fetch URL OUT, resuming. The same loop as charsiu-get's get_url, written
+# out again because this script runs piped into sh with no library beside
+# it: each attempt gives up below 1 KB/s for 30 s (a connection that stops
+# delivering never ends by itself), the next one resumes with a range
+# request, and CHARSIU_GET_GIVEUP_SECS (300) seconds with nothing new end
+# it, waiting at most CHARSIU_GET_BACKOFF_SECS (20) between attempts.
+fetch_size() {
+	[ -f "$1" ] || { echo 0; return; }
+	_fs=$(stat -c %s "$1" 2>/dev/null) || _fs=$(ls -ln "$1" 2>/dev/null | awk 'NR==1 {print $5}')
+	case "$_fs" in ''|*[!0-9]*) _fs=0 ;; esac
+	echo "$_fs"
+}
+fetch_tool() {
+	command -v curl >/dev/null 2>&1 && { echo curl; return; }
+	command -v wget >/dev/null 2>&1 && { echo wget; return; }
+	echo ""
+}
 fetch() {  # fetch URL OUT
-	if command -v curl >/dev/null 2>&1; then
-		curl -fL --retry 3 --connect-timeout 15 -C - -o "$2" "$1"
-	elif command -v wget >/dev/null 2>&1; then
-		wget -q -c -O "$2" "$1"
-	else
-		return 1
-	fi
+	_ft=$(fetch_tool)
+	[ -n "$_ft" ] || return 1
+	_fgnu=0
+	if [ "$_ft" = wget ] && wget --version 2>/dev/null | grep -q 'GNU Wget'; then _fgnu=1; fi
+	_fsecs=${CHARSIU_STALL_SECS:-30}
+	_fdry=0; _ftry=1
+	_fprev=$(fetch_size "$2")
+	_fgiveup=${CHARSIU_GET_GIVEUP_SECS:-300}; _fcap=${CHARSIU_GET_BACKOFF_SECS:-20}
+	_fsince=$(date +%s)
+	while :; do
+		_frc=0
+		if [ "$_ft" = curl ]; then
+			curl -fL --connect-timeout 15 --speed-limit "${CHARSIU_STALL_BPS:-1024}" \
+				--speed-time "$_fsecs" -C - -o "$2" "$1" || _frc=$?
+		elif [ "$_fgnu" = 1 ]; then
+			wget -q -c --connect-timeout=15 --read-timeout="$_fsecs" --tries=1 -O "$2" "$1" || _frc=$?
+		else
+			wget -q -c -T "$_fsecs" -O "$2" "$1" || _frc=$?
+		fi
+		[ "$_frc" = 0 ] && return 0
+		case "$_ft:$_frc" in
+		curl:5|curl:6|curl:7|curl:16|curl:18|curl:28|curl:35|curl:52|curl:55|curl:56|curl:92) ;;
+		wget:4) ;;
+		wget:*) [ "$_fgnu" = 1 ] && return "$_frc" ;;
+		*) return "$_frc" ;;
+		esac
+		_fnow=$(fetch_size "$2")
+		if [ "$_fnow" -gt "$_fprev" ]; then _fdry=0; _fsince=$(date +%s); else _fdry=$((_fdry + 1)); fi
+		_fprev=$_fnow
+		_fwait=1; _fi=1
+		while [ "$_fi" -lt "$_fdry" ] && [ "$_fwait" -lt "$_fcap" ]; do _fwait=$((_fwait * 2)); _fi=$((_fi + 1)); done
+		[ "$_fwait" -gt "$_fcap" ] && _fwait=$_fcap
+		_fidle=$(( $(date +%s) - _fsince ))
+		if [ $((_fidle + _fwait)) -ge "$_fgiveup" ]; then
+			echo "  nothing new for $_fidle s ($_ft $_frc): giving up" >&2
+			return "$_frc"
+		fi
+		_ftry=$((_ftry + 1))
+		if [ "$_frc" = 28 ] || [ "$_ft" = wget ]; then _fwhy="connection stalled"
+		else _fwhy="connection dropped ($_ft $_frc)"; fi
+		echo "  $_fwhy, resuming at $((_fnow / 1048576)) MB in $_fwait s (attempt $_ftry)" >&2
+		sleep "$_fwait"
+	done
 }
 api() {
-	if command -v curl >/dev/null 2>&1; then curl -fsL --connect-timeout 15 "$1"
-	elif command -v wget >/dev/null 2>&1; then wget -qO- "$1"
+	if command -v curl >/dev/null 2>&1; then curl -fsL --connect-timeout 15 --max-time 120 "$1"
+	elif command -v wget >/dev/null 2>&1; then wget -qO- -T 30 "$1"
 	else return 1; fi
 }
 

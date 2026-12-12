@@ -1,0 +1,30 @@
+name: Scripts
+
+# The shell side that needs no board: tests/get_stall.sh runs charsiu-get's
+# and the installer's downloader against a server that stalls on purpose,
+# with curl, GNU wget and busybox wget.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  get-stall:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      # The Ubuntu mirror has gone 503 under this step; three tries, and
+      # without busybox the test runs the curl and GNU wget legs and says so.
+      - name: busybox, for its wget
+        run: |
+          for i in 1 2 3; do
+            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends busybox && exit 0
+            sleep 20
+          done
+          echo "::warning::busybox did not install; the busybox wget leg is skipped"
+      - name: A stalled download is resumed
+        run: sh tests/get_stall.sh
