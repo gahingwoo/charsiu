@@ -161,7 +161,10 @@ BAD
 rec_names() {
 	case "$1" in
 	rk3588) echo "qwen3-0.6b-q8 llama3.2-1b-q8 qwen3-1.7b-q8" ;;
-	rk3576) echo "qwen3-0.6b-q8 llama3.2-1b-q8 qwen3-1.7b-q8" ;;
+	# Qwen3-1.7B first on the RK3576, so the wizard's top row: it passed
+	# tests/chat_quality.sh 30/30 there with its step table (r481), where the
+	# 0.6B, table and all, missed 4 of 30 answers. The 0.6B stays, the fast one.
+	rk3576) echo "qwen3-1.7b-q8 qwen3-0.6b-q8 llama3.2-1b-q8" ;;
 	*)      echo "" ;;
 	esac
 }
@@ -720,8 +723,9 @@ ZOOEOF
 	case "$SOC" in
 	rk3588) _why="On an RK3588 the q8 files give the NPU better weights than the
 q4 ones, at the same speed." ;;
-	rk3576) _why="On an RK3576 the q8 files give the NPU better weights than the
-q4 ones, at the same speed; a board short of memory gets the q4 instead." ;;
+	rk3576) _why="On an RK3576 the 1.7B answers best in a chat; the 0.6B is the
+fast one. The q8 files give the NPU better weights than the q4 ones, at the
+same speed; a board short of memory gets the q4 instead." ;;
 	*)      _why="charsiu runs on the CPU here, so nothing is marked." ;;
 	esac
 	sel=$(ui_menu "Which model?   ($(board_line))

@@ -188,6 +188,14 @@ CHARSIU_SOC=rk3588 CHARSIU_RAM_MB=3000 sh "$G" | grep -q '^  qwen3-1.7b-q4 .*\[m
 	|| fail "an rk3588 q4 row was not sized at 2.75x"
 first=$(echo "" | CHARSIU_SOC=rk3588 CHARSIU_RAM_MB=7800 sh "$G" --wizard 2>&1 | sed -n 's/^ *1) \([^ ]*\) .*/\1/p')
 [ "$first" = qwen3-0.6b-q8 ] || fail "the wizard's first row on an rk3588 is $first"
+# THE WIZARD'S TOP ROW ON AN RK3576 IS THE 1.7B: it is the one that passed the
+# chat check there (r481); the 0.6B comes second
+w=$(printf 'q\n' | CHARSIU_PLAIN=1 CHARSIU_SOC=rk3576 CHARSIU_RAM_MB=3900 \
+	CHARSIU_MODELS="$T/nomodels" timeout 10 sh "$G" --wizard 2>&1 | grep '^   1) ')
+case "$w" in *qwen3-1.7b-q8*) ;; *) fail "rk3576 wizard top row: $w" ;; esac
+w=$(printf 'q\n' | CHARSIU_PLAIN=1 CHARSIU_SOC=rk3576 CHARSIU_RAM_MB=2800 \
+	CHARSIU_MODELS="$T/nomodels" timeout 10 sh "$G" --wizard 2>&1 | grep '^   1) ')
+case "$w" in *qwen3-1.7b-q4*) ;; *) fail "rk3576 3 GB wizard top row: $w" ;; esac
 echo "ok  recommendations: q8 on rk3588, q8 on rk3576 too (with its step table), q4 when RAM is short, never the 0.6B q4 on rk3576"
 
 echo "GET_MODELS PASS"
