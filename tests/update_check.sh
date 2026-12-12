@@ -48,6 +48,17 @@ rm -f "$T/api/commits/stable"
 o=$(uc --refresh 2>&1); rc=$?
 [ "$rc" = 0 ] && [ -z "$o" ] && ok "offline is silent" || bad "offline rc=$rc out=$o"
 grep -q "$NEW" "$T/home/.charsiu/update-check" && ok "and keeps the last answer" || bad "offline lost the cache"
+# ... and records that it asked, so the next run does not ask again: a
+# failure that cached nothing forked a 15 s request on every run (the cache
+# is put back afterwards, for the checks below)
+cp "$T/home/.charsiu/update-check" "$T/cache.keep"
+NOW=1100000 uc --refresh
+grep -q "^checked 1100000" "$T/home/.charsiu/update-check" && grep -q "$NEW" "$T/home/.charsiu/update-check" \
+	&& ok "a failed check records its time and keeps the answer" || bad "failed check: $(cat "$T/home/.charsiu/update-check")"
+o=$(NOW=1100100 uc --kick 2>&1; sleep 1; cat "$T/home/.charsiu/update-check")
+case "$o" in *"checked 1100000"*) ok "and is not asked again the same day" ;; *) bad "asked again: $o" ;; esac
+
+cp "$T/cache.keep" "$T/home/.charsiu/update-check"
 
 # a dirty install is not asked about, and not told
 echo "v0.2.0-119-g98b403af8de0-dirty" > "$T/COMMIT"
