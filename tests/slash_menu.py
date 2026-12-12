@@ -683,7 +683,12 @@ def part_two(build, model, show=False):
     p = Pty([run, a, "-i", "-c", "512", "-t", "3"], 80, 24, env)
     p.wait_for("> ", 120)
     p.settle()
-    p.send("Write a long story about a lighthouse keeper and the sea.\r")
+    # settle=False: settle() waits for 0.15 s of quiet, which a streaming
+    # reply never gives, so it took its whole 5 s limit and the Ctrl-C
+    # landed at 7 s -- after the end of the reply on a desk that fills the
+    # 512 positions in 6 s
+    p.send("Write a long story about a lighthouse keeper and the sea.\r",
+           settle=False)
     p.wait_for("Write a long story", 10)
     time.sleep(2.0)
     p.send("\x03", settle=False)
