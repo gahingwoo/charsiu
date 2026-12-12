@@ -33,13 +33,19 @@ Qwen3-0.6B-Q8_0 (ggml-org), long.txt, -n 128, CPU reference
 
 | arm | ppl (128 tok) | logits fnv64 |
 |---|---|---|
-| no rotation | see rot_off below | |
+| no rotation | 58.1099 | 6f8f83d042e3a583 |
 | ROT=64 | 76.9185 | fb4ff81a807b417d |
 | ROT=1024 | 57.1008 | 028cf9393dd55dc3 |
 
-The two rotated arms differ from each other, and from the control, so the
-rotation now takes effect. Whether it HELPS needs the control at the same
-length, and then the 512-token runs.
+All three hashes differ, so the rotation now takes effect. At this length
+it does NOT help much: ROT=1024 is -1.7% (within what one 128-token passage
+can resolve), and ROT=64 is +32% worse. A plain Hadamard on top of
+round-to-nearest with group-1024 scales is not the lever on its own. The
+512-token, three-corpus runs decide it. If it stays flat, move to lever 2
+(ACLIP/GPTQ) and lever 3 (INT8_LAYERS) and treat rotation as an add-on to
+those. One more thing to check: the -8 end of the int4 grid (d = vmax/-8).
+A rotated row is near-Gaussian, so CHARSIU_NPU_W4_SYM=1 (amax/7) may suit it
+better.
 
 ## Still open
 
