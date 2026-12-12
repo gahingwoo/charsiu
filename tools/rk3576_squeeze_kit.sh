@@ -32,7 +32,8 @@
 #      148 tokens, so the decode and prompt budgets in the notes become
 #      measured. Not timed against anything.
 #   E  the clock and rail as the board has them, read back (no change made).
-#   F  r484's long-context repeat failure, bisected: the 1754-token prompt
+#   F  r484's long-context repeat failure, bisected (CHARSIU_ATTN_NPU_MAX=0 so
+#      the fp16 path is on as it was in r484/r487): the 1754-token prompt
 #      (r484's own builder over ~/charsiu-longctx-kit/corpus.txt), -n 64,
 #      -c 4400, --spec 0, Qwen3-0.6B Q8_0 + table, REPS_F (3) interleaved
 #      reps of: C0 CPU only (CHARSIU_NPU=0), N1 NPU default, T1 NPU with
@@ -48,6 +49,20 @@
 #      fp16 jobs refused, rows never written, groups abandoned, the NPU
 #      retired, rows that fell back. The arm whose hash repeats is the side
 #      that does not vary.
+#   G  (after r487: F showed only CHARSIU_ATTN_NPU=0 repeats) the fp16
+#      attention itself, checked: CHARSIU_ATTN_NPU_CHECK=2 on one layer
+#      (CHECK_LAYERS, default "14 0") of the 1788-token prompt, -n 1, REPS_G
+#      (3) runs each. Every chunk prints: the NPU run twice on the same inputs
+#      (cells that differ), the gap to a CPU emulation of the fp16 path (max,
+#      rms, cells over 1e-2 of their row, the worst cell), non-finite cells,
+#      and the fp32 CPU arm's gap to the same emulation (the yardstick: about
+#      1e-3 of |v| on the desk). A wrong word shows as an emulation gap far
+#      above the yardstick; nondeterminism as a "rep" count or as lines that
+#      change between runs.
+#   H  the length boundary: r484 repeated at 878 tokens (V surface rung 1024)
+#      and not at 1754 (rung 2048). Prompts of about 990 and 1100 tokens
+#      straddle the rung, REPS_G runs each, NPU default, -n 64: whichever
+#      repeats says whether the rung is the line.
 #
 # Nothing here changes the governor, the NPU clock or the rail. Knobs read:
 #   M17, M06 model paths; COOL_C (65) and COOL_MAX_S (240) the gate; REPS (3).
@@ -62,7 +77,8 @@ T06=$K/Qwen3-0.6B-Q8_0.gguf.aclip
 COOL_C=${COOL_C:-65}
 COOL_MAX_S=${COOL_MAX_S:-240}
 REPS=${REPS:-3}
-PARTS=${PARTS:-"E F A B C D"}
+PARTS=${PARTS:-"G H E F A B C D"}
+REPS_G=${REPS_G:-3}
 REPS_F=${REPS_F:-3}
 W=${W:-$HOME/r76-squeeze-out}
 mkdir -p "$W"
@@ -127,6 +143,39 @@ E)
 	done
 	grep -h . /sys/class/devfreq/*/cur_freq 2>/dev/null | head -3 | sed 's/^/devfreq cur /'
 	;;
+G)
+	LC=${LC:-$HOME/charsiu-longctx-kit/corpus.txt}
+	[ -r "$LC" ] || LC=$K/long.txt
+	PF=$W/p1754.txt
+	awk -v w=$((2048 * 3 / 4)) 'BEGIN{RS="[ \t\n]+"} {a[n++]=$0} END{for(i=0;i<w;i++) printf "%s ", a[i%n]; print ""}' "$LC" > "$PF"
+	echo "== G: fp16 attention check, prompt $(md5sum "$PF" | cut -c1-8), layers ${CHECK_LAYERS:-14 0}, $REPS_G runs"
+	for r in $(seq "$REPS_G"); do
+		for L in ${CHECK_LAYERS:-14 0}; do
+			cool
+			t0=$(tmax)
+			env $BASE CHARSIU_ATTN_NPU_MAX=0 CHARSIU_ATTN_NPU_CHECK=2 CHARSIU_ATTN_NPU_CHECK_LAYER=$L CHARSIU_NPU_W4_ACLIP="$T06" CHARSIU_KV16=0 CHARSIU_CPU_HOLD=0 CHARSIU_NPU_INT8_LAYERS= \
+				"$RUN" "$M06" -f "$PF" -n 1 -t 4 -c 4400 --spec 0 --temp 0 > "$W/o.txt" 2> "$W/G.L$L.r$r.err"
+			echo "G.r$r L$L rc=$? T ${t0}->$(tmax)C"
+			grep 'attn check' "$W/G.L$L.r$r.err" | sed 's/^charsiu: //'
+		done
+	done
+	;;
+H)
+	LC=${LC:-$HOME/charsiu-longctx-kit/corpus.txt}
+	[ -r "$LC" ] || LC=$K/long.txt
+	echo "== H: the rung boundary, NPU default, $REPS_G runs"
+	for r in $(seq "$REPS_G"); do
+		for wds in 870 965; do
+			PF=$W/pw$wds.txt
+			awk -v w=$wds 'BEGIN{RS="[ \t\n]+"} {a[n++]=$0} END{for(i=0;i<w;i++) printf "%s ", a[i%n]; print ""}' "$LC" > "$PF"
+			cool
+			t0=$(tmax)
+			env $BASE CHARSIU_ATTN_NPU_MAX=0 CHARSIU_NPU_W4_ACLIP="$T06" CHARSIU_KV16=0 CHARSIU_CPU_HOLD=0 CHARSIU_NPU_INT8_LAYERS= \
+				"$RUN" "$M06" -f "$PF" -n 64 -t 4 -c 4400 --spec 0 --temp 0 > "$W/o.txt" 2> "$W/H.w$wds.r$r.err"
+			echo "H.r$r words$wds rc=$? text $(sed '/^\[load/,$d' "$W/o.txt" | sha256sum | cut -c1-8) $(grep -o 'prompt [0-9]* tok in [0-9]* ms\|gen [0-9]* tok in [0-9]* ms, [0-9.]* tok/s\|peak [0-9]* MB' "$W/o.txt" | tr '\n' ' ')| T ${t0}->$(tmax)C | $(grep -o 'V surface ladder[^)]*)' "$W/H.w$wds.r$r.err" | head -1)"
+		done
+	done
+	;;
 F)
 	LC=${LC:-$HOME/charsiu-longctx-kit/corpus.txt}
 	[ -r "$LC" ] || LC=$K/long.txt
@@ -145,7 +194,7 @@ F)
 			esac
 			cool
 			t0=$(tmax)
-			env $BASE $e CHARSIU_NPU_W4_ACLIP="$T06" CHARSIU_KV16=0 CHARSIU_CPU_HOLD=0 CHARSIU_NPU_INT8_LAYERS= \
+			env $BASE CHARSIU_ATTN_NPU_MAX=0 $e CHARSIU_NPU_W4_ACLIP="$T06" CHARSIU_KV16=0 CHARSIU_CPU_HOLD=0 CHARSIU_NPU_INT8_LAYERS= \
 				"$RUN" "$M06" -f "$PF" -n 64 -t $t -c 4400 --spec 0 --temp 0 > "$W/o.txt" 2> "$W/F.$a.r$r.err"
 			rc=$?
 			E2=$W/F.$a.r$r.err
