@@ -337,9 +337,11 @@ static void wcache_setup(unsigned bits, uint64_t grp)
 	 * safe the moment they do not, so a mixed model does not use the cache
 	 * at all rather than use it carefully.
 	 */
-	if (getenv("CHARSIU_NPU_INT8_LAYERS") || getenv("CHARSIU_NPU_W4_ONLY")) {
+	if (getenv("CHARSIU_NPU_INT8_LAYERS") || getenv("CHARSIU_NPU_W4_ONLY") ||
+	    getenv("CHARSIU_NPU_ROT")) {
 		fprintf(stderr, "charsiu: the weight cache is off -- this model "
-			"mixes widths and the cache header describes one\n");
+			"mixes widths or rotates K, and the cache header "
+			"describes neither\n");
 		return;
 	}
 
@@ -514,6 +516,65 @@ struct qrows {
 	double se, sw;
 };
 
+/*
+ * CHARSIU_NPU_ROT=B: A CALIBRATION-FREE ROTATION OF K, int4 tensors only, on
+ * the CPU reference (no device path reads it; the RK3588 backend refuses
+ * int4 and the RK3576 one never sees t->rot set without this variable).
+ *
+ * y = W x = (W H)(H^T x) for any orthonormal H. With H block diagonal, each
+ * block a B x B Hadamard scaled by 1 / sqrt(B) (symmetric, its own inverse),
+ * a weight row's outliers are spread over the block before it is quantised
+ * to int4, and the activation's before it is quantised to int8. A block
+ * never crosses a quantisation group, so a K slice of the group's width is
+ * still a whole number of blocks and the slices stay independent: the block
+ * is B where B divides the group and K, else rotation is off for the
+ * tensor. The idea is QuaRot/QQQ's (an AGPL project runs its W4A8 on a
+ * checkpoint rotated offline); this is a load-time, per-tensor version of
+ * it, written here, with no calibration and no change to the model file.
+ */
+static unsigned rot_block(uint64_t k, uint64_t grp)
+{
+	static long b = -1;
+
+	if (b < 0) {
+		const char *e = getenv("CHARSIU_NPU_ROT");
+
+		b = e ? atol(e) : 0;
+		if (b < 2 || (b & (b - 1)))
+			b = 0;
+		/* THE CPU REFERENCE ONLY, AND ONLY ITS w4a8 ARM: no device path
+		 * rotates the activation, and the A16 loop reads a->f as it is */
+		if (b && (charsiu_env_flag("CHARSIU_NPU", 1) ||
+			  charsiu_env_flag("CHARSIU_NPU_A16", 0))) {
+			fprintf(stderr, "charsiu: CHARSIU_NPU_ROT is the CPU reference's "
+				"w4a8 only (CHARSIU_NPU=0, no CHARSIU_NPU_A16); off\n");
+			b = 0;
+		}
+	}
+	return b && grp % (uint64_t)b == 0 && k % (uint64_t)b == 0 ? (unsigned)b : 0;
+}
+
+/* x[0 .. n) through n / b orthonormal Hadamard blocks of b, in place */
+static void rot_apply(float *x, uint64_t n, unsigned b)
+{
+	const float s = 1.0f / sqrtf((float)b);
+
+	for (uint64_t o = 0; o < n; o += b) {
+		float *v = x + o;
+
+		for (unsigned h = 1; h < b; h <<= 1)
+			for (unsigned i = 0; i < b; i += 2 * h)
+				for (unsigned j = i; j < i + h; j++) {
+					float a = v[j], c = v[j + h];
+
+					v[j] = a + c;
+					v[j + h] = a - c;
+				}
+		for (unsigned i = 0; i < b; i++)
+			v[i] *= s;
+	}
+}
+
 static void quant_rows(void *vc, uint64_t r0, uint64_t nr)
 {
 	struct qrows *c = vc;
@@ -543,6 +604,8 @@ static void quant_rows(void *vc, uint64_t r0, uint64_t nr)
 		if (t->kscale)
 			for (uint64_t i = 0; i < k; i++)
 				row[i] /= t->kscale[i];
+		if (t->rot)
+			rot_apply(row, k, t->rot);
 #if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
 		/*
 		 * EIGHT BITS, ONE SCALE A ROW, NO DIAGNOSTIC: the RK3588's every
@@ -835,6 +898,7 @@ int npu_tensor_build(struct npu_tensor *t, const struct gguf_tensor *w)
 	 */
 	t->kscale = NULL;
 	t->kshash = 0;
+	t->rot = 0;
 
 	/*
 	 * THE ACCURACY QUESTION int4 HAS TO ANSWER BEFORE IT IS WORTH WIRING
@@ -1210,6 +1274,13 @@ int npu_tensor_build(struct npu_tensor *t, const struct gguf_tensor *w)
 	t->kgroup = grp;
 	/* the width is this tensor's, decided by its own bits */
 	t->packed = (bits == 4);
+	/*
+	 * HERE AND NOT WITH grp ABOVE: the memset a few lines up clears every
+	 * field, and the first version of CHARSIU_NPU_ROT set t->rot before it,
+	 * so the weights were never rotated and the arm read equal to the
+	 * control to the last digit.
+	 */
+	t->rot = bits == 4 ? rot_block(k, grp) : 0;
 	t->q = malloc((size_t)n * npu_q_stride_t(t));
 	t->scale = malloc((size_t)n * ngrp * sizeof(float));
 	t->wsum = malloc((size_t)n * sizeof(int32_t));
@@ -1789,26 +1860,31 @@ void npu_matvec(const struct npu_tensor *t, const struct charsiu_act *a,
 
 	if (getenv("CHARSIU_CALIB") && row0 == 0)
 		npu_calib_note((struct npu_tensor *)t, a);
-	if (t->kscale) {
+	if (t->kscale || t->rot) {
 		int8_t *tmp = malloc((size_t)t->k);
+		float *xf = malloc((size_t)t->k * sizeof(float));
 		float amax = 0.0f;
 
-		if (!tmp)
+		if (!tmp || !xf) {
+			free(tmp);
+			free(xf);
 			return;
-		for (uint64_t i = 0; i < t->k; i++) {
-			float v = a->f[i] * t->kscale[i];
-
-			if (fabsf(v) > amax) amax = fabsf(v);
 		}
+		for (uint64_t i = 0; i < t->k; i++)
+			xf[i] = t->kscale ? a->f[i] * t->kscale[i] : a->f[i];
+		if (t->rot)
+			rot_apply(xf, t->k, t->rot);
+		for (uint64_t i = 0; i < t->k; i++)
+			if (fabsf(xf[i]) > amax) amax = fabsf(xf[i]);
 		ad = amax / 127.0f;
 		for (uint64_t i = 0; i < t->k; i++) {
-			int v = (int)lrintf(a->f[i] * t->kscale[i]
-					    / (ad != 0.0f ? ad : 1.0f));
+			int v = (int)lrintf(xf[i] / (ad != 0.0f ? ad : 1.0f));
 
 			if (v > 127) v = 127;
 			if (v < -127) v = -127;
 			tmp[i] = (int8_t)v;
 		}
+		free(xf);
 		aq = tmp;
 		free_after = tmp;
 	}
