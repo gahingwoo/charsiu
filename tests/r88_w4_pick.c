@@ -114,6 +114,29 @@ int main(void)
 	want("knob 1 beats CHARSIU_NPU_W4V=0", OTHER, NULL, 1, 1, 0, NULL);
 	clear();
 
+	/* the RK3576's half of the same table: the 0.6B's mix, nobody else's */
+	{
+		const char *m = charsiu_r76_int8_default(Q06);
+
+		if (!m || strcmp(m, MIX) || charsiu_r76_int8_default(Q17) ||
+		    charsiu_r76_int8_default(L1B) ||
+		    charsiu_r76_int8_default(Q06Q4) ||
+		    charsiu_r76_int8_default(NULL)) {
+			printf("  FAIL rk3576 INT8_LAYERS default\n");
+			bad++;
+		} else {
+			printf("  ok   rk3576: 0.6B Q8_0 gets %s, no other file\n", m);
+		}
+		setenv("CHARSIU_NPU_INT8_LAYERS", "", 1);
+		if (charsiu_r76_int8_default(Q06)) {
+			printf("  FAIL rk3576: the caller's INT8_LAYERS= lost\n");
+			bad++;
+		} else {
+			printf("  ok   rk3576: the caller's INT8_LAYERS wins\n");
+		}
+		clear();
+	}
+
 	if (bad) {
 		printf("r88_w4_pick: %d FAILED\n", bad);
 		return 1;

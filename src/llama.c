@@ -105,27 +105,31 @@ static int kv_v_chan(void);
 
 /*
  * CHARSIU_KV16: AN fp16 COPY OF THE KV CACHE FOR THE CPU ATTENTION OF DECODE
- * AND OF THE VERIFY ROWS. OFF, because it changes numerics: every K and V
- * element goes through one round to nearest even into fp16 on the way in, and
- * the arithmetic after that is the fp32 arithmetic of today, exactly. What that
- * rounding costs in quality is a perplexity question and only the board's
- * measurement of it can turn this on. See attn_gqa_group for the kernel and
- * for why this is a second cache and not the NPU's fp16 mirror.
+ * AND OF THE VERIFY ROWS. ON by default since the board measured it: every K
+ * and V element goes through one round to nearest even into fp16 on the way
+ * in, and the arithmetic after that is the fp32 arithmetic of before,
+ * exactly. RK3576: the same text at 148 and 520 tokens, decode +5..16%;
+ * RK3588: +20..29% at 1754-3407 tokens, ppl +0.5..1.1%. CHARSIU_KV16=0 is the
+ * exact fp32 cache (every hash reference recorded before the default moved
+ * was taken that way). See attn_gqa_group for the kernel and for why this is
+ * a second cache and not the NPU's fp16 mirror.
  *
  * It refuses CHARSIU_KV_V_AXIS=chan, which rewrites EARLIER positions of the
  * float V cache when a channel's scale grows; nothing copies those rewrites
- * into the half cache, so the two would silently disagree.
+ * into the half cache, so the two would silently disagree. Said only when the
+ * caller asked for KV16 by name; the default just steps aside.
  */
 static int kv16_on(void)
 {
 	static int v = -1;
 
 	if (v < 0) {
-		v = charsiu_env_flag("CHARSIU_KV16", 0);
+		v = charsiu_env_flag("CHARSIU_KV16", 1);
 		if (v && kv_v_chan()) {
-			fprintf(stderr, "charsiu: CHARSIU_KV16 refused: "
-				"CHARSIU_KV_V_AXIS=chan rewrites earlier V "
-				"positions the half cache does not follow\n");
+			if (getenv("CHARSIU_KV16"))
+				fprintf(stderr, "charsiu: CHARSIU_KV16 refused: "
+					"CHARSIU_KV_V_AXIS=chan rewrites earlier V "
+					"positions the half cache does not follow\n");
 			v = 0;
 		}
 	}
@@ -4026,36 +4030,108 @@ static void aclip_auto(const char *path)
 		return;
 	}
 	setenv("CHARSIU_NPU_W4_ACLIP", sib, 1);
+	/* the RK3576's per-model mix (model_defaults), on the NPU only: the
+	 * desk's CPU reference keeps measuring what it is told to */
+	{
+		const char *mix = charsiu_env_flag("CHARSIU_NPU", 0) &&
+				  charsiu_soc(NULL, 0) == CHARSIU_SOC_RK3576
+				  ? charsiu_r76_int8_default(md5) : NULL;
+
+		if (mix) {
+			setenv("CHARSIU_NPU_INT8_LAYERS", mix, 1);
+			fprintf(stderr, "charsiu: int4 steps chosen by "
+				"calibration (%s), eight bits on %s; "
+				"CHARSIU_NPU_INT8_LAYERS= for all int4, "
+				"CHARSIU_NPU_W4_ACLIP=0 for the plain steps\n",
+				sib, mix);
+			return;
+		}
+	}
 	fprintf(stderr, "charsiu: int4 steps chosen by calibration (%s); "
 		"CHARSIU_NPU_W4_ACLIP=0 for the plain ones\n", sib);
 }
 
 /*
- * RK3588: INT4 WEIGHTS (W4A8) BY DEFAULT, ONLY WHERE THEY WERE VALIDATED.
+ * THE PER-MODEL DEFAULTS, ONLY WHERE A BOARD VALIDATED THEM. One table, keyed
+ * by the md5 of the gguf (which is also the md5 the shipped step table's
+ * header names), so a file is matched exactly and never by its name. Every
+ * entry here applies only when <model>.gguf.aclip validates for that file.
  *
- * The models W4A8 was validated on, by the md5 of the gguf (which is also the
- * md5 the shipped step table's header names), with the CHARSIU_NPU_INT8_LAYERS
- * mix each was validated with. r486, TaishanPi 4M, 3 cores, release aclip-1
+ * r88_w4, r88_int8: the RK3588 runs int4 weights (W4A8) by default, with this
+ * CHARSIU_NPU_INT8_LAYERS mix. r486, TaishanPi 4M, 3 cores, release aclip-1
  * tables, KMAX/group 1024, every ppl fnv64 equal to the desk:
- *
  *   Qwen3-0.6B Q8_0 (ggml-org)  decode 34.7 -> 44.8 tok/s, ppl +7.5%,
- *                               chat 29/30, with the mix below
+ *                               chat 29/30, with the mix
  *   Qwen3-1.7B Q8_0 (unsloth)   decode 14.6 -> 21.3 tok/s, ppl +2.6%,
  *                               chat 30/30, table alone
+ * r76_int8: the RK3576 (int4 already) takes this mix by default. r487,
+ * TaishanPi 3M, Qwen3-0.6B Q8_0 + table: ppl -7..-14%, chat 30/30 against
+ * 26/30, decode -10%.
  *
- * THIS TABLE IS THE ONLY PLACE THE LIST LIVES. A model goes in only after a
- * board ppl hash and a chat check on its own file; plain RTN int4 without a
- * table is 1.68x ppl on 0.6B (docs/w4a8-acc-notes.md), so a model that is
- * merely "Qwen3 at another size" does not qualify, and neither does the Q4_0
- * file of the same model (its int4 codes are requantised from four bits).
+ * A model goes in only after a board ppl hash and a chat check on its own
+ * file; plain RTN int4 without a table is 1.68x ppl on 0.6B
+ * (docs/w4a8-acc-notes.md), so a model that is merely "Qwen3 at another
+ * size" does not qualify, and neither does the Q4_0 file of the same model.
+ * A caller's CHARSIU_NPU_INT8_LAYERS (even empty) always wins.
+ */
+/*
+ * PER-SoC DEFAULTS, the same rule: a knob is on only where a board's chat
+ * check passed with it. pv_fma is CHARSIU_ATTN_PV_FMA (attn_pv_fma): RK3588
+ * chat 30/30 on 0.6B and 1.7B (r488); RK3576 off until the 0.6B + table +
+ * int8 mix + FMA chat check (r490 had 1.7B 30/30, 0.6B without the mix
+ * 25/30). Flip the RK3576 row's 0 to 1 once that passes. Any other SoC (and
+ * the desk) keeps the exact form.
  */
 static const struct {
-	const char *md5, *name, *int8_layers;
-} r88_w4_models[] = {
-	{ "18cb0a3651e57aba6743882c7bfd09b0", "Qwen3-0.6B Q8_0",
-	  "0-6:ffn_down,14-27:attn" },
-	{ "92c73a7fca33bef2890a40a45f703f8c", "Qwen3-1.7B Q8_0", NULL },
+	enum charsiu_soc soc;
+	int pv_fma;
+} soc_defaults[] = {
+	{ CHARSIU_SOC_RK3576, 0 },
+	{ CHARSIU_SOC_RK3588, 1 },
 };
+
+static int soc_default_pv_fma(void)
+{
+	enum charsiu_soc soc = charsiu_soc(NULL, 0);
+	size_t i;
+
+	for (i = 0; i < sizeof(soc_defaults) / sizeof(soc_defaults[0]); i++)
+		if (soc_defaults[i].soc == soc)
+			return soc_defaults[i].pv_fma;
+	return 0;
+}
+
+#define MIX_Q06 "0-6:ffn_down,14-27:attn"
+static const struct {
+	const char *md5, *name;
+	int r88_w4;
+	const char *r88_int8, *r76_int8;
+} model_defaults[] = {
+	{ "18cb0a3651e57aba6743882c7bfd09b0", "Qwen3-0.6B Q8_0", 1,
+	  MIX_Q06, MIX_Q06 },
+	{ "92c73a7fca33bef2890a40a45f703f8c", "Qwen3-1.7B Q8_0", 1,
+	  NULL, NULL },
+};
+#undef MIX_Q06
+
+static int model_defaults_find(const char *md5)
+{
+	size_t i;
+
+	for (i = 0; md5 && i < sizeof(model_defaults) / sizeof(model_defaults[0]);
+	     i++)
+		if (!strcmp(md5, model_defaults[i].md5))
+			return (int)i;
+	return -1;
+}
+
+const char *charsiu_r76_int8_default(const char *md5)
+{
+	int i = model_defaults_find(md5);
+
+	return i < 0 || getenv("CHARSIU_NPU_INT8_LAYERS") ? NULL
+						       : model_defaults[i].r76_int8;
+}
 
 /*
  * The rule, without I/O, so tests/r88_w4_pick.c can drive every branch:
@@ -4066,7 +4142,8 @@ static const struct {
  *   CHARSIU_NPU3588_W4=<not 0>   int4 on any model (the caller's choice;
  *                                no INT8_LAYERS default is added)
  *   unset                        int4 only when the table validates for
- *                                this gguf AND the gguf is in r88_w4_models,
+ *                                this gguf AND the gguf is an r88_w4 entry of
+ *                                model_defaults,
  *                                and nothing the caller set (CHARSIU_NPU_W4V,
  *                                _W4_ACLIP, CHARSIU_W4_FILE, a group or
  *                                K slice other than 1024) says otherwise.
@@ -4080,14 +4157,13 @@ void charsiu_r88_w4_pick(int table, const char *md5, struct charsiu_r88_w4 *p)
 	const char *grp = getenv("CHARSIU_NPU_W4_GROUP");
 	const char *kmax = getenv("CHARSIU_NPU_KMAX");
 	const char *wf = getenv("CHARSIU_W4_FILE");
-	size_t i;
+	int mi;
 
 	memset(p, 0, sizeof(*p));
 	p->w4 = 0;
-	if (md5)
-		for (i = 0; i < sizeof(r88_w4_models) / sizeof(r88_w4_models[0]); i++)
-			if (!strcmp(md5, r88_w4_models[i].md5))
-				p->model = r88_w4_models[i].name;
+	mi = model_defaults_find(md5);
+	if (mi >= 0 && model_defaults[mi].r88_w4)
+		p->model = model_defaults[mi].name;
 	if (knob) {
 		if (!charsiu_env_flag("CHARSIU_NPU3588_W4", 0)) {
 			snprintf(p->why, sizeof(p->why), "CHARSIU_NPU3588_W4=%s",
@@ -4143,10 +4219,8 @@ void charsiu_r88_w4_pick(int table, const char *md5, struct charsiu_r88_w4 *p)
 	}
 	p->w4 = 1;
 	p->table = 1;
-	for (i = 0; i < sizeof(r88_w4_models) / sizeof(r88_w4_models[0]); i++)
-		if (!strcmp(md5, r88_w4_models[i].md5) &&
-		    !getenv("CHARSIU_NPU_INT8_LAYERS"))
-			p->int8_layers = r88_w4_models[i].int8_layers;
+	if (!getenv("CHARSIU_NPU_INT8_LAYERS"))
+		p->int8_layers = model_defaults[mi].r88_int8;
 	snprintf(p->why, sizeof(p->why), "the step table validates for %s",
 		 p->model);
 }
@@ -7028,7 +7102,7 @@ static void attn_qk_flush(struct attn_qk_tile *T, const float *k0, size_t ks,
  */
 #define PV_MUL(P, X, W, L)						\
 	__asm__("fmul %0.4s, %1.4s, %2.s[" #L "]" : "=w"(P) : "w"(X), "w"(W))
-/* the opt-in fused form (CHARSIU_ATTN_PV_FMA=1): one rounding, not two */
+/* the fused form (CHARSIU_ATTN_PV_FMA, default on the RK3588): one rounding, not two */
 #define PV_FMA(O, X, W, L)						\
 	__asm__("fmla %0.4s, %1.4s, %2.s[" #L "]" : "+w"(O) : "w"(X), "w"(W))
 
@@ -7097,7 +7171,8 @@ attn_pv_rows(float *const *os, const float *const *ps, unsigned M,
 #undef PV_FMA
 
 /*
- * CHARSIU_ATTN_PV_FMA=1 (default 0, OPT-IN AND NOT EXACT): the values half of
+ * CHARSIU_ATTN_PV_FMA (NOT EXACT; DEFAULT ON THE RK3588 ONLY, soc_defaults;
+ * CHARSIU_ATTN_PV_FMA=0 is the exact two-rounding form): the values half of
  * the prompt's attention as one fused multiply-add a product instead of a
  * multiply and an add. Above, the values half "may not fuse" because every
  * output must be the same o += a * v, rounded twice, that attn_axpy8 and the
@@ -7107,15 +7182,17 @@ attn_pv_rows(float *const *os, const float *const *ps, unsigned M,
  * stage that is about 55% of the kernel (tests/attn_tile.c --bench, one
  * thread). Only the batched prompt's tiles take it (attn_block_heads and the
  * kv unit); the token loop and the grouped verify kernel do not, so a prompt
- * and its own decode differ by those ulps under this flag. A ppl and a chat
- * check go with any number quoted from it.
+ * and its own decode differ by those ulps under this flag. RK3588: prompt
+ * -4..-5% at 127 tokens, -17% at 2049, chat 30/30 on Qwen3-0.6B and 1.7B
+ * (r488).
  */
 static int attn_pv_fma(void)
 {
 	static int v = -1;
 
 	if (v < 0)
-		v = charsiu_env_flag("CHARSIU_ATTN_PV_FMA", 0);
+		v = charsiu_env_flag("CHARSIU_ATTN_PV_FMA",
+				     soc_default_pv_fma());
 	return v;
 }
 

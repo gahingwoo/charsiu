@@ -1355,7 +1355,7 @@ int charsiu_env_flag(const char *name, int dflt);
 
 /*
  * RK3588 int4 weights (W4A8) by default, only for a model W4A8 was validated
- * on and only with its step table beside it (llama.c, r88_w4_models).
+ * on and only with its step table beside it (llama.c, model_defaults).
  * `table` says what <model>.gguf.aclip is, `md5` is the gguf's md5 when the
  * table validates for it (else NULL). Reads the environment, sets nothing.
  */
@@ -1374,6 +1374,12 @@ struct charsiu_r88_w4 {
 	char why[160];
 };
 void charsiu_r88_w4_pick(int table, const char *md5, struct charsiu_r88_w4 *p);
+/*
+ * The RK3576's CHARSIU_NPU_INT8_LAYERS default for the gguf with this md5
+ * (llama.c, model_defaults), NULL when it has none or the caller set the
+ * variable. Applied only when the step table validates for that gguf.
+ */
+const char *charsiu_r76_int8_default(const char *md5);
 /* 1 when the q4_0, q8_0 and q6_K matvecs take the SDOT kernels: the core has
  * dotprod (HWCAP) and CHARSIU_CPU_SDOT is not 0. Same bits either way. */
 int charsiu_cpu_sdot(void);
