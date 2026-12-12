@@ -7023,10 +7023,13 @@ static void attn_qk_flush(struct attn_qk_tile *T, const float *k0, size_t ks,
  */
 #define PV_MUL(P, X, W, L)						\
 	__asm__("fmul %0.4s, %1.4s, %2.s[" #L "]" : "=w"(P) : "w"(X), "w"(W))
+/* the opt-in fused form (CHARSIU_ATTN_PV_FMA=1): one rounding, not two */
+#define PV_FMA(O, X, W, L)						\
+	__asm__("fmla %0.4s, %1.4s, %2.s[" #L "]" : "+w"(O) : "w"(X), "w"(W))
 
 static inline __attribute__((always_inline)) void
 attn_pv_rows(float *const *os, const float *const *ps, unsigned M,
-	     const float *v, size_t vs, int c, uint32_t hd)
+	     const float *v, size_t vs, int c, uint32_t hd, int fused)
 {
 	unsigned g;
 	uint32_t i;
@@ -7050,6 +7053,11 @@ attn_pv_rows(float *const *os, const float *const *ps, unsigned M,
 			for (g = 0; g < M; g++) {			\
 				float32x4_t p0, p1;			\
 									\
+				if (fused) {				\
+					PV_FMA(o0[g], x0, w[g], L);	\
+					PV_FMA(o1[g], x1, w[g], L);	\
+					continue;			\
+				}					\
 				PV_MUL(p0, x0, w[g], L);		\
 				PV_MUL(p1, x1, w[g], L);		\
 				o0[g] = vaddq_f32(o0[g], p0);		\
@@ -7081,6 +7089,30 @@ attn_pv_rows(float *const *os, const float *const *ps, unsigned M,
 	}
 }
 #undef PV_MUL
+#undef PV_FMA
+
+/*
+ * CHARSIU_ATTN_PV_FMA=1 (default 0, OPT-IN AND NOT EXACT): the values half of
+ * the prompt's attention as one fused multiply-add a product instead of a
+ * multiply and an add. Above, the values half "may not fuse" because every
+ * output must be the same o += a * v, rounded twice, that attn_axpy8 and the
+ * token loop compute; fused it is rounded once, so the outputs move by about
+ * an ulp of fp32 and charsiu_ppl's fnv64 moves with them. What it buys is the
+ * floor named above: two FP operations for four products become one, on a
+ * stage that is about 55% of the kernel (tests/attn_tile.c --bench, one
+ * thread). Only the batched prompt's tiles take it (attn_block_heads and the
+ * kv unit); the token loop and the grouped verify kernel do not, so a prompt
+ * and its own decode differ by those ulps under this flag. A ppl and a chat
+ * check go with any number quoted from it.
+ */
+static int attn_pv_fma(void)
+{
+	static int v = -1;
+
+	if (v < 0)
+		v = charsiu_env_flag("CHARSIU_ATTN_PV_FMA", 0);
+	return v;
+}
 
 static void attn_pv_tile(float *const *os, const float *const *ps,
 			 unsigned m, const float *v, size_t vs, int c,
@@ -7088,11 +7120,21 @@ static void attn_pv_tile(float *const *os, const float *const *ps,
 {
 	if (c <= 0)
 		return;
+	if (attn_pv_fma()) {
+		switch (m) {
+		case 4: attn_pv_rows(os, ps, 4, v, vs, c, hd, 1); break;
+		case 3: attn_pv_rows(os, ps, 3, v, vs, c, hd, 1); break;
+		case 2: attn_pv_rows(os, ps, 2, v, vs, c, hd, 1); break;
+		case 1: attn_pv_rows(os, ps, 1, v, vs, c, hd, 1); break;
+		default: break;
+		}
+		return;
+	}
 	switch (m) {
-	case 4: attn_pv_rows(os, ps, 4, v, vs, c, hd); break;
-	case 3: attn_pv_rows(os, ps, 3, v, vs, c, hd); break;
-	case 2: attn_pv_rows(os, ps, 2, v, vs, c, hd); break;
-	case 1: attn_pv_rows(os, ps, 1, v, vs, c, hd); break;
+	case 4: attn_pv_rows(os, ps, 4, v, vs, c, hd, 0); break;
+	case 3: attn_pv_rows(os, ps, 3, v, vs, c, hd, 0); break;
+	case 2: attn_pv_rows(os, ps, 2, v, vs, c, hd, 0); break;
+	case 1: attn_pv_rows(os, ps, 1, v, vs, c, hd, 0); break;
 	default: break;
 	}
 }
@@ -11403,6 +11445,35 @@ static int prefill_pipe_one(void)
 	return v;
 }
 
+/*
+ * CHARSIU_PREFILL_PIPE_SPLIT=p (default 0, the even split): where a chunk the
+ * pipeline splits on its own is cut, as the percent of its rows that go to the
+ * first half, rounded to a multiple of 4 rows. Causal attention makes the
+ * second half's attention the larger one (rows 64..126 read about three times
+ * the positions rows 0..63 do), and LAG 1 puts that stage against the first
+ * half's gate+up round, where it is the one left exposed. Moving the cut
+ * later shrinks it and grows the first half's, which runs against the
+ * second's down round. tools/kit-p128/split_model.py is the desk model of the
+ * trade; the board decides (r482: attention 50 ms of a 209 ms unsplit chunk).
+ *
+ * NOTHING HERE CHANGES A NUMBER, for pipe_split's reason: every row is
+ * quantised alone and its int32 sums are exact at any row count, and the CPU
+ * stages are per row. A caller's own split (llama_prefill_pipe_at) wins.
+ */
+static int prefill_pipe_split_pct(void)
+{
+	static int v = -1;
+
+	if (v < 0) {
+		const char *e = getenv("CHARSIU_PREFILL_PIPE_SPLIT");
+
+		v = e && *e ? atoi(e) : 0;
+		if (v < 0 || v >= 100)
+			v = 0;
+	}
+	return v;
+}
+
 int llama_prefill_pipe_on(const struct llama_state *s)
 {
 	return s && s->r88 && prefill_pipe();
@@ -11447,6 +11518,21 @@ static int pipe_split(struct llama_state *s, const struct llama_model *m, int n)
 		if (n <= mj && (!prefill_pipe_one() || n < prefill_pipe_one() || n < 8))
 			return 0;
 		h = ((n / 2) + 3) & ~3;
+		if (prefill_pipe_split_pct()) {
+			static int told;
+
+			h = ((n * prefill_pipe_split_pct() + 50) / 100 + 2) & ~3;
+			/* a two-job chunk: both halves must still fit a job */
+			if (h > mj)
+				h = mj & ~3;
+			if (n - h > mj)
+				h = (n - mj + 3) & ~3;
+			if (!told++)
+				fprintf(stderr, "charsiu: the prompt pipeline "
+					"cuts %d rows at %d "
+					"(CHARSIU_PREFILL_PIPE_SPLIT=%d)\n", n,
+					h, prefill_pipe_split_pct());
+		}
 	}
 	if (h < 2 || n - h < 2 || h > mj || n - h > mj)
 		return 0;

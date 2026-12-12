@@ -1,0 +1,244 @@
+The lighthouse stood on a spur of granite that the sea had been working at for
+longer than anyone had kept records. Its keeper, a man named Ewan Calder, had
+come to the rock in the spring of his thirty-fourth year and had not left it
+for more than a fortnight at a time since. He kept a journal, not because he
+believed anyone would read it, but because the alternative was to let the days
+run together until they were indistinguishable, and he had seen what that did
+to men on other stations. Each entry began with the barometer and the wind, and
+ended with whatever he had thought about while trimming the wick.
+In February the storms came up from the south-west and stayed for a week at a
+time. The waves broke over the gallery and the salt got into everything: the
+hinges, the flour, the pages of the journal itself, which curled and would not
+lie flat afterwards. He learned to write in pencil. Ink ran when the damp got
+to it, and there was no season on that rock when the damp did not get to it.
+The railway came to the valley in the autumn of 1878, and with it the surveyors,
+who walked the line in pairs and argued about gradients within earshot of the
+farms. What the valley remembered afterwards was not the argument but the noise:
+a sound that arrived before the train did and stayed in the rock for a while
+after it had gone. The oldest of the surveyors kept a notebook of soil types and
+another of birds, and it is the second one that survives, because his daughter
+thought the first was work and the second was him. Neither assumption held up.
+He had chosen the route along the eastern slope because of where the herons fed,
+and the engineers had agreed with him for reasons of drainage that turned out,
+forty years later, to have been the same reason described differently. The line
+closed in 1963 and the rails were lifted the following spring, but the cutting
+is still there, and in summer it fills with the particular silence of a place
+built for a noise that has stopped. Sheep use it as shelter. The stone abutments
+of the bridge over the beck are sound enough that the county surveyor, visiting
+in 1998, wrote that they would outlast the road that replaced them, which was a
+joke at the time and is now simply a description of the situation.
+The mill took its water from a leat that ran a half mile along the contour of
+the hill, and the man who kept it walked that half mile every morning whether
+or not anything was wrong. He said the point was not to find the blockage but
+to know the leat well enough that a blockage would look wrong before it was one.
+In forty years he was late to the wheel twice, and both times the trouble was
+downstream of everything he had looked at, which he took as instruction rather
+than as bad luck. The ledgers he left behind record the weather in four words
+or fewer and the sacks in exact numbers, and between those two columns there is
+nothing at all, which later readers have found either maddening or admirable
+depending on what they wanted from him.
+Paper made by hand dries unevenly unless the sheets are stacked and pressed
+while still damp, and the pressing is where most of the skill is. Too little and
+the fibres never lock; too much and the sheet comes out dense and dead, closer
+to card than to paper, and takes ink badly ever afterwards. The apprentices
+learned the difference by ruining a great deal of stock, because the only
+reliable teacher was the sheet itself two days later, and by then whatever the
+hands had done was long finished and could not be recalled precisely. One of the
+older women kept a habit of pressing a corner of each batch with her thumb and
+saying a number aloud, and nobody was ever able to explain what the numbers
+meant, including her.
+Bells were cast in pits dug beside the church they were meant for, because a
+cast bell is easier to hang than to carry. The founders travelled with moulds
+and with a reputation, and the reputation was the more valuable of the two: a
+bell that cracks in its first winter is remembered for a century in a place
+where very little else changes. The tuning was done afterwards, by turning the
+bell on a lathe and taking metal from the inside, and it could only ever go one
+way, since nothing can be added back. A founder who took too much left a bell
+slightly sharp of what the village had paid for, and a founder who took too
+little left one that everybody described, forever, as sounding a bit flat. The
+surviving accounts are mostly about money and only occasionally about sound,
+and where they do mention sound they use words that no longer mean what they
+meant, so the modern ear has to guess.
+Winter feeding of bees is a matter of weight rather than of sight. The keeper
+lifts the back of the hive an inch and judges by the resistance, which sounds
+imprecise and is not, in the hands of somebody who has done it for a few years
+on the same hives. Opening a hive in cold weather to see how the stores are
+holding costs the colony more than the information is worth, so the whole
+practice is arranged around learning as much as possible without looking. The
+old manuals are full of instructions for this, and they disagree with each
+other, and every one of them insists on its own method with complete confidence.
+The lighthouse stood on a spur of granite that the sea had been working at for
+longer than anyone had kept records. Its keeper, a man named Ewan Calder, had
+come to the rock in the spring of his thirty-fourth year and had not left it
+for more than a fortnight at a time since. He kept a journal, not because he
+believed anyone would read it, but because the alternative was to let the days
+run together until they were indistinguishable, and he had seen what that did
+to men on other stations. Each entry began with the barometer and the wind, and
+ended with whatever he had thought about while trimming the wick.
+In February the storms came up from the south-west and stayed for a week at a
+time. The waves broke over the gallery and the salt got into everything: the
+hinges, the flour, the pages of the journal itself, which curled and would not
+lie flat afterwards. He learned to write in pencil. Ink ran when the damp got
+to it, and there was no season on that rock when the damp did not get to it.
+# The corpora every recorded perplexity in this tree was measured on
+
+`charsiu_ppl` is the one number here that is comparable across sessions: the
+board drifts about 3% between boots and every timing with it, but perplexity
+is deterministic, so a ppl measured today can be put next to one measured a
+week ago. That property is worth exactly as much as the text it was measured
+on, and until 2026-09-10 the text lived in a temp directory.
+
+Every figure in the lab notebook (git history) and in the README's quality table was
+measured on these three files. A reboot would have taken them, and with them
+the comparability of every one of those numbers -- 41.5289 would still be
+written down and nothing would be able to produce it again.
+
+**They are inputs to a measurement, so they do not get edited.** Not a
+typo, not a wrapped line, not a trailing newline. Anything that changes a
+byte changes every number this tree has ever recorded and silently makes the
+old ones incomparable; a new question gets a new file next to these.
+
+```
+  4237c8fc3163a359fc21bde60c7b1d8b  long.txt    2264 B
+  7fd405ffb641d25ddbed66f3c6414fbe  calib.txt    562 B
+  96bd8dd96214fcc776d55bbacb643dc8  ppl.txt     1003 B
+  9c1f92b423e3ab3d3f9279a8d70a4ae6  long2.txt   2983 B
+```
+
+`ppl.txt` is a prefix of `long.txt` -- the first fourteen lines -- and is kept
+as its own file because the runs that used it are recorded against it.
+
+## What each one is for
+
+`long.txt` is the evaluation text: two passages, a lighthouse keeper and a
+branch railway, chosen for ordinary English at a steady register with no code,
+no lists and no proper nouns a 1B model would have memorised. 300 tokens of it
+is the length every quantiser comparison uses.
+
+`calib.txt` is the AWQ calibration text, and it is deliberately about
+something else -- ships and longitude. Calibrating and evaluating on the same
+passage measures how well the statistics fit that passage, which is not the
+question.
+
+`ppl.txt` is the short arm, for smoke tests where 300 tokens is more wall
+clock than the question deserves.
+
+**`long2.txt` is the SECOND OPINION, and it exists because one passage was
+not enough.** On 2026-09-10 a sweep of AWQ's exponent on Qwen3-0.6B came back
+NOT MONOTONE at 300 tokens of `long.txt` -- 0.15 above both its neighbours by
+eight to ten percent -- while `charsiu_ppl` is deterministic, so that is the
+corpus's own sampling and not the measurement. **It puts a floor of roughly ten
+percent on what a single passage at that length can order.** Anything closer
+than that has to be checked against a different passage or a longer run before
+it is believed, and until this file there was no different passage: `ppl.txt`
+is a prefix of `long.txt` and `calib.txt` is the calibration text.
+
+It is a different subject on purpose -- a mill leat, hand papermaking, bell
+founding, winter bees -- and, like the others, ordinary English at a steady
+register with no code, no lists and no proper nouns a 1B model would have
+memorised. **It does not replace `long.txt`**: every number on record was
+measured on that one, and a second opinion is a second number, not a new
+baseline.
+
+## The recipe the recorded numbers use
+
+```sh
+CHARSIU_NPU=0 CHARSIU_NPU_QUANT=1 CHARSIU_NPU_W4V=1 \
+    build/charsiu_ppl models/Llama-3.2-1B-Instruct-Q4_0.gguf \
+                      tests/corpus/long.txt -n 300
+```
+
+`CHARSIU_NPU=0 CHARSIU_NPU_QUANT=1` is the CPU reference against the SAME
+quantised weights, so it isolates the quantiser from the hardware path.
+Dropping `CHARSIU_NPU_W4V=1` gives the eight-bit arm. On 2026-09-10 that
+recipe reproduced, to the last digit:
+
+```
+  int4, ONE SCALE A ROW   41.5289
+  INT8_LAYERS=0-1         26.0672
+  int8                    17.9772
+```
+
+**THAT FIRST ROW SAID `int4, group 1024` UNTIL 2026-09-11 AND THE RECIPE
+ABOVE IT DOES NOT SET A GROUP.** `llama_auto_kmax()` pins the group to 1024 and
+is called only when the NPU is on, so `CHARSIU_NPU=0` never reaches it and
+takes npuquant's own default of one absmax a row. The same file at group 1024
+is **33.8071**, a fifth away. The number was right and the label was wrong, in
+the file whose whole job is to say what the numbers mean.
+
+To measure what the BOARD runs, set the group by hand:
+
+```sh
+CHARSIU_NPU=0 CHARSIU_NPU_QUANT=1 CHARSIU_NPU_W4V=1 \
+    CHARSIU_NPU_KMAX=1024 CHARSIU_NPU_W4_GROUP=1024 \
+    build/charsiu_ppl models/Llama-3.2-1B-Instruct-Q4_0.gguf \
+                      tests/corpus/long.txt -n 300      # 33.8071
+```
+
+The runtime says which of the two it is taking, once, on stderr.
+
+## THE RECORDED NUMBERS ARE ON A FILE HUGGING FACE NO LONGER SERVES
+
+2026-09-11. The board and the desk disagreed by 1.3% on the same nominal model.
+It was neither the toolchain nor the thread count: **it was the file.**
+`bartowski/Llama-3.2-1B-Instruct-GGUF` has been re-uploaded at some point, and
+the copy baked into this project's rootfs-overlay is the older one.
+
+```
+                                              md5           bytes      a row   g1024
+  rootfs-overlay, the whole record on it   c82c0340...   773025824   41.5289  33.8071
+  what Hugging Face serves today           48ff0243...   773025920   41.3739  34.2425
+```
+
+**With the SAME file the two machines agree to the last digit.** Desk against
+board, three arms, and the calibration pass writing the same 2647768 bytes:
+
+```
+              desk      board
+  int4      34.2425   34.2425
+  AWQ 0.20  23.6746   23.6746
+  int8      18.3604   18.3604
+```
+
+The desk is an aarch64 VM on GCC 13.3 and glibc 2.39; the board is a ROCK 4D
+on GCC 15.2 and glibc 2.43, a different kernel and a different thread count.
+**Perplexity survives all of that. It does not survive a different file**, and
+the file is the one thing nobody writes down.
+
+So a reader reproducing the README's 33.8071 today will get **34.2425** and
+have no way to see why. Every recorded figure stands, on the file named beside
+it; the file of record going forward is the one Hugging Face serves, because
+that is what a reader will get and what the board already runs.
+
+## A perplexity needs THREE names, and the third is the one nobody writes
+
+**A model, a corpus, and a FILE.** charsiu re-quantises whatever it loads, so
+the source format survives into the answer. Three ggufs of the same
+Llama-3.2-1B, these same 300 tokens, the same binary:
+
+```
+                                   one scale a row    group 1024
+  Q8_0                                 34.6888         28.7072
+  Q4_0  c82c0340 (rootfs-overlay)      41.5289         33.8071   <- the record
+  Q4_0  48ff0243 (Hugging Face today)  41.3739         34.2425   <- what a reader gets
+  Q4_0 "pure"                          41.8712         30.2425
+```
+
+**The two Q4_0 rows are the same URL at different times.** A file name and a
+quantisation are not an identity; only the md5 is.
+
+**Every Llama figure on record is the Q4_0 file**, and it reproduces to the
+last digit. A number from one file put beside a number from another is a 20%
+error with nothing on the page to show it.
+
+`scripts/charsiu-get` annotates its **Q8_0** line "THE ONE EVERY BOARD ROUND
+USES", and the board's own AWQ round read 33.4149 -- the Q4_0 figure. Both may
+be true, the timing rounds on one file and the quality round on the other, and
+that is worse than either being wrong: it means the two halves of the
+scoreboard are not about the same weights. It is not resolved yet, and this
+paragraph is here so it is not resolved silently.
+
+**`tests/vendor_quality.sh` is the exception and says so**: its arms all
+descend from the Q8_0 file, because there the question is which QUANTISER is
+better and a source that is already four bits flatters whichever one is asked
+to quantise it again.
