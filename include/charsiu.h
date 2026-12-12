@@ -540,7 +540,11 @@ int charsiu_m_axis_wide_for(int w4);
  * mode turns them off; a one-shot run, which is what a board log is, keeps them.
  *
  * It does NOT silence errors, the model banner, or the staging progress. Those
- * are things a person waiting is entitled to see.
+ * are things a person waiting is entitled to see. The NPU accounting printed
+ * when a run ends is commentary too, and goes with it.
+ *
+ * CHARSIU_DIAG=0 turns the commentary off and CHARSIU_DIAG=1 on, over either
+ * default; the front door sets 0 for a one-shot question.
  */
 void charsiu_diag_quiet(int on);
 int charsiu_diag(void);
@@ -674,6 +678,9 @@ const char *charsiu_soc_name(enum charsiu_soc soc);
 struct charsiu_device *charsiu_open(const char *path);
 struct charsiu_device *charsiu_open_rk3588(const char *path);
 void charsiu_close(struct charsiu_device *dev);
+/* one process on the NPU at a time; taken by the first open (device.c) */
+int charsiu_npu_lock(void);
+int charsiu_npu_lock_holder(const char *file);
 
 /*
  * Leave a breadcrumb for the crash handler. `what` MUST outlive the crash: a

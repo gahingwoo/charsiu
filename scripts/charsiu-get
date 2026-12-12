@@ -6,10 +6,12 @@
 #
 #   charsiu-get                       the zoo: models verified to load
 #   charsiu-get llama3.2-1b-q4        fetch one of them
-#   charsiu-get bartowski/Foo-GGUF    list a repo's gguf files and their sizes
+#   charsiu-get bartowski/Foo-GGUF    list a repo's gguf files
 #   charsiu-get bartowski/Foo-GGUF F  fetch that exact file
 #   charsiu-get https://host/m.gguf   fetch a URL
 #   charsiu-get --check FILE          just gate a local file
+#   charsiu-get --wizard              pick one; this board's best come first
+#   charsiu-get --verify              HEAD every zoo file, download nothing
 #
 # WHY THIS IS NOT "curl the file and be done".
 #
@@ -71,11 +73,17 @@ warn() { printf '%s[charsiu-get] WARN:%s %s\n' "$C_Y" "$C_0" "$*" >&2; }
 die()  { printf '%s[charsiu-get] ERROR:%s %s\n' "$C_R" "$C_0" "$*" >&2; exit 1; }
 
 # ---------------------------------------------------------------------------
-# THE ZOO. Every row was verified against the live repo on 2026-08-25: the size
-# comes from the HF tree API and general.architecture was read out of the file's
-# own header over a range request. Nothing here is guessed.
+# THE ZOO. Every row was verified against the live repo on 2026-08-25:
+# general.architecture was read out of the file's own header over a range
+# request. Nothing here is guessed.
 #
 #   name | repo | file | MB | note | mmproj file | mmproj MB
+#
+# MB IS MiB, ROUNDED UP, re-read from a HEAD request on 2026-12-12
+# (`charsiu-get --verify` repeats that). It used to be decimal MB for the
+# older rows and MiB for the newer ones, and the free-space check and the
+# download gauge both divide by 1048576, so the 1B q8 read as 1321 against
+# a file of 1260.
 #
 # THE LAST TWO FIELDS ARE THE VISION HALF, and a row that has them is a model
 # that SEES. A multimodal download is two files and one without the other is
@@ -87,33 +95,33 @@ die()  { printf '%s[charsiu-get] ERROR:%s %s\n' "$C_R" "$C_0" "$*" >&2; exit 1; 
 # ---------------------------------------------------------------------------
 zoo() {
 cat <<'ZOO'
-smollm2-135m-q4|bartowski/SmolLM2-135M-Instruct-GGUF|SmolLM2-135M-Instruct-Q4_0.gguf|92|smallest thing that talks; good for a first run
-smollm2-135m-q8|bartowski/SmolLM2-135M-Instruct-GGUF|SmolLM2-135M-Instruct-Q8_0.gguf|145|same, at eight bits
-smollm2-360m-q4|bartowski/SmolLM2-360M-Instruct-GGUF|SmolLM2-360M-Instruct-Q4_0.gguf|230|
-smollm2-1.7b-q4|bartowski/SmolLM2-1.7B-Instruct-GGUF|SmolLM2-1.7B-Instruct-Q4_0.gguf|994|
-tinyllama-1.1b-q4|TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF|tinyllama-1.1b-chat-v1.0.Q4_0.gguf|638|
-llama3.2-1b-q4|bartowski/Llama-3.2-1B-Instruct-GGUF|Llama-3.2-1B-Instruct-Q4_0.gguf|773|
-llama3.2-1b-q8|bartowski/Llama-3.2-1B-Instruct-GGUF|Llama-3.2-1B-Instruct-Q8_0.gguf|1321|THE ONE EVERY BOARD ROUND USES
-llama3.2-1b-q4_1|unsloth/Llama-3.2-1B-Instruct-GGUF|Llama-3.2-1B-Instruct-Q4_1.gguf|832|
-llama3.2-3b-q4|bartowski/Llama-3.2-3B-Instruct-GGUF|Llama-3.2-3B-Instruct-Q4_0.gguf|1922|check the card has room
-qwen2.5-1.5b-q4|bartowski/Qwen2.5-1.5B-Instruct-GGUF|Qwen2.5-1.5B-Instruct-Q4_0.gguf|894|answers better than the 1B llamas
-qwen2.5-coder-1.5b-q4|bartowski/Qwen2.5-Coder-1.5B-Instruct-GGUF|Qwen2.5-Coder-1.5B-Instruct-Q4_0.gguf|894|the same size, tuned for code
-phi3.5-mini-q4|bartowski/Phi-3.5-mini-instruct-GGUF|Phi-3.5-mini-instruct-Q4_0.gguf|2114|3.8B; check the card has room
-smollm3-3b-q4|unsloth/SmolLM3-3B-GGUF|SmolLM3-3B-Q4_0.gguf|1727|3B, reasoning, 65K context
-qwen3-0.6b-q4|ggml-org/Qwen3-0.6B-GGUF|Qwen3-0.6B-Q4_0.gguf|409|0.6B that reasons in <think>; smallest of the new ones
-qwen3-0.6b-q8|ggml-org/Qwen3-0.6B-GGUF|Qwen3-0.6B-Q8_0.gguf|767|same, at eight bits; both NPUs make better weights from it than from the q4, same speed
-qwen3-1.7b-q4|unsloth/Qwen3-1.7B-GGUF|Qwen3-1.7B-Q4_0.gguf|1008|the sweet spot on this board
+smollm2-135m-q4|bartowski/SmolLM2-135M-Instruct-GGUF|SmolLM2-135M-Instruct-Q4_0.gguf|88|smallest thing that talks; good for a first run
+smollm2-135m-q8|bartowski/SmolLM2-135M-Instruct-GGUF|SmolLM2-135M-Instruct-Q8_0.gguf|139|same, at eight bits
+smollm2-360m-q4|bartowski/SmolLM2-360M-Instruct-GGUF|SmolLM2-360M-Instruct-Q4_0.gguf|220|
+smollm2-1.7b-q4|bartowski/SmolLM2-1.7B-Instruct-GGUF|SmolLM2-1.7B-Instruct-Q4_0.gguf|948|
+tinyllama-1.1b-q4|TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF|tinyllama-1.1b-chat-v1.0.Q4_0.gguf|609|
+llama3.2-1b-q4|bartowski/Llama-3.2-1B-Instruct-GGUF|Llama-3.2-1B-Instruct-Q4_0.gguf|738|
+llama3.2-1b-q8|bartowski/Llama-3.2-1B-Instruct-GGUF|Llama-3.2-1B-Instruct-Q8_0.gguf|1260|same, at eight bits; better on the RK3588 at the same speed
+llama3.2-1b-q4_1|unsloth/Llama-3.2-1B-Instruct-GGUF|Llama-3.2-1B-Instruct-Q4_1.gguf|794|
+llama3.2-3b-q4|bartowski/Llama-3.2-3B-Instruct-GGUF|Llama-3.2-3B-Instruct-Q4_0.gguf|1833|check the card has room
+qwen2.5-1.5b-q4|bartowski/Qwen2.5-1.5B-Instruct-GGUF|Qwen2.5-1.5B-Instruct-Q4_0.gguf|895|answers better than the 1B llamas
+qwen2.5-coder-1.5b-q4|bartowski/Qwen2.5-Coder-1.5B-Instruct-GGUF|Qwen2.5-Coder-1.5B-Instruct-Q4_0.gguf|895|the same size, tuned for code
+phi3.5-mini-q4|bartowski/Phi-3.5-mini-instruct-GGUF|Phi-3.5-mini-instruct-Q4_0.gguf|2082|3.8B; check the card has room
+smollm3-3b-q4|unsloth/SmolLM3-3B-GGUF|SmolLM3-3B-Q4_0.gguf|1728|3B, reasoning, 65K context
+qwen3-0.6b-q4|ggml-org/Qwen3-0.6B-GGUF|Qwen3-0.6B-Q4_0.gguf|410|0.6B that reasons in <think>; smallest of the new ones
+qwen3-0.6b-q8|ggml-org/Qwen3-0.6B-GGUF|Qwen3-0.6B-Q8_0.gguf|768|same, at eight bits; both NPUs make better weights from it than from the q4, same speed
+qwen3-1.7b-q4|unsloth/Qwen3-1.7B-GGUF|Qwen3-1.7B-Q4_0.gguf|1008|answers better than the 0.6B, and runs slower
 qwen3-1.7b-q8|unsloth/Qwen3-1.7B-GGUF|Qwen3-1.7B-Q8_0.gguf|1750|same, at eight bits; better on the RK3588 at the same speed, 3.5 GB to run there
 qwen3-4b-q4|unsloth/Qwen3-4B-Instruct-2507-GGUF|Qwen3-4B-Instruct-2507-Q4_0.gguf|2266|4B, answers straight out with no <think>; check the card has room
-gemma3-270m-q8|unsloth/gemma-3-270m-it-GGUF|gemma-3-270m-it-Q8_0.gguf|278|tiny, and it still answers
+gemma3-270m-q8|unsloth/gemma-3-270m-it-GGUF|gemma-3-270m-it-Q8_0.gguf|279|tiny, and it still answers
 gemma3-1b-q4|unsloth/gemma-3-1b-it-GGUF|gemma-3-1b-it-Q4_0.gguf|689|32K context on a 512 sliding window
-gemma3-4b-q4|unsloth/gemma-3-4b-it-GGUF|gemma-3-4b-it-Q4_0.gguf|2260|check the card has room; the text half only
+gemma3-4b-q4|unsloth/gemma-3-4b-it-GGUF|gemma-3-4b-it-Q4_0.gguf|2261|check the card has room; the text half only
 gemma4-e2b-q4|ggml-org/gemma-4-E2B-it-GGUF|gemma-4-E2B-it-Q4_0.gguf|2710|per-layer embeddings; 2B of a 4.6B model is active
-smolvlm-256m|ggml-org/SmolVLM-256M-Instruct-GGUF|SmolVLM-256M-Instruct-Q8_0.gguf|175|SEES PICTURES: pass --image FILE. Smallest one that does|mmproj-SmolVLM-256M-Instruct-Q8_0.gguf|104
-smolvlm-500m|ggml-org/SmolVLM-500M-Instruct-GGUF|SmolVLM-500M-Instruct-Q8_0.gguf|437|SEES PICTURES, and describes them better than the 256M|mmproj-SmolVLM-500M-Instruct-Q8_0.gguf|109
-clip-b32|mys/ggml_clip-vit-base-patch32|clip-vit-base-patch32_ggml-model-q4_0.gguf|90|MATCHES pictures to words -- charsiu_clip, not a chat model
-whisper-tiny.en|ggerganov/whisper.cpp|ggml-tiny.en.bin|78|HEARS: charsiu_whisper --transcribe. English only
-whisper-base.en|ggerganov/whisper.cpp|ggml-base.en.bin|148|HEARS, and gets more of it right than tiny
+smolvlm-256m|ggml-org/SmolVLM-256M-Instruct-GGUF|SmolVLM-256M-Instruct-Q8_0.gguf|167|SEES PICTURES: pass --image FILE. Smallest one that does|mmproj-SmolVLM-256M-Instruct-Q8_0.gguf|99
+smolvlm-500m|ggml-org/SmolVLM-500M-Instruct-GGUF|SmolVLM-500M-Instruct-Q8_0.gguf|417|SEES PICTURES, and describes them better than the 256M|mmproj-SmolVLM-500M-Instruct-Q8_0.gguf|104
+clip-b32|mys/ggml_clip-vit-base-patch32|clip-vit-base-patch32_ggml-model-q4_0.gguf|86|MATCHES pictures to words -- charsiu_clip, not a chat model
+whisper-tiny.en|ggerganov/whisper.cpp|ggml-tiny.en.bin|75|HEARS: charsiu_whisper --transcribe. English only
+whisper-base.en|ggerganov/whisper.cpp|ggml-base.en.bin|142|HEARS, and gets more of it right than tiny
 ZOO
 }
 
@@ -127,6 +135,99 @@ BAD
 }
 
 # ---------------------------------------------------------------------------
+# WHAT TO RECOMMEND, BY SoC AND RAM.
+#
+# charsiu re-quantises what it loads, so a Q4_0 file is rounded twice. On the
+# RK3588 (int8 weights) a Q8_0 file is better at the same speed for every model
+# measured (README, RK3588). On the RK3576 (int4) with the ACLIP step table
+# beside the file, the Q8_0 file is the better source for all three: desk ppl
+# on long/long2/heldout3, Q4_0+table vs Q8_0+table, Qwen3-0.6B 53.5/106.4/44.4
+# vs 44.2/79.5/37.9, Qwen3-1.7B 23.9/52.1/27.9 vs 21.9/47.5/26.9, Llama-3.2-1B
+# 22.2/43.2/23.3 vs 22.7/41.4/22.2 (the one cell the q4 wins, by 2%).
+#
+# RAM: staging builds a requantised copy of every routed tensor, so the peak
+# is a multiple of the file, and the multiple depends on the chip and on the
+# file. Half a gigabyte is left for the system. Measured:
+#   RK3588 Q8_0  about 2x    (1.7B 1750 MiB -> 3463-3486 MB, r466;
+#                             1B 1260 MiB -> about 2530 MB)
+#   RK3588 Q4_0  about 2.7x  (1.7B 1008 MiB -> 2748 MB, r446): int8 weights
+#                             from an int4 file are twice the file's size
+#   RK3576 Q4_0  about 1.9x  (1.7B 1008 MiB -> 1934 MB, r454)
+#   RK3576 Q8_0  NOT MEASURED past the 0.6B (768 MiB, about 1.3x: 280 MB over
+#                             its Q4_0); int4 weights from it are a third of
+#                             the file, so 1.5x is the estimate used here
+# The text says "may not fit", not "will be killed": these are estimates.
+# ---------------------------------------------------------------------------
+rec_names() {
+	case "$1" in
+	rk3588) echo "qwen3-0.6b-q8 llama3.2-1b-q8 qwen3-1.7b-q8" ;;
+	# Qwen3-1.7B first on the RK3576, so the wizard's top row: it passed
+	# tests/chat_quality.sh 30/30 there with its step table (r481), where the
+	# 0.6B, table and all, missed 4 of 30 answers. The 0.6B stays, the fast one.
+	rk3576) echo "qwen3-1.7b-q8 qwen3-0.6b-q8 llama3.2-1b-q8" ;;
+	*)      echo "" ;;
+	esac
+}
+SOC=$(charsiu_soc)
+RAM_MB=$(board_ram_mb)
+# bad_here ROW: a row that loads on this board and does not chat. On an RK3576
+# the Q4_0 file of Qwen3-0.6B loops or gives gibberish at int4, greedy or
+# sampled; its Q8_0 file answers. Never recommended there, marked in the list,
+# and a pull of it says so (charsiu-lib.sh small_q4_rk3576 is the same rule
+# for a file already on disk).
+bad_here() {
+	case "$SOC:$1" in
+	rk3576:qwen3-0.6b-q4) return 0 ;;
+	esac
+	return 1
+}
+bad_here_why="does not chat on an RK3576 (loops at int4); take qwen3-0.6b-q8"
+RAM_SPARE=512
+
+# need_mb ROW_MB NAME_OR_FILE: about what running it peaks at.
+need_mb() {
+	case "$SOC:${2:-}" in
+	rk3588:*-q4*|rk3588:*[Qq]4_*) echo $(( $1 * 11 / 4 )) ;;
+	rk3576:*-q8*|rk3576:*[Qq]8_*) echo $(( $1 * 3 / 2 )) ;;
+	*) echo $(( $1 * 2 )) ;;
+	esac
+}
+# too_big ROW_MB NAME_OR_FILE: true when this board's RAM may not hold it.
+# Unknown RAM fits.
+too_big() {
+	[ -n "$RAM_MB" ] || return 1
+	[ "$(need_mb "$1" "${2:-}")" -gt $((RAM_MB - RAM_SPARE)) ]
+}
+# rec_fit: the recommended rows this board can hold. A q8 row that does not
+# fit falls back to its q4 sibling, except where the q4 does not chat.
+rec_fit() {
+	for _n in $(rec_names "$SOC"); do
+		for _c in "$_n" "${_n%-q8}-q4"; do
+			bad_here "$_c" && continue
+			_mb=$(zoo | grep "^$_c|" | cut -d'|' -f4)
+			[ -n "$_mb" ] || continue
+			too_big "$_mb" "$_c" && continue
+			echo "$_c"; break
+		done
+	done
+}
+is_rec() {
+	case " $(echo $REC) " in *" $1 "*) return 0 ;; esac
+	return 1
+}
+soc_label() {
+	case "$SOC" in
+	rk3588) echo "RK3588" ;; rk3576) echo "RK3576" ;;
+	*) echo "no Rockchip NPU" ;;
+	esac
+}
+board_line() {
+	if [ -n "$RAM_MB" ]; then echo "$(soc_label), $(mb_human "$RAM_MB") RAM"
+	else soc_label; fi
+}
+
+REC=$(rec_fit)
+
 # INT4 STEP TABLES. On the RK3576 int4 path charsiu chooses each row's int4
 # step by its error under calibration activations when <model>.gguf.aclip is
 # beside the model and was recorded on that exact file (its header carries the
@@ -169,45 +270,184 @@ fetcher() {
 
 # GET url outfile. Resumable, because a gigabyte over a board's link is not
 # a single uninterrupted event.
+#
+# A CONNECTION THAT STOPS DELIVERING NEVER ENDS BY ITSELF. curl's --retry
+# fires on an error, and a transfer that hangs with the socket still open is
+# not one, so `charsiu pull` sat at the same megabyte for good after a Wi-Fi
+# blip. Each attempt now gives up below CHARSIU_STALL_BPS (1024) bytes a
+# second for CHARSIU_STALL_SECS (30) seconds, and the loop here resumes it
+# with a range request. A stall and a dropped or refused connection are
+# the same to it: it keeps going until no new byte has arrived for
+# CHARSIU_GET_GIVEUP_SECS (300) seconds, waiting 1, 2, 4, ... seconds
+# between attempts, at most CHARSIU_GET_BACKOFF_SECS (20). Giving up after
+# 5 attempts in a row with nothing new, about a minute, ended a pull on a
+# home network that dropped out for longer.
+#
+# NOT curl --retry: curl's own retry throws away what the failed attempt
+# wrote and starts that attempt over, so a stall at 600 MB of a resumed
+# download cost the whole 600 MB again.
 get_url() {
+	_gu_tool=$(fetcher)
+	[ -n "$_gu_tool" ] || die "neither curl nor wget is installed"
 	# a progress bar on a terminal, silence in a log. curl's default meter
 	# redraws with \r and a captured log turns into one unreadable line.
-	if [ -t 2 ]; then P="--progress-bar"; else P="-sS"; fi
-	case "$(fetcher)" in
-	curl) curl -fL $P --retry 3 --connect-timeout 15 -C - -o "$2" "$1" ;;
-	wget) if [ -t 2 ]; then wget -c -O "$2" "$1"; else wget -q -c -O "$2" "$1"; fi ;;
-	*)    die "neither curl nor wget is installed" ;;
-	esac
+	if [ -t 2 ]; then _gu_p="--progress-bar"; _gu_q=""; else _gu_p="-sS"; _gu_q="-q"; fi
+	# GNU wget has a read timeout of its own; busybox wget has only -T,
+	# which is the same thing there.
+	_gu_gnu=0
+	if [ "$_gu_tool" = wget ] && wget --version 2>/dev/null | grep -q 'GNU Wget'; then _gu_gnu=1; fi
+	_gu_secs=${CHARSIU_STALL_SECS:-30}
+	_gu_dry=0; _gu_try=1
+	_gu_prev=$(file_bytes "$2")
+	_gu_giveup=${CHARSIU_GET_GIVEUP_SECS:-300}; _gu_cap=${CHARSIU_GET_BACKOFF_SECS:-20}
+	_gu_since=$(date +%s)
+	while :; do
+		_gu_rc=0
+		case "$_gu_tool" in
+		curl) curl -fL $_gu_p --connect-timeout 15 \
+			--speed-limit "${CHARSIU_STALL_BPS:-1024}" --speed-time "$_gu_secs" \
+			-C - -o "$2" "$1" || _gu_rc=$? ;;
+		wget) if [ "$_gu_gnu" = 1 ]; then
+			wget $_gu_q -c --connect-timeout=15 --read-timeout="$_gu_secs" --tries=1 \
+				-O "$2" "$1" || _gu_rc=$?
+		      else
+			wget $_gu_q -c -T "$_gu_secs" -O "$2" "$1" || _gu_rc=$?
+		      fi ;;
+		esac
+		[ "$_gu_rc" = 0 ] && return 0
+		# only what a retry can mend: a 404 does not get better
+		case "$_gu_tool:$_gu_rc" in
+		curl:5|curl:6|curl:7|curl:16|curl:18|curl:28|curl:35|curl:52|curl:55|curl:56|curl:92) ;;
+		wget:4) ;;
+		wget:*) [ "$_gu_gnu" = 1 ] && return "$_gu_rc" ;;
+		*) return "$_gu_rc" ;;
+		esac
+		_gu_now=$(file_bytes "$2")
+		if [ "$_gu_now" -gt "$_gu_prev" ]; then _gu_dry=0; _gu_since=$(date +%s); else _gu_dry=$((_gu_dry + 1)); fi
+		_gu_prev=$_gu_now
+		_gu_wait=1; _gu_i=1
+		while [ "$_gu_i" -lt "$_gu_dry" ] && [ "$_gu_wait" -lt "$_gu_cap" ]; do _gu_wait=$((_gu_wait * 2)); _gu_i=$((_gu_i + 1)); done
+		[ "$_gu_wait" -gt "$_gu_cap" ] && _gu_wait=$_gu_cap
+		_gu_idle=$(( $(date +%s) - _gu_since ))
+		if [ $((_gu_idle + _gu_wait)) -ge "$_gu_giveup" ]; then
+			say "nothing new for $_gu_idle s ($_gu_tool $_gu_rc): giving up" >&2
+			return "$_gu_rc"
+		fi
+		_gu_try=$((_gu_try + 1))
+		if [ "$_gu_rc" = 28 ] || [ "$_gu_tool" = wget ]; then _gu_why="connection stalled"
+		else _gu_why="connection dropped ($_gu_tool $_gu_rc)"; fi
+		say "$_gu_why, resuming at $((_gu_now / 1048576)) MB in $_gu_wait s (attempt $_gu_try, nothing new for $_gu_idle s of $_gu_giveup)" >&2
+		sleep "$_gu_wait"
+	done
 }
 
 api() {
 	case "$(fetcher)" in
-	curl) curl -fsL --connect-timeout 15 "$1" ;;
-	wget) wget -qO- "$1" ;;
+	curl) curl -fsL --connect-timeout 15 --max-time 120 "$1" ;;
+	wget) wget -qO- -T 30 "$1" ;;
 	*)    die "neither curl nor wget is installed" ;;
 	esac
 }
 
 free_mb() { df -Pm "$1" 2>/dev/null | awk 'NR==2 {print $4}'; }
 
+# remote_head URL: "STATUS BYTES" of the final response after redirects, or
+# " " when the server could not be asked. Never fatal: a server that refuses
+# HEAD still gets a GET.
+remote_head() {
+	case "$(fetcher)" in
+	curl) curl -sIL --connect-timeout 15 --max-time 30 "$1" 2>/dev/null ;;
+	wget) wget --spider -S -T 30 "$1" 2>&1 ;;
+	esac | tr -d '\r' | awk '
+		{ sub(/^[ \t]+/, "") }
+		/^HTTP\// { st = $2; n = "" }
+		tolower($1) == "content-length:" { n = $2 }
+		END { print st " " n }'
+}
+
+# take_lock DIR NAME: hold DIR until this process exits.
+_LOCKS=""
+take_lock() {
+	if ! mkdir "$1" 2>/dev/null; then
+		_op=$(cat "$1/pid" 2>/dev/null || true)
+		if [ -n "$_op" ] && kill -0 "$_op" 2>/dev/null; then
+			die "another charsiu-get (pid $_op) is already fetching $2; let it finish"
+		fi
+		rm -rf "$1"
+		mkdir "$1" 2>/dev/null || die "cannot create $1; is ${MODELS_DIR} full or read-only?"
+	fi
+	echo $$ > "$1/pid"
+	_LOCKS="$_LOCKS
+$1"
+	trap 'drop_locks' EXIT
+}
+drop_locks() {
+	printf '%s\n' "$_LOCKS" | while IFS= read -r _l; do [ -n "$_l" ] && rm -rf "$_l"; done
+	_LOCKS=""
+}
+
+# A signal during the download. The part stays where the next run resumes it.
+interrupted() {
+	trap - INT TERM HUP
+	[ -n "${_gpid:-}" ] && kill "$_gpid" 2>/dev/null
+	_got=$(file_bytes "${part:-}")
+	printf '\n' >&2
+	_of=""; [ "${want_mb:-0}" -gt 0 ] && _of=" of $want_mb MB"
+	say "stopped at $((_got / 1048576)) MB$_of. The part is kept in" >&2
+	say "  ${part:-?}" >&2
+	say "  and the same command picks up from there." >&2
+	exit 130
+}
+
 list_zoo() {
-	printf '\n%sModels verified to load on charsiu%s   (into %s)\n\n' \
+	printf '\n%sModels verified to load on charsiu%s   (into %s)\n' \
 		"$C_G" "$C_0" "$MODELS_DIR"
+	printf '%sThis board: %s%s\n\n' "$C_D" "$(board_line)" "$C_0"
 	printf '  %-22s %7s  %s\n' NAME SIZE WHERE
 	zoo | while IFS='|' read -r n repo file mb note mmp mmb; do
 		[ -n "$mmp" ] && mb=$((mb + mmb))
-		have=""
-		[ -f "$MODELS_DIR/$file" ] && have=" ${C_G}[have]${C_0}"
-		printf '  %-22s %6sM  %s%s\n' "$n" "$mb" "$repo" "$have"
-		[ -n "$note" ] && printf '  %-19s %7s  %s%s%s\n' "" "" "$C_D" "$note" "$C_0"
+		tag=""
+		is_rec "$n" && tag=" ${C_G}[recommended]${C_0}"
+		too_big "$mb" "$n" && tag=" ${C_Y}[may not fit: ~$(mb_human "$(need_mb "$mb" "$n")") RAM]${C_0}"
+		bad_here "$n" && { tag=" ${C_Y}[not here]${C_0}"; note=$bad_here_why; }
+		[ -f "$MODELS_DIR/$file" ] && tag="$tag ${C_G}[have]${C_0}"
+		[ -f "$MODELS_DIR/$file.part" ] && tag="$tag ${C_Y}[partial: $(( $(file_bytes "$MODELS_DIR/$file.part") / 1048576 ))M]${C_0}"
+		printf '  %-22s %7s  %s%s\n' "$n" "$(mb_human "$mb")" "$repo" "$tag"
+		[ -n "$note" ] && printf '  %-22s %7s  %s%s%s\n' "" "" "$C_D" "$note" "$C_0"
 	done
 	printf '\n%sNot runnable, whatever the file says%s\n' "$C_Y" "$C_0"
 	known_bad | while IFS='|' read -r fam arch why; do
-		printf '  %-19s %7s  %s\n' "$fam" "" "$why"
+		printf '  %-22s %7s  %s\n' "$fam" "" "$why"
 	done
-	printf '\n  charsiu-get <name>              fetch one\n'
+	printf '\n  charsiu-get <name>              fetch one (a partial one resumes)\n'
+	printf '  charsiu-get --wizard            pick one, with what suits this board first\n'
 	printf '  charsiu-get <user/repo>         list any repo instead\n'
 	printf '  charsiu-get --check FILE        gate a file you already have\n\n'
+}
+
+# --verify: ask the server about every zoo file, download nothing. A row whose
+# file was renamed or deleted upstream fails here instead of on somebody's
+# board, and a size that drifted is named. Exit 1 if any row is wrong.
+verify_zoo() {
+	_bad=0
+	zoo | while IFS='|' read -r n repo file mb note mmp mmb; do
+		for _fm in "$file:$mb" ${mmp:+"$mmp:$mmb"}; do
+			_f=${_fm%:*}; _m=${_fm##*:}
+			_h=$(remote_head "$HF/$repo/resolve/main/$_f")
+			_st=${_h%% *}; _b=${_h#* }
+			case "$_b" in ''|*[!0-9]*) _b=0 ;; esac
+			_got=$(( (_b + 1048575) / 1048576 ))
+			if [ "$_st" != 200 ]; then
+				printf '  %sFAIL%s %-22s %s  HTTP %s\n' "$C_R" "$C_0" "$n" "$_f" "${_st:-no answer}"
+				echo bad
+			elif [ "$_got" != "$_m" ]; then
+				printf '  %sSIZE%s %-22s %s  zoo %sM, server %sM\n' "$C_Y" "$C_0" "$n" "$_f" "$_m" "$_got"
+				echo bad
+			else
+				printf '  ok   %-22s %s  %sM\n' "$n" "$_f" "$_m"
+			fi
+		done
+	done | { while IFS= read -r l; do [ "$l" = bad ] && _bad=1 || printf '%s\n' "$l"; done; return $_bad; }
 }
 
 # list the gguf files in an arbitrary repo
@@ -228,11 +468,26 @@ list_repo() {
 # nothing connected the two. Point the config at what was fetched when what it
 # names is not here. An existing, present choice is left alone: someone who set
 # a model meant it, and a second download should not silently switch them.
+#
+# BUT SAY SO. Leaving it alone without a word meant a model picked in the
+# wizard downloaded, passed the gate, and the next `charsiu` ran the old one.
+# The wizard is an explicit choice, so it asks; a plain `charsiu-get NAME`
+# keeps the old model and prints how to switch.
+CLAIM_ASK=0
 claim_config() {
 	got="$1"
 	cur=$(current_model)
+	[ -n "$cur" ] && cur=$(resolve_model "$cur")
 	if [ -n "$cur" ] && [ -f "$cur" ]; then
-		return 0
+		[ "$cur" = "$got" ] && return 0
+		if [ "$CLAIM_ASK" = 1 ] && command -v ui_yesno >/dev/null 2>&1 \
+		   && ui_yesno "charsiu runs ${cur##*/} now.
+Run ${got##*/} from now on?"; then
+			:
+		else
+			say "charsiu still runs ${cur##*/}; for this one: charsiu run ${got##*/}"
+			return 0
+		fi
 	fi
 	conf=$(charsiu_conf_w)
 	[ -n "$conf" ] || { say "no config to record ${got##*/} in"; return 0; }
@@ -243,18 +498,17 @@ claim_config() {
 		return 0
 	fi
 
-	t="$conf.tmp.$$"
 	# Writing to /etc needs root, and nobody should need root to download a
 	# file. Failing here is not fatal: the runner falls back to the only
 	# model on disk, so say what happened and carry on.
-	if awk -v v="$got" '
-		/^[ \t]*\[.*\][ \t]*$/ { h=$0; sub(/^[ \t]*\[/,"",h); sub(/\][ \t]*$/,"",h); t=(h=="model"); print; next }
-		t && !done && match($0,/^[ \t]*path[ \t]*=/) { print "path = " v; done=1; next }
-		{ print }
-	' "$conf" > "$t" 2>/dev/null && mv "$t" "$conf" 2>/dev/null; then
+	#
+	# ini_set, not a private awk: that one only replaced an existing
+	# `path =` line, so a config with no [model] path printed "config now
+	# runs X" and changed nothing.
+	if ( CONF=$conf; ini_set model path "$got" ) 2>/dev/null; then
 		say "config now runs ${got##*/}"
 	else
-		rm -f "$t"
+		rm -f "$conf.tmp.$$"
 		say "could not write $conf; charsiu will still find ${got##*/}"
 	fi
 }
@@ -294,19 +548,67 @@ fetch_and_gate() {
 		rm -f "$out"
 	fi
 
-	if [ "$want_mb" -gt 0 ]; then
-		fm=$(free_mb "$MODELS_DIR")
-		if [ -n "$fm" ] && [ "$fm" -lt $((want_mb + 128)) ]; then
-			die "$MODELS_DIR has ${fm}M free and this needs about ${want_mb}M"
+	# ONE DOWNLOAD PER FILE. Two runs on the same .part (the setup screen in
+	# one terminal, `charsiu pull` in another) both append to it, measured
+	# on the desk: a 410 MB file came out longer than the source. A
+	# directory is the lock because mkdir is atomic everywhere, busybox
+	# included; a lock whose owner is gone is taken over.
+	take_lock "$out.lock" "$base"
+
+	# ASK THE SERVER HOW BIG IT IS FIRST. One HEAD request gives the size
+	# for a URL or repo file the zoo does not list (the gauge and the space
+	# check had nothing to go on), says 404 before anything is written, and
+	# tells a finished .part (interrupted during the gate) from a partial
+	# one: curl -C - on a complete file asks for a range past the end.
+	_tot=""
+	_h=$(remote_head "$url")
+	_st=${_h%% *}; _tb=${_h#* }
+	case "$_st" in
+	404|410) die "nothing at $url (HTTP $_st); check the name" ;;
+	# huggingface.co answers 401 for a repo that does not exist as well as
+	# for a gated or private one, so a typo lands here too.
+	401|403) die "the server refused $url (HTTP $_st): no such repo, or a gated or private one, which needs a login charsiu-get does not do" ;;
+	esac
+	case "$_tb" in ''|*[!0-9]*) ;; *) [ "$_tb" -gt 0 ] && _tot=$_tb ;; esac
+	if [ -n "$_tot" ]; then
+		want_mb=$(( (_tot + 1048575) / 1048576 ))
+		_have=$(file_bytes "$part")
+		if [ "$_have" -gt "$_tot" ]; then
+			warn "the partial file is bigger than the server's; starting over"
+			rm -f "$part"
 		fi
 	fi
+	_have=$(file_bytes "$part")
+	if [ "$_have" -gt 0 ] && [ "$_have" != "${_tot:-}" ]; then
+		if [ "$want_mb" -gt 0 ]; then say "resuming: $((_have / 1048576)) MB of ${want_mb} MB already here"
+		else say "resuming: $((_have / 1048576)) MB already here"; fi
+	fi
+
+	# THE SPACE STILL NEEDED, not the whole file: a resume at 1200 of 1260
+	# MB on a nearly full card was refused for want of 1260.
+	if [ "$want_mb" -gt 0 ]; then
+		fm=$(free_mb "$MODELS_DIR")
+		_more=$(( want_mb - _have / 1048576 ))
+		if [ -n "$fm" ] && [ "$fm" -lt $((_more + 64)) ]; then
+			die "$MODELS_DIR has ${fm} MB free and this needs ${_more} MB more.
+  Make room (charsiu list shows what is here, charsiu rm NAME deletes
+  one) and run the same command again."
+		fi
+	fi
+
+	# Ctrl-C, or the session dropping, used to end the script with nothing
+	# said. The part is kept either way; say where and how to go on.
+	_gpid=""
+	trap 'interrupted' INT TERM HUP
 
 	# A 1.3 GB DOWNLOAD WITH NO PROGRESS LOOKS LIKE A HANG. curl draws its
 	# own bar on a terminal, but a whiptail install has just cleared the
 	# screen around it. When the size is known, drive a real gauge off the
 	# bytes on disk, which also survives a resume.
-	_dlfail=0
-	if [ "$want_mb" -gt 0 ] && [ "${CTUI:-plain}" = whiptail ]; then
+	_dlfail=0; _dlrc=0
+	if [ "$_have" -gt 0 ] && [ -n "$_tot" ] && [ "$_have" -eq "$_tot" ]; then
+		say "the whole file is already here; checking it"
+	elif [ "$want_mb" -gt 0 ] && [ "${CTUI:-plain}" = whiptail ]; then
 		get_url "$url" "$part" >/dev/null 2>&1 &
 		_gpid=$!
 		{
@@ -329,14 +631,31 @@ fetch_and_gate() {
 			echo 100
 		} | ui_progress "fetching $base
 about ${want_mb} MB"
-		wait "$_gpid" || _dlfail=1
+		_dlrc=0; wait "$_gpid" || _dlrc=$?
+		_gpid=""
 	else
-		say "fetching $base"
-		get_url "$url" "$part" || _dlfail=1
+		if [ "$want_mb" -gt 0 ]; then say "fetching $base ($want_mb MB)"; else say "fetching $base"; fi
+		_dlrc=0; get_url "$url" "$part" || _dlrc=$?
 	fi
+	[ "$_dlrc" = 0 ] || _dlfail=1
+	trap - INT TERM HUP
 	if [ "$_dlfail" = 1 ]; then
 		got=$(file_bytes "$part")
-		die "the download stopped after $((got / 1048576)) MB of about ${want_mb} MB.
+		fm=$(free_mb "$MODELS_DIR")
+		_of=""; [ "$want_mb" -gt 0 ] && _of=" of $want_mb MB"
+		# A FULL DISK IS NOT A FLAKY LINK, and "run it again" was the
+		# wrong advice for it: the rerun fails at the same byte. curl
+		# says 23 (write error), wget 3 (file I/O); the free space is
+		# the check that does not depend on which one ran.
+		if [ "$_dlrc" = 23 ] || [ "$_dlrc" = 3 ] || { [ -n "$fm" ] && [ "$fm" -lt 2 ]; }; then
+			die "the disk filled up after $((got / 1048576)) MB$_of:
+  $MODELS_DIR has ${fm:-?} MB free.
+  The part is kept in
+    $part
+  so the same command resumes once there is room (charsiu rm NAME
+  deletes a model). To give up instead:  rm $part"
+		fi
+		die "the download stopped after $((got / 1048576)) MB$_of.
 
   IT DOES NOT START OVER. The part that arrived is kept in
     $part
@@ -375,25 +694,59 @@ about ${want_mb} MB"
 wizard() {
 	command -v ui_menu >/dev/null 2>&1 || { list_zoo; return 0; }
 	CTUI_TITLE="charsiu: a model"
+	# THE RECOMMENDED ROWS COME FIRST, in the order rec_names gives, so the
+	# answer for this board is the top of the menu rather than row 15 of 27.
+	_recs=$(echo $REC)
 	set --
+	for _n in $_recs; do
+		IFS='|' read -r n repo file mb note mmp mmb <<ROWEOF
+$(zoo | grep "^$_n|")
+ROWEOF
+		if [ -f "$MODELS_DIR/$file" ]; then d="$(printf "%-5s" "$(mb_human "$mb")")  recommended here (already here)"
+		else d="$(printf "%-5s" "$(mb_human "$mb")")  recommended here"; fi
+		set -- "$@" "$n" "$d"
+	done
 	while IFS='|' read -r n repo file mb note mmp mmb; do
 		[ -n "$n" ] || continue
+		case " $_recs " in *" $n "*) continue ;; esac
 		[ -n "$mmp" ] && mb=$((mb + mmb))
-		if [ -f "$MODELS_DIR/$file" ]; then d="${mb}M  (already here)"
-		else d="${mb}M  ${note}"; fi
+		if [ -f "$MODELS_DIR/$file" ]; then d="$(printf "%-5s" "$(mb_human "$mb")")  (already here)"
+		elif [ -f "$MODELS_DIR/$file.part" ]; then d="$(printf "%-5s" "$(mb_human "$mb")")  (partly here; resumes)"
+		elif bad_here "$n"; then d="$(printf "%-5s" "$(mb_human "$mb")")  $bad_here_why"
+		elif too_big "$mb" "$n"; then d="$(printf "%-5s" "$(mb_human "$mb")")  may not fit: ~$(mb_human "$(need_mb "$mb" "$n")") RAM to run"
+		else d="$(printf "%-5s" "$(mb_human "$mb")")  ${note}"; fi
 		set -- "$@" "$n" "$d"
 	done <<ZOOEOF
 $(zoo)
 ZOOEOF
 	set -- "$@" "skip" "decide later; charsiu-get lists them all"
-	sel=$(ui_menu "Which model?
+	case "$SOC" in
+	rk3588) _why="On an RK3588 the q8 files give the NPU better weights than the
+q4 ones, at the same speed." ;;
+	rk3576) _why="On an RK3576 the 1.7B answers best in a chat; the 0.6B is the
+fast one. The q8 files give the NPU better weights than the q4 ones, at the
+same speed; a board short of memory gets the q4 instead." ;;
+	*)      _why="charsiu runs on the CPU here, so nothing is marked." ;;
+	esac
+	sel=$(ui_menu "Which model?   ($(board_line))
 
-charsiu re-quantises whatever it loads, and a Q4_0 file gets rounded
-twice: the q8 rows give the NPU better weights at the same speed, for a
-longer download and more memory (on an RK3588 every model; on an RK3576
-the 0.6B). The 135M model talks in 92 MB." "$@") || return 0
+$_why" "$@") || return 0
 	[ "$sel" = skip ] || [ -z "$sel" ] && return 0
 	row=$(zoo | grep "^$sel|")
+	_mb=$(echo "$row" | cut -d'|' -f4)
+	_mmb=$(echo "$row" | cut -d'|' -f7)
+	[ -n "$_mmb" ] && _mb=$((_mb + _mmb))
+	if bad_here "$sel"; then
+		ui_yesno "$sel $bad_here_why.
+
+Download it anyway?" defaultno || return 0
+	elif too_big "$_mb" "$sel"; then
+		ui_yesno "$sel may need about $(mb_human "$(need_mb "$_mb" "$sel")") of memory to run (an
+estimate) and this board has $(mb_human "$RAM_MB"). It may not fit.
+
+Download it anyway?" defaultno || return 0
+	fi
+	CLAIM_ASK=1
 	pull_row "$row" || return 1
 	return 0
 }
@@ -410,6 +763,11 @@ pull_row() {
 	_mmp=$(echo "$_row"  | cut -d'|' -f6)
 	_mmb=$(echo "$_row"  | cut -d'|' -f7)
 
+	_all=$_mb; [ -n "$_mmb" ] && _all=$((_mb + _mmb))
+	bad_here "$(echo "$_row" | cut -d'|' -f1)" && warn "this one $bad_here_why"
+	if too_big "$_all" "$_file"; then
+		warn "this model may need about $(mb_human "$(need_mb "$_all" "$_file")") of memory to run (an estimate) and this board has $(mb_human "$RAM_MB"); it may not fit"
+	fi
 	fetch_and_gate "$HF/$_repo/resolve/main/$_file" "$_file" "$_mb" || return 1
 	fetch_aclip "$_file"
 	if [ -z "$_mmp" ]; then
@@ -445,7 +803,8 @@ say_how() {
 case "${1:-}" in
 ""|--list|list) list_zoo; exit 0 ;;
 --wizard)       wizard; exit $? ;;
--h|--help)      sed -n '4,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+--verify)       verify_zoo; exit $? ;;
+-h|--help)      sed -n '4,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 --check)
 	[ $# -ge 2 ] || die "--check needs a file"
 	CK=$(find_check); [ -z "$CK" ] && die "charsiu_check not found"

@@ -1,0 +1,46 @@
+name: Scripts
+
+# The shell side that needs no board: tests/get_stall.sh runs charsiu-get's
+# and the installer's downloader against a server that stalls on purpose,
+# with curl, GNU wget and busybox wget.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  get-stall:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      # The Ubuntu mirror has gone 503 under this step; three tries, and
+      # without busybox the test runs the curl and GNU wget legs and says so.
+      - name: busybox, for its wget
+        run: |
+          for i in 1 2 3; do
+            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends busybox && exit 0
+            sleep 20
+          done
+          echo "::warning::busybox did not install; the busybox wget leg is skipped"
+      - name: A stalled download is resumed
+        run: sh tests/get_stall.sh
+  ux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      # Model management, the home screen in plain mode, the update notice
+      # and the update channels: shell and a local stub server, no board,
+      # no model, nothing fetched from outside.
+      - name: charsiu pull, list, show, rm
+        run: sh tests/get_models.sh
+      - name: the home screen, setup and settings in plain mode
+        run: sh tests/tui_plain.sh
+      - name: the update notice
+        run: sh tests/update_check.sh
+      - name: the release, stable and dev channels
+        run: sh tests/update_channels.sh
