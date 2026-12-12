@@ -18,6 +18,9 @@ reply stopped with Ctrl-C, and the terminal checked after. It needs a gguf:
 --model FILE, CHARSIU_TEST_MODEL, or the desk's Qwen3-0.6B. Without one it
 says SKIPPED on its own line rather than passing quietly.
 
+Part three is /image on a model that sees (CHARSIU_TEST_VLM=MODEL:MMPROJ:
+PICTURE, or the desk's SmolVLM in ~/charsiu-board), SKIPPED the same way.
+
 --show prints the 80 column screen with the menu open, for a report.
 """
 
@@ -666,6 +669,48 @@ def part_two(build, model, show=False):
     p.close()
 
 
+# ---------------------------------------------------------------------------
+# part three: /image on a model that sees
+# ---------------------------------------------------------------------------
+
+DESK_VLM = os.path.expanduser("~/charsiu-board")
+
+
+def part_three(build, vlm, mmproj, picture):
+    run = os.path.join(build, "charsiu_run")
+    env = term_env(CHARSIU_NPU="0", CHARSIU_THREADS="3")
+    print("charsiu_run on %s with /image (CPU)" % os.path.basename(vlm))
+    p = Pty([run, vlm, "--mmproj", mmproj, "-i", "-n", "12", "-c", "2048",
+             "-t", "3"], 80, 24, env)
+    p.wait_for("> ", 180)
+    p.settle()
+    p.send("/im")
+    check(any(l.startswith("> /image FILE") for l in p.screen.lines()),
+          "/image is in the menu for a model with its tower", p.screen)
+    p.send("\x15")
+    p.send("/image " + picture + " What is in this picture?\r")
+    p.wait_for("tok/s,", 600)
+    check(True, "/image FILE QUESTION gets a reply")
+    # the next turn is plain text and batched: this is where a double
+    # free in batch_layers used to abort the conversation
+    p.send("Say it again in three words.\r")
+    p.wait_for("tok/s,", 300)
+    check(True, "a text turn after the picture")
+    p.send("/image " + picture + "\r")
+    p.wait_for("the next message asks about it", 600)
+    p.send("What colour is the background?\r")
+    p.wait_for("tok/s,", 600)
+    check(True, "/image FILE alone, then the next message asks about it")
+    p.send("/retry\r")
+    p.wait_for("tok/s,", 600)
+    check(True, "/retry on a turn with a picture")
+    p.send("/bye\r")
+    st = p.finish(30)
+    check(os.WIFEXITED(st) and os.WEXITSTATUS(st) == 0 and p.cooked(),
+          "/bye leaves cleanly")
+    p.close()
+
+
 def main():
     if len(sys.argv) < 2:
         print(__doc__)
@@ -684,6 +729,19 @@ def main():
     else:
         print("slash_menu: part two SKIPPED, no model "
               "(CHARSIU_TEST_MODEL=FILE runs it)")
+    vlm = os.environ.get("CHARSIU_TEST_VLM", "")
+    if vlm:
+        vlm = vlm.split(":")
+    elif os.path.exists(os.path.join(DESK_VLM, "smolvlm.gguf")):
+        vlm = [os.path.join(DESK_VLM, n) for n in
+               ("smolvlm.gguf", "mmproj.gguf", "logo.png")]
+    if "--no-model" in sys.argv:
+        print("slash_menu: part three SKIPPED (--no-model)")
+    elif len(vlm) == 3 and all(os.path.exists(f) for f in vlm):
+        part_three(build, *vlm)
+    else:
+        print("slash_menu: part three SKIPPED, no model that sees "
+              "(CHARSIU_TEST_VLM=MODEL:MMPROJ:PICTURE runs it)")
     if FAILS:
         print("slash_menu: %d FAILED" % len(FAILS))
         return 1
