@@ -1319,8 +1319,10 @@ else
 		# A BLACKLIST IS SET ON PURPOSE, and --yes answers questions; it
 		# does not undo an admin's choice. On the TaishanPi 4M the stock
 		# rocket is blacklisted while a test rocket.ko is loaded by hand,
-		# and loading the stock one there is a hang. Asked even under
-		# --yes, and the dry run shows what the real run would do.
+		# and loading the stock one there is a hang. Under --yes a
+		# blacklisted rocket is skipped with a note, not asked about and
+		# not loaded; without --yes it is asked. The dry run shows what
+		# the real run would do.
 		if [ -n "$NPU_BL" ] && [ "${CTUI_ASSUME:-}" = yes ]; then
 			ui_info "rocket is blacklisted on purpose somewhere, so --yes does not load it"
 		elif [ "$DRY" = 1 ]; then
