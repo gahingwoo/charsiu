@@ -1550,21 +1550,49 @@ static int act_codes(const float *x, int n, float id, int8_t *q)
  * THE RULE, ONE PASS AND NO TABLE. Take the CHARSIU_ACT_OMAX + 1 largest
  * |x| and the sum of squares. Walking down that list, a channel leaves when
  * it is more than T times the RMS of everything not yet taken out (itself
- * included), T = CHARSIU_NPU_ASPLIT_T, default 16, far past where a
- * Gaussian vector of any width this runs ever reaches (about 4.5 at k =
- * 16384), so an ordinary vector keeps every bit it had. Returns the absmax
- * of what is left, and fills a->no, a->oi, a->ov.
+ * included), T = CHARSIU_NPU_ASPLIT_T, far past where a Gaussian vector of
+ * any width this runs ever reaches (about 4.5 at k = 16384), so an ordinary
+ * vector keeps every bit it had. Returns the absmax of what is left, and
+ * fills a->no, a->oi, a->ov.
+ *
+ * T = 32 BY DEFAULT, from a sweep (long.txt -n 300, the desk's CPU
+ * reference, share of activations split / ppl):
+ *
+ *                     T=16          32            40     48          off
+ *   SmolLM2-1.7B Q4_0 52% 13.58   8% 13.61   3.5% 13.75   2% 1.3e9  1.3e11
+ *   Qwen3-0.6B Q8_0   37% 35.35  1.6% 35.48     -      0.1% 36.73    37.16
+ *   Qwen3-1.7B Q8_0   52% 20.73  7.4% 22.37     -      1.4% 21.79    21.67
+ *   Llama-3.2-1B Q8_0 24% 18.11  4.3% 18.00     -      0.8% 18.21    18.11
+ *   gemma-3-1b Q8_0   57% 37.55   16% 37.44     -      3.7% 36.24    35.12
+ *   Phi-3.5-mini Q4_0 41% 11.18   10% 11.20     -      3.3% 11.41    11.99
+ *
+ * SmolLM2 loops from T = 48 up, so 32 keeps a factor of 1.5 under that
+ * and splits a fifth to a twentieth as often as 16 does (r505 priced 16 on
+ * the board at -8..-17% decode before the float half was vectorised).
+ * The gguf path's own ppl, for scale: SmolLM2 12.81, Qwen3-0.6B 34.27,
+ * Llama 17.93, gemma 37.46, Phi 11.05.
  */
-static float act_split_t(void)
+static unsigned long as_acts, as_asked, as_split, as_chans;
+
+void charsiu_act_split_stats(unsigned long *acts, unsigned long *asked,
+			     unsigned long *split, unsigned long *chans)
+{
+	*acts = as_acts;
+	*asked = as_asked;
+	*split = as_split;
+	*chans = as_chans;
+}
+
+float charsiu_act_split_t(void)
 {
 	static float t = -1.0f;
 
 	if (t < 0.0f) {
 		const char *e = getenv("CHARSIU_NPU_ASPLIT_T");
 
-		t = e && *e ? (float)atof(e) : 16.0f;
+		t = e && *e ? (float)atof(e) : 32.0f;
 		if (!(t > 1.0f))
-			t = 16.0f;
+			t = 32.0f;
 	}
 	return t;
 }
@@ -1575,7 +1603,7 @@ static float act_split(struct charsiu_act *a, const float *x, int n, float amax)
 	int idx[CHARSIU_ACT_OMAX + 1];
 	int nl = 0, cap = CHARSIU_ACT_OMAX + 1, j;
 	double ss = 0.0;
-	const float t = act_split_t();
+	const float t = charsiu_act_split_t();
 
 	a->no = 0;
 	/*
@@ -1601,9 +1629,25 @@ static float act_split(struct charsiu_act *a, const float *x, int n, float amax)
 	}
 	if (!(ss > 0.0) || (double)amax * amax <= (double)t * t * ss / n)
 		return amax;
+	__atomic_add_fetch(&as_asked, 1, __ATOMIC_RELAXED);
 	for (int i = 0; i < n; i++) {
-		float v = x[i] < 0.0f ? -x[i] : x[i];
+		float v;
 
+#if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
+		/* a block of 16 none of which beats the list's last: skip it
+		 * whole (the list is full after the first few blocks) */
+		if (nl == cap && (i & 15) == 0 && i + 16 <= n) {
+			float32x4_t m = vmaxq_f32(
+				vmaxq_f32(vabsq_f32(vld1q_f32(x + i)), vabsq_f32(vld1q_f32(x + i + 4))),
+				vmaxq_f32(vabsq_f32(vld1q_f32(x + i + 8)), vabsq_f32(vld1q_f32(x + i + 12))));
+
+			if (vmaxvq_f32(m) <= mag[nl - 1]) {
+				i += 15;
+				continue;
+			}
+		}
+#endif
+		v = x[i] < 0.0f ? -x[i] : x[i];
 		if (nl == cap && v <= mag[nl - 1])
 			continue;
 		j = nl < cap ? nl++ : nl - 1;
@@ -1627,6 +1671,10 @@ static float act_split(struct charsiu_act *a, const float *x, int n, float amax)
 			ss = 0.0;
 	}
 	a->no = j;
+	if (j) {
+		__atomic_add_fetch(&as_split, 1, __ATOMIC_RELAXED);
+		__atomic_add_fetch(&as_chans, j, __ATOMIC_RELAXED);
+	}
 	return j ? mag[j] : amax;
 }
 
@@ -1650,8 +1698,10 @@ void charsiu_act_q1(struct charsiu_act *a)
 	}
 #endif
 	a->no = 0;
-	if (a->osplit && n > CHARSIU_ACT_OMAX + 1)
+	if (a->osplit && n > CHARSIU_ACT_OMAX + 1) {
+		__atomic_add_fetch(&as_acts, 1, __ATOMIC_RELAXED);
 		amax = act_split(a, x, n, amax);
+	}
 	d = amax / 127.0f;
 	id = d != 0.0f ? 1.0f / d : 0.0f;
 	a->d1 = d;
@@ -2405,6 +2455,24 @@ static int row_f32_scalar(void)
 	if (v < 0)
 		v = charsiu_env_flag("CHARSIU_ROW_F32_SCALAR", 0);
 	return v;
+}
+
+float gguf_elem_f32(const struct gguf_tensor *w, uint64_t row, uint64_t col)
+{
+	const struct type_traits *tt = traits_of(w->type);
+	struct gguf_tensor v;
+	float buf[256];
+
+	if (!tt || tt->blck > 256 || w->ne[0] % tt->blck)
+		return NAN;
+	/* a one-block view of the row: the same code on the same bytes */
+	v = *w;
+	v.ne[0] = tt->blck;
+	v.ne[1] = 1;
+	v.data = (const uint8_t *)w->data +
+		 (row * (w->ne[0] / tt->blck) + col / tt->blck) * tt->size;
+	gguf_row_f32(&v, 0, buf);
+	return buf[col % tt->blck];
 }
 
 void gguf_row_f32(const struct gguf_tensor *w, uint64_t row, float *dst)

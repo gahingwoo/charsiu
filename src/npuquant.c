@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /* Copyright (c) 2026 Jiaxing Hu <gahing@gahingwoo.com> */
 
+#define _POSIX_C_SOURCE 200809L     /* clock_gettime, for the split's stats */
+
 /*
  * The NPU's number format, computed on the CPU.
  *
@@ -20,6 +22,7 @@
  */
 
 #include <math.h>
+#include <time.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1861,6 +1864,7 @@ int npu_tensor_build(struct npu_tensor *t, const struct gguf_tensor *w)
 	snprintf(t->name, sizeof(t->name), "%s", w->name);
 	t->n = n;
 	t->k = k;
+	t->src = w;
 	t->kgroup = grp;
 	/* the width is this tensor's, decided by its own bits */
 	t->packed = (bits == 4);
@@ -2470,6 +2474,11 @@ void npu_tensor_release_q(struct npu_tensor *t)
 {
 	if (!t || !t->q)
 		return;
+	/* the outlier split's float half reads the codes: keep them where
+	 * they cannot be recomputed from the gguf (llama.c turns the split off
+	 * for an int4 plan before it gets here) */
+	if (npu_osplit_on() && !npu_outlier_recomputable(t))
+		return;
 	charsiu_hostq_count(-(long long)((size_t)t->n * npu_q_stride_t(t)));
 	free(t->q);
 	t->q = NULL;
@@ -2678,6 +2687,50 @@ void npu_calib_note(struct npu_tensor *t, const struct charsiu_act *a)
 
 static int osplit_v = -1;
 
+/*
+ * CHARSIU_NPU_ASPLIT_STATS=1: what the split cost, printed at exit -- how
+ * many activations took channels out (charsiu_act_split_stats), the float
+ * half's calls and time, the columns copied out and the channels read in
+ * place because a tensor's column cache was full.
+ */
+static unsigned long os_calls, os_rows, os_inplace, os_cols;
+static double os_add_ms, os_prep_ms;
+
+static double os_now_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
+}
+
+static int os_stats(void);
+
+static void os_print(void)
+{
+	unsigned long acts, asked, split, chans;
+
+	charsiu_act_split_stats(&acts, &asked, &split, &chans);
+	fprintf(stderr, "charsiu: int8 activation outlier split (T %.0f): %lu of %lu "
+		"activations split (%lu past the quick test), %lu channels; float "
+		"half %lu calls %lu rows %.1f ms, %lu columns copied in %.1f ms, "
+		"%lu channel reads in place\n", charsiu_act_split_t(), split, acts,
+		asked, chans, os_calls, os_rows, os_add_ms, os_cols, os_prep_ms,
+		os_inplace);
+}
+
+static int os_stats(void)
+{
+	static int v = -1;
+
+	if (v < 0) {
+		v = charsiu_env_flag("CHARSIU_NPU_ASPLIT_STATS", 0);
+		if (v)
+			atexit(os_print);
+	}
+	return v;
+}
+
 int npu_osplit_on(void)
 {
 	int v = osplit_v;
@@ -2705,9 +2758,70 @@ void npu_osplit_off(const char *why)
 	osplit_v = 0;
 }
 
+/*
+ * Whether a tensor's outlier codes can be had without t->q: plain int8 (one
+ * rounding of the gguf's value by the stored scale, exactly what quant_rows
+ * did), no k factor, no rotation, and the gguf tensor it was built from.
+ */
+int npu_outlier_recomputable(const struct npu_tensor *t)
+{
+	return t && t->src && !t->packed && !t->kscale && !t->rot;
+}
+
+/*
+ * THE CODE AT (r, c), FROM t->q OR, ONCE THE MEMORY BUDGET HAS GIVEN t->q
+ * BACK, FROM THE GGUF: the value gguf_row_f32 gives (its block alone,
+ * through the same function, so the same bits), times quant_rows' id =
+ * 1 / scale, rounded by lrintf (quant_rows' NEON form rounds to nearest
+ * even as well) and clamped to +-127. tests/npu3588_host.c holds the two
+ * equal on every code of a released tensor.
+ */
+static int ocode(const struct npu_tensor *t, uint64_t r, uint64_t c)
+{
+	const uint64_t grp = t->kgroup ? t->kgroup : t->k;
+	const uint64_t ngrp = (t->k + grp - 1) / grp;
+	float d, id, x;
+	int v;
+
+	if (t->q)
+		return q_at(t->q + r * npu_q_stride_t(t), c, t->packed);
+	if (!npu_outlier_recomputable(t)) {
+		fprintf(stderr, "charsiu: %s: an outlier code was asked of a tensor "
+			"whose codes were given back and cannot be recomputed\n",
+			t->name);
+		abort();
+	}
+	x = gguf_elem_f32(t->src, r, c);
+	d = t->scale[r * ngrp + c / grp];
+	id = d != 0.0f ? 1.0f / d : 0.0f;
+	v = (int)lrintf(x * id);
+	if (v > 127) v = 127;
+	if (v < -127) v = -127;
+	return v;
+}
+
+/* the new columns' rows r0 .. r0 + nr: each row of q read once for all */
+struct ocopy_ctx {
+	struct npu_tensor *t;
+	unsigned first, nnew;
+};
+
+static void ocopy_items(void *v, uint64_t r0, uint64_t nr)
+{
+	const struct ocopy_ctx *c = v;
+	struct npu_tensor *t = c->t;
+
+	for (uint64_t r = r0; r < r0 + nr; r++)
+		for (unsigned j = c->first; j < c->first + c->nnew; j++)
+			t->ocol[(size_t)j * t->n + r] =
+				(int8_t)ocode(t, r, (uint64_t)t->ochan[j]);
+}
+
 void npu_outlier_prepare(struct npu_tensor *t, unsigned no, const int *oi)
 {
-	const size_t stride = npu_q_stride_t(t);
+	const int st = no && os_stats();
+	const double t0 = st ? os_now_ms() : 0.0;
+	struct ocopy_ctx c = { t, t->nocol, 0 };
 
 	for (unsigned j = 0; j < no; j++) {
 		unsigned i;
@@ -2717,12 +2831,30 @@ void npu_outlier_prepare(struct npu_tensor *t, unsigned no, const int *oi)
 				break;
 		if (i < t->nocol || t->nocol == NPU_OCOLS)
 			continue;
-		if (!t->ocol && !(t->ocol = malloc((size_t)NPU_OCOLS * t->n)))
-			return;
-		for (uint64_t r = 0; r < t->n; r++)
-			t->ocol[(size_t)t->nocol * t->n + r] =
-				(int8_t)q_at(t->q + r * stride, (uint64_t)oi[j], t->packed);
+		if (t->nocol == t->ocap) {
+			/* here, on the calling thread with no reader running */
+			int8_t *g = realloc(t->ocol, (size_t)(t->ocap + 8) * t->n);
+
+			if (!g)
+				break;
+			t->ocol = g;
+			t->ocap += 8;
+		}
 		t->ochan[t->nocol++] = oi[j];
+		c.nnew++;
+	}
+	/*
+	 * A column is a strided walk, a cache miss a row; every new column of
+	 * one call shares the walk. NOT over the pool: tried once on the
+	 * simulator, the copies took 3634 ms against 268 ms serial (the RK3588
+	 * backend's own work shares the pool; one run, not a priced arm), and
+	 * a channel is copied once a tensor.
+	 */
+	if (c.nnew)
+		ocopy_items(&c, 0, t->n);
+	if (st) {
+		__atomic_add_fetch(&os_cols, c.nnew, __ATOMIC_RELAXED);
+		os_prep_ms += os_now_ms() - t0;
 	}
 }
 
@@ -2736,8 +2868,14 @@ void npu_outlier_add(const struct npu_tensor *t, unsigned no, const int *oi,
 	const uint64_t ngrp = (t->k + grp - 1) / grp;
 	const int8_t *col[CHARSIU_ACT_OMAX];
 
+	int st;
+	double t0 = 0.0;
+
 	if (!no)
 		return;
+	st = os_stats();
+	if (st)
+		t0 = os_now_ms();
 	if (no > CHARSIU_ACT_OMAX)
 		no = CHARSIU_ACT_OMAX;
 	for (unsigned j = 0; j < no; j++) {
@@ -2747,22 +2885,70 @@ void npu_outlier_add(const struct npu_tensor *t, unsigned no, const int *oi,
 				col[j] = t->ocol + (size_t)i * t->n;
 				break;
 			}
+		if (st && !col[j])
+			__atomic_add_fetch(&os_inplace, 1, __ATOMIC_RELAXED);
 	}
 	/*
-	 * ONE SUM FOR EVERY ROW, cached column or not: the code is the same
-	 * byte either way, so the answer does not depend on which channels
-	 * the cache happened to keep.
+	 * ONE SUM FOR EVERY ROW, cached column or not, vector or not: the code
+	 * is the same byte either way and the arithmetic is the same float
+	 * operations in the same order (a multiply, then an add, never fused:
+	 * the build is ISO C, which leaves contraction off), so the answer
+	 * does not depend on which channels the cache kept or which loop ran.
+	 * One scale a row (every int8 tensor):
+	 *     acc = sum over j of (code_j + mr) * ov_j;  y += acc * scale[r]
+	 * More than one (int4's K groups): each term carries its own scale.
 	 */
-	for (uint64_t r = row0; r < row0 + nrows; r++) {
-		double acc = 0.0;
+	{
+		const float mrf = (float)mr;
+		unsigned cached = 1;
+		uint64_t r = row0;
 
-		for (unsigned j = 0; j < no; j++) {
-			uint64_t c = (uint64_t)oi[j];
-			int code = col[j] ? col[j][r] : q_at(t->q + r * stride, c, pk);
+		for (unsigned j = 0; j < no; j++)
+			cached &= col[j] != NULL;
+#if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
+		if (ngrp == 1 && cached) {
+			const float32x4_t vmr = vdupq_n_f32(mrf);
 
-			acc += ((double)code + mr) * t->scale[r * ngrp + c / grp] * ov[j];
+			for (; r + 8 <= row0 + nrows; r += 8) {
+				float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+
+				for (unsigned j = 0; j < no; j++) {
+					int16x8_t c = vmovl_s8(vld1_s8(col[j] + r));
+					float32x4_t c0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(c)));
+					float32x4_t c1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(c)));
+					float32x4_t o = vdupq_n_f32(ov[j]);
+
+					a0 = vaddq_f32(a0, vmulq_f32(vaddq_f32(c0, vmr), o));
+					a1 = vaddq_f32(a1, vmulq_f32(vaddq_f32(c1, vmr), o));
+				}
+				vst1q_f32(y + r, vaddq_f32(vld1q_f32(y + r),
+					  vmulq_f32(a0, vld1q_f32(t->scale + r))));
+				vst1q_f32(y + r + 4, vaddq_f32(vld1q_f32(y + r + 4),
+					  vmulq_f32(a1, vld1q_f32(t->scale + r + 4))));
+			}
 		}
-		y[r] += (float)acc;
+#endif
+		for (; r < row0 + nrows; r++) {
+			float acc = 0.0f;
+
+			for (unsigned j = 0; j < no; j++) {
+				uint64_t c = (uint64_t)oi[j];
+				int code = col[j] ? col[j][r]
+					 : t->q ? q_at(t->q + r * stride, c, pk)
+						: ocode(t, r, c);
+				float term = ((float)code + mrf) * ov[j];
+
+				if (ngrp > 1)
+					term = term * t->scale[r * ngrp + c / grp];
+				acc = acc + term;
+			}
+			y[r] = ngrp > 1 ? y[r] + acc : y[r] + acc * t->scale[r];
+		}
+	}
+	if (st) {
+		__atomic_add_fetch(&os_calls, 1, __ATOMIC_RELAXED);
+		__atomic_add_fetch(&os_rows, nrows, __ATOMIC_RELAXED);
+		os_add_ms += os_now_ms() - t0;     /* approximate across threads */
 	}
 }
 

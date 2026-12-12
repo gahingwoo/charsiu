@@ -209,6 +209,10 @@ void charsiu_act_set(struct charsiu_act *a, const float *x, int n);
  */
 void charsiu_act_blocks(struct charsiu_act *a);
 void charsiu_act_q1(struct charsiu_act *a);
+/* the outlier split's threshold, and how often it fired (process totals) */
+float charsiu_act_split_t(void);
+void charsiu_act_split_stats(unsigned long *acts, unsigned long *asked,
+			     unsigned long *split, unsigned long *chans);
 
 /* ---- the NPU's number format, on the CPU ---------------------------------- */
 
@@ -271,15 +275,17 @@ struct npu_tensor {
 	 * The columns of q that split activations have asked for
 	 * (npu_outlier_prepare), one byte a code, n a column: a strided walk
 	 * down k-byte rows is a cache miss a row, and the same few channels
-	 * come back every token. NPU_OCOLS at most; a channel past that is
-	 * read in place.
+	 * come back every token. Grown 8 columns at a time as channels turn
+	 * up, NPU_OCOLS at most; a channel past that is read in place.
 	 */
+	const struct gguf_tensor *src;   /* what it was built from (the
+					  * outlier codes of a released q) */
 	int8_t *ocol;
-	int ochan[16];
-	unsigned nocol;
+	int ochan[64];
+	unsigned nocol, ocap;
 	char name[80];
 };
-#define NPU_OCOLS 16
+#define NPU_OCOLS 64
 
 /*
  * Run fn over [0, n) split across the decode's thread pool, and wait. The
@@ -374,6 +380,8 @@ void npu_outlier_add(const struct npu_tensor *t, unsigned no, const int *oi,
  * calling thread, before any fan out over t's rows (it writes t).
  */
 void npu_outlier_prepare(struct npu_tensor *t, unsigned no, const int *oi);
+/* whether those codes survive npu_tensor_release_q (recomputed from src) */
+int npu_outlier_recomputable(const struct npu_tensor *t);
 /*
  * Whether an activation multiplied in the NPU's int8 format splits its
  * outliers out (charsiu_act's osplit). CHARSIU_NPU_ASPLIT=0/1; unset, on
@@ -920,6 +928,9 @@ void charsiu_softmax_exact_set(int on);
 
 /* Dequantise one whole row into f32. Used for the token embedding lookup. */
 void gguf_row_f32(const struct gguf_tensor *w, uint64_t row, float *dst);
+/* element (row, col) exactly as gguf_row_f32 gives it, dequantising only
+ * its block; NAN for a type gguf_row_f32 does not read */
+float gguf_elem_f32(const struct gguf_tensor *w, uint64_t row, uint64_t col);
 
 /* ---- tokenizer ----------------------------------------------------------- */
 

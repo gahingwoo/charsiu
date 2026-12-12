@@ -4098,6 +4098,12 @@ static void aclip_auto(struct llama_model *m, const char *path)
  * TaishanPi 3M, Qwen3-0.6B Q8_0 + table: ppl -7..-14%, chat 30/30 against
  * 26/30, decode -10%.
  *
+ * r88_asplit: the int8 activation's outlier split (charsiu_act's osplit) on
+ * the RK3588. Both Qwen3 entries were validated without it (r486-r488) and
+ * r505 measured what it costs them there (-8% and -17% decode); with it off
+ * they run exactly the arithmetic their chat checks passed on. Every other
+ * model takes the split (SmolLM2-1.7B does not talk without it).
+ *
  * A model goes in only after a board ppl hash and a chat check on its own
  * file; plain RTN int4 without a table is 1.68x ppl on 0.6B
  * (docs/w4a8-acc-notes.md), so a model that is merely "Qwen3 at another
@@ -4136,11 +4142,12 @@ static const struct {
 	const char *md5, *name;
 	int r88_w4;
 	const char *r88_int8, *r76_int8;
+	int r88_asplit;     /* CHARSIU_NPU_ASPLIT's default on the RK3588 */
 } model_defaults[] = {
 	{ "18cb0a3651e57aba6743882c7bfd09b0", "Qwen3-0.6B Q8_0", 1,
-	  MIX_Q06, MIX_Q06 },
+	  MIX_Q06, MIX_Q06, 0 },
 	{ "92c73a7fca33bef2890a40a45f703f8c", "Qwen3-1.7B Q8_0", 1,
-	  NULL, NULL },
+	  NULL, NULL, 0 },
 };
 #undef MIX_Q06
 
@@ -4273,6 +4280,22 @@ static void r88_weights_auto(const char *path)
 	table = aclip_table_state(path, sib, md5);
 	charsiu_r88_w4_pick(table, table == CHARSIU_ACLIP_TABLE_MATCH ? md5 : NULL,
 			    &p);
+	/*
+	 * The validated configuration of a model_defaults entry keeps the
+	 * arithmetic it was validated with: the outlier split as the entry
+	 * says, unless the caller named CHARSIU_NPU_ASPLIT.
+	 */
+	if (table == CHARSIU_ACLIP_TABLE_MATCH && !getenv("CHARSIU_NPU_ASPLIT")) {
+		int mi = model_defaults_find(md5);
+
+		if (mi >= 0 && !model_defaults[mi].r88_asplit) {
+			setenv("CHARSIU_NPU_ASPLIT", "0", 1);
+			fprintf(stderr, "charsiu: rk3588 int8 activation outlier split "
+				"off for %s (validated without it); "
+				"CHARSIU_NPU_ASPLIT=1 turns it on\n",
+				model_defaults[mi].name);
+		}
+	}
 	if (p.w4 < 0)
 		return;
 	if (!p.w4) {
@@ -5357,9 +5380,14 @@ static int mem_budget(struct llama_state *s)
 		s->pool.release |= p.release;
 		if (p.release && r88 && !cf)
 			setenv("CHARSIU_NPU3588_CPU_FRAC", "0", 1);
-		/* the split's float half reads the host codes this frees */
-		if (p.release && r88)
-			npu_osplit_off("the memory plan frees the host codes");
+		/*
+		 * The split's float half reads the host codes this frees. An
+		 * int8 code is one rounding of the gguf's value and comes
+		 * back from the gguf (npu_outlier_recomputable); an int4 one
+		 * went through the step search and does not.
+		 */
+		if (p.release && r88 && npu_weight_bits("blk.0.ffn_down.weight") == 4)
+			npu_osplit_off("the memory plan frees int4 host codes");
 		break;
 	default:
 		break;
