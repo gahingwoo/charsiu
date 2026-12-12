@@ -116,7 +116,52 @@ struct rk3588_mm {
 	 * get the same split by in_slack.
 	 */
 	unsigned weight_reuse;
+
+	/*
+	 * w4: int4 activations against int4 weights, the raw accumulator out
+	 * (the out_i32 program with three precision fields changed). NOT RUN
+	 * ON A BOARD YET. What it rests on, and from where:
+	 *
+	 *   - CNA_CONV_CON1 IN_PRECISION and PROC_PRECISION, CORE_MISC_CFG
+	 *     PROC_PRECISION and DPU_DATA_FORMAT IN/PROC_PRECISION: value 6 is
+	 *     int4 (RK3588 TRM part 1, the RKNN_cna_conv_con1, core_misc_cfg
+	 *     and dpu_data_format field tables). DPU OUT_PRECISION 1 is int16,
+	 *     4 int32 (same table). The bit positions are registers.xml's.
+	 *   - the 16-byte atom holds 32 int4 values, so the input cube is the
+	 *     int8 one at half the bytes, C2 = 32 values; the weights go in
+	 *     groups of 64 kernels, (N/64, K/32, 64, 16 bytes), the same
+	 *     1024 bytes a 32 x 32 int8 group is; value 2i of a 16-byte atom in
+	 *     the HIGH nibble of byte i. These three, and the int16 output cube
+	 *     (C2 = 8), were read from an AGPL project that runs this mode on
+	 *     the vendor driver (happyme531/rknpu2_matmul_open); no code or
+	 *     table of theirs is here, and NONE of the three is confirmed by
+	 *     anything charsiu has run. w4_nib_lo (packers only) writes the
+	 *     other order: bit 0 for the input, bit 1 for the weights. The
+	 *     same swap on both sides cancels in every dot product, so only a
+	 *     MIXED setting (1 or 2) can tell the chip's two orders apart.
+	 *   - the TRM's CNA_CBUF_CON1 DATA_ENTRIES is "entries for one feature
+	 *     map row"; the int8 programs give w * k / 64 at K % 64 == 0, so
+	 *     this arm writes w * (k / 2) / 64 and asks K % 128 == 0, where
+	 *     every per-pixel or per-row rounding of that count agrees.
+	 *
+	 * The arithmetic: an int8 activation a in [-128, 127] is
+	 * 16 * hi + (lo + 8) with hi = floor(a / 16) and lo = (a mod 16) - 8,
+	 * both in [-8, 7]. So a w8 activation row becomes two int4 rows and
+	 *   sum w a = 16 sum w hi + sum w lo + 8 sum w,
+	 * the last term a constant of the weights (rk3588_w4_split).
+	 *
+	 * w4_out32 asks the DPU for int32 instead of int16. Whether the int4
+	 * accumulator itself is wider than 16 bits is unknown: with int16 out
+	 * a K slice must be one whose partial sums are certified to fit
+	 * (rk3588_w4_bound_ok), and the board probe asks whether int32 out
+	 * lifts that.
+	 */
+	unsigned w4, w4_out32, w4_nib_lo;
 };
+
+/* K a multiple of this, N of 64, for the w4 arm */
+#define RK3588_W4_KALIGN 128
+#define RK3588_W4_NALIGN 64
 
 #define RK3588_STREAM_NMAX 4096u
 
@@ -158,6 +203,25 @@ void rk3588_pack_weights_f16(const struct rk3588_mm *mm, const uint16_t *B, uint
 void rk3588_pad_k(const uint8_t *src, unsigned rows, unsigned k, unsigned kp,
 		  uint8_t fill, uint8_t *dst);
 #define RK3588_I32_KALIGN 32
+
+/*
+ * The w4 arm's host side. Codes are int8 values in [-8, 7], row major:
+ * A is M x K (M = w * h, the split rows), B is N x K.
+ */
+void rk3588_w4_pack_input(const struct rk3588_mm *mm, const int8_t *A, size_t lda,
+			  uint8_t *out);
+void rk3588_w4_pack_weights(const struct rk3588_mm *mm, const int8_t *B, size_t ldb,
+			    uint8_t *out);
+/* the int16 (or, w4_out32, int32) cube into M x N int32 */
+void rk3588_w4_unpack_output(const struct rk3588_mm *mm, const void *raw, int32_t *C);
+/* rows int8 activation rows of k into 2 * rows int4 rows: 2r = hi, 2r + 1 = lo */
+void rk3588_w4_split(const int8_t *a, unsigned rows, unsigned k, int8_t *dst);
+/*
+ * 1 when no int4 input can take sum w x outside int16 for this kernel of k
+ * codes, x in [-8, 7]: the largest is 7 sum(w > 0) w - 8 sum(w < 0) w, the
+ * smallest -8 sum(w > 0) w + 7 sum(w < 0) w.
+ */
+int rk3588_w4_bound_ok(const int8_t *w, unsigned k);
 
 /* the requantiser's two fields, exposed so a test can model it */
 void rk3588_out_cvt(const struct rk3588_mm *mm, unsigned *scale, unsigned *shift);

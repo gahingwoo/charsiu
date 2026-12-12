@@ -62,6 +62,8 @@ static unsigned out_channels(const struct rk3588_mm *mm)
 
 size_t rk3588_input_bytes(const struct rk3588_mm *mm)
 {
+	if (mm->w4)
+		return (size_t)mm->w * mm->h * mm->k / 2;
 	/* calc_raw_input_size: Mesa allocates twice the channel groups */
 	return (size_t)mm->w * mm->h *
 	       DIV_ROUND_UP(mm->k, RK3588_FEATURE_ATOM) * 2 * RK3588_FEATURE_ATOM;
@@ -69,6 +71,9 @@ size_t rk3588_input_bytes(const struct rk3588_mm *mm)
 
 size_t rk3588_output_bytes(const struct rk3588_mm *mm)
 {
+	if (mm->w4)
+		return (size_t)mm->w * mm->h * ALIGN_UP(mm->n, RK3588_W4_NALIGN) *
+		       (mm->w4_out32 ? 4 : 2);
 	/* the C2 = 4 int32 cube: n channels, four to a 16 byte atom */
 	if (mm->out_i32)
 		return (size_t)mm->w * mm->h * ALIGN_UP(mm->n, 32) * sizeof(int32_t);
@@ -78,6 +83,8 @@ size_t rk3588_output_bytes(const struct rk3588_mm *mm)
 
 size_t rk3588_weight_bytes(const struct rk3588_mm *mm)
 {
+	if (mm->w4)
+		return (size_t)ALIGN_UP(mm->n, RK3588_W4_NALIGN) * mm->k / 2;
 	return (size_t)ALIGN_UP(mm->n, 2) *
 	       ALIGN_UP(in_channels(mm), RK3588_WEIGHT_ATOM) * 2;
 }
@@ -212,6 +219,98 @@ void rk3588_unpack_output_i32(const struct rk3588_mm *mm, const int32_t *raw, in
 			}
 }
 
+/*
+ * THE w4 ARM'S BYTES (struct rk3588_mm.w4 says which of these are
+ * confirmed). A 16-byte atom is 32 int4 values; value j of an atom sits in
+ * byte j / 2, the even one in the high nibble (w4_nib_lo: the low one, bit 0
+ * for the input, bit 1 for the weights).
+ */
+static void put4(uint8_t *atom, unsigned j, int v, int lo_first)
+{
+	unsigned sh = ((j & 1) ^ !lo_first) ? 4 : 0;
+
+	atom[j / 2] = (uint8_t)((atom[j / 2] & ~(0xfu << sh)) | (((unsigned)v & 0xfu) << sh));
+}
+
+/* NC1HWC2 with C2 = 32 values: ((c / 32) * h + y) * w + x atoms */
+void rk3588_w4_pack_input(const struct rk3588_mm *mm, const int8_t *A, size_t lda,
+			  uint8_t *out)
+{
+	size_t px = (size_t)mm->w * mm->h;
+
+	memset(out, 0, rk3588_input_bytes(mm));
+	for (unsigned c1 = 0; c1 < mm->k / 32; c1++)
+		for (size_t p = 0; p < px; p++) {
+			uint8_t *atom = out + (c1 * px + p) * 16;
+			const int8_t *a = A + p * lda + c1 * 32;
+
+			for (unsigned j = 0; j < 32; j++)
+				put4(atom, j, a[j], mm->w4_nib_lo & 1);
+		}
+}
+
+/* (N/64, K/32, 64, 16 bytes): kernel o's 32 values of K group c1 */
+void rk3588_w4_pack_weights(const struct rk3588_mm *mm, const int8_t *B, size_t ldb,
+			    uint8_t *out)
+{
+	unsigned kg = mm->k / 32;
+
+	memset(out, 0, rk3588_weight_bytes(mm));
+	for (unsigned o = 0; o < mm->n; o++)
+		for (unsigned c1 = 0; c1 < kg; c1++) {
+			uint8_t *atom = out + (((size_t)(o / 64) * kg + c1) * 64 + o % 64) * 16;
+			const int8_t *b = B + (size_t)o * ldb + c1 * 32;
+
+			for (unsigned j = 0; j < 32; j++)
+				put4(atom, j, b[j], (mm->w4_nib_lo >> 1) & 1);
+		}
+}
+
+/* channel o of pixel p: atom (o / C2) * px + p, element o % C2 */
+void rk3588_w4_unpack_output(const struct rk3588_mm *mm, const void *raw, int32_t *C)
+{
+	size_t px = (size_t)mm->w * mm->h;
+	unsigned c2 = mm->w4_out32 ? 4 : 8;
+
+	for (size_t p = 0; p < px; p++)
+		for (unsigned o = 0; o < mm->n; o++) {
+			size_t i = ((size_t)(o / c2) * px + p) * c2 + o % c2;
+
+			C[p * mm->n + o] = mm->w4_out32 ? ((const int32_t *)raw)[i]
+						       : ((const int16_t *)raw)[i];
+		}
+}
+
+void rk3588_w4_split(const int8_t *a, unsigned rows, unsigned k, int8_t *dst)
+{
+	for (unsigned r = 0; r < rows; r++) {
+		int8_t *hi = dst + (size_t)2 * r * k, *lo = hi + k;
+
+		for (unsigned i = 0; i < k; i++) {
+			int v = a[(size_t)r * k + i];
+			int h = (v - (v & 15)) / 16;    /* floor(v / 16) */
+
+			hi[i] = (int8_t)h;
+			lo[i] = (int8_t)((v & 15) - 8);
+		}
+	}
+}
+
+int rk3588_w4_bound_ok(const int8_t *w, unsigned k)
+{
+	long pos = 0, neg = 0;
+
+	for (unsigned i = 0; i < k; i++) {
+		if (w[i] < -8 || w[i] > 7)
+			return 0;
+		if (w[i] > 0)
+			pos += w[i];
+		else
+			neg -= w[i];
+	}
+	return 7 * pos + 8 * neg <= 32767 && 8 * pos + 7 * neg <= 32768;
+}
+
 void rk3588_pad_k(const uint8_t *src, unsigned rows, unsigned k, unsigned kp,
 		  uint8_t fill, uint8_t *dst)
 {
@@ -336,6 +435,8 @@ static unsigned input_banks(const struct rk3588_mm *mm)
 /* calc_weights_banks, extra bank and all */
 static unsigned weight_banks(const struct rk3588_mm *mm, unsigned n)
 {
+	if (mm->w4)
+		return DIV_ROUND_UP((size_t)mm->k / 2 * n, RK3588_CBUF_BANK_SIZE) + 1;
 	return DIV_ROUND_UP(DIV_ROUND_UP(in_channels(mm) * n, RK3588_CBUF_ENTRY_SIZE),
 			    RK3588_CBUF_ENTRIES_PER_BANK) + 1;
 }
@@ -347,6 +448,9 @@ static unsigned weight_banks(const struct rk3588_mm *mm, unsigned n)
  */
 static unsigned data_banks(const struct rk3588_mm *mm)
 {
+	if (mm->w4)
+		return DIV_ROUND_UP(mm->w * mm->h * mm->k / 2, RK3588_CBUF_BANK_SIZE) +
+		       mm->in_slack;
 	if (mm->out_i32)
 		return DIV_ROUND_UP(mm->w * mm->h * mm->k, RK3588_CBUF_BANK_SIZE) +
 		       mm->in_slack;
@@ -380,8 +484,11 @@ static int fits_stream(const struct rk3588_mm *mm, unsigned n)
 {
 	unsigned db = data_banks(mm);
 
-	if (!mm->stream || !mm->out_i32 || n > RK3588_STREAM_NMAX ||
-	    in_channels(mm) > RK3588_CBUF_BANK_SIZE || db > RK3588_CBUF_BANKS - 1)
+	/* w4: a kernel is k / 2 bytes and an atom 64 of them, the same
+	 * k * 32 bytes rk3588_stream_weight_banks counts for int8 */
+	if (!mm->stream || !(mm->out_i32 || mm->w4) || n > RK3588_STREAM_NMAX ||
+	    (mm->w4 ? mm->k / 2 : in_channels(mm)) > RK3588_CBUF_BANK_SIZE ||
+	    db > RK3588_CBUF_BANKS - 1)
 		return 0;
 	return RK3588_CBUF_BANKS - db >= rk3588_stream_weight_banks(mm->k) + 1;
 }
@@ -395,7 +502,9 @@ unsigned rk3588_max_tile_n(const struct rk3588_mm *mm)
 {
 	unsigned nt = 0;
 
-	for (unsigned n = 32; n <= ALIGN_UP(mm->n, 32); n += 32) {
+	unsigned step = mm->w4 ? RK3588_W4_NALIGN : 32;
+
+	for (unsigned n = step; n <= ALIGN_UP(mm->n, step); n += step) {
 		if (!fits_one_task(mm, n))
 			break;
 		nt = n;
@@ -415,6 +524,9 @@ unsigned rk3588_plan_tiles(const struct rk3588_mm *mm, unsigned nt,
 	if (!nt)
 		nt = rk3588_max_tile_n(mm);
 	if (!nt || nt % 32 || !fits_one_task(mm, MIN(nt, mm->n)))
+		return 0;
+	if (mm->w4 && (nt % RK3588_W4_NALIGN || mm->n % RK3588_W4_NALIGN ||
+		       mm->k % RK3588_W4_KALIGN))
 		return 0;
 	if (mm->out_i32 && (mm->n % 32 || mm->k % RK3588_I32_KALIGN))
 		return 0;
@@ -443,8 +555,10 @@ void rk3588_tile_mm(const struct rk3588_mm *mm, const struct rk3588_tile *t,
 	sub->bias_addr = mm->bias_addr + t->n0 * (uint32_t)sizeof(int32_t);
 	/* a channel group is a surface of w * h atoms of 16 bytes either way:
 	 * 16 int8 channels, or 4 int32 */
+	/* w4: 8 int16 channels an atom, or 4 int32 */
 	sub->output_addr = mm->output_addr +
-			   (t->n0 / (mm->out_i32 ? 4 : RK3588_FEATURE_ATOM)) *
+			   (t->n0 / (mm->w4 ? (mm->w4_out32 ? 4 : 8) :
+				     mm->out_i32 ? 4 : RK3588_FEATURE_ATOM)) *
 			   mm->h * mm->w * RK3588_FEATURE_ATOM;
 }
 
@@ -467,7 +581,7 @@ size_t rk3588_emit_matmul(const struct rk3588_mm *mm, uint64_t *out, size_t max)
 	unsigned ic = in_channels(mm), oc = out_channels(mm);
 	unsigned kernels = ALIGN_UP(mm->n, 2);
 	unsigned in_banks = data_banks(mm);
-	int i32 = !!mm->out_i32, f16 = !!mm->f16;
+	int i32 = !!mm->out_i32, f16 = !!mm->f16, w4 = !!mm->w4;
 	unsigned f16_fd = f16 ? f16_banks(h, mm->k) : 0;
 
 	/* fill_task, 1x1, stride 1, no padding, input_channels_real > 1 */
@@ -497,6 +611,19 @@ size_t rk3588_emit_matmul(const struct rk3588_mm *mm, uint64_t *out, size_t max)
 		kernels = mm->n;
 		data_entries = DIV_ROUND_UP(w * mm->k, 32);
 	}
+	if (w4) {
+		/*
+		 * The int32 program with int4 operands (struct rk3588_mm.w4):
+		 * every count in channels, the byte counts halved, K % 128 and
+		 * N % 64, one CBUF line w * k / 128 entries of 64 bytes.
+		 */
+		if (f16 || mm->k % RK3588_W4_KALIGN || mm->n % RK3588_W4_NALIGN)
+			return 0;
+		i32 = 1;
+		oc = mm->n;
+		kernels = mm->n;
+		data_entries = w * mm->k / 128;
+	}
 	/*
 	 * The field widths (registers.xml; rocket-userspace's emit_conv_task
 	 * refuses the same): input width and height 11 bits in CNA_DATA_SIZE0,
@@ -506,7 +633,7 @@ size_t rk3588_emit_matmul(const struct rk3588_mm *mm, uint64_t *out, size_t max)
 	 */
 	if (w > 0x7ff || h > 0x7ff || data_entries > 0x3fff || (i32 && h + 1 > 0x3ff))
 		return 0;
-	if (i32 && !f16 && (mm->k % RK3588_I32_KALIGN || mm->n % 32))
+	if (i32 && !f16 && !w4 && (mm->k % RK3588_I32_KALIGN || mm->n % 32))
 		return 0;
 	/* rkt_split_tasks: one task when the whole input fits beside the weights */
 	if (!f16 && !fits_one_task(mm, mm->n))
@@ -547,16 +674,17 @@ size_t rk3588_emit_matmul(const struct rk3588_mm *mm, uint64_t *out, size_t max)
 	}
 	EMIT(0x4004, 0xe);                              /* DPU_S_POINTER: pp mode, both pp enables */
 	EMIT(0x5004, 0xe);                              /* DPU_RDMA_RDMA_S_POINTER */
-	/* CNA_CONV_CON1: PROC_PRECISION and IN_PRECISION fp16 (2) for f16 */
-	EMIT(0x100c, f16 ? (2u << 7) | (2u << 4) : 0);
+	/* CNA_CONV_CON1: PROC_PRECISION and IN_PRECISION fp16 (2) for f16, int4 (6) for w4 */
+	EMIT(0x100c, f16 ? (2u << 7) | (2u << 4) : w4 ? (6u << 7) | (6u << 4) : 0);
 	EMIT(0x1010, grains << 4);                      /* CNA_CONV_CON2 FEATURE_GRAINS */
 	EMIT(0x1014, (1 << 3) | 1);                     /* CNA_CONV_CON3 strides */
 	EMIT(0x1020, (w << 16) | h);                    /* CNA_DATA_SIZE0 */
 	EMIT(0x1024, ((mm->k - 1) << 16) | ic);         /* CNA_DATA_SIZE1 */
 	EMIT(0x1028, w);                                /* CNA_DATA_SIZE2 DATAOUT_WIDTH */
 	EMIT(0x102c, w * h);                            /* CNA_DATA_SIZE3 DATAOUT_ATOMICS */
-	EMIT(0x1030, f16 ? mm->k * 2 * kernels : ic * kernels); /* CNA_WEIGHT_SIZE0, bytes */
-	EMIT(0x1034, f16 ? mm->k * 2 : ic);             /* CNA_WEIGHT_SIZE1, bytes a kernel */
+	/* CNA_WEIGHT_SIZE0, bytes; CNA_WEIGHT_SIZE1, bytes a kernel */
+	EMIT(0x1030, f16 ? mm->k * 2 * kernels : w4 ? mm->k / 2 * kernels : ic * kernels);
+	EMIT(0x1034, f16 ? mm->k * 2 : w4 ? mm->k / 2 : ic);
 	EMIT(0x1038, (1 << 24) | (1 << 16) | kernels);  /* CNA_WEIGHT_SIZE2 */
 	EMIT(0x1040, con0);                             /* CNA_CBUF_CON0 */
 	EMIT(0x1044, data_entries);                     /* CNA_CBUF_CON1 */
@@ -584,16 +712,20 @@ size_t rk3588_emit_matmul(const struct rk3588_mm *mm, uint64_t *out, size_t max)
 	/* CNA_PAD_CON1, the value a border reads; i32 has no zero point */
 	EMIT(0x1184, i32 ? 0 : (uint32_t)((int32_t)mm->input_zp - 0x80));
 
-	/* CORE_MISC_CFG: rocket-userspace sets QD_EN only for fp16 */
-	EMIT(0x3010, f16 ? (2u << 8) | 1 : i32 ? 0 : 1);
+	/* CORE_MISC_CFG: rocket-userspace sets QD_EN only for fp16; w4 PROC int4
+	 * with QD_EN, the value the vendor-driver project runs (unconfirmed) */
+	EMIT(0x3010, f16 ? (2u << 8) | 1 : w4 ? (6u << 8) | 1 : i32 ? 0 : 1);
 	EMIT(0x3014, ((h - 1) << 16) | (w - 1));        /* CORE_DATAOUT_SIZE_0 */
 	EMIT(0x3018, oc - 1);                           /* CORE_DATAOUT_SIZE_1 */
 	EMIT(0x301c, 0);                                /* CORE_CLIP_TRUNCATE */
 	raw(&e, T_CORE, 0x3030, 0);
 
 	EMIT(0x400c, (15 << 5) | (2 << 1));             /* DPU_FEATURE_MODE_CFG */
-	/* DPU_DATA_FORMAT: OUT_PRECISION int32 (4); f16 fp32 out (5), fp16 in and proc (2) */
-	EMIT(0x4010, f16 ? (5u << 29) | (2u << 26) | 2 : i32 ? 4u << 29 : 0);
+	/* DPU_DATA_FORMAT: OUT_PRECISION int32 (4); f16 fp32 out (5), fp16 in and proc (2);
+	 * w4 int16 (1) or int32 out, int4 (6) in and proc */
+	EMIT(0x4010, f16 ? (5u << 29) | (2u << 26) | 2
+		   : w4 ? ((mm->w4_out32 ? 4u : 1u) << 29) | (6u << 26) | 6
+		   : i32 ? 4u << 29 : 0);
 	EMIT(0x4014, 0);                                /* DPU_OFFSET_PEND */
 	EMIT(0x4020, mm->output_addr);                  /* DPU_DST_BASE_ADDR */
 	EMIT(0x4024, out_surf_stride << 4);             /* DPU_DST_SURF_STRIDE */
