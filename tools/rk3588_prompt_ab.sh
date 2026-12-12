@@ -9,7 +9,7 @@
 #
 # An ARM is NAME:VAR=V,VAR=V (no spaces), or NAME: for the defaults. Every
 # arm runs charsiu_run MODEL -n $N (default 64) -t 4 --spec 0 under
-# taskset -c 4-7 with CHARSIU_NPU=1 CHARSIU_NPU_QUANT=1 CHARSIU_NPU_W4V=0
+# taskset -c 4-7 with CHARSIU_NPU=1 CHARSIU_NPU_QUANT=1 CHARSIU_NPU_W4V=0 CHARSIU_NPU3588_W4=0
 # CHARSIU_NPU3588_CORES=3, then the arm's own variables. The prompt is the
 # first $PBYTES bytes (default 680, about 165 tokens on Qwen3) of $PFILE (default the
 # kit's long.txt). One line an arm a rep:
@@ -31,7 +31,7 @@ for rep in $(seq "$REPS"); do
 		name=${arm%%:*}
 		vars=$(echo "${arm#*:}" | tr ',' ' ')
 		# shellcheck disable=SC2086
-		env CHARSIU_NPU=1 CHARSIU_NPU_QUANT=1 CHARSIU_NPU_W4V=0 CHARSIU_NPU3588_CORES=3 $vars \
+		env CHARSIU_NPU=1 CHARSIU_NPU_QUANT=1 CHARSIU_NPU_W4V=0 CHARSIU_NPU3588_W4=0 CHARSIU_NPU3588_CORES=3 $vars \
 			taskset -c 4-7 "$KIT/charsiu_run" "$MODEL" -n "${N:-64}" -t 4 --spec 0 -p "$PROMPT" \
 			> "pab-$name-$rep.out" 2> "pab-$name-$rep.err"
 		h=$(sed '/^\[load /,$d' "pab-$name-$rep.out" | sha256sum | cut -c1-8)

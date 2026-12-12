@@ -46,8 +46,10 @@
 #   RK3576  CHARSIU_NPU=1 CHARSIU_NPU_QUANT=1 CHARSIU_NPU_W4V=1
 #           CHARSIU_NPU_KMAX=1024 CHARSIU_NPU_W4_GROUP=1024
 #           CHARSIU_NPU_MAXN=262144 CHARSIU_COEF_ELEMS=65536
-#   RK3588  CHARSIU_NPU=1 CHARSIU_NPU_QUANT=1 CHARSIU_NPU_W4V=0
-#           CHARSIU_NPU3588_CORES=3
+#   RK3588  CHARSIU_NPU=1 CHARSIU_NPU_QUANT=1 CHARSIU_NPU3588_CORES=3
+#           (the runtime picks int4 W4A8 for Qwen3-0.6B/1.7B Q8_0 with their
+#           step table, w8a8 for the rest; name the arm:
+#           CHARSIU_NPU3588_W4=0 for w8a8, =1 for int4)
 #
 # Knobs, from the environment:
 #   CHARSIU_RUN   the binary (default: ../build/charsiu_run, then one beside
