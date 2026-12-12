@@ -682,7 +682,8 @@ static int read_escape(void)
 		if (d < 0)
 			return K_NONE;
 		if (d >= '0' && d <= '9') {
-			n = n * 10 + (d - '0');
+			if (n < 100000)         /* bounded: no key needs more */
+				n = n * 10 + (d - '0');
 			continue;
 		}
 		if (d == ';') {     /* modifiers: keep the key, drop the rest */
