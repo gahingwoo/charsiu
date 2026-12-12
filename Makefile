@@ -564,6 +564,7 @@ test: $(BUILD)/pack_int4 $(BUILD)/reuse_key $(BUILD)/argmax_fused $(BUILD)/sampl
 	./tests/update_channels.sh
 	./tests/host_checks.sh
 	./tests/doctor_fake_root.sh
+	./tests/profile_hint.sh
 #
 # A HOMOGLYPH IN AN IDENTIFIER IS ALWAYS A BUG. npuquant.c declared
 # `double best<CYRILLIC IE> = -1.0` and used it three more times with the same
