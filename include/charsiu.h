@@ -678,6 +678,9 @@ const char *charsiu_soc_name(enum charsiu_soc soc);
 struct charsiu_device *charsiu_open(const char *path);
 struct charsiu_device *charsiu_open_rk3588(const char *path);
 void charsiu_close(struct charsiu_device *dev);
+/* one process on the NPU at a time; taken by the first open (device.c) */
+int charsiu_npu_lock(void);
+int charsiu_npu_lock_holder(const char *file);
 
 /*
  * Leave a breadcrumb for the crash handler. `what` MUST outlive the crash: a
