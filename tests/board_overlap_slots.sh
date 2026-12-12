@@ -40,6 +40,10 @@
 #
 # Usage: board_overlap_slots.sh [MODEL.gguf]
 set -u
+# KV16 AND ATTN_PV_FMA ARE ON BY DEFAULT (since wf/w4-default) and move the
+# logits; every reference and equality here was taken without them, so the
+# arms name them. Set either in the environment to measure it.
+export CHARSIU_KV16="${CHARSIU_KV16-0}" CHARSIU_ATTN_PV_FMA="${CHARSIU_ATTN_PV_FMA-0}"
 
 # SOURCED HERE AND NOT FURTHER DOWN: board_clk.sh is what makes
 # CHARSIU_RUN and CHARSIU_RUN_BIN two names for one knob, and this

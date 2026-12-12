@@ -38,6 +38,10 @@
 # with the name of what failed, which is the whole point of a harness that
 # gates a merge to stable.
 set -e
+# KV16 AND ATTN_PV_FMA ARE ON BY DEFAULT (since wf/w4-default) and move the
+# logits; every reference and equality here was taken without them, so the
+# arms name them. Set either in the environment to measure it.
+export CHARSIU_KV16="${CHARSIU_KV16-0}" CHARSIU_ATTN_PV_FMA="${CHARSIU_ATTN_PV_FMA-0}"
 TMPD="${TMPDIR:-/tmp}/regress.$$"
 mkdir -p "$TMPD"
 trap 'rm -rf "$TMPD"' EXIT INT TERM

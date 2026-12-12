@@ -19,6 +19,10 @@
 # The hash is of the generated text alone (up to the [load ...] summary).
 # The arm's whole stderr is kept in pab-NAME-REP.err.
 set -u
+# KV16 AND ATTN_PV_FMA ARE ON BY DEFAULT (since wf/w4-default) and move the
+# logits; every reference and equality here was taken without them, so the
+# arms name them. Set either in the environment to measure it.
+export CHARSIU_KV16="${CHARSIU_KV16-0}" CHARSIU_ATTN_PV_FMA="${CHARSIU_ATTN_PV_FMA-0}"
 KIT=$(cd "$(dirname "$0")" && pwd)
 MODEL=${1:?usage: run-prompt-ab.sh MODEL REPS ARM...}
 REPS=${2:?usage: run-prompt-ab.sh MODEL REPS ARM...}

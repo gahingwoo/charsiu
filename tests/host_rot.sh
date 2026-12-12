@@ -9,6 +9,10 @@
 # Fails when the rotated arm's logits hash equals the unrotated arm's, i.e.
 # when the rotation is off. Prints both ppl so a reader can see the size.
 set -e
+# KV16 AND ATTN_PV_FMA ARE ON BY DEFAULT (since wf/w4-default) and move the
+# logits; every reference and equality here was taken without them, so the
+# arms name them. Set either in the environment to measure it.
+export CHARSIU_KV16="${CHARSIU_KV16-0}" CHARSIU_ATTN_PV_FMA="${CHARSIU_ATTN_PV_FMA-0}"
 D=$(dirname "$0")
 M=${1:?model} E=${2:-$D/corpus/long.txt} N=${3:-64}
 B=$D/../build

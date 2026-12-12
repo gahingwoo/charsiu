@@ -95,6 +95,10 @@
 #   CHARSIU_LAW_ARMS="both onedev"  which arms to run
 #   CHARSIU_LAW_M8=0                skip the uncapped m = 8 pass
 #   CHARSIU_LAW_TIMEOUT=1800        seconds an arm may take before it is killed
+# KV16 AND ATTN_PV_FMA ARE ON BY DEFAULT (since wf/w4-default) and move the
+# logits; every reference and equality here was taken without them, so the
+# arms name them. Set either in the environment to measure it.
+export CHARSIU_KV16="${CHARSIU_KV16-0}" CHARSIU_ATTN_PV_FMA="${CHARSIU_ATTN_PV_FMA-0}"
 set -u
 
 # SOURCED HERE AND NOT FURTHER DOWN: board_clk.sh is what makes

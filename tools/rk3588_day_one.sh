@@ -19,6 +19,10 @@
 #
 # Every output goes to a log directory beside the script, one file a command.
 set -u
+# KV16 AND ATTN_PV_FMA ARE ON BY DEFAULT (since wf/w4-default) and move the
+# logits; every reference and equality here was taken without them, so the
+# arms name them. Set either in the environment to measure it.
+export CHARSIU_KV16="${CHARSIU_KV16-0}" CHARSIU_ATTN_PV_FMA="${CHARSIU_ATTN_PV_FMA-0}"
 
 KIT=$(cd "$(dirname "$0")" && pwd)
 MODEL=${1:?usage: run-day-one.sh MODEL [CORPUS]}

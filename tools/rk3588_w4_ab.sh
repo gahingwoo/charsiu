@@ -32,6 +32,10 @@
 # says so on stderr ("failed on core"); this script then STOPS, and nothing
 # else should touch the NPU until the user decides about a reboot.
 set -u
+# KV16 AND ATTN_PV_FMA ARE ON BY DEFAULT (since wf/w4-default) and move the
+# logits; every reference and equality here was taken without them, so the
+# arms name them. Set either in the environment to measure it.
+export CHARSIU_KV16="${CHARSIU_KV16-0}" CHARSIU_ATTN_PV_FMA="${CHARSIU_ATTN_PV_FMA-0}"
 KIT=$(cd "$(dirname "$0")" && pwd)
 MD=${1:?usage: run-w4-ab.sh MODELDIR [REPS]}
 REPS=${2:-3}

@@ -22,6 +22,10 @@
 # header says when they have been cut, because a round of record that was
 # quietly shortened is not one.
 set -eu
+# KV16 AND ATTN_PV_FMA ARE ON BY DEFAULT (since wf/w4-default) and move the
+# logits; every reference and equality here was taken without them, so the
+# arms name them. Set either in the environment to measure it.
+export CHARSIU_KV16="${CHARSIU_KV16-0}" CHARSIU_ATTN_PV_FMA="${CHARSIU_ATTN_PV_FMA-0}"
 
 OUT=${1:-$HOME/charsiu-board/record-$(date +%Y%m%d-%H%M%S).txt}
 D=$(dirname "$0")

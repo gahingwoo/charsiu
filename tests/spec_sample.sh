@@ -35,6 +35,10 @@
 # exempt from make test (host_checks.sh), like spec_identity.sh.
 
 set -u
+# KV16 AND ATTN_PV_FMA ARE ON BY DEFAULT (since wf/w4-default) and move the
+# logits; every reference and equality here was taken without them, so the
+# arms name them. Set either in the environment to measure it.
+export CHARSIU_KV16="${CHARSIU_KV16-0}" CHARSIU_ATTN_PV_FMA="${CHARSIU_ATTN_PV_FMA-0}"
 MDL="${1:-}"
 [ -f "$MDL" ] || { echo "usage: spec_sample.sh MODEL.gguf [N [SEEDS]]" >&2; exit 2; }
 N="${2:-48}"

@@ -28,6 +28,10 @@
 . "$(dirname "$0")/board_clk.sh"
 NPUCLK=$(npu_clk) || exit 1
 set -u
+# KV16 AND ATTN_PV_FMA ARE ON BY DEFAULT (since wf/w4-default) and move the
+# logits; every reference and equality here was taken without them, so the
+# arms name them. Set either in the environment to measure it.
+export CHARSIU_KV16="${CHARSIU_KV16-0}" CHARSIU_ATTN_PV_FMA="${CHARSIU_ATTN_PV_FMA-0}"
 
 ARMS=${CHARSIU_SPIN_ARMS:-0 50 200 1000}
 N=${CHARSIU_SPIN_N:-3}
