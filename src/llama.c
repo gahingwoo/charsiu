@@ -35,6 +35,7 @@
 #include "argmaxrow.h"
 #include "samplerow.h"
 #include "fp16plan.h"
+#include "sched.h"
 
 #if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
 #include <arm_neon.h>
@@ -443,6 +444,13 @@ struct pool {
 	int nw;                         /* worker threads: n, or n - 1 fast */
 	uint64_t spin_ticks;            /* how long a worker spins, in ticks */
 	/*
+	 * CHARSIU_SCHED's chunks (src/sched.h): this job takes sched_chunk
+	 * by the taker's measured speed instead of `chunk`; grain is the
+	 * job's. Set by pool_arm, cleared by the one-item mode.
+	 */
+	int adapt;
+	unsigned grain;
+	/*
 	 * HOW OFTEN THE SPIN LOST. A park is a futex wait and the next
 	 * dispatch pays a wake (~75 us on a CM5 after 2 ms idle, pool_bench);
 	 * a spin that bridges the gap pays ~1.5 us. Counted always (the park
@@ -628,6 +636,69 @@ static void pool_stat_add(void *fn, uint64_t items, double us)
 		}
 }
 
+/*
+ * CHARSIU_SCHED (src/sched.h): the measured speed of every CPU in 1/1024ths
+ * (1024 until a job says otherwise, or the topology's capacity ratio as a
+ * prior), each pool thread's record of the current job, and
+ * CHARSIU_SCHED_SLOW's emulated slow CPUs in 1/16ths.
+ */
+static unsigned g_sched_speed[SCHED_CPUS];
+static struct sched_slot g_sched_slot[SCHED_CPUS];
+static unsigned g_sched_slow[SCHED_CPUS];
+static int g_sched_slow_on, g_sched_on = -1;
+static unsigned long g_sched_jobs_timed;
+
+static void sched_init_once(void)
+{
+	const char *slow = getenv("CHARSIU_SCHED_SLOW");
+
+	if (g_sched_on >= 0)
+		return;
+	g_sched_on = charsiu_env_flag("CHARSIU_SCHED", 0);
+	for (int c = 0; c < SCHED_CPUS; c++)
+		g_sched_speed[c] = 1024;
+	g_sched_slow_on = slow && *slow && sched_slow_parse(slow, g_sched_slow) > 0;
+	if (g_sched_slow_on)
+		fprintf(stderr, "charsiu: CHARSIU_SCHED_SLOW=%s: those CPUs take longer "
+			"for every pool item, an emulation for the desk\n", slow);
+}
+
+static int sched_chunk_on(void)
+{
+	static int v = -1;
+
+	if (v < 0) {
+		sched_init_once();
+		v = g_sched_on && charsiu_env_flag("CHARSIU_SCHED_CHUNK", 1);
+	}
+	return v;
+}
+
+/* after a job: fold the threads' records into the CPUs' speeds */
+static void sched_after_job(void)
+{
+	if (!g_pool.adapt)
+		return;
+	/* 20 us of work on a thread before its rate means anything */
+	if (sched_speed_update(g_sched_speed, g_sched_slot,
+			       (unsigned)(g_pool.n < SCHED_CPUS ? g_pool.n : SCHED_CPUS),
+			       20 * pool_ticks_per_us()) > 0)
+		g_sched_jobs_timed++;
+}
+
+static void sched_report(void)
+{
+	char buf[640];
+	size_t o = 0;
+	long ncpu = sysconf(_SC_NPROCESSORS_CONF);
+
+	for (long c = 0; c < ncpu && c < SCHED_CPUS && o + 16 < sizeof(buf); c++)
+		o += (size_t)snprintf(buf + o, sizeof(buf) - o, " %.2f",
+				      g_sched_speed[c] / 1024.0);
+	fprintf(stderr, "charsiu: sched: pool speeds by CPU%s (%lu jobs timed, guided "
+		"chunks %s)\n", buf, g_sched_jobs_timed, sched_chunk_on() ? "on" : "off");
+}
+
 static int pool_dynamic(void)
 {
 	static int v = -1;
@@ -678,6 +749,10 @@ static void pool_arm(uint64_t n, unsigned grain)
 	if (g_pool.chunk && grain > 1)
 		g_pool.chunk = ((g_pool.chunk + grain - 1) / grain) * grain;
 	g_pool.done = 0;
+	g_pool.grain = grain ? grain : 1;
+	g_pool.adapt = g_pool.chunk && sched_chunk_on();
+	if (g_pool.adapt || g_sched_slow_on)
+		memset(g_sched_slot, 0, sizeof(g_sched_slot));
 }
 
 /* one range of the current job, whichever kind it is */
@@ -691,11 +766,93 @@ static void pool_do(uint64_t r0, uint64_t n)
 		gguf_matvec(g_pool.w, g_pool.a, g_pool.y, r0, n);
 }
 
+/*
+ * One range on thread `id`, timed for CHARSIU_SCHED's speeds, and slowed
+ * for CHARSIU_SCHED_SLOW's emulated big.LITTLE: after the range the taker
+ * spins (factor - 1) times what it took, if its CPU is one of the slow ones.
+ * Neither changes what is computed.
+ */
+static void pool_do_timed(long id, uint64_t r0, uint64_t n)
+{
+	uint64_t t0 = pool_ticks(), dt;
+	int cpu = sched_getcpu();
+
+	pool_do(r0, n);
+	dt = pool_ticks() - t0;
+	if (g_sched_slow_on && cpu >= 0 && cpu < SCHED_CPUS &&
+	    g_sched_slow[cpu] > 16) {
+		uint64_t extra = dt * (g_sched_slow[cpu] - 16) / 16, t1 = pool_ticks();
+
+		while (pool_ticks() - t1 < extra)
+			pool_relax();
+		dt += pool_ticks() - t1;
+	}
+	if (id >= 0 && id < SCHED_CPUS) {
+		g_sched_slot[id].cpu = cpu;
+		g_sched_slot[id].ticks += dt;
+		g_sched_slot[id].items += n;
+	}
+}
+
+/* the speed the scheduler holds for the CPU this thread is on, 0 .. 1 */
+static double sched_my_speed(void)
+{
+	int cpu = sched_getcpu();
+
+	if (cpu < 0 || cpu >= SCHED_CPUS)
+		return 1.0;
+	return (double)__atomic_load_n(&g_sched_speed[cpu], __ATOMIC_RELAXED) / 1024.0;
+}
+
 /* one thread's whole part of the current job: share `id` of g_pool.n */
 static void pool_share(long id)
 {
 	uint64_t per, r0, n;
 
+	if (g_pool.adapt) {
+		/*
+		 * CHARSIU_SCHED: guided chunks by the taker's speed. The
+		 * cursor moves by compare and swap because the chunk depends
+		 * on what is left; every chunk is a multiple of the grain
+		 * from 0, so every range starts on one.
+		 */
+		double sp = sched_my_speed();
+
+		r0 = __atomic_load_n(&g_pool.next, __ATOMIC_RELAXED);
+		while (r0 < g_pool.nrows) {
+			uint64_t c = sched_chunk(g_pool.nrows - r0, g_pool.nrows,
+						 (unsigned)g_pool.n, sp, g_pool.grain);
+
+			if (!__atomic_compare_exchange_n(&g_pool.next, &r0, r0 + c, 0,
+							 __ATOMIC_RELAXED,
+							 __ATOMIC_RELAXED))
+				continue;       /* r0 now holds the cursor */
+			pool_do_timed(id, r0, c);
+			r0 = __atomic_load_n(&g_pool.next, __ATOMIC_RELAXED);
+		}
+		return;
+	}
+	if (g_sched_slow_on) {
+		/* the fixed splits under the same emulation, for the A/B */
+		if (g_pool.chunk) {
+			while ((r0 = __atomic_fetch_add(&g_pool.next, g_pool.chunk,
+							__ATOMIC_RELAXED)) < g_pool.nrows) {
+				n = g_pool.nrows - r0;
+				if (n > g_pool.chunk)
+					n = g_pool.chunk;
+				pool_do_timed(id, r0, n);
+			}
+		} else {
+			per = (g_pool.nrows + (uint64_t)g_pool.n - 1) / (uint64_t)g_pool.n;
+			r0 = per * (uint64_t)id;
+			n = r0 >= g_pool.nrows ? 0 : g_pool.nrows - r0;
+			if (n > per)
+				n = per;
+			if (n)
+				pool_do_timed(id, r0, n);
+		}
+		return;
+	}
 	if (g_pool.chunk) {
 		while ((r0 = __atomic_fetch_add(&g_pool.next, g_pool.chunk,
 						__ATOMIC_RELAXED)) < g_pool.nrows) {
@@ -840,6 +997,7 @@ static void pool_go(void)
 			pthread_cond_wait(&g_pool.cv_done, &g_pool.mu);
 		pthread_mutex_unlock(&g_pool.mu);
 	}
+	sched_after_job();
 	if (st)
 		pool_stat_add(g_pool.fn ? (void *)g_pool.fn
 			      : g_pool.nt ? (void *)npu_matvec
@@ -1069,6 +1227,40 @@ static int cpus_parse(const char *spec, cpu_set_t *setp)
 static cpu_set_t g_cpus_inherited;
 static int g_cpus_autopinned;
 
+/*
+ * CHARSIU_SCHED's fast cluster (src/sched.h): every allowed CPU within
+ * SCHED_BIG_TOL of the fastest, by cpu_capacity, or by cpuinfo_max_freq when
+ * a CPU has no capacity. The rule below takes the CPUs whose max_freq EQUALS
+ * the maximum, which on an RK3588 with its A76 pairs binned to different
+ * clocks is one pair -- and the pool, narrow there, then puts four threads on
+ * two cores. Seeds the pool's per CPU speeds with the capacity ratio. One
+ * line says what it found, every run: CHARSIU_SCHED is a measurement arm.
+ */
+static int cpus_sched_cluster(const cpu_set_t *allowed, cpu_set_t *out)
+{
+	const char *root = getenv("CHARSIU_SCHED_SYSFS");
+	struct sched_topo t;
+	uint64_t am = 0;
+	char desc[512];
+	int n;
+
+	for (int c = 0; c < SCHED_CPUS; c++)
+		if (CPU_ISSET((size_t)c, allowed))
+			am |= 1ull << c;
+	n = sched_topo_read(&t, root && *root ? root : "/sys/devices/system/cpu", am);
+	sched_topo_describe(&t, desc, sizeof(desc));
+	CPU_ZERO(out);
+	for (int c = 0; c < t.ncpu; c++)
+		if (t.present[c]) {
+			g_sched_speed[c] = (unsigned)(t.speed[c] * 1024.0 + 0.5);
+			if (n && (t.big >> c & 1))
+				CPU_SET((size_t)c, out);
+		}
+	fprintf(stderr, "charsiu: sched: CPUs %s; %s\n", desc[0] ? desc : "(no sysfs)",
+		n ? "decode on the fast ones" : "one class, nothing to pin");
+	return n;
+}
+
 static int cpus_fastest_cluster(cpu_set_t *out)
 {
 	long best = 0, khz[CPU_SETSIZE];
@@ -1078,6 +1270,9 @@ static int cpus_fastest_cluster(cpu_set_t *out)
 	CPU_ZERO(out);
 	if (sched_getaffinity(0, sizeof(allowed), &allowed))
 		return 0;
+	sched_init_once();
+	if (g_sched_on && charsiu_env_flag("CHARSIU_SCHED_TOPO", 1))
+		return cpus_sched_cluster(&allowed, out);
 	for (int c = 0; c < CPU_SETSIZE; c++) {
 		char path[128];
 		FILE *f;
@@ -1209,6 +1404,9 @@ static void pool_start(int nthreads)
 
 	if (g_pool.n)
 		return;
+	sched_init_once();
+	if (g_sched_on)
+		atexit(sched_report);
 	if (!sched_getaffinity(0, sizeof(g_proc_mask), &g_proc_mask))
 		g_proc_mask_ok = 1;
 	cpus_pin();
@@ -1270,6 +1468,20 @@ static void pool_start(int nthreads)
 		int keep_fast = charsiu_env_flag("CHARSIU_POOL_NARROW",
 				charsiu_soc(NULL, 0) == CHARSIU_SOC_RK3588);
 
+		/*
+		 * MORE THREADS THAN FAST CPUS, KEPT ON THE FAST CPUS: every
+		 * decode dispatch then waits for a thread the kernel has to
+		 * time slice in. -t defaults to one a CPU, so `charsiu_run`
+		 * without -t on an RK3588 is eight threads on four A76s.
+		 */
+		if (g_sched_on && keep_fast && g_cpus_autopinned && (!pspec || !*pspec)) {
+			cpu_set_t me;
+
+			if (!sched_getaffinity(0, sizeof(me), &me) && nthreads > CPU_COUNT(&me))
+				fprintf(stderr, "charsiu: sched: %d pool threads on %d fast CPUs "
+					"during decode; -t %d fits them\n", nthreads,
+					CPU_COUNT(&me), CPU_COUNT(&me));
+		}
 		if ((!pspec || !*pspec) && g_cpus_autopinned && !keep_fast &&
 		    CPU_COUNT(&g_cpus_inherited) > 0) {
 			for (long i = 0; i < g_pool.nw; i++)
@@ -1402,8 +1614,10 @@ static void pool_run_chunk(void (*fn)(void *, uint64_t, uint64_t),
 	pool_arm(n, grain);
 	/* one item a take, for a job whose items are few, ordered largest
 	 * first and of very different cost */
-	if (one && g_pool.chunk)
+	if (one && g_pool.chunk) {
 		g_pool.chunk = 1;
+		g_pool.adapt = 0;
+	}
 	pool_go();
 	g_pool.fn = NULL;
 }
