@@ -181,6 +181,7 @@ KSLICE=$(ini_get npu kslice);    : "${KSLICE:=1024}"
 MAXN=$(ini_get npu maxn);        : "${MAXN:=262144}"
 COEF=$(ini_get npu coef_elems);  : "${COEF:=65536}"
 GFIT=$(ini_get npu group_fit);   : "${GFIT:=no}"
+SELFCAL=$(ini_get npu aclip_selfcal); : "${SELFCAL:=yes}"
 
 set -- "$@"
 E=""
@@ -228,6 +229,11 @@ yes|1|true|on)
 	env_default CHARSIU_COEF_ELEMS "$COEF"
 	case "$GFIT" in
 	yes|1|true|on) env_default CHARSIU_NPU_W4_GROUP_FIT 1 ;;
+	esac
+	# A MODEL WITH NO PUBLISHED STEP TABLE MAKES ITS OWN, ONCE (int4 only;
+	# src/aclipcal.c). aclip_selfcal = no keeps the plain steps instead.
+	case "$SELFCAL" in
+	no|0|false|off) env_default CHARSIU_ACLIP_SELFCAL 0 ;;
 	esac ;;
 esac
 [ -n "$CPUS" ] && env_default CHARSIU_CPUS "$CPUS"

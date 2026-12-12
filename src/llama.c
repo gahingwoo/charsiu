@@ -3916,6 +3916,11 @@ static int model_md5(const char *path, char out[33])
 	return 0;
 }
 
+int charsiu_model_md5(const char *path, char out[33])
+{
+	return model_md5(path, out);
+}
+
 /*
  * INT4 STEPS CHOSEN BY CALIBRATION, ON WHEN THE MODEL'S OWN TABLE IS HERE.
  *
@@ -3930,6 +3935,10 @@ static int model_md5(const char *path, char out[33])
  * The environment wins, as it does for .awq: CHARSIU_NPU_W4_ACLIP=0 is off,
  * any other value is what the caller asked for. A table for some other gguf is
  * declined out loud. Only an int4 run reads it at all.
+ *
+ * With no table beside the model, a run on the NPU uses the model's own table
+ * from the cache, made once by charsiu_calibrate (src/aclipcal.c,
+ * CHARSIU_ACLIP_SELFCAL=0 to keep the plain steps instead).
  */
 static void aclip_auto(const char *path)
 {
@@ -3950,8 +3959,13 @@ static void aclip_auto(const char *path)
 	if (!((w4 && *w4 && *w4 != '0') || (w4b && *w4b && *w4b != '0')))
 		return;
 	len = snprintf(sib, sizeof(sib), "%s.aclip", path);
-	if (len < 0 || (size_t)len >= sizeof(sib) || !(f = fopen(sib, "rb")))
+	if (len < 0 || (size_t)len >= sizeof(sib))
 		return;
+	if (!(f = fopen(sib, "rb"))) {
+		/* no published table: this model's own (src/aclipcal.c) */
+		charsiu_aclip_selfcal(path);
+		return;
+	}
 	if (fread(magic, 1, sizeof(magic), f) != sizeof(magic) ||
 	    memcmp(magic, "CSACLIP2", sizeof(magic)) ||
 	    fread(&tl, sizeof(tl), 1, f) != 1) {

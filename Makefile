@@ -61,7 +61,7 @@ BRCROSS := $(HOME)/Desktop/linux-rk3576-npu/buildroot/br-out/host/bin/aarch64-bu
 CROSS  ?= $(if $(wildcard $(BRCROSS)gcc),$(BRCROSS),)
 
 SRC    := src/regcmd.c src/device.c src/job.c
-LLM    := src/gguf.c src/tokenizer.c src/llama.c src/npuquant.c \
+LLM    := src/gguf.c src/tokenizer.c src/llama.c src/npuquant.c src/aclipcal.c \
           src/npudev.c src/npupool.c src/npufp16.c src/device.c src/job.c src/regcmd.c \
           src/npu3588.c src/job_rk3588.c
 # THE SAME LIST WITHOUT llama.c, for one test that IS a llama.c translation
@@ -70,7 +70,7 @@ LLM    := src/gguf.c src/tokenizer.c src/llama.c src/npuquant.c \
 # must not also arrive as an object or every symbol in it is defined twice.
 # Its RULE still depends on $(LLM), llama.c included, or an edit to the file
 # it tests would not rebuild it.
-LLMNOLL := src/gguf.c src/tokenizer.c src/npuquant.c \
+LLMNOLL := src/gguf.c src/tokenizer.c src/npuquant.c src/aclipcal.c \
           src/npudev.c src/npupool.c src/npufp16.c src/device.c src/job.c src/regcmd.c \
           src/npu3588.c src/job_rk3588.c
 
@@ -86,7 +86,7 @@ all: $(BUILD)/emit_dump $(BUILD)/emit_job $(BUILD)/charsiu_run \
      $(BUILD)/tokenizer_roundtrip $(BUILD)/acc_index_check \
      $(BUILD)/fp16_plan \
      $(BUILD)/fp16_regrow \
-     $(BUILD)/charsiu_ppl \
+     $(BUILD)/charsiu_ppl $(BUILD)/charsiu_calibrate \
      $(BUILD)/charsiu_membw \
      $(BUILD)/rk3588_gemm_test $(BUILD)/rk3588_emit_dump \
      $(BUILD)/rk3588_gemm_bench
@@ -180,6 +180,19 @@ $(BUILD)/lineedit_drive: tests/lineedit_drive.c tools/chatcmd.c tools/lineedit.c
 	$(CC) $(CFLAGS) -Ithird_party -o $@ $^ -lm -lpthread
 
 $(BUILD)/charsiu_ppl: tools/charsiu_ppl.c $(LLM) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ -lm -lpthread
+
+# the int4 step table for a model with none published, made once; llama_load
+# runs it (src/aclipcal.c). calib.txt is compiled in, so a board without the
+# source tree calibrates on the same bytes as the desk.
+$(BUILD)/calib_text.h: tests/corpus/calib.txt | $(BUILD)
+	od -An -v -tx1 $< | sed 's/ *\([0-9a-f][0-9a-f]\)/0x\1,/g' > $@
+
+$(BUILD)/charsiu_calibrate: tools/charsiu_calibrate.c $(BUILD)/calib_text.h $(LLM) | $(BUILD)
+	$(CC) $(CFLAGS) -I$(BUILD) -o $@ tools/charsiu_calibrate.c $(LLM) -lm -lpthread
+
+# its plumbing with no model, in `make test` (the exactness is host_selfcal.sh)
+$(BUILD)/aclip_selfcal: tests/aclip_selfcal.c $(LLM) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ -lm -lpthread
 
 # IS ONE ROW OF THE int4 MATMUL A PURE FUNCTION OF THAT ROW? memcmp across
@@ -376,6 +389,17 @@ rk3588-kit: $(BUILD)/rk3588_gemm_test.aarch64 $(BUILD)/rk3588_gemm_bench.aarch64
 		run-bench-sweep.sh run-decode-ab.sh run-decode-bench.sh run-prompt-ab.sh \
 		run-spec-ab.sh > SHA256SUMS
 
+# THE ZOO SWEEP, for either board: the installed charsiu's defaults on every
+# family in the zoo, download included (tools/zoo_sweep.sh says what it
+# measures). No binaries: it measures what is installed.
+ZOOKIT ?= $(BUILD)/zoo-kit
+zoo-kit:
+	rm -rf $(ZOOKIT) && mkdir -p $(ZOOKIT)
+	cp tools/zoo_sweep.sh $(ZOOKIT)/run-zoo-sweep.sh
+	cp tests/chat_quality.sh tests/chat_quality.py tests/chat_quality.txt tests/corpus/long.txt $(ZOOKIT)/
+	chmod 755 $(ZOOKIT)/run-zoo-sweep.sh $(ZOOKIT)/chat_quality.sh
+	cd $(ZOOKIT) && sha256sum run-zoo-sweep.sh chat_quality.sh chat_quality.py chat_quality.txt long.txt > SHA256SUMS
+
 # The RK3588 stream as text, one write a line, for diffing against another
 # encoder (tools/rk3588_rku_diff.sh). Links no device.
 $(BUILD)/rk3588_emit_dump: tools/rk3588_emit_dump.c src/job_rk3588.c | $(BUILD)
@@ -496,7 +520,7 @@ $(BUILD)/tokenizer_roundtrip: tools/tokenizer_roundtrip.c $(LLM) | $(BUILD)
 $(BUILD)/charsiu_serve.aarch64: tools/charsiu_serve.c $(LLM) | $(BUILD)
 	$(CROSS)gcc $(CFLAGS) -static -o $@ $^ -lm -lpthread
 
-test: $(BUILD)/pack_int4 $(BUILD)/reuse_key $(BUILD)/argmax_fused $(BUILD)/sample_fast $(BUILD)/spec_sample $(BUILD)/overlap_guard $(BUILD)/pack_stride $(BUILD)/even_ks $(BUILD)/pack_f16w $(BUILD)/pack_w8 $(BUILD)/patch_waddr $(BUILD)/softmax_half $(BUILD)/pack_f16run $(BUILD)/sentinel $(BUILD)/coef_scales $(BUILD)/fp16_plan $(BUILD)/fp16_regrow $(BUILD)/fp16_regrow_fuzz $(BUILD)/pack_groups $(BUILD)/pack2 $(BUILD)/axpy8 $(BUILD)/attn_two_thresholds $(BUILD)/dattn_exact $(BUILD)/attn_tile $(BUILD)/acc_index_check $(BUILD)/vattn_bench $(BUILD)/charsiu_run_scalar $(BUILD)/soc_guard $(BUILD)/rk3588_i32_host $(BUILD)/rk3588_pack_group $(BUILD)/rk3588_f16_host $(BUILD)/npu3588_host $(BUILD)/rk3588_gemm_bench_sim $(BUILD)/act_q1_neon $(BUILD)/quant8_neon $(BUILD)/row_f32_neon $(BUILD)/sdot_exact $(BUILD)/act_blocks_neon $(BUILD)/lineedit_drive $(BUILD)/charsiu_run $(BUILD)/peer_gone $(BUILD)/npu_lock
+test: $(BUILD)/pack_int4 $(BUILD)/reuse_key $(BUILD)/argmax_fused $(BUILD)/sample_fast $(BUILD)/spec_sample $(BUILD)/overlap_guard $(BUILD)/pack_stride $(BUILD)/even_ks $(BUILD)/pack_f16w $(BUILD)/pack_w8 $(BUILD)/patch_waddr $(BUILD)/softmax_half $(BUILD)/pack_f16run $(BUILD)/sentinel $(BUILD)/coef_scales $(BUILD)/fp16_plan $(BUILD)/fp16_regrow $(BUILD)/fp16_regrow_fuzz $(BUILD)/pack_groups $(BUILD)/pack2 $(BUILD)/axpy8 $(BUILD)/attn_two_thresholds $(BUILD)/dattn_exact $(BUILD)/attn_tile $(BUILD)/acc_index_check $(BUILD)/vattn_bench $(BUILD)/charsiu_run_scalar $(BUILD)/soc_guard $(BUILD)/rk3588_i32_host $(BUILD)/rk3588_pack_group $(BUILD)/rk3588_f16_host $(BUILD)/npu3588_host $(BUILD)/rk3588_gemm_bench_sim $(BUILD)/act_q1_neon $(BUILD)/quant8_neon $(BUILD)/row_f32_neon $(BUILD)/sdot_exact $(BUILD)/act_blocks_neon $(BUILD)/lineedit_drive $(BUILD)/charsiu_run $(BUILD)/peer_gone $(BUILD)/npu_lock $(BUILD)/aclip_selfcal $(BUILD)/charsiu_calibrate
 #
 # THE WIDTH LAW, WHICH NOTHING RAN. tools/acc_index_check.c says of itself
 # that it ASSERTS the law rather than only printing it, and that it is the
@@ -533,6 +557,8 @@ test: $(BUILD)/pack_int4 $(BUILD)/reuse_key $(BUILD)/argmax_fused $(BUILD)/sampl
 	./$(BUILD)/attn_tile
 	./$(BUILD)/soc_guard
 	./$(BUILD)/npu_lock
+	./$(BUILD)/aclip_selfcal
+	./$(BUILD)/charsiu_calibrate --print-text | cmp - tests/corpus/calib.txt
 	./$(BUILD)/rk3588_i32_host
 	./$(BUILD)/rk3588_pack_group
 	./$(BUILD)/rk3588_f16_host
@@ -752,7 +778,7 @@ $(BUILD)/even_ks: tests/even_ks.c src/kslice.h | $(BUILD)
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all board test clean rk3588-kit
+.PHONY: all board test clean rk3588-kit zoo-kit
 
 # THE POOL'S OWN PRICE, a dispatch with nothing in it. Named charsiu_run_pool*
 # on the board so the shared board's lock check sees it.

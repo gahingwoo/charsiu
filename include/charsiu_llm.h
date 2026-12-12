@@ -1349,6 +1349,20 @@ uint64_t charsiu_pool_min(double units_per_us, int threads);
 double charsiu_pool_barrier_us(void);
 
 int charsiu_env_flag(const char *name, int dflt);
+
+/*
+ * A step table for a model with none published (src/aclipcal.c): the cache
+ * path of this model's own table, whether a table is sealed to a gguf of this
+ * md5 and size (0 when it is), and the hook llama_load runs on an int4 load
+ * with no table beside the model. charsiu_model_md5 is llama.c's remembered
+ * md5 of a file (0 on success).
+ */
+int charsiu_model_md5(const char *path, char out[33]);
+int charsiu_aclip_cache_path(const char *model, const char *md5, char *out,
+			     size_t max);
+int charsiu_aclip_sealed_for(const char *table, const char *md5,
+			     unsigned long long size);
+void charsiu_aclip_selfcal(const char *model);
 /* 1 when the q4_0, q8_0 and q6_K matvecs take the SDOT kernels: the core has
  * dotprod (HWCAP) and CHARSIU_CPU_SDOT is not 0. Same bits either way. */
 int charsiu_cpu_sdot(void);

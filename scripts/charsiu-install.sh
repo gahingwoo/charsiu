@@ -1580,8 +1580,10 @@ ui_info "commit ${_commit:-unknown (the source is not a git checkout)}"
 # a name off this list costs. They are read only, they do not touch the NPU's
 # registers, and none of them has ever wedged the block; the probes above have
 # done all three.
+# charsiu_calibrate IS RUNTIME TOO: llama_load runs it, from beside
+# charsiu_run, the first time an int4 run meets a model with no step table.
 RUNTIME_BINS="charsiu_run charsiu_check charsiu_serve \
-	      charsiu_vision charsiu_clip charsiu_whisper"
+	      charsiu_vision charsiu_clip charsiu_whisper charsiu_calibrate"
 # A SCRIPT WITHOUT ITS BINARY IS A ROUND THAT DOES NOT HAPPEN, and this has
 # now happened twice. vattn_sweep.sh went to the board without vattn_bench and
 # without itself, and came back "cannot open /opt/charsiu/vattn_sweep.sh" -- so
