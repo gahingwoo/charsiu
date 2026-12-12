@@ -234,6 +234,9 @@ struct npu_tensor {
 			    * tensor a call; 0 when kscale is NULL */
 	double *astat;     /* k, the running sum of |x| over a calibration run */
 	uint64_t acalls;
+	double *asq;       /* k, the running sums of x*x and of x over the same
+			    * run: what CHARSIU_NPU_W4_ACLIP weighs the int4
+			    * rounding error by. 2k doubles, sq then sum. */
 	double *acov;      /* k*k, upper triangle, one named tensor only */
 	float *xcal;       /* nxcal * k input vectors, for offline GPTQ */
 	unsigned nxcal;
@@ -278,6 +281,10 @@ int charsiu_threads(void);
 
 int  npu_tensor_build(struct npu_tensor *t, const struct gguf_tensor *w);
 void npu_tensor_free(struct npu_tensor *t);
+/* tensors CHARSIU_W4_FILE supplied, and (in *missed) the ones it did not */
+unsigned npu_w4file_count(unsigned *missed);
+/* tensors this process read back from the weight cache instead of building */
+unsigned npu_wcache_hits(void);
 void npu_matvec(const struct npu_tensor *t, const struct charsiu_act *a,
 		float *y, uint64_t row0, uint64_t nrows);
 
@@ -1263,6 +1270,8 @@ struct llama_state {
 	 * nothing of the RK3576 path runs. NULL everywhere else.
 	 */
 	struct npu3588 *r88;
+	/* the RK3576 pool has staged every projection (rk3576_stage_all) */
+	int staged_all;
 	/* the next batched chunk's split for the prompt pipeline, 0 for none
 	 * (llama_prefill_pipe_at); read and cleared by that chunk */
 	int pipe_h;

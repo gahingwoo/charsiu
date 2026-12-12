@@ -317,6 +317,167 @@ void charsiu_wcache_use(const char *path, const char *stamp)
 	snprintf(wc.stamp, sizeof(wc.stamp), "%s", stamp ? stamp : "");
 }
 
+/*
+ * WHAT ELSE DECIDES THE WEIGHTS, AS A HASH IN THE STAMP.
+ *
+ * The header's stamp names the model (its size and mtime, from the caller).
+ * Two things beyond the model can now change the codes and scales without
+ * changing anything else the header holds:
+ *
+ *   CHARSIU_NPU_W4_ACLIP   the statistics file -- hashed WHOLE, it is a few
+ *                          MB -- and every setting the search reads (_MEAN,
+ *                          _N, _STEP, _LS), as resolved here, plus
+ *                          ACLIP_VERSION for the search's own arithmetic.
+ *   CHARSIU_W4_FILE        a v2 sidecar: its size, its first and its last
+ *                          MiB. A whole hash would read the 0.6 to 1.7 GB
+ *                          the cache exists to avoid reading; the first MiB
+ *                          carries the header text that names what the file
+ *                          was made from and the first tensor's codes.
+ *
+ * fnv1a 64 over all of it, appended to the stamp as "|v<16 hex>". With
+ * neither on nothing is appended, so every cache written before this still
+ * matches.
+ */
+#define ACLIP_VERSION 1u
+static unsigned wcache_hits;
+
+unsigned npu_wcache_hits(void)
+{
+	return wcache_hits;
+}
+
+static uint64_t fnv_bytes(uint64_t h, const void *p, size_t n)
+{
+	const unsigned char *b = p;
+
+	for (size_t i = 0; i < n; i++)
+		h = (h ^ b[i]) * 1099511628211ull;
+	return h;
+}
+
+static uint64_t fnv_str(uint64_t h, const char *s)
+{
+	return fnv_bytes(h, s ? s : "(null)", strlen(s ? s : "(null)") + 1);
+}
+
+/* the whole file, or `cap` bytes from each end when it is longer */
+static int fnv_file(uint64_t *h, const char *path, long cap)
+{
+	FILE *f = fopen(path, "rb");
+	unsigned char buf[65536];
+	long size, done = 0;
+	size_t got;
+
+	if (!f)
+		return -1;
+	if (fseek(f, 0, SEEK_END) || (size = ftell(f)) < 0) {
+		fclose(f);
+		return -1;
+	}
+	rewind(f);
+	*h = fnv_bytes(*h, &size, sizeof(size));
+	if (size <= 2 * cap)
+		cap = 0;                     /* short enough to read whole */
+	while ((cap <= 0 || done < cap) &&
+	       (got = fread(buf, 1, sizeof(buf), f)) > 0) {
+		*h = fnv_bytes(*h, buf, got);
+		done += (long)got;
+	}
+	if (cap > 0) {
+		if (fseek(f, size - cap, SEEK_SET)) {
+			fclose(f);
+			return -1;
+		}
+		while ((got = fread(buf, 1, sizeof(buf), f)) > 0)
+			*h = fnv_bytes(*h, buf, got);
+	}
+	fclose(f);
+	return 0;
+}
+
+/* CHARSIU_NPU_W4_ACLIP is on: set, not empty, not "0" */
+static const char *aclip_env(void)
+{
+	const char *ac = getenv("CHARSIU_NPU_W4_ACLIP");
+
+	return ac && *ac && strcmp(ac, "0") ? ac : NULL;
+}
+
+/*
+ * 1 when the weights can be cached at all, 0 when something outside any key
+ * decides them. Asked once a tensor and answered from statics after the first.
+ */
+static int wcache_variant(char *out, size_t max)
+{
+	static int done, ok;
+	static char v[24];
+
+	if (!done) {
+		const char *ac = aclip_env();
+		const char *wf = getenv("CHARSIU_W4_FILE");
+		uint64_t h = 1469598103934665603ull;
+		int any = 0;
+
+		done = 1;
+		ok = 1;
+		v[0] = '\0';
+		if (ac) {
+			char num[64];
+
+			any = 1;
+			h = fnv_str(h, "aclip");
+			snprintf(num, sizeof(num), "%u", ACLIP_VERSION);
+			h = fnv_str(h, num);
+			if (!strcmp(ac, "1"))
+				h = fnv_str(h, "uniform");
+			else if (fnv_file(&h, ac, 0))
+				ok = 0;      /* named and unreadable: do not key on it */
+			snprintf(num, sizeof(num), "%d",
+				 strcmp(ac, "1") ? charsiu_env_flag(
+					 "CHARSIU_NPU_W4_ACLIP_MEAN", 0) : 0);
+			h = fnv_str(h, num);
+			h = fnv_str(h, getenv("CHARSIU_NPU_W4_ACLIP_N")
+				       ? getenv("CHARSIU_NPU_W4_ACLIP_N") : "20");
+			h = fnv_str(h, getenv("CHARSIU_NPU_W4_ACLIP_STEP")
+				       ? getenv("CHARSIU_NPU_W4_ACLIP_STEP")
+				       : "0.025");
+			h = fnv_str(h, getenv("CHARSIU_NPU_W4_ACLIP_LS")
+				       ? getenv("CHARSIU_NPU_W4_ACLIP_LS") : "0");
+		}
+		if (wf && *wf) {
+			FILE *f = fopen(wf, "rb");
+			char magic[8];
+			int v2 = f && fread(magic, 1, sizeof(magic), f)
+					== sizeof(magic)
+				 && !memcmp(magic, "CHW4GQ02", sizeof(magic));
+
+			if (f)
+				fclose(f);
+			any = 1;
+			h = fnv_str(h, "w4g");
+			if (!v2 || fnv_file(&h, wf, 1l << 20))
+				ok = 0;
+		}
+		if (any && ok)
+			snprintf(v, sizeof(v), "|v%016llx",
+				 (unsigned long long)h);
+	}
+	if (out)
+		snprintf(out, max, "%s", v);
+	return ok;
+}
+
+static int wcache_variant_ok(void)
+{
+	/* a dump is written from tensors as they are BUILT; one read back
+	 * from the cache would be missing from it */
+	const char *dp = getenv("CHARSIU_NPU_W4_ACLIP_DUMP");
+
+	if (dp && *dp)
+		return 0;
+	return wcache_variant(NULL, 0);
+}
+
 static void wcache_setup(unsigned bits, uint64_t grp)
 {
 	const char *path = wc.overridden ? wc.path
@@ -377,7 +538,21 @@ static void wcache_setup(unsigned bits, uint64_t grp)
 			 | (npu_q_packed() ? (1ull << 62) : 0)
 			 | (charsiu_env_flag("CHARSIU_NPU_W4_GROUP_FIT", 0)
 			    ? (1ull << 61) : 0);
-	snprintf(want.stamp, sizeof(want.stamp), "%s", stamp ? stamp : "");
+	{
+		char var[24];
+		int len;
+
+		wcache_variant(var, sizeof(var));
+		len = snprintf(want.stamp, sizeof(want.stamp), "%s%s",
+			       stamp ? stamp : "", var);
+		/* a stamp that would not fit would drop the variant's tail and
+		 * key two different weight sets alike */
+		if (len < 0 || (size_t)len >= sizeof(want.stamp)) {
+			fprintf(stderr, "charsiu: the weight cache stamp is too "
+				"long; the cache is off\n");
+			return;
+		}
+	}
 
 	wc.f = fopen(path, "rb");
 	if (wc.f) {
@@ -435,9 +610,22 @@ static int wcache_read(struct npu_tensor *t, const char *name)
 	if (strcmp(nm, name) || n != t->n || k != t->k ||
 	    ngrp != (t->kgroup ? (t->k + t->kgroup - 1) / t->kgroup : 1)) {
 		fprintf(stderr, "charsiu: weight cache is out of step at %s, "
-			"ignoring the rest of it\n", name);
+			"ignoring the rest of it and removing it, so the next "
+			"load writes it again\n", name);
 		fclose(wc.f);
 		wc.f = NULL;
+		/*
+		 * Left in place it was out of step on EVERY load after this:
+		 * the header still matched, nothing rewrote it, and the whole
+		 * model was quantised again each time with the cache "on".
+		 */
+		{
+			const char *cp = wc.overridden ? wc.path
+						       : getenv("CHARSIU_NPU_CACHE");
+
+			if (cp && *cp)
+				remove(cp);
+		}
 		return 0;
 	}
 	qb = wcache_qbytes(t);
@@ -514,6 +702,17 @@ struct qrows {
 	size_t stride;
 	int pk;
 	double se, sw;
+	/*
+	 * CHARSIU_NPU_W4_ACLIP: per k weights of the rounding error, NULL
+	 * when off. h is E[x*x] (times kscale^2 under AWQ, since the row has
+	 * been divided by it), mu is E[x] (NULL unless the mean term is on).
+	 */
+	const double *h, *mu;
+	int acn, als;
+	double astep;
+	/* a shipped table's steps for this tensor (see ACLIP_TABLE_MAGIC):
+	 * used in place of the search, NULL when there is none */
+	const float *dtab;
 };
 
 /*
@@ -573,6 +772,198 @@ static void rot_apply(float *x, uint64_t n, unsigned b)
 		for (unsigned i = 0; i < b; i++)
 			v[i] *= s;
 	}
+}
+
+/*
+ * THE OUTPUT ERROR OF ONE GROUP AT ONE SCALE, under the calibration
+ * activations: E[(e . x)^2] with e = w - d*q. With only the diagonal second
+ * moment this is sum h_i e_i^2; with the mean, x is taken as independent
+ * coordinates with mean mu, which adds (sum mu_i e_i)^2 - sum mu_i^2 e_i^2.
+ * Codes are clamped to [-8, 7] exactly as the quantiser below writes them.
+ */
+static double aclip_err(const float *row, uint64_t lo, uint64_t hi, float dc,
+			const double *h, const double *mu)
+{
+	double err = 0.0, me = 0.0;
+
+	for (uint64_t i = lo; i < hi; i++) {
+		int v = (int)lrintf(row[i] / dc);
+		double e;
+
+		if (v > 7) v = 7;
+		if (v < -8) v = -8;
+		e = (double)row[i] - (double)v * dc;
+		if (mu) {
+			err += (h[i] - mu[i] * mu[i]) * e * e;
+			me += mu[i] * e;
+		} else {
+			err += h[i] * e * e;
+		}
+	}
+	return err + me * me;
+}
+
+/*
+ * THE SHIPPED FORM IS THE SEARCH'S ANSWER, NOT ITS QUESTION.
+ *
+ * The statistics (<calib>.sq) let a board run the search itself: 78 s of
+ * staging for Qwen3-0.6B on an RK3576 against 5.4 s plain, and more for every
+ * bigger model. What the search produces is one step per row per group -- the
+ * value t->scale would hold anyway -- and the codes follow from the step by
+ * the same rounding the plain quantiser does. So the file a zoo model ships
+ * with is those steps: ACLIP_TABLE_MAGIC, a u32 length and that many bytes
+ * of text (llama_load reads "md5=<the gguf's md5> size=<its bytes>" in it
+ * to decide whether the file belongs to the model), then per tensor
+ *
+ *     char name[80]; u64 n, k, grp; float step[n * ceil(k / grp)]
+ *
+ * in t->scale's order. A tensor is taken only when n, k and the group are the
+ * ones it is being built at, without AWQ, and every step is finite; anything
+ * else keeps the plain step and says so once. Loading it costs what the plain
+ * quantiser costs, and the codes are those the search would have written,
+ * since the step is the only thing the search decides.
+ *
+ * CHARSIU_NPU_W4_ACLIP_DUMP=<path> writes one, with an empty text, from a
+ * run that searched; tools/aclip_pack.py puts the model's md5 in the text.
+ */
+#define ACLIP_TABLE_MAGIC "CSACLIP2"
+
+/* 1 when the file starts with ACLIP_TABLE_MAGIC; f is left past the text */
+static int aclip_is_table(FILE *f)
+{
+	char magic[8];
+	uint32_t tl;
+
+	if (f && fread(magic, 1, sizeof(magic), f) == sizeof(magic) &&
+	    !memcmp(magic, ACLIP_TABLE_MAGIC, sizeof(magic)) &&
+	    fread(&tl, sizeof(tl), 1, f) == 1 && !fseek(f, (long)tl, SEEK_CUR))
+		return 1;
+	if (f)
+		rewind(f);
+	return 0;
+}
+
+/* this tensor's steps out of a table, or NULL */
+static float *aclip_table_read(FILE *f, const char *name, uint64_t n,
+			       uint64_t k, uint64_t grp, uint64_t ngrp)
+{
+	char nm[80];
+	uint64_t hd[3];
+
+	while (fread(nm, 1, sizeof(nm), f) == sizeof(nm) &&
+	       fread(hd, sizeof(hd[0]), 3, f) == 3) {
+		uint64_t rn = hd[0], rk = hd[1], rg = hd[2];
+		uint64_t rng = rg ? (rk + rg - 1) / rg : 1;
+		float *d;
+
+		nm[sizeof(nm) - 1] = '\0';
+		if (strcmp(nm, name) || rn != n || rk != k || rg != grp) {
+			if (fseek(f, (long)(rn * rng * sizeof(float)), SEEK_CUR))
+				return NULL;
+			continue;
+		}
+		d = malloc((size_t)(n * ngrp) * sizeof(float));
+		if (!d || fread(d, sizeof(float), n * ngrp, f) != n * ngrp) {
+			free(d);
+			return NULL;
+		}
+		for (uint64_t i = 0; i < n * ngrp; i++)
+			if (!isfinite(d[i])) {
+				free(d);
+				return NULL;
+			}
+		return d;
+	}
+	return NULL;
+}
+
+/* append this tensor's steps to CHARSIU_NPU_W4_ACLIP_DUMP */
+static void aclip_table_dump(const struct npu_tensor *t, const char *name,
+			     uint64_t n, uint64_t k, uint64_t grp,
+			     uint64_t ngrp)
+{
+	static FILE *f;
+	static int failed;
+	const char *p = getenv("CHARSIU_NPU_W4_ACLIP_DUMP");
+	char nm[80] = { 0 };
+	uint64_t hd[3] = { n, k, grp };
+
+	if (!p || !*p || failed)
+		return;
+	if (!f) {
+		uint32_t z = 0;
+
+		f = fopen(p, "wb");
+		if (!f || fwrite(ACLIP_TABLE_MAGIC, 1, 8, f) != 8 ||
+		    fwrite(&z, sizeof(z), 1, f) != 1) {
+			fprintf(stderr, "charsiu: cannot write %s\n", p);
+			failed = 1;
+			return;
+		}
+	}
+	snprintf(nm, sizeof(nm), "%s", name);
+	if (fwrite(nm, 1, sizeof(nm), f) != sizeof(nm) ||
+	    fwrite(hd, sizeof(hd[0]), 3, f) != 3 ||
+	    fwrite(t->scale, sizeof(float), n * ngrp, f) != n * ngrp ||
+	    fflush(f)) {
+		fprintf(stderr, "charsiu: cannot write %s\n", p);
+		failed = 1;
+	}
+}
+
+static float aclip_search(const float *row, uint64_t lo, uint64_t hi,
+			  float vmax, const struct qrows *c)
+{
+	float bases[2] = { vmax / -8.0f, vmax / 7.0f };
+	float bestd = bases[0];
+	double best = -1.0;
+
+	if (vmax == 0.0f)
+		return 0.0f;
+	for (int b = 0; b < 2; b++) {
+		for (int ci = 0; ci <= c->acn; ci++) {
+			float dc = bases[b] * (float)(1.0 - c->astep * ci);
+			double err;
+
+			if (dc == 0.0f)
+				continue;
+			err = aclip_err(row, lo, hi, dc, c->h, c->mu);
+			if (best < 0.0 || err < best) {
+				best = err;
+				bestd = dc;
+			}
+		}
+	}
+	/*
+	 * Optional least squares refit of the step for the codes the best
+	 * candidate chose, under the same weighting, kept only if it lowers
+	 * the error after the codes are re-rounded at it. The mean term is
+	 * left out of the refit and in the acceptance test.
+	 */
+	for (int it = 0; it < c->als; it++) {
+		double num = 0.0, den = 0.0, err;
+		float nd;
+
+		for (uint64_t i = lo; i < hi; i++) {
+			int v = (int)lrintf(row[i] / bestd);
+
+			if (v > 7) v = 7;
+			if (v < -8) v = -8;
+			num += c->h[i] * (double)row[i] * v;
+			den += c->h[i] * (double)v * v;
+		}
+		if (den <= 0.0)
+			break;
+		nd = (float)(num / den);
+		if (nd == 0.0f || nd == bestd)
+			break;
+		err = aclip_err(row, lo, hi, nd, c->h, c->mu);
+		if (err >= best)
+			break;
+		best = err;
+		bestd = nd;
+	}
+	return bestd;
 }
 
 static void quant_rows(void *vc, uint64_t r0, uint64_t nr)
@@ -769,7 +1160,11 @@ static void quant_rows(void *vc, uint64_t r0, uint64_t nr)
 			 * instead. Off by default, kept as the control that
 			 * says a weight space objective is the wrong one.
 			 */
-			if (w4clip) {
+			if (c->dtab) {
+				d = c->dtab[r * ngrp + g];
+			} else if (c->h) {
+				d = aclip_search(row, lo, hi, vmax, c);
+			} else if (w4clip) {
 				/* best_err, in Latin letters. This was spelt
 				 * with a CYRILLIC small ie where the final e
 				 * should be, in all four places, so it built
@@ -874,6 +1269,57 @@ static int w4file_codes(FILE *f, struct npu_tensor *t, uint64_t n, uint64_t k)
 	}
 	free(scratch);
 	return 1;
+}
+
+/* the v2 offline format's magic; see the CHARSIU_W4_FILE block below */
+#define W4G_MAGIC "CHW4GQ02"
+
+/* counted so a run can say how much of the model came from the file */
+static unsigned w4file_loaded, w4file_missed;
+
+unsigned npu_w4file_count(unsigned *missed)
+{
+	if (missed)
+		*missed = w4file_missed;
+	return w4file_loaded;
+}
+
+/*
+ * One v2 record's codes and scales, read into scratch and checked BEFORE
+ * anything in t is touched. A code outside the nibble range is refused rather
+ * than clamped: it means the file is not what it says it is.
+ */
+static int w4file_v2(FILE *f, struct npu_tensor *t, uint64_t n, uint64_t k,
+		     uint64_t ngrp)
+{
+	const int pk = t->packed;
+	const size_t stride = npu_q_stride_t(t);
+	int8_t *codes = malloc((size_t)n * k);
+	float *sc = malloc((size_t)n * ngrp * sizeof(float));
+	uint64_t r, i;
+	int ok = codes && sc
+		&& fread(codes, 1, (size_t)n * k, f) == (size_t)n * k
+		&& fread(sc, sizeof(float), (size_t)(n * ngrp), f)
+			== (size_t)(n * ngrp);
+
+	for (i = 0; ok && i < n * k; i++)
+		if (codes[i] < -8 || codes[i] > 7)
+			ok = 0;
+	for (i = 0; ok && i < n * ngrp; i++)
+		if (!isfinite(sc[i]))
+			ok = 0;
+	if (ok) {
+		for (r = 0; r < n; r++) {
+			memset(t->q + r * stride, 0, stride);
+			for (i = 0; i < k; i++)
+				q_put(t->q + r * stride, i, codes[r * k + i],
+				      pk);
+		}
+		memcpy(t->scale, sc, (size_t)n * ngrp * sizeof(float));
+	}
+	free(codes);
+	free(sc);
+	return ok;
 }
 
 int npu_tensor_build(struct npu_tensor *t, const struct gguf_tensor *w)
@@ -1313,15 +1759,25 @@ int npu_tensor_build(struct npu_tensor *t, const struct gguf_tensor *w)
 	}
 
 	/*
-	 * THE CACHE IS SKIPPED WHENEVER SOMETHING ELSE DECIDES THE WEIGHTS.
-	 * AWQ folds a per k factor into them and keeps it in t->kscale, and
-	 * CHARSIU_W4_FILE replaces them outright; neither is in the record, so
-	 * caching either would store weights that cannot be reproduced from
-	 * what the header claims.
+	 * THE CACHE IS SKIPPED WHEN SOMETHING OUTSIDE ITS KEY DECIDES THE
+	 * WEIGHTS. AWQ folds a per k factor into them and keeps it in
+	 * t->kscale, which is not in the record, so it still stays out.
+	 *
+	 * CHARSIU_NPU_W4_ACLIP and a group carrying CHARSIU_W4_FILE are IN the
+	 * key now (wcache_variant): the statistics file's content, the search's
+	 * settings and the sidecar's sample hash go into the header's stamp, so
+	 * a cache written under one of them is read back only under the same
+	 * one. That is what makes ACLIP's search, 78 s of staging on the board,
+	 * a once per model cost. A one scale a row sidecar (the first format)
+	 * changes the tensor's group, which the record cannot say, and stays
+	 * uncached.
 	 */
-	if (alpha == 0.0 && !getenv("CHARSIU_W4_FILE")) {
+	const int cacheable = alpha == 0.0 && wcache_variant_ok();
+
+	if (cacheable) {
 		wcache_setup(bits, grp);
 		if (wcache_read(t, w->name)) {
+			wcache_hits++;
 			free(row);
 			return 0;
 		}
@@ -1588,7 +2044,105 @@ no_awq:
 	{
 		struct qrows c = { t, w, k, ngrp, grp, bits, qmax,
 				   w4sym, w4clip, rms, midrise,
-				   npu_q_stride_t(t), t->packed, 0.0, 0.0 };
+				   npu_q_stride_t(t), t->packed, 0.0, 0.0,
+				   NULL, NULL, 0, 0, 0.0, NULL };
+		double *ah = NULL;
+		float *dtab = NULL;
+		int dump = 0;
+
+		/*
+		 * CHARSIU_NPU_W4_ACLIP=<calib>.sq: choose each int4 group's step
+		 * to minimise the OUTPUT error under the calibration
+		 * activations, E[(W x - Q(W) x)^2], rather than the weight
+		 * error CHARSIU_NPU_W4_CLIP minimised (which made KL worse).
+		 * Same storage, same hardware, one scale a group as before:
+		 * only the value of the scale changes. =1 runs the same search
+		 * with every h_i = 1, the weight-space control.
+		 */
+		const char *ac = aclip_env();
+
+		if (bits == 4 && ac && !w4sym && !midrise) {
+			int amean = charsiu_env_flag("CHARSIU_NPU_W4_ACLIP_MEAN",
+						     0);
+			int got = 0;
+
+			ah = calloc(2 * k, sizeof(*ah));
+			if (ah && !strcmp(ac, "1")) {
+				for (uint64_t i = 0; i < k; i++)
+					ah[i] = 1.0;
+				amean = 0;
+				got = 1;
+			} else if (ah) {
+				FILE *f = fopen(ac, "rb");
+				char nm[80];
+				uint64_t kk;
+
+				if (aclip_is_table(f)) {
+					/* a shipped table: the steps, no
+					 * search (ACLIP_TABLE_MAGIC) */
+					if (!t->kscale)
+						dtab = aclip_table_read(
+							f, w->name, n, k, grp,
+							ngrp);
+					got = dtab != NULL;
+				} else {
+					while (f && fread(nm, 1, sizeof(nm), f)
+						== sizeof(nm)
+					       && fread(&kk, sizeof(kk), 1, f)
+						== 1) {
+						if (!strcmp(nm, w->name)
+						    && kk == k) {
+							got = fread(ah,
+								sizeof(*ah),
+								2 * k, f)
+							      == 2 * k;
+							break;
+						}
+						fseek(f, (long)(2 * kk
+							* sizeof(double)),
+						      SEEK_CUR);
+					}
+				}
+				if (f)
+					fclose(f);
+			}
+			if (got && dtab) {
+				c.dtab = dtab;
+			} else if (got) {
+				if (t->kscale)
+					for (uint64_t i = 0; i < k; i++) {
+						ah[i] *= (double)t->kscale[i]
+						       * t->kscale[i];
+						ah[k + i] *= t->kscale[i];
+					}
+				c.h = ah;
+				c.mu = amean ? ah + k : NULL;
+				c.acn = getenv("CHARSIU_NPU_W4_ACLIP_N")
+					? atoi(getenv("CHARSIU_NPU_W4_ACLIP_N"))
+					: 20;
+				c.astep = getenv("CHARSIU_NPU_W4_ACLIP_STEP")
+					? atof(getenv(
+					    "CHARSIU_NPU_W4_ACLIP_STEP"))
+					: 0.025;
+				c.als = getenv("CHARSIU_NPU_W4_ACLIP_LS")
+					? atoi(getenv("CHARSIU_NPU_W4_ACLIP_LS"))
+					: 0;
+				dump = !t->kscale;
+			} else {
+				static int said;
+
+				if (!said) {
+					said = 1;
+					fprintf(stderr, "charsiu: "
+						"CHARSIU_NPU_W4_ACLIP has no "
+						"steps or statistics for %s "
+						"at group %llu (first miss); "
+						"that tensor keeps the plain "
+						"scale\n", w->name,
+						(unsigned long long)grp);
+				}
+			}
+		}
 
 		/* the diagnostic is the only thing that crosses rows */
 		if (rms)
@@ -1597,36 +2151,94 @@ no_awq:
 			charsiu_parallel_for(quant_rows, &c, n);
 		se = c.se;
 		sw = c.sw;
+		if (dump)
+			aclip_table_dump(t, w->name, n, k, grp, ngrp);
+		free(ah);
+		free(dtab);
 	}
-
-	if (alpha == 0.0 && !getenv("CHARSIU_W4_FILE"))
-		wcache_write(t, w->name);
 
 	/*
 	 * CHARSIU_W4_FILE replaces what was just computed with weights prepared
-	 * offline. The format is one record a tensor: an 80 byte name, n and k
-	 * as u64, then n*k signed bytes of nibble values and n floats of scale.
+	 * offline. Two formats.
+	 *
+	 * The first, which tools/gptq.py wrote in August, is one record a tensor:
+	 * an 80 byte name, n and k as u64, then n*k signed bytes of nibble values
+	 * and n floats of scale -- ONE SCALE A ROW, whatever group the tensor was
+	 * built with.
+	 *
+	 * The second starts with the eight bytes W4G_MAGIC and carries the GROUP:
+	 * a u32 length and that many bytes of free text (what the file was made
+	 * from), then per tensor an 80 byte name, n, k and grp as u64, n*k signed
+	 * bytes of codes and n*(k/grp) floats of scale in scale[row*ngrp+g]
+	 * order, which is the layout quant_rows writes and npudev reads.
+	 *
+	 * A v2 record is taken ONLY IF ITS GROUP IS THE ONE THIS TENSOR WAS JUST
+	 * BUILT WITH. The group decides how npudev slices K, so a file that
+	 * agreed with the shape but not the group would change the dispatch,
+	 * and the point of offline weights is that the board runs exactly the
+	 * jobs it runs today with different numbers in them. It is also taken
+	 * only at four bits and without AWQ: an INT8_LAYERS tensor has no use
+	 * for nibbles, and an AWQ tensor keeps a k factor the file knows nothing
+	 * about, so the codes would be divided by a factor nobody multiplies.
+	 *
 	 * Only the VALUES change; the shape, the wsum and everything downstream
 	 * is recomputed here from them, so a bad file cannot quietly disagree
-	 * with the rest of the pipeline.
+	 * with the rest of the pipeline. Everything is read into scratch first:
+	 * a record that fails halfway leaves the built-in weights untouched,
+	 * where the first version had already overwritten part of t->q.
 	 */
 	if (getenv("CHARSIU_W4_FILE")) {
 		FILE *f = fopen(getenv("CHARSIU_W4_FILE"), "rb");
-		char nm[80];
-		uint64_t fn, fk;
-		int got = 0;
+		char nm[80], magic[8];
+		uint64_t fn, fk, fg;
+		int got = 0, v2 = 0;
+		const char *why = "not in the file";
 
+		if (f && fread(magic, 1, sizeof(magic), f) == sizeof(magic) &&
+		    !memcmp(magic, W4G_MAGIC, sizeof(magic))) {
+			uint32_t tl;
+
+			v2 = 1;
+			if (fread(&tl, sizeof(tl), 1, f) != 1 ||
+			    fseek(f, (long)tl, SEEK_CUR))
+				why = "a v2 header that does not read";
+		} else if (f) {
+			rewind(f);
+		}
+		if (v2 && (bits != 4 || alpha != 0.0 || midrise)) {
+			why = bits != 4 ? "an eight bit tensor"
+			    : alpha != 0.0 ? "an AWQ tensor"
+			    : "the midrise grid";
+			fclose(f);
+			f = NULL;
+		}
 		while (f && fread(nm, 1, sizeof(nm), f) == sizeof(nm)
 		       && fread(&fn, sizeof(fn), 1, f) == 1
-		       && fread(&fk, sizeof(fk), 1, f) == 1) {
+		       && fread(&fk, sizeof(fk), 1, f) == 1
+		       && (!v2 || fread(&fg, sizeof(fg), 1, f) == 1)) {
+			uint64_t fng = v2 ? (fg && fk % fg == 0 ? fk / fg : 0) : 1;
+
+			if (!fng) {
+				why = "a record with a group that does not divide k";
+				break;
+			}
 			if (!strcmp(nm, w->name) && fn == n && fk == k) {
-				got = w4file_codes(f, t, n, k)
-				      && fread(t->scale, sizeof(float), n, f)
-					      == n;
+				if (v2 && fg != grp) {
+					why = "a record at a different group";
+					break;
+				}
+				if (v2)
+					got = w4file_v2(f, t, n, k, fng);
+				else
+					got = w4file_codes(f, t, n, k)
+					      && fread(t->scale, sizeof(float), n, f)
+						      == n;
+				if (!got)
+					why = "a record that does not read";
 				break;
 			}
 			fseek(f, (long)((size_t)fn * fk
-					+ fn * sizeof(float)), SEEK_CUR);
+					+ fn * fng * sizeof(float)), SEEK_CUR);
 		}
 		if (f)
 			fclose(f);
@@ -1634,7 +2246,8 @@ no_awq:
 			const int pk = t->packed;
 			const size_t stride = npu_q_stride_t(t);
 
-			t->kgroup = k;               /* one scale a row */
+			if (!v2)
+				t->kgroup = k;       /* one scale a row */
 			for (uint64_t r = 0; r < n; r++) {
 				const int8_t *qr = t->q + r * stride;
 				int32_t sum = 0;
@@ -1643,12 +2256,19 @@ no_awq:
 					sum += q_at(qr, i, pk);
 				t->wsum[r] = sum;
 			}
-			fprintf(stderr, "w4file: %s loaded\n", w->name);
+			w4file_loaded++;
+			if (charsiu_env_flag("CHARSIU_W4_FILE_VERBOSE", 0))
+				fprintf(stderr, "w4file: %s loaded\n", w->name);
 		} else {
-			fprintf(stderr, "w4file: %s NOT in the file, "
-				"using the built-in quantiser\n", w->name);
+			w4file_missed++;
+			fprintf(stderr, "w4file: %s NOT loaded (%s), "
+				"using the built-in quantiser\n", w->name, why);
 		}
 	}
+
+	/* AFTER the sidecar, so the record is what the tensor finally holds */
+	if (cacheable)
+		wcache_write(t, w->name);
 
 	free(row);
 	t->rms_rel = sw > 0.0 ? sqrt(se / sw) : 0.0;
@@ -1663,6 +2283,7 @@ void npu_tensor_free(struct npu_tensor *t)
 	free(t->scale);
 	free(t->kscale);
 	free(t->astat);
+	free(t->asq);
 	free(t->acov);
 	free(t->xcal);
 	free(t->wsum);
@@ -1779,8 +2400,17 @@ void npu_calib_note(struct npu_tensor *t, const struct charsiu_act *a)
 		if (!t->astat)
 			return;
 	}
-	for (uint64_t i = 0; i < t->k; i++)
-		t->astat[i] += fabs((double)a->f[i]);
+	if (!t->asq)
+		t->asq = calloc(2 * t->k, sizeof(*t->asq));
+	for (uint64_t i = 0; i < t->k; i++) {
+		double v = a->f[i];
+
+		t->astat[i] += fabs(v);
+		if (t->asq) {
+			t->asq[i] += v * v;
+			t->asq[t->k + i] += v;
+		}
+	}
 	t->acalls++;
 
 	/*

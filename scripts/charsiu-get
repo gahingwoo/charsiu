@@ -126,6 +126,36 @@ gemma4-moe|gemma4|the 26B-A4B is a mixture of experts; E2B and E4B are dense and
 BAD
 }
 
+# ---------------------------------------------------------------------------
+# INT4 STEP TABLES. On the RK3576 int4 path charsiu chooses each row's int4
+# step by its error under calibration activations when <model>.gguf.aclip is
+# beside the model and was recorded on that exact file (its header carries the
+# md5; charsiu declines a table for any other file out loud). The search is
+# done once on a desk; the table is its answer, so the board stages as fast as
+# it does without one. These are the zoo files a table is published for.
+# Missing or unreachable, the model runs with the plain steps.
+#
+#   CHARSIU_ACLIP_URL   where the tables are (default: the charsiu release)
+#   CHARSIU_NPU_W4_ACLIP=0 at run time turns a fetched table off.
+# ---------------------------------------------------------------------------
+ACLIP_URL="${CHARSIU_ACLIP_URL:-https://github.com/gahingwoo/charsiu/releases/download/aclip-1}"
+ACLIP_FILES="Qwen3-0.6B-Q4_0.gguf Qwen3-0.6B-Q8_0.gguf Llama-3.2-1B-Instruct-Q4_0.gguf Llama-3.2-1B-Instruct-Q8_0.gguf Qwen3-1.7B-Q4_0.gguf Qwen3-1.7B-Q8_0.gguf"
+
+fetch_aclip() {
+	case " $ACLIP_FILES " in *" $1 "*) ;; *) return 0 ;; esac
+	_a="$MODELS_DIR/$1.aclip"
+	[ -f "$_a" ] && return 0
+	if api "$ACLIP_URL/$1.aclip" > "$_a.part" 2>/dev/null \
+	   && [ "$(head -c 8 "$_a.part")" = CSACLIP2 ]; then
+		mv "$_a.part" "$_a"
+		say "and its int4 step table: $_a"
+	else
+		rm -f "$_a.part"
+		warn "no int4 step table came down for $1; it runs with the plain steps"
+	fi
+	return 0
+}
+
 find_check() {
 	if [ -n "${CHARSIU_CHECK:-}" ]; then echo "$CHARSIU_CHECK"; return 0; fi
 	find_bin charsiu_check
@@ -381,6 +411,7 @@ pull_row() {
 	_mmb=$(echo "$_row"  | cut -d'|' -f7)
 
 	fetch_and_gate "$HF/$_repo/resolve/main/$_file" "$_file" "$_mb" || return 1
+	fetch_aclip "$_file"
 	if [ -z "$_mmp" ]; then
 		say_how "$_file"
 		return 0
