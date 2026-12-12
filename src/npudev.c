@@ -38,6 +38,7 @@
 #include "kslice.h"
 #include "overlap.h"
 #include "cpuhold.h"
+#include "cpurows.h"
 #include "charsiu.h"
 #include "charsiu_llm.h"
 
@@ -187,6 +188,16 @@ struct npu_entry {
 	 *
 	 * The mechanism stays, default 0, because it is the instrument that
 	 * measured this and the next candidate second engine will want it.
+	 *
+	 * THE NEXT CANDIDATE IS THE SAME CPU ON FOUR CORES. The RK3588's share
+	 * paid (r462, +3..6%) only once it ran on the pool, and round 371 ran
+	 * this one on the calling thread alone. cpu_rows_n now cuts the rows
+	 * across the pool (CHARSIU_NPU_CPU_POOL, bit identical to one thread)
+	 * and close prints the share's price in us a row;
+	 * tests/board_cpu_share_3576.sh is the round that decides it. Two costs
+	 * stay whatever it finds: a split tensor refuses the batched path (the
+	 * prompt goes a row at a time, see batch_refused), and
+	 * early done is off for it (ed_entry_ok).
 	 *
 	 * cq holds those rows' weights packed two to a byte, row major. It has
 	 * to be packed, because the whole idea is bandwidth: reading rows at
@@ -935,6 +946,8 @@ struct charsiu_npu {
 	 * well as what it bought.
 	 */
 	double cpu_us;
+	/* the rows that share computed and the calls it ran in, for its price */
+	unsigned long cpu_rows_done, cpu_calls;
 	/*
 	 * THE WHOLE CALL, entry to return, so the residue stops being a
 	 * SUBTRACTION.
@@ -1350,7 +1363,7 @@ struct charsiu_npu {
 	 * AND every round since, because 371 measured the split and it lost 42%
 	 * at the first rung. See the withdrawal beside npu_entry.n_npu.
 	 */
-	double cpu_frac;
+	double cpu_frac, cpu_frac_head;
 	float *afscr;              /* the activation, rounded through fp16 */
 	unsigned long slices;
 };
@@ -1580,98 +1593,102 @@ static void convert_one(float *y, const float *fo, const float *sc, unsigned n)
  * y[r] = sum over groups of scale[r][g] * sum over the group of code * a,
  * which is the same arithmetic the hardware does: the same int4 codes, the
  * same per group scale, and an activation rounded through fp16 first so both
- * halves of the split see the same numbers.
+ * halves of the split see the same numbers. The kernel is
+ * charsiu_cpu_rows_w4 in cpurows.h.
  *
- * ONE THREAD, DELIBERATELY. Round 370 measured the CPU reading memory at
- * 7.13 GB/s on one thread, 6.65 on two and 6.32 on four: a single thread
- * already saturates the controller, so a fan out here would cost a
- * synchronisation and buy nothing. It is also why this is worth trying at all
- * -- the same round found the NPU and a CPU reader reaching 15.46 GB/s
- * together against 10.46 for the NPU alone.
+ * ONE THREAD WAS THE DESIGN, AND THE REASON GIVEN FOR IT WAS THE WRONG ONE.
+ * Round 370 measured the CPU reading memory at 7.13 GB/s on one thread, 6.65
+ * on two and 6.32 on four, and concluded that a fan out would buy nothing.
+ * Round 371 then found the rows COMPUTE bound -- one A72 dequantising int4 is
+ * about sixteen times slower a row than the NPU, at well under 1 GB/s -- so
+ * the controller figure was never the limit. The RK3588's share (r462) only
+ * paid once it ran on the pool's four cores.
+ *
+ * CHARSIU_NPU_CPU_POOL=1 (the default whenever there is a share at all, which
+ * there is not unless CHARSIU_NPU_CPU_FRAC is set) cuts the rows across the
+ * thread pool in items of CPU_POOL_GRAIN rows; =0 is the one thread control.
+ * Rows are independent, so the bits are the same either way: see the note on
+ * charsiu_cpu_rows_w4 and tests/cpu_rows_pool.c.
  */
-static void cpu_rows(const struct npu_entry *e, const float *af, float *y)
+#define CPU_POOL_GRAIN 8u
+/* wider than this is the output head, for CHARSIU_NPU_CPU_FRAC_HEAD */
+#define CPU_HEAD_N 32768u
+/* charsiu_npu_matvec_group refuses a group of more than eight */
+#define CPU_ROWS_MAXE 8u
+
+static int cpu_pool_on(void)
 {
-	const struct npu_tensor *t = e->t;
-	uint64_t k = t->k;
-	uint64_t grp = t->kgroup ? t->kgroup : k;
-	uint64_t ngrp = (k + grp - 1) / grp;
-	size_t per = ((size_t)k + 1) / 2;
-	unsigned nc = (unsigned)t->n - e->n_npu;
+	static int v = -1;
 
-	for (unsigned r = 0; r < nc; r++) {
-		const uint8_t *row = e->cq + (size_t)r * per;
-		const float *sc = t->scale + (size_t)(e->n_npu + r) * ngrp;
-		double acc = 0.0;
+	if (v < 0)
+		v = charsiu_env_flag("CHARSIU_NPU_CPU_POOL", 1);
+	return v;
+}
 
-		for (uint64_t gi = 0; gi < ngrp; gi++) {
-			uint64_t lo = gi * grp;
-			uint64_t hi = lo + grp < k ? lo + grp : k;
-			uint64_t i = lo;
-			float part = 0.0f;
+/* the CPU's rows of up to a group's members, as one row space for the pool */
+struct cpu_rows_job {
+	unsigned ne;
+	const struct npu_entry *e[CPU_ROWS_MAXE];
+	float *y[CPU_ROWS_MAXE];
+	unsigned base[CPU_ROWS_MAXE + 1];   /* prefix of the rows */
+	const float *af;
+};
 
-#if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
-			{
-			float32x4_t a0 = vdupq_n_f32(0.0f);
-			float32x4_t a1 = vdupq_n_f32(0.0f);
-			float32x4_t a2 = vdupq_n_f32(0.0f);
-			float32x4_t a3 = vdupq_n_f32(0.0f);
+static void cpu_rows_range(void *ctx, uint64_t r0, uint64_t nr)
+{
+	const struct cpu_rows_job *j = ctx;
+	unsigned lo = (unsigned)r0, hi = (unsigned)(r0 + nr);
 
-			/*
-			 * THE VECTOR PATH READS BYTE i/2 AND TAKES ITS LOW
-			 * NIBBLE AS WEIGHT i, so it only means that when i is
-			 * EVEN. Every group in this runtime starts on a
-			 * multiple of kmax and is even, but a group that
-			 * started odd would silently read every weight off by
-			 * one: at k = 34 with groups of 17 the test measured
-			 * 2.26 relative against 1e-6 elsewhere. One scalar
-			 * step fixes the alignment.
-			 */
-			if ((i & 1) && i < hi) {
-				part += (float)(((row[i >> 1] >> 4) >= 8)
-					? (row[i >> 1] >> 4) - 16
-					: (row[i >> 1] >> 4)) * af[i];
-				i++;
-			}
-			for (; i + 16 <= hi; i += 16) {
-				uint8x8_t b = vld1_u8(row + (i >> 1));
-				int8x8_t l = vshr_n_s8(vshl_n_s8(
-					vreinterpret_s8_u8(vand_u8(b,
-						vdup_n_u8(0x0f))), 4), 4);
-				int8x8_t h = vshr_n_s8(vreinterpret_s8_u8(b), 4);
-				int8x8x2_t z = vzip_s8(l, h);
-				int16x8_t w;
+	for (unsigned m = 0; m < j->ne && lo < hi; m++) {
+		unsigned b0 = j->base[m], b1 = j->base[m + 1];
+		const struct npu_entry *e = j->e[m];
+		const struct npu_tensor *t;
+		unsigned a, z;
 
-				w = vmovl_s8(z.val[0]);
-				a0 = vfmaq_f32(a0,
-					vcvtq_f32_s32(vmovl_s16(vget_low_s16(w))),
-					vld1q_f32(af + i));
-				a1 = vfmaq_f32(a1,
-					vcvtq_f32_s32(vmovl_s16(vget_high_s16(w))),
-					vld1q_f32(af + i + 4));
-				w = vmovl_s8(z.val[1]);
-				a2 = vfmaq_f32(a2,
-					vcvtq_f32_s32(vmovl_s16(vget_low_s16(w))),
-					vld1q_f32(af + i + 8));
-				a3 = vfmaq_f32(a3,
-					vcvtq_f32_s32(vmovl_s16(vget_high_s16(w))),
-					vld1q_f32(af + i + 12));
-			}
-			/* four accumulators, not two: it halves the
-			 * dependency chain and the summation error with it */
-			part += vaddvq_f32(vaddq_f32(vaddq_f32(a0, a1),
-						     vaddq_f32(a2, a3)));
-			}
-#endif
-			for (; i < hi; i++) {
-				uint8_t byte = row[i >> 1];
-				int v = (i & 1) ? (byte >> 4) : (byte & 0xf);
-
-				part += (float)(v >= 8 ? v - 16 : v) * af[i];
-			}
-			acc += (double)part * (double)sc[gi];
-		}
-		y[e->n_npu + r] = (float)acc;
+		if (hi <= b0 || lo >= b1)
+			continue;
+		t = e->t;
+		a = (lo > b0 ? lo : b0) - b0;
+		z = (hi < b1 ? hi : b1) - b0;
+		charsiu_cpu_rows_w4(e->cq, t->scale, t->k,
+				    t->kgroup ? t->kgroup : t->k, e->n_npu,
+				    a, z, j->af, j->y[m]);
 	}
+}
+
+/*
+ * Every member of es[] that has a CPU share computes it: on the pool when
+ * there is one and CHARSIU_NPU_CPU_POOL allows it, otherwise here. Returns
+ * the rows done, for the price line at close.
+ */
+static unsigned long cpu_rows_n(const struct npu_entry *const *es,
+				float **ys, unsigned n, const float *af)
+{
+	struct cpu_rows_job j;
+	unsigned total = 0;
+
+	j.ne = 0;
+	j.af = af;
+	for (unsigned i = 0; i < n && j.ne < CPU_ROWS_MAXE; i++) {
+		const struct npu_entry *e = es[i];
+
+		if (!e->cq || e->n_npu >= (unsigned)e->t->n)
+			continue;
+		j.e[j.ne] = e;
+		j.y[j.ne] = ys[i];
+		j.base[j.ne] = total;
+		total += (unsigned)e->t->n - e->n_npu;
+		j.ne++;
+	}
+	j.base[j.ne] = total;
+	if (!total)
+		return 0;
+	if (cpu_pool_on() && charsiu_threads() > 1 && total > CPU_POOL_GRAIN)
+		charsiu_parallel_for_grain(cpu_rows_range, &j, total,
+					   CPU_POOL_GRAIN);
+	else
+		cpu_rows_range(&j, 0, total);
+	return total;
 }
 
 /*
@@ -2150,6 +2167,12 @@ struct charsiu_npu *charsiu_npu_open_mode(unsigned max_k, unsigned max_n,
 			g->cpu_frac = 0.0;
 		if (g->cpu_frac > 0.9)
 			g->cpu_frac = 0.9;
+		e = getenv("CHARSIU_NPU_CPU_FRAC_HEAD");
+		g->cpu_frac_head = e ? atof(e) : g->cpu_frac;
+		if (g->cpu_frac_head < 0.0)
+			g->cpu_frac_head = 0.0;
+		if (g->cpu_frac_head > 0.9)
+			g->cpu_frac_head = 0.9;
 	}
 	g->midrise = g->w4 && charsiu_env_flag("CHARSIU_NPU_W4_MIDRISE", 0);
 	/*
@@ -3048,6 +3071,21 @@ void charsiu_npu_report(const struct charsiu_npu *g)
 			g->cpu_us / 1e3, (g->call_us + g->bwall_us) / 1e3,
 			(g->call_us + g->bwall_us - g->busy_us
 			 - g->pack_us - g->bpack_us) / 1e3);
+	/*
+	 * THE CPU SHARE'S PRICE, which round 371's note says must come first:
+	 * us a row on the CPU, against what the hardware path pays a row.
+	 * Both are wall clock of the calls the share ran in, so the second is
+	 * the call's whole hardware time over the rows it left the NPU.
+	 */
+	if (g->cpu_calls && g->cpu_rows_done)
+		fprintf(stderr,
+			"charsiu NPU: CPU share (CHARSIU_NPU_CPU_FRAC %.3f, "
+			"pool %s, %d threads): %lu rows in %lu calls, "
+			"%.1f ms, %.3f us a row, %.0f us a call\n",
+			g->cpu_frac, cpu_pool_on() ? "on" : "off",
+			charsiu_threads(), g->cpu_rows_done, g->cpu_calls,
+			g->cpu_us / 1e3, g->cpu_us / (double)g->cpu_rows_done,
+			g->cpu_us / (double)g->cpu_calls);
 	/*
 	 * AND IT SAYS SO WHEN THE ACCOUNTING DOES NOT CLOSE.
 	 *
@@ -4060,9 +4098,17 @@ int charsiu_npu_add(struct charsiu_npu *g, const struct npu_tensor *t)
 	 * go straight into y and the conversion at the end is skipped, which is
 	 * grouped int4 with the vector paths on.
 	 */
-	if (g->cpu_frac > 0.0 && w4_for(g, t) && !g->plain && tensor_grouped(g, t) &&
+	/*
+	 * THE OUTPUT HEAD HAS ITS OWN FRACTION, CHARSIU_NPU_CPU_FRAC_HEAD, for
+	 * a tensor wider than CPU_HEAD_N (the RK3588's split, r462: the head at
+	 * 0.2 added nothing there). Unset, it is CPU_FRAC, which is what this
+	 * did before it existed.
+	 */
+	double frac = t->n > CPU_HEAD_N ? g->cpu_frac_head : g->cpu_frac;
+
+	if (frac > 0.0 && w4_for(g, t) && !g->plain && tensor_grouped(g, t) &&
 	    t->n >= 64) {
-		unsigned keep = (unsigned)((double)t->n * (1.0 - g->cpu_frac));
+		unsigned keep = (unsigned)((double)t->n * (1.0 - frac));
 
 		keep &= ~15u;
 		if (keep < 16)
@@ -5441,10 +5487,14 @@ int charsiu_npu_matvec(struct charsiu_npu *g, int id,
 	if (e->cq && e->n_npu < (unsigned)e->t->n) {
 		double tc = now_us();
 
+		const struct npu_entry *es1[1] = { e };
+		float *ys1[1] = { y };
+
 		for (uint64_t i = 0; i < e->t->k; i++)
 			g->afscr[i] = charsiu_half_to_float(
 					charsiu_float_to_half(a->f[i]));
-		cpu_rows(e, g->afscr, y);
+		g->cpu_rows_done += cpu_rows_n(es1, ys1, 1, g->afscr);
+		g->cpu_calls++;
 		g->cpu_us += now_us() - tc;
 	}
 
@@ -11375,12 +11425,15 @@ int charsiu_npu_matvec_group(struct charsiu_npu *g, const int *ids, unsigned n,
 			for (uint64_t q = 0; q < e0->t->k; q++)
 				g->afscr[q] = charsiu_half_to_float(
 					charsiu_float_to_half(a->f[q]));
-			for (i = 0; i < n; i++) {
-				struct npu_entry *e = &g->ent[ids[i]];
+			{
+				const struct npu_entry *es[CPU_ROWS_MAXE];
 
-				if (e->cq && e->n_npu < (unsigned)e->t->n)
-					cpu_rows(e, g->afscr, ys[i]);
+				for (i = 0; i < n; i++)
+					es[i] = &g->ent[ids[i]];
+				g->cpu_rows_done += cpu_rows_n(es, ys, n,
+							       g->afscr);
 			}
+			g->cpu_calls++;
 			g->cpu_us += now_us() - tc;
 		}
 	}
