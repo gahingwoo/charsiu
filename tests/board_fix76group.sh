@@ -6,15 +6,15 @@
 #
 # r528: Qwen3-0.6B Q8_0 with its default int8 mix was wrong past one chunk
 # with the batched group call (ppl 1766.78 against 36.44 with
-# CHARSIU_NPU_BATCH_GROUP=0). This build refuses the group call on a model
-# with an int8 device (CHARSIU_NPU_GROUP_MIX, default off). Arms:
-#   def      this build's default (no group call on a mixed model)
+# CHARSIU_NPU_BATCH_GROUP=0). r533 localised it to the int8 device's own
+# group call, and this build refuses only that (CHARSIU_NPU_GROUP_MIX,
+# default alt). Arms:
+#   def      this build's default (no group on the int8 device)
 #   group0   CHARSIU_NPU_BATCH_GROUP=0, r528's correct reference
-#   mixalt   CHARSIU_NPU_GROUP_MIX=alt: only the int8 device's groups refused
+#   mixoff   CHARSIU_NPU_GROUP_MIX=off: no group at all on a mixed model
 #   mixon    CHARSIU_NPU_GROUP_MIX=on: the old behaviour, expected WRONG
-# def must equal group0 everywhere. mixalt equal to group0 puts the fault in
-# the int8 device's group; mixalt wrong puts it in an int4 group run beside
-# the int8 device. mixon wrong confirms the build reproduces r528.
+# def and mixoff must equal group0 everywhere; mixon wrong confirms the
+# build still reproduces r528.
 #
 # Qwen3-0.6B: charsiu_ppl --batch at 320 and 1000 tokens (chunks of 160),
 # greedy text of ~520 and ~1500-token prompts (-n 64, 2 reps), and
@@ -33,7 +33,7 @@ OUT=${OUT:-$HOME/fix76}
 E="CHARSIU_NPU=1 CHARSIU_NPU_QUANT=1 CHARSIU_NPU_W4V=1 CHARSIU_DIAG=1 CHARSIU_WCACHE=1"
 M=Qwen3-0.6B-Q8_0
 M2=Qwen3-1.7B-Q8_0
-ARMS=${ARMS:-"def group0 mixalt mixon"}
+ARMS=${ARMS:-"def group0 mixoff mixon"}
 mkdir -p "$OUT/xdg" && cd "$OUT" || exit 1
 for x in "$RUN" "$PPL"; do [ -x "$x" ] || { echo "no $x"; exit 1; }; done
 for f in long.txt chat_quality.sh chat_quality.py chat_quality.txt; do
@@ -55,7 +55,7 @@ arm_env() {
 	case $1 in
 	def)    echo "" ;;
 	group0) echo "CHARSIU_NPU_BATCH_GROUP=0" ;;
-	mixalt) echo "CHARSIU_NPU_GROUP_MIX=alt" ;;
+	mixoff) echo "CHARSIU_NPU_GROUP_MIX=off" ;;
 	mixon)  echo "CHARSIU_NPU_GROUP_MIX=on" ;;
 	esac
 }
