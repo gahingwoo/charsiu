@@ -7,8 +7,8 @@ no vendor library is in the execution path.
 | SoC | Channel | NPU weights | Kernel | Tested on |
 |---|---|---|---|---|
 | RK3576 | `stable` | int4, one scale per 1024 inputs | `rocket` with RK3576 support ([PATCH v18](https://lore.kernel.org/all/cover.1795478392.git.gahing@gahingwoo.com/), carried by Armbian edge) | ArmSoM CM5-IO, Radxa ROCK 4D, LCKFB TaishanPi 3M |
-| RK3588 | `dev` | int4 (W4A8) for Qwen3-0.6B and Qwen3-1.7B Q8_0 with their step table and for any 4-bit (Q4_0/Q4_1) gguf on its own step table; int8 (w8a8) for every other model | mainline `rocket`; full speed needs NPU DVFS (below) | LCKFB TaishanPi 4M |
-| RK3566 / RK3568 | `dev` | fp16 for the prompt; decode on the CPU | `rocket` with the RK356x fixes (not posted yet, below); without them charsiu runs on the CPU | LCKFB TaishanPi 1M (RK3566) |
+| RK3588 | `stable` | int4 (W4A8) for Qwen3-0.6B and Qwen3-1.7B Q8_0 with their step table and for any 4-bit (Q4_0/Q4_1) gguf on its own step table; int8 (w8a8) for every other model | mainline `rocket`; full speed needs NPU DVFS (below) | LCKFB TaishanPi 4M |
+| RK3566 / RK3568 | `stable` | fp16 for the prompt; decode on the CPU | `rocket` with the RK356x fixes (not posted yet, below); without them charsiu runs on the CPU | LCKFB TaishanPi 1M (RK3566) |
 
 The kernel and Mesa work is in
 [linux-rockchip-npu](https://github.com/gahingwoo/linux-rockchip-npu). charsiu also
@@ -21,21 +21,19 @@ runs under Windows on Arm through
 |---|---|---|
 | RK3576 on Armbian (ArmSoM CM5-IO, Radxa ROCK 4D) | Armbian edge | `sudo apt install charsiu && charsiu pull` |
 | Other RK3576 boards | one with the RK3576 `rocket` series; the installer says how to get Armbian's edge kernel | the installer |
-| RK3588 (TaishanPi 4M) | mainline `rocket`; full speed needs Igor Paunovic's NPU DVFS series and the IOMMU-attach patch (see "RK3588 against llama.cpp") | the installer with `--dev` |
-| RK3566 / RK3568 (TaishanPi 1M) | `rocket` with the RK356x fixes, built from the `rk356x-npu-1m` branch of [gahingwoo/build](https://github.com/gahingwoo/build/tree/rk356x-npu-1m); any kernel for the CPU path | the installer with `--dev` |
+| RK3588 (TaishanPi 4M) | mainline `rocket`; full speed needs Igor Paunovic's NPU DVFS series and the IOMMU-attach patch (see "RK3588") | the installer |
+| RK3566 / RK3568 (TaishanPi 1M) | `rocket` with the RK356x fixes, built from the `rk356x-npu-1m` branch of [gahingwoo/build](https://github.com/gahingwoo/build/tree/rk356x-npu-1m); any kernel for the CPU path | the installer |
 
 ```
 curl -fsSL https://raw.githubusercontent.com/gahingwoo/charsiu/stable/scripts/charsiu-install.sh | sh
-curl -fsSL https://raw.githubusercontent.com/gahingwoo/charsiu/stable/scripts/charsiu-install.sh | sh -s -- --dev   # RK3588
 ```
 
 The installer builds charsiu, installs the udev rules, checks the kernel can
 drive the NPU, fetches a model and asks it something (`--dry-run` changes
 nothing). Anything that keeps charsiu off the NPU (no driver, a blacklisted
 module, a user outside the `render` group, an RK3588 kernel without NPU DVFS)
-is named with the command that fixes it. On an RK3588 it offers the `dev`
-channel while `stable` has no RK3588 NPU path. On another arm64 Debian or
-Ubuntu, take the `.deb` from the releases page (RK3576 only).
+is named with the command that fixes it. On another arm64 Debian or Ubuntu,
+take the `.deb` from the releases page (v0.2.0: RK3576 only).
 
 Then take the Q8_0 file of your model where it helps: on an RK3588 every
 model, on an RK3576 Qwen3-0.6B (`charsiu pull qwen3-0.6b-q8`): the same
@@ -44,8 +42,8 @@ Qwen3-1.7B Q8_0 files, with the step table `charsiu pull` fetches beside
 them, also run int4 weights there, which is faster (RK3588, below).
 
 Three channels: `release` is the newest tagged release (vX.Y.Z), `stable` the
-stable branch between releases, and `dev` adds RK3588, the board probes, the
-test corpora and `charsiu_ppl`. A fresh install takes `release` once there is a
+stable branch between releases, and `dev` adds the board probes, the test
+corpora and `charsiu_ppl`. A fresh install takes `release` once there is a
 release newer than v0.2.0 (v0.2.0 predates the channel), and `stable` until
 then. An install from the installer switches with `charsiu update release`,
 `charsiu update stable` or `charsiu update dev`; a package updates through apt.
@@ -281,8 +279,8 @@ Mainline pins the RK3588 NPU at 200 MHz; the NPU rows need Igor Paunovic's
 rocket DVFS series, posted but not merged. Under its `simple_ondemand`
 governor a prompt starts at 200 MHz, so charsiu raises the NPU's devfreq
 `min_freq` to the maximum while it holds the NPU and puts it back at exit
-(a third off the 0.6B prompt, r447). That file is root's: the installer and a `.deb` built from `dev` (the release
-`.deb` is RK3576 only) install `etc/udev/61-charsiu-npu-devfreq.rules` to give it to the `render` group. Weights are packed for the NPU at load (about 0.7 s for 0.6B, 1.4 s
+(a third off the 0.6B prompt, r447). That file is root's: the installer and a `.deb` built from `stable` or `dev`
+(the v0.2.0 `.deb` is RK3576 only) install `etc/udev/61-charsiu-npu-devfreq.rules` to give it to the `render` group. Weights are packed for the NPU at load (about 0.7 s for 0.6B, 1.4 s
 for 1B, 2.1 s for 1.7B, r468). AWQ stays on the CPU there.
 
 ## RK3566 / RK3568
