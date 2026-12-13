@@ -14,7 +14,8 @@
 # split, on by default for a model not in model_defaults, as r519 did) except
 # the one named asplit.
 #
-#   B  int4 jobs past 128 rows, on the silicon, cell by cell against the CPU:
+#   B  int4 jobs past 128 rows, on the silicon, cell by cell against the CPU
+#      (weights in [-4, 3], --wdist q3, so no case is refused for int16):
 #      rk3588_w4_probe at 64 tokens (today's job) and 128 tokens (256 nibble
 #      rows) at cube heights 1, 2, 8 and 32, and 256 tokens at 8 and 32, on
 #      two shapes. r448 saw int8 above 128 rows come out as garbage in the
@@ -112,7 +113,7 @@ for hh in 1 2 8 32; do
 		for m in 64 128 256; do
 			[ "$m" = 256 ] && [ "$hh" -lt 8 ] && continue
 			[ "$m" = 64 ] && [ "$hh" != 1 ] && continue
-			out=$("$PROBE" --k "$1" --n "$2" --m "$m" --hh "$hh" --cores 3 --reuse 1 --reps 20 2>&1)
+			out=$("$PROBE" --k "$1" --n "$2" --m "$m" --hh "$hh" --cores 3 --reuse 1 --reps 20 --wdist q3 2>&1)
 			line=$(echo "$out" | grep "^w4probe" | tail -1)
 			echo "${line:-$out}" | cut -c1-260
 			case $out in *"timed out"*|*"submit failed"*)

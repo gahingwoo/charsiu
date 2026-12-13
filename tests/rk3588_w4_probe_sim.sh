@@ -50,6 +50,7 @@ run 2 - --n 96
 run 2 - --m 257
 run 2 - --m 64 --hh 3
 run 0 PASS --k 1024 --n 1024 --m 128 --cores 3 --hh 8
+run 0 PASS --k 3072 --n 2560 --m 128 --cores 3 --hh 8 --wdist q3
 run 0 PASS --k 1024 --n 1024 --m 256 --cores 3 --hh 32 --stream 0
 if [ "$fails" -ne 0 ]; then
 	echo "rk3588_w4_probe_sim: $fails FAILED"

@@ -6,7 +6,7 @@
  *
  *   rk3588_w4_probe [--k K] [--n N] [--m M] [--cores C] [--kslice KS]
  *                   [--stream NT] [--reps R] [--slack S]
- *                   [--nib hh|ll|hl|lh] [--out 16|32] [--wdist q4|max] [--reuse 0|1]
+ *                   [--nib hh|ll|hl|lh] [--out 16|32] [--wdist q4|q3|max] [--reuse 0|1]
  *                   [--hh H]
  *
  *   M   tokens; each is an int8 activation row, split into two int4 rows
@@ -21,6 +21,11 @@
  *       question (a swap on both sides cancels in the dot product); hl and
  *       lh are the ones that tell the chip's input and weight orders apart
  *   --out  the DPU's output precision: 16 (that project's) or 32
+ *   --wdist q3: weights uniform in [-4, 3], so every kernel's int16 bound
+ *       holds at any K slice up to 1024 (sum |w| 8 <= 32767 needs a mean |w|
+ *       of 4 or less, and q4's mean is about 4: r526 had every q4 case
+ *       refused for two kernels in 4096); the shape question, not the
+ *       weights', for jobs past 128 rows
  *   --wdist q4: weights uniform in [-8, 7], activations uniform in
  *       [-127, 127]; max: weights all 7 and activations all 127, so every
  *       hi and lo partial is 49 K, past int16 from K = 669 on: with --out 32
@@ -272,13 +277,13 @@ static void usage(void)
 {
 	fprintf(stderr, "usage: rk3588_w4_probe [--k K] [--n N] [--m M] [--cores 1-3] [--kslice KS]\n"
 		"                       [--stream NT] [--reps R] [--slack S]\n"
-		"                       [--nib hh|ll|hl|lh] [--out 16|32] [--wdist q4|max] [--reuse 0|1]\n");
+		"                       [--nib hh|ll|hl|lh] [--out 16|32] [--wdist q4|q3|max] [--reuse 0|1]\n");
 }
 
 int main(int argc, char **argv)
 {
 	unsigned k = 1024, n = 1024, m = 1, ncores = 1, ks = 1024, snt = 4096, reps = 50;
-	unsigned slack = 1, out32 = 0, niblo = 0, wmax = 0, reuse = 0;
+	unsigned slack = 1, out32 = 0, niblo = 0, wmax = 0, reuse = 0, wq3 = 0;
 	unsigned rows, mp, nsl, hh = 1;
 	struct core cores[CORES_MAX];
 	int8_t *A, *B, *S;
@@ -316,8 +321,11 @@ int main(int argc, char **argv)
 			niblo = (v[0] == 'l') | (v[1] == 'l') << 1;
 		else if (!strcmp(argv[i], "--out") && (!strcmp(v, "16") || !strcmp(v, "32")))
 			out32 = v[0] == '3';
-		else if (!strcmp(argv[i], "--wdist") && (!strcmp(v, "q4") || !strcmp(v, "max")))
+		else if (!strcmp(argv[i], "--wdist") &&
+			 (!strcmp(v, "q4") || !strcmp(v, "q3") || !strcmp(v, "max"))) {
 			wmax = v[0] == 'm';
+			wq3 = !strcmp(v, "q3");
+		}
 		else {
 			usage();
 			return 2;
@@ -364,7 +372,7 @@ int main(int argc, char **argv)
 	for (size_t i = 0; i < (size_t)m * k; i++)
 		A[i] = wmax ? 127 : (int8_t)((int)rnd(255) - 127);
 	for (size_t i = 0; i < (size_t)n * k; i++)
-		B[i] = wmax ? 7 : (int8_t)((int)rnd(16) - 8);
+		B[i] = wmax ? 7 : wq3 ? (int8_t)((int)rnd(8) - 4) : (int8_t)((int)rnd(16) - 8);
 	for (unsigned o = 0; o < n; o++)
 		for (unsigned i = 0; i < k; i++)
 			wsum[o] += B[(size_t)o * k + i];
@@ -388,7 +396,7 @@ int main(int argc, char **argv)
 	printf("K=%u N=%u M=%u (%u int4 rows, padded to %u), %u core%s, %u slice%s of %u, "
 	       "stream %u, nibbles (in, w) %s, out int%u, %s\n", k, n, m, rows, mp, ncores,
 	       ncores > 1 ? "s" : "", nsl, nsl > 1 ? "s" : "", ks, snt,
-	       nibs[niblo], out32 ? 32 : 16, wmax ? "max" : "q4");
+	       nibs[niblo], out32 ? 32 : 16, wmax ? "max" : wq3 ? "q3" : "q4");
 
 	memset(cores, 0, sizeof(cores));
 	for (unsigned c = 0; c < ncores; c++) {
@@ -552,7 +560,7 @@ int main(int argc, char **argv)
 		if (wrong || (!wmax && (distinct < floor || rwrong * 2 <= cells))) {
 			printf("w4probe K=%u N=%u M=%u hh=%u kslice=%u stream=%u cores=%u nib=%s out=%u "
 			       "wdist=%s tasks=%s FAIL: %s\n", k, n, m, hh, ks, snt, ncores,
-			       nibs[niblo], out32 ? 32 : 16, wmax ? "max" : "q4", tl,
+			       nibs[niblo], out32 ? 32 : 16, wmax ? "max" : wq3 ? "q3" : "q4", tl,
 			       wrong ? "the output is not the CPU's" :
 			       distinct < floor ? "too few distinct values to tell" :
 			       "the rotated reference does not fail, the check is void");
@@ -585,7 +593,7 @@ int main(int argc, char **argv)
 	printf("w4probe K=%u N=%u M=%u hh=%u kslice=%u stream=%u cores=%u nib=%s out=%u wdist=%s "
 	       "reuse=%u tasks=%s PASS submit+wait med %.0f min %.0f us, weights %.2f GB/s (int4 bytes), "
 	       "%.1f us a task%s\n", k, n, m, hh, ks, snt, ncores, nibs[niblo],
-	       out32 ? 32 : 16, wmax ? "max" : "q4", reuse, tl, t_sw[reps / 2], t_sw[0],
+	       out32 ? 32 : 16, wmax ? "max" : wq3 ? "q3" : "q4", reuse, tl, t_sw[reps / 2], t_sw[0],
 	       (double)n * k / 2 / t_sw[reps / 2] / 1e3,
 	       t_sw[reps / 2] * ncores / (double)tasks_all,
 #ifdef CHARSIU_RK3588_SIM
