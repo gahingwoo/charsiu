@@ -30,6 +30,13 @@
 #      CHARSIU_NPU3588_DATTN_MIN=16, so the NPU attention answers from the
 #      sixteenth position on (the replies are shorter than 1024)
 #
+# PARTS="B" MODELS="Qwen3-4B-Q8_0" runs a subset (r532 stopped at 4B's p3800
+# ppl: the kernel OOM-killed charsiu_ppl at 13.3 GB of address space). The
+# 4B ppl rows now run with CHARSIU_MEM_AVAIL_MB=4500 CHARSIU_MEM_VERBOSE=1:
+# the memory budget then plans as if 4.5 GB were free and drops the host
+# copies of the staged weights (exact: the CPU share, which reads them, is
+# off, and its bits are the NPU's), and prints its plan.
+#
 # A wait that times out turns the NPU off ("failed on core", "timed out",
 # "attention failed"); this script then STOPS. Reboot is the user's call.
 set -u
@@ -39,7 +46,11 @@ MD=${2:?usage: run-dattn-gate.sh Q4BKIT MODELDIR [REPS]}
 REPS=${3:-2}
 RUN=$HERE/charsiu_run
 PPLB=$HERE/charsiu_ppl
-MODELS="Qwen3-0.6B-Q8_0 Qwen3-1.7B-Q8_0 Qwen3-4B-Q8_0"
+MODELS=${MODELS:-"Qwen3-0.6B-Q8_0 Qwen3-1.7B-Q8_0 Qwen3-4B-Q8_0"}
+PARTS=${PARTS:-"A B C"}
+has() { case " $PARTS " in *" $1 "*) return 0 ;; esac; return 1; }
+TIMEV=""
+[ -x /usr/bin/time ] && TIMEV="/usr/bin/time -v"   # for the max RSS, when installed
 for f in "$RUN" "$PPLB" "$HERE/chat_quality.sh" "$QK/p3800.txt" "$QK/wiki.test.raw" \
 	"$QK/Qwen3-4B-Q8_0.gguf.aclip" "$HERE/Qwen3-0.6B-Q8_0.gguf.aclip" \
 	"$HERE/Qwen3-1.7B-Q8_0.gguf.aclip"; do
@@ -99,6 +110,7 @@ echo "# governors: $(cat /sys/devices/system/cpu/cpufreq/policy*/scaling_governo
 echo "# other NPU users: $(pgrep -a 'charsiu|rknn' | grep -v run-dattn || echo none)"
 temps
 
+if has A; then
 echo "## A: decode against context, Qwen3-4B, $REPS reps interleaved (-n 128)"
 M4=Qwen3-4B-Q8_0
 for rep in $(seq "$REPS"); do
@@ -119,7 +131,9 @@ for rep in $(seq "$REPS"); do
 	done
 	temps
 done
+fi
 
+if has B; then
 echo "## B: ppl where the NPU arm runs (token loop past a prompt)"
 for m in $MODELS; do
 	for a in base npu; do
@@ -128,17 +142,22 @@ for m in $MODELS; do
 			wiki)  args="$QK/wiki.test.raw -c 2048 -n 2048 --prefix 1100" ;;
 			p3800) args="$QK/p3800.txt -c 4096 -n 3800 --prefix 2900" ;;
 			esac
+			mem=""
+			[ "$m" = Qwen3-4B-Q8_0 ] && mem="CHARSIU_MEM_AVAIL_MB=4500 CHARSIU_MEM_VERBOSE=1"
 			# shellcheck disable=SC2046,SC2086
-			env $(arm_env $m $a) "$PPLB" "$MD/$m.gguf" $args > "b-$m-$a-$t.txt" 2>&1
+			env $(arm_env $m $a) $mem $TIMEV "$PPLB" "$MD/$m.gguf" $args \
+				> "b-$m-$a-$t.txt" 2>&1
 			rc=$?
 			[ $rc -ge 128 ] && echo "exited on signal $((rc - 128))" >> "b-$m-$a-$t.txt"
 			dead "b-$m-$a-$t.txt"
-			echo "B $m $a $t $(grep -o 'fnv64 [0-9a-f]*\|ppl [0-9.]*  over [0-9]* scored' "b-$m-$a-$t.txt" | tail -2 | tr '\n' ' ')"
+			echo "B $m $a $t $(grep -o 'fnv64 [0-9a-f]*\|ppl [0-9.]*  over [0-9]* scored' "b-$m-$a-$t.txt" | tail -2 | tr '\n' ' ') maxrss $(awk '/Maximum resident/ {print int($NF/1024)}' "b-$m-$a-$t.txt") MB"
 		done
 	done
 	temps
 done
+fi
 
+if has C; then
 echo "## C: chat_quality on the npu arm, NPU attention from the 16th position"
 for m in $MODELS; do
 	# shellcheck disable=SC2046
@@ -148,4 +167,5 @@ for m in $MODELS; do
 	dead "c-$m.txt"
 done
 temps
+fi
 echo "# done $(date -u +%FT%TZ)"
