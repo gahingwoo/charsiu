@@ -337,6 +337,17 @@ struct npu3588 {
 	int prof;
 	double pt[6];
 	/*
+	 * PROF, batched rounds only (a prompt's), ms summed: [0] prep, [1]
+	 * input packing and streams, [2] fini, [3] submits, [4] the wait from
+	 * the moment the finish starts (the device time nothing covered), [5]
+	 * slice sums and dequant, [6] quantising X (q1_rows), [7] deq_rows,
+	 * the outlier fix and the join, [8] between a pipelined round's begin
+	 * and end (the CPU stage it ran under). brounds, brows: rounds and
+	 * their rows (a group's round counted once).
+	 */
+	double bpt[9];
+	unsigned long brounds, brows;
+	/*
 	 * CHARSIU_NPU3588_CPU_FRAC=f (default 0.35, 0.15 under W4; 0 is off; 0 .. 1): a decode call's
 	 * tensors give about f of every core's channels, in groups of 32, to
 	 * the CPU, which computes them on the pool between the submits and the
@@ -435,6 +446,7 @@ struct npu3588 {
 	 */
 	int stream;
 	unsigned stream_nt, dec_h, kslice, mmax;
+	unsigned w4_hh;                      /* CHARSIU_NPU3588_W4_HH, see npu3588_open */
 	int regcache, flagwait;
 	/*
 	 * CHARSIU_NPU3588_KDIAG=1: a decode call whose K is more than one slice
@@ -489,7 +501,8 @@ struct npu3588 {
 	 * PROF-free split: [0] mirror, [1] plan + q + streams, [2] submits,
 	 * [3] scores wait, [4] softmax, [5] values wait, [6] sum.
 	 */
-	unsigned long ld_calls, ld_tasks, ld_refused;
+	unsigned long ld_calls, ld_tasks, ld_refused, ld_dcc_calls;
+	int ld_dcc;                          /* CHARSIU_NPU3588_DATTN_DCC, see ld_clean_lines */
 	double ld_ms, ld_wall, ld_pt[7];
 	/*
 	 * CHARSIU_NPU3588_HOST_POOL=1: a decode call with at least
@@ -508,6 +521,16 @@ struct npu3588 {
 	 * round could be packed; down alone is 320 items of ten slices.
 	 */
 	unsigned sum_pool;
+	/*
+	 * npu3588_join_next: hb = join(hb, hb2) on a two-member batched group
+	 * (gate, up) once its Ys are written, join_now for the round being
+	 * summed when it is done in the sum items (join_ok), join_took for
+	 * the caller: every round of the last call joined.
+	 */
+	void (*join)(float *, const float *, uint32_t);
+	int join_now, join_took, pend_join;
+	unsigned long join_in, join_after;   /* rounds joined in the sum items, after */
+	int join_inline;                     /* CHARSIU_NPU3588_JOIN_INLINE (1): 0 joins after */
 	/*
 	 * CHARSIU_NPU3588_FUSE_DEQ=1 (default): a batched call's slice sums and
 	 * its dequant are one pass. The sum goes straight from the four lanes
@@ -1174,6 +1197,8 @@ struct npu3588 *npu3588_open(void)
 	 */
 	r->kdiag = charsiu_env_flag("CHARSIU_NPU3588_KDIAG", 0);
 	r->w4diag = charsiu_env_flag("CHARSIU_NPU3588_W4DIAG", 0);
+	r->ld_dcc = charsiu_env_flag("CHARSIU_NPU3588_DATTN_DCC", 1);
+	r->join_inline = charsiu_env_flag("CHARSIU_NPU3588_JOIN_INLINE", 1);
 	{
 		const char *e = getenv("CHARSIU_NPU3588_SUM_POOL");
 
@@ -1248,6 +1273,29 @@ struct npu3588 *npu3588_open(void)
 	sched_open(r);
 	if (r->w4)
 		r->mmax = r->mmax / 2 / 2 * 2;
+	/*
+	 * CHARSIU_NPU3588_W4_TOKENS=t (default 0, the 64 above) and
+	 * CHARSIU_NPU3588_W4_HH=h (default 1): a batched int4 job of up to t
+	 * tokens (2 t nibble rows, t <= NPU3588_MMAX), the rows as a cube h
+	 * high and 2 t / h wide. Pixel (y, x) is row y * w + x, so the packed
+	 * input, the output and every sum are the same bytes at any h; only the
+	 * register program moves, and the bits with it never do. A prompt of
+	 * 512 tokens streams every weight eight times at 64 tokens a job, four
+	 * at 128. r448 saw int8 jobs above 128 rows come out as garbage in the
+	 * width layout and the simulator cannot see that, so this stays off
+	 * until rk3588_w4_probe --m 128 --hh h is exact on the board.
+	 */
+	if (r->w4) {
+		const char *e = getenv("CHARSIU_NPU3588_W4_TOKENS");
+		unsigned t = e && *e ? (unsigned)atoi(e) : 0;
+
+		e = getenv("CHARSIU_NPU3588_W4_HH");
+		r->w4_hh = e && *e ? (unsigned)atoi(e) : 1;
+		if (!r->w4_hh || r->w4_hh > 64)
+			r->w4_hh = 1;
+		if (t >= 4 && t <= NPU3588_MMAX)
+			r->mmax = t / 2 * 2;
+	}
 #ifdef CHARSIU_RK3588_SIM
 	r->sim = 1;
 	r->fail_core = -1;
@@ -1462,6 +1510,9 @@ void npu3588_report(const struct npu3588 *r)
 			"of packed ones on the CPU (int16 not certified), %lu extra rounds for "
 			"groups of two widths\n", r->w4_tensors, r->w4_uncert, r->w4_badch,
 			r->w4_split_rounds);
+	if (r->join_in || r->join_after)
+		fprintf(stderr, "charsiu: rk3588 NPU gate and up joined in the backend: %lu rounds in "
+			"the sum items, %lu after the outlier fix\n", r->join_in, r->join_after);
 	if (r->kdiag || r->w4diag)
 		fprintf(stderr, "charsiu: rk3588 NPU K diagonal (KDIAG %d, W4DIAG %d): %lu of %lu "
 			"rounds\n", r->kdiag, r->w4diag, r->diag_rounds, r->rounds);
@@ -1486,15 +1537,23 @@ void npu3588_report(const struct npu3588 *r)
 		fprintf(stderr, "charsiu: rk3588 NPU decode attention (CHARSIU_NPU3588_DATTN): %lu layer "
 			"calls, %lu tasks, %lu refused, %.1f ms inside, %.1f ms begin to end; ms mirror "
 			"%.1f, plan+q+streams %.1f, submits %.1f, scores wait %.1f, softmax %.1f, "
-			"values wait %.1f, sum %.1f\n", r->ld_calls, r->ld_tasks, r->ld_refused,
+			"values wait %.1f, sum %.1f; %lu mirror appends by cache line\n",
+			r->ld_calls, r->ld_tasks, r->ld_refused,
 			r->ld_ms, r->ld_wall, r->ld_pt[0], r->ld_pt[1], r->ld_pt[2], r->ld_pt[3],
-			r->ld_pt[4], r->ld_pt[5], r->ld_pt[6]);
+			r->ld_pt[4], r->ld_pt[5], r->ld_pt[6], r->ld_dcc_calls);
 	if (r->prof && r->calls)
 		fprintf(stderr, "charsiu: rk3588 NPU per call, us: prep %.1f, input+streams %.1f, "
 			"fini %.1f, submit %.1f, wait %.1f, sums+fini %.1f (%lu calls)\n",
 			r->pt[0] * 1e3 / r->calls, r->pt[1] * 1e3 / r->calls,
 			r->pt[2] * 1e3 / r->calls, r->pt[3] * 1e3 / r->calls,
 			r->pt[4] * 1e3 / r->calls, r->pt[5] * 1e3 / r->calls, r->calls);
+	if (r->prof && r->brounds)
+		fprintf(stderr, "charsiu: rk3588 NPU batched rounds (a prompt's), ms in all over %lu "
+			"rounds of %lu rows: quantise X %.1f, prep %.1f, pack+streams %.1f, fini %.1f, "
+			"submit %.1f, exposed wait %.1f, sums+dequant %.1f, deq+outliers+join %.1f; "
+			"%.1f ms of CPU stages ran under pipelined rounds\n", r->brounds, r->brows,
+			r->bpt[6], r->bpt[0], r->bpt[1], r->bpt[2], r->bpt[3], r->bpt[4], r->bpt[5],
+			r->bpt[7], r->bpt[8]);
 	if (r->cpu_frac > 0.0 || r->cpu_frac_head > 0.0)
 		fprintf(stderr, "charsiu: rk3588 CPU share of decode calls (CHARSIU_NPU3588_CPU_FRAC "
 			"%g, head %g, %s): %lu calls, %lu rows, %.1f ms, %.1f us a call\n",
@@ -2461,8 +2520,14 @@ static void round_dims(const struct npu3588 *r, const struct r88_ent *e0, int ba
 		       unsigned m, unsigned *w, unsigned *h)
 {
 	if (e0->w4) {
-		*w = ALIGN_UP(2 * m, 4u);
+		unsigned px = ALIGN_UP(2 * m, 4u), hh = batched ? r->w4_hh : 1;
+
+		*w = px;
 		*h = 1;
+		if (hh > 1 && px % (4 * hh) == 0) {
+			*w = px / hh;
+			*h = hh;
+		}
 		return;
 	}
 	lay_dims(r, batched, m, w, h);
@@ -2710,12 +2775,16 @@ struct sum_seg {
 	unsigned c0;             /* the core's first channel */
 	uint64_t first;          /* the first item of this segment */
 	float *y;                /* fused: the member's Y at row 0, else NULL */
+	/* the join (npu3588_join_next): member 1's segment on the same core */
+	const struct sum_seg *partner;
 };
 
 struct sum_ctx {
 	struct sum_seg seg[NPU3588_CORES_MAX * NPU3588_GROUP_MAX];
+	struct sum_seg pseg[NPU3588_CORES_MAX];
 	unsigned nseg, m, mp;
 	const float *d1;         /* fused: each row's activation scale */
+	void (*join)(float *, const float *, uint32_t);
 };
 
 #if defined(__aarch64__)
@@ -2837,6 +2906,25 @@ static void sum_items(void *v, uint64_t i0, uint64_t n)
 		grp = (unsigned)(it - g->first);
 		if (e->w4) {
 			w4_item(x, g, grp);
+			if (g->partner) {
+				/*
+				 * THE JOIN IN THE SAME ITEM: member 1's same eight
+				 * channels, then hb = join(hb, hb2) on them in every
+				 * row while they are in cache. join is the caller's own
+				 * elementwise function (llama's silu_mul), on a range
+				 * starting at a multiple of eight, so its vector and
+				 * scalar split is the one the whole row gets: the bits
+				 * of the separate pass.
+				 */
+				const struct sum_seg *p = g->partner;
+				unsigned j0 = g->c0 + grp * 8;
+				unsigned ln = e->n - j0 < 8 ? e->n - j0 : 8;
+
+				w4_item(x, p, grp);
+				for (unsigned y = 0; y < x->m; y++)
+					x->join(g->y + (size_t)y * e->n + j0,
+						p->y + (size_t)y * e->n + j0, ln);
+			}
 			continue;
 		}
 		o0 = g->c0 + grp * 4;
@@ -3776,6 +3864,8 @@ static int run_job_start(struct npu3588 *r, struct r88_ent *const *es, unsigned 
 	if (r->prof) {
 		double t = now_ms();
 		r->pt[0] += t - tq;
+		if (batched)
+			r->bpt[0] += t - tq;
 		tq = t;
 	}
 	/* the input, every slice, into every busy core's in at that core's IOVA */
@@ -3922,6 +4012,8 @@ static int run_job_start(struct npu3588 *r, struct r88_ent *const *es, unsigned 
 	if (r->prof) {
 		double t = now_ms();
 		r->pt[1] += t - tq;
+		if (batched)
+			r->bpt[1] += t - tq;
 		tq = t;
 	}
 	fini_inputs(r, busy, r->ncores);
@@ -3932,6 +4024,8 @@ static int run_job_start(struct npu3588 *r, struct r88_ent *const *es, unsigned 
 	t0 = now_ms();
 	if (r->prof) {
 		r->pt[2] += t0 - tq;
+		if (batched)
+			r->bpt[2] += t0 - tq;
 		tq = t0;
 	}
 	for (unsigned c = 0; c < r->ncores && !failed; c++) {
@@ -3977,6 +4071,8 @@ static int run_job_start(struct npu3588 *r, struct r88_ent *const *es, unsigned 
 	if (r->prof) {
 		double t = now_ms();
 		r->pt[3] += t - tq;
+		if (batched)
+			r->bpt[3] += t - tq;
 		tq = t;
 	}
 	for (unsigned i = 0; i < ne; i++) {
@@ -4146,6 +4242,12 @@ static int run_job_finish(struct npu3588 *r, struct r88_pend *p)
 		for (unsigned i = 0; i < ne; i++)
 			all += mtask[i];
 		r->pt[4] += wt;
+		if (batched) {
+			r->bpt[4] += t - tw;
+			r->bpt[8] += tw - tq > 0 ? tw - tq : 0;
+			r->brounds++;
+			r->brows += m;
+		}
 		for (unsigned i = 0; i < ne; i++) {
 			es[i]->pwait += all ? wt * mtask[i] / all : wt / ne;
 			es[i]->pcalls++;
@@ -4195,6 +4297,7 @@ static int run_job_finish(struct npu3588 *r, struct r88_pend *p)
 		sc.nseg = 0;
 		sc.m = m;
 		sc.d1 = batched ? r->d1 : &r->dec_d1;
+		sc.join = r->join_now ? r->join : NULL;
 		/* the diagonal's pixel s of kernel s * cn + j: see diag_ok */
 		sc.mp = diag ? (e0->w4 ? diag_w4_px(e0) : e0->ks) : mp;
 		for (unsigned c = 0; c < r->ncores; c++) {
@@ -4208,6 +4311,7 @@ static int run_job_finish(struct npu3588 *r, struct r88_pend *p)
 				if (!CN(e, c) || end <= e->c0[c])
 					continue;
 				g->e = e;
+				g->partner = NULL;
 				g->raw = (const int32_t *)((const uint8_t *)r->core[c].out.map +
 							   ooff[c][i]);
 				/*
@@ -4223,6 +4327,12 @@ static int run_job_finish(struct npu3588 *r, struct r88_pend *p)
 				g->first = items;
 				/* int4 always writes Y (w4_item); its slice_words are int16 */
 				g->y = r->fuse_now || e->w4 ? r->fys[i] : NULL;
+				if (sc.join && i == 1) {
+					/* member 1 rides with member 0's items (join_ok) */
+					sc.pseg[c] = *g;
+					sc.seg[sc.nseg - 1].partner = &sc.pseg[c];
+					continue;
+				}
 				items += e->w4 ? (end - e->c0[c] + 7) / 8 : (end - e->c0[c] + 3) / 4;
 				work += (uint64_t)(e->w4 ? (end - e->c0[c] + 7) / 8 :
 						   (end - e->c0[c] + 3) / 4) * (diag && !e->w4 ? 1 : e->ks);
@@ -4263,8 +4373,11 @@ static int run_job_finish(struct npu3588 *r, struct r88_pend *p)
 			if (busy & (1u << c))
 				hw_fini(r, &r->core[c], &r->core[c].out);
 	}
-	if (r->prof)
+	if (r->prof) {
 		r->pt[5] += now_ms() - tq;
+		if (batched)
+			r->bpt[5] += now_ms() - tq;
+	}
 	return 0;
 }
 
@@ -4558,12 +4671,23 @@ static void q1_items(void *v, uint64_t i0, uint64_t n)
 	}
 }
 
-static void q1_rows(struct npu3588 *r, const float *X, unsigned k, size_t stride,
+static void q1_rows_do(struct npu3588 *r, const float *X, unsigned k, size_t stride,
 		    unsigned r0, unsigned mc)
 {
 	struct q1_ctx c = { r, X, k, r0, stride };
 
 	charsiu_parallel_for(q1_items, &c, mc);
+}
+
+/* q1_rows, timed into the batched PROF split (bpt[6]) */
+static void q1_rows(struct npu3588 *r, const float *X, unsigned k, size_t stride,
+		    unsigned r0, unsigned mc)
+{
+	double t = r->prof ? now_ms() : 0.0;
+
+	q1_rows_do(r, X, k, stride, r0, mc);
+	if (r->prof)
+		r->bpt[6] += now_ms() - t;
 }
 
 /*
@@ -4595,7 +4719,7 @@ static void ofix_items(void *v, uint64_t i0, uint64_t n)
 	}
 }
 
-static void ofix_rows(const struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
+static void ofix_rows_do(const struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 		      float *const *ys, unsigned mc)
 {
 	struct ofix_ctx c = { r, es, ys, mc };
@@ -4610,6 +4734,17 @@ static void ofix_rows(const struct npu3588 *r, struct r88_ent *const *es, unsign
 	}
 	if (any)
 		charsiu_parallel_for(ofix_items, &c, (uint64_t)ne * mc);
+}
+
+/* ofix_rows, timed into the batched PROF split (bpt[7]) */
+static void ofix_rows(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
+		      float *const *ys, unsigned mc)
+{
+	double t = r->prof ? now_ms() : 0.0;
+
+	ofix_rows_do(r, es, ne, ys, mc);
+	if (r->prof)
+		r->bpt[7] += now_ms() - t;
 }
 
 /*
@@ -4644,7 +4779,7 @@ static void deq_items(void *v, uint64_t i0, uint64_t n)
 	}
 }
 
-static void deq_rows(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
+static void deq_rows_do(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 		     float *const *ys, unsigned mc)
 {
 	int mode = npu_out8_mode();
@@ -4654,6 +4789,17 @@ static void deq_rows(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 		deq_items(&c, 0, (uint64_t)ne * mc);
 	else
 		charsiu_parallel_for(deq_items, &c, (uint64_t)ne * mc);
+}
+
+/* deq_rows, timed into the batched PROF split (bpt[7]) */
+static void deq_rows(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
+		     float *const *ys, unsigned mc)
+{
+	double t = r->prof ? now_ms() : 0.0;
+
+	deq_rows_do(r, es, ne, ys, mc);
+	if (r->prof)
+		r->bpt[7] += now_ms() - t;
 }
 
 int npu3588_matmul(struct npu3588 *r, const struct npu_tensor *t,
@@ -4702,6 +4848,80 @@ int npu3588_matmul(struct npu3588 *r, const struct npu_tensor *t,
 	return 0;
 }
 
+/*
+ * THE JOIN IN THE SUM ITEMS is legal when member 0's and member 1's channels
+ * lie on the same cores in the same places (the same n, the same split, int4
+ * both: w4_item writes Y in every case) and no row of the round has an
+ * outlier half to add afterwards (ofix_rows would add it to Y after the
+ * join, a different number). Otherwise the round is joined after ofix_rows,
+ * row by row on the pool: the separate pass, moved, the same bits.
+ */
+static int join_ok(const struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
+		   unsigned mc)
+{
+	if (!r->join || !r->join_inline || ne != 2 || !es[0]->w4 || !es[1]->w4 ||
+	    es[0]->n != es[1]->n)
+		return 0;
+	for (unsigned c = 0; c < r->ncores; c++)
+		if (es[0]->c0[c] != es[1]->c0[c] || es[0]->cn[c] != es[1]->cn[c])
+			return 0;
+	for (unsigned y = 0; y < mc; y++)
+		if (r->ono[y])
+			return 0;
+	return 1;
+}
+
+struct join_ctx {
+	void (*join)(float *, const float *, uint32_t);
+	float *a;
+	const float *b;
+	unsigned n;
+};
+
+static void join_rows_items(void *v, uint64_t i0, uint64_t n)
+{
+	const struct join_ctx *c = v;
+
+	for (uint64_t y = i0; y < i0 + n; y++)
+		c->join(c->a + (size_t)y * c->n, c->b + (size_t)y * c->n, c->n);
+}
+
+static void join_rows_do(const struct npu3588 *r, float *a, const float *b, unsigned n,
+		      unsigned mc)
+{
+	struct join_ctx c = { r->join, a, b, n };
+
+	charsiu_parallel_for(join_rows_items, &c, mc);
+}
+
+/* join_rows, timed into the batched PROF split (bpt[7]) */
+static void join_rows(struct npu3588 *r, float *a, const float *b, unsigned n,
+		      unsigned mc)
+{
+	double t = r->prof ? now_ms() : 0.0;
+
+	join_rows_do(r, a, b, n, mc);
+	if (r->prof)
+		r->bpt[7] += now_ms() - t;
+}
+
+void npu3588_join_next(struct npu3588 *r, void (*join)(float *, const float *, uint32_t))
+{
+	if (r) {
+		r->join = join;
+		r->join_took = 0;
+	}
+}
+
+int npu3588_join_took(struct npu3588 *r)
+{
+	int v = r ? r->join_took : 0;
+
+	if (r)
+		r->join_took = 0;
+	return v;
+}
+
 unsigned npu3588_matmul_group(struct npu3588 *r, const struct npu_tensor *const *ts,
 			      unsigned n, const float *X, unsigned m, float *const *Ys)
 {
@@ -4709,6 +4929,11 @@ unsigned npu3588_matmul_group(struct npu3588 *r, const struct npu_tensor *const 
 	unsigned idx[NPU3588_GROUP_MAX], ne, done = 0;
 	size_t stride;
 
+	void (*join)(float *, const float *, uint32_t) = r ? r->join : NULL;
+	int joined = 1;
+
+	if (r)
+		r->join = NULL;
 	if (!r || r->dead || !m || !n || n > NPU3588_GROUP_MAX || !ts[0] ||
 	    pend_busy(r))
 		return 0;
@@ -4716,6 +4941,9 @@ unsigned npu3588_matmul_group(struct npu3588 *r, const struct npu_tensor *const 
 	ne = group_take(r, ts, n, (int)ts[0]->k, es, idx);
 	if (!ne)
 		return 0;
+	/* the join is for the pair the caller named, in its order, whole */
+	if (join && (ne != 2 || n != 2 || idx[0] != 0 || idx[1] != 1))
+		join = NULL;
 	stride = ALIGN_UP((size_t)es[0]->k, 32);
 	if (q1_room(r, stride))
 		return 0;
@@ -4743,21 +4971,34 @@ unsigned npu3588_matmul_group(struct npu3588 *r, const struct npu_tensor *const 
 				continue;
 			r->w4_split_rounds += pass;
 			r->fuse_now = r->fuse_deq && npu_out8_mode() <= 0;
+			r->join = join;
+			r->join_now = join && np == 2 && join_ok(r, ps, np, mc);
 			if (run_job(r, ps, np, r->q1, stride, mc, 1)) {
-				r->fuse_now = 0;
+				r->fuse_now = r->join_now = 0;
+				r->join = NULL;
 				r->refused += ne;
 				return 0;
 			}
 			if (!r->fuse_now)
 				deq_rows(r, ps, np, yr, mc);
 			ofix_rows(r, ps, np, yr, mc);
-			r->fuse_now = 0;
+			if (join && np == 2 && !r->join_now) {
+				join_rows(r, yr[0], yr[1], ps[0]->n, mc);
+				r->join_after++;
+			} else if (np != 2) {
+				joined = 0;
+			} else if (join) {
+				r->join_in++;
+			}
+			r->fuse_now = r->join_now = 0;
+			r->join = NULL;
 		}
 		r->rows += (unsigned long)mc * ne;
 	}
 	for (unsigned j = 0; j < ne; j++)
 		done |= 1u << idx[j];
 	r->calls += ne;
+	r->join_took = join && joined;
 	return done;
 }
 
@@ -4784,6 +5025,10 @@ unsigned npu3588_group_begin(struct npu3588 *r, const struct npu_tensor *const *
 	size_t stride;
 	double t0 = now_ms();
 
+	void (*join)(float *, const float *, uint32_t) = r ? r->join : NULL;
+
+	if (r)
+		r->join = NULL;
 	if (!r || r->dead || r->pend_on || !m || m > r->mmax || !n ||
 	    n > NPU3588_GROUP_MAX || !ts[0])
 		return 0;
@@ -4814,8 +5059,15 @@ unsigned npu3588_group_begin(struct npu3588 *r, const struct npu_tensor *const *
 	for (unsigned j = 0; j < ne; j++)
 		r->pend_ys[j] = r->fys[j] = Ys[idx[j]];
 	r->fuse_now = r->fuse_deq && npu_out8_mode() <= 0;
+	/* the join only for the whole pair the caller named, in its order */
+	if (join && (ne != 2 || n != 2 || idx[0] != 0 || idx[1] != 1))
+		join = NULL;
+	r->pend_join = join != NULL;
+	r->join = join;
 	sets_enter(r, es, ne, m, 1, &r->pend_sets);
 	if (run_job_start(r, es, ne, r->q1, stride, m, 1, r->pend)) {
+		r->pend_join = 0;
+		r->join = NULL;
 		sets_leave(r, &r->pend_sets);
 		r->fuse_now = 0;
 		r->refused += ne;
@@ -4842,17 +5094,27 @@ int npu3588_group_end(struct npu3588 *r)
 	r->pend_on = 0;
 	ne = r->pend->ne;
 	mc = r->pend_mc;
+	r->join_now = r->pend_join && join_ok(r, r->pend->es, ne, mc);
 	rc = run_job_finish(r, r->pend);
 	sets_leave(r, &r->pend_sets);
 	if (rc) {
-		r->fuse_now = 0;
+		r->fuse_now = r->join_now = r->pend_join = 0;
+		r->join = NULL;
 		r->refused += ne;
 		return -1;
 	}
 	if (!r->pend_fuse)
 		deq_rows(r, r->pend->es, ne, r->pend_ys, mc);
 	ofix_rows(r, r->pend->es, ne, r->pend_ys, mc);
-	r->fuse_now = 0;
+	if (r->pend_join && !r->join_now) {
+		join_rows(r, r->pend_ys[0], r->pend_ys[1], r->pend->es[0]->n, mc);
+		r->join_after++;
+	} else if (r->pend_join) {
+		r->join_in++;
+	}
+	r->join_took = r->pend_join;
+	r->fuse_now = r->join_now = r->pend_join = 0;
+	r->join = NULL;
 	r->rows += (unsigned long)mc * ne;
 	r->calls += ne;
 	r->async_jobs++;
@@ -5449,7 +5711,7 @@ out:
 #define LA_NEON 0
 #endif
 
-#define LA_KB 512u          /* positions a key block */
+/* positions a key block: la->kb, 512 or 1024 (CHARSIU_NPU3588_LATTN_KB, la_get) */
 #define LA_MT 256u          /* rows a task, at most */
 #define LA_NKV_MAX 64u
 #define LA_SQ_MAX 8u        /* quads a softmax item, at most (LATTN_SQ) */
@@ -5475,6 +5737,7 @@ struct la_core {
 
 struct la {
 	unsigned nl, nkv, hd, ks, nbmax, slots, ncores, ns, mt, qk;
+	unsigned kb;                      /* positions a key block (CHARSIU_NPU3588_LATTN_KB) */
 	unsigned soft, sq, pf, lean;      /* LATTN_SOFT, _SQ, _PF, _LEAN */
 	unsigned parts, fexp;             /* LATTN_PARTS (PIPE=0: 1), LATTN_FEXP */
 	size_t kbytes, slotbytes;
@@ -5561,7 +5824,7 @@ static struct la *la_get(struct npu3588 *r, unsigned n_layer, unsigned nkv,
 
 	if (la)
 		return la->nl == n_layer && la->nkv == nkv && la->hd == hd &&
-		       (size_t)la->nbmax * LA_KB >= n_ctx ? la : NULL;
+		       (size_t)la->nbmax * la->kb >= n_ctx ? la : NULL;
 	if (!n_layer || !nkv || nkv > LA_NKV_MAX || hd % 32 || hd > 256 || !n_ctx)
 		return NULL;
 	la = calloc(1, sizeof(*la));
@@ -5586,15 +5849,28 @@ static struct la *la_get(struct npu3588 *r, unsigned n_layer, unsigned nkv,
 	la->fexp = (unsigned)charsiu_env_flag("CHARSIU_NPU3588_LATTN_FEXP", 0);
 	la->ks = la_qk_cols(la->qk, hd);
 	la->ncores = r->ncores;
-	la->nbmax = (n_ctx + LA_KB - 1) / LA_KB;
+	/*
+	 * CHARSIU_NPU3588_LATTN_KB (default 1024 since r530; =512 the old
+	 * blocks): positions a key block.
+	 * Each NPU task is one (kv head, block), and rocket raises an
+	 * interrupt a task: r519's all-NPU decode attention (DATTN_KV=8) spent
+	 * 0.91 of its 1.46 ms a layer waiting on 128 tasks, ~21 us a task, for
+	 * 16 MB of keys and values at 3800 positions. A 1024 block halves the
+	 * tasks; both rounds still fit the CBUF with decode's four rows (the
+	 * keys 256 KiB, the values' K 1024), and a prompt's slabs get fewer
+	 * rows (la->mt below). The arithmetic of a task does not change, so
+	 * the answer is the same to fp32 summation order of the blocks.
+	 */
+	la->kb = env_uint("CHARSIU_NPU3588_LATTN_KB", 1024, 512, 1024, 512);
+	la->nbmax = (n_ctx + la->kb - 1) / la->kb;
 	la->slots = (nkv + la->ncores - 1) / la->ncores;
-	la->kbytes = (size_t)LA_KB * la->ks * 2;
-	la->slotbytes = ALIGN_UP(la->kbytes + (size_t)hd * LA_KB * 2, 4096);
+	la->kbytes = (size_t)la->kb * la->ks * 2;
+	la->slotbytes = ALIGN_UP(la->kbytes + (size_t)hd * la->kb * 2, 4096);
 	/* rows a task: both rounds' shapes must fit at the smallest sub-tile */
 	for (la->mt = LA_MT; la->mt >= 4; la->mt -= 4)
-		if (la_fits(la->mt, la->ks, 16) && la_fits(la->mt, LA_KB, hd))
+		if (la_fits(la->mt, la->ks, 16) && la_fits(la->mt, la->kb, hd))
 			break;
-	for (la->ns = LA_KB; la->ns >= 16; la->ns /= 2)
+	for (la->ns = la->kb; la->ns >= 16; la->ns /= 2)
 		if (la_fits(la->mt, la->ks, la->ns))
 			break;
 	la->blk = calloc((size_t)n_layer * la->nbmax * la->ncores, sizeof(*la->blk));
@@ -5610,10 +5886,10 @@ static struct la *la_get(struct npu3588 *r, unsigned n_layer, unsigned nkv,
 		"%u-row tasks, scores %u positions a task, q . k in %u columns (QK %u), "
 		"from a context of %u; the mirror takes %.0f MB at %u positions; softmax and sum "
 		"%s (LATTN_SOFT %u, SQ %u, PF %u, FEXP %u), end-of-call syncs %s (LATTN_LEAN), "
-		"%u parts (LATTN_PARTS)\n", LA_KB,
+		"%u parts (LATTN_PARTS)\n", la->kb,
 		la->mt, la->ns, la->ks, la->qk, r->lattn_min,
 		(double)n_layer * la->nbmax * la->ncores * la->slots * la->slotbytes / 1048576.0,
-		la->nbmax * LA_KB, la->soft ? "r504" : "r503", la->soft, la->sq, la->pf, la->fexp,
+		la->nbmax * la->kb, la->soft ? "r504" : "r503", la->soft, la->sq, la->pf, la->fexp,
 		la->lean ? "off" : "on", la->parts);
 	return la;
 }
@@ -5718,7 +5994,7 @@ static void la_mirror_items(void *v, uint64_t i0, uint64_t n)
 
 	for (uint64_t g = i0; g < i0 + n; g++) {
 		for (unsigned t = x->from; t < x->T; t++) {
-			unsigned b = t / LA_KB, tl = t % LA_KB;
+			unsigned b = t / la->kb, tl = t % la->kb;
 			unsigned c = la_owner(la, (unsigned)g, b);
 			uint16_t *base = (uint16_t *)la_blk(la, x->l, b, c)->map +
 					 la_slot(la, (unsigned)g, b) * (la->slotbytes / 2);
@@ -5738,7 +6014,7 @@ static void la_mirror_items(void *v, uint64_t i0, uint64_t n)
 					memcpy(K + ((hd + d) / 32) * 512 + d % 32, k0, 16);
 				la_split8(vf + d, vh, NULL);
 				for (unsigned i = 0; i < 8; i++)
-					V[(size_t)((d + i) / 16) * 16 * LA_KB + ((d + i) % 16) * 32] = vh[i];
+					V[(size_t)((d + i) / 16) * 16 * la->kb + ((d + i) % 16) * 32] = vh[i];
 			}
 		}
 	}
@@ -5804,7 +6080,7 @@ static void la_soft_items(void *v, uint64_t i0, uint64_t n)
 	struct la *la = x->la;
 	const struct npu3588_attn_job *a = x->a;
 	unsigned nb = x->nb, ns = la->ns, nq = la->mt / LA_Q;
-	size_t row = (size_t)nb * LA_KB, need = row * LA_Q;
+	size_t row = (size_t)nb * la->kb, need = row * LA_Q;
 
 	if (la_ecap < need) {
 		free(la_e);
@@ -5832,7 +6108,7 @@ static void la_soft_items(void *v, uint64_t i0, uint64_t n)
 		}
 		/* gather the quad's scores, scaled: one whole line a group of four */
 		for (unsigned b = 0; b < nb && top >= 0; b++) {
-			unsigned t0 = b * LA_KB;
+			unsigned t0 = b * la->kb;
 
 			if ((int)t0 > top)
 				break;
@@ -5902,9 +6178,9 @@ static void la_soft_items(void *v, uint64_t i0, uint64_t n)
 		/* the probabilities of every block, zero past each row's pos */
 		for (unsigned b = 0; b < nb; b++) {
 			uint16_t *P = x->pp[(size_t)gr * nb + b];
-			unsigned t0 = b * LA_KB;
+			unsigned t0 = b * la->kb;
 
-			for (unsigned tl = 0; tl < LA_KB; tl += 8) {
+			for (unsigned tl = 0; tl < la->kb; tl += 8) {
 				uint16_t *line = P + ((size_t)(tl / 8) * Mt + y0) * 8;
 				int t = (int)(t0 + tl);
 
@@ -6099,7 +6375,7 @@ static void la_soft2_items(void *v, uint64_t i0, uint64_t n)
 	unsigned nb = x->nb, ns = la->ns, sq = la->sq, nit = (la->mt + LA_Q * sq - 1) / (LA_Q * sq);
 	/* a row's scratch is 16 KiB at 3800 positions: pad each one by 80
 	 * floats, so sixteen rows do not fall into the same L1 sets */
-	size_t row = (size_t)nb * LA_KB + 80, need = row * LA_Q * sq;
+	size_t row = (size_t)nb * la->kb + 80, need = row * LA_Q * sq;
 	size_t pfd = (size_t)la->pf;
 
 	if (la_ecap < need) {
@@ -6135,7 +6411,7 @@ static void la_soft2_items(void *v, uint64_t i0, uint64_t n)
 		}
 		/* gather the rows' scores, scaled, and the max of every whole group */
 		for (unsigned b = 0; b < nb && top >= 0; b++) {
-			unsigned t0 = b * LA_KB;
+			unsigned t0 = b * la->kb;
 
 			if ((int)t0 > top)
 				break;
@@ -6207,9 +6483,9 @@ static void la_soft2_items(void *v, uint64_t i0, uint64_t n)
 		/* the probabilities of every block, zero past each row's pos */
 		for (unsigned b = 0; b < nb; b++) {
 			uint16_t *P = x->pp[(size_t)gr * nb + b];
-			unsigned t0 = b * LA_KB;
+			unsigned t0 = b * la->kb;
 
-			for (unsigned tl = 0; tl < LA_KB; tl += 8) {
+			for (unsigned tl = 0; tl < la->kb; tl += 8) {
 				uint16_t *line = P + ((size_t)(tl / 8) * Mt + y0) * 8;
 				int t = (int)(t0 + tl);
 
@@ -6334,14 +6610,14 @@ static int la_submit(struct la_ctx *x, unsigned p, unsigned h, const char **why)
 			unsigned Mt = la_rows(x, rs), gr = g * x->R + rs;
 
 			for (unsigned b = 0; b < nb; b++) {
-				unsigned c = la_owner(la, g, b), vb = x->T - b * LA_KB;
+				unsigned c = la_owner(la, g, b), vb = x->T - b * la->kb;
 				struct la_core *k = &la->c[c];
 				struct charsiu_bo *blk = la_blk(la, x->l, b, c);
 				uint32_t base = (uint32_t)(blk->dma_address +
 							   (size_t)la_slot(la, g, b) * la->slotbytes);
 
-				if (vb > LA_KB)
-					vb = LA_KB;
+				if (vb > la->kb)
+					vb = la->kb;
 				for (unsigned sub = 0; sub < (p ? 1 : x->nsub); sub++) {
 					struct rk3588_mm mm = { .w = 1, .h = Mt, .f16 = 1 };
 					size_t nw;
@@ -6363,7 +6639,7 @@ static int la_submit(struct la_ctx *x, unsigned p, unsigned h, const char **why)
 					} else {
 						/* the probabilities in la_ppoint's order, and one
 						 * output a task at a full slab's stride */
-						mm.k = LA_KB;
+						mm.k = la->kb;
 						mm.n = hd;
 						mm.input_addr = (uint32_t)(k->p[h].dma_address + off[c]);
 						mm.weight_addr = base + (uint32_t)la->kbytes;
@@ -6372,7 +6648,7 @@ static int la_submit(struct la_ctx *x, unsigned p, unsigned h, const char **why)
 						x->op[(size_t)gr * nb + b] =
 							(float *)((uint8_t *)k->o[h].map +
 								  (size_t)at[c] * la->mt * hd * 4);
-						off[c] += (size_t)Mt * LA_KB * 2;
+						off[c] += (size_t)Mt * la->kb * 2;
 					}
 					if (at[c] >= k->ntask[p][h]) {
 						*why = "the long attention's task plan and its emission disagree";
@@ -6463,7 +6739,7 @@ static void la_ppoint(struct la_ctx *x, unsigned h)
 
 				x->pp[((size_t)g * x->R + rs) * x->nb + b] =
 					(uint16_t *)((uint8_t *)la->c[c].p[h].map + off[c]);
-				off[c] += (size_t)la_rows(x, rs) * LA_KB * 2;
+				off[c] += (size_t)la_rows(x, rs) * la->kb * 2;
 			}
 }
 
@@ -6528,11 +6804,11 @@ int npu3588_lattn(struct npu3588 *r, const struct npu3588_attn_job *a,
 		goto refuse;
 	x.r = r; x.la = la; x.a = a; x.l = layer; x.T = T; x.gqa = gqa;
 	x.failed = &failed;
-	x.nb = (T + LA_KB - 1) / LA_KB;
+	x.nb = (T + la->kb - 1) / la->kb;
 	x.Mp = ALIGN_UP(a->m, 4u);
 	x.Mq = gqa * x.Mp;
 	x.R = (x.Mq + la->mt - 1) / la->mt;
-	x.nsub = LA_KB / la->ns;
+	x.nsub = la->kb / la->ns;
 	x.qsurf = (size_t)la->mt * la->ks;
 	x.nh = la->parts;
 	/* a chunk below the mark rewrites what is above it */
@@ -6543,8 +6819,8 @@ int npu3588_lattn(struct npu3588 *r, const struct npu3588_attn_job *a,
 #define LPT(i) do { double t_ = now_ms(); r->la_pt[i] += t_ - tp; tp = t_; } while (0)
 
 	/* ---- the mirror: the blocks [from, T) touches, then the positions */
-	b0 = x.from / LA_KB;
-	b1 = (T - 1) / LA_KB;
+	b0 = x.from / la->kb;
+	b1 = (T - 1) / la->kb;
 	for (unsigned b = b0; b <= b1 && x.from < T; b++)
 		for (unsigned c = 0; c < la->ncores; c++) {
 			struct charsiu_bo *blk = la_blk(la, layer, b, c);
@@ -6601,10 +6877,10 @@ int npu3588_lattn(struct npu3588 *r, const struct npu3588_attn_job *a,
 
 					for (unsigned b = 0; b < x.nb; b++) {
 						struct la_core *k = &la->c[la_owner(la, g, b)];
-						unsigned vb = T - b * LA_KB;
+						unsigned vb = T - b * la->kb;
 
-						if (vb > LA_KB)
-							vb = LA_KB;
+						if (vb > la->kb)
+							vb = la->kb;
 						for (unsigned s0 = 0; s0 < vb; s0 += la->ns) {
 							unsigned nn = ALIGN_UP(vb - s0 < la->ns ?
 									       vb - s0 : la->ns, 16u);
@@ -6613,7 +6889,7 @@ int npu3588_lattn(struct npu3588 *r, const struct npu3588_attn_job *a,
 							k->sbytes[h] += (size_t)Mt * nn * 4;
 						}
 						k->ntask[1][h]++;
-						k->pbytes[h] += (size_t)Mt * LA_KB * 2;
+						k->pbytes[h] += (size_t)Mt * la->kb * 2;
 						k->obytes[h] += (size_t)la->mt * la->hd * 4;
 					}
 				}
@@ -6875,7 +7151,7 @@ static void ld_soft_items(void *v, uint64_t i0, uint64_t n)
 	struct la *la = r->la;
 	const struct npu3588_attn_job *a = d->a;
 	unsigned nbm = la->nbmax, Mq = d->Mq, pos = d->T - 1;
-	size_t need = (size_t)d->nb * LA_KB;
+	size_t need = (size_t)d->nb * la->kb;
 
 	if (la_ecap < need) {
 		free(la_e);
@@ -6894,7 +7170,7 @@ static void ld_soft_items(void *v, uint64_t i0, uint64_t n)
 		/* gather row y's scores, scaled; position tl of a task at ((tl / 4) Mq + y) 4 */
 		for (unsigned b = 0; b < d->nb; b++)
 			for (unsigned sub = 0; sub < d->nsub; sub++) {
-				unsigned s0 = b * LA_KB + sub * d->ns, lim;
+				unsigned s0 = b * la->kb + sub * d->ns, lim;
 				const float *S = d->sp[((size_t)g * nbm + b) * d->nsub + sub];
 
 				if (s0 > pos)
@@ -6937,9 +7213,9 @@ static void ld_soft_items(void *v, uint64_t i0, uint64_t n)
 		for (unsigned b = 0; b < d->nb; b++) {
 			uint16_t *P = d->pp[(size_t)g * nbm + b];
 
-			for (unsigned tl = 0; tl < LA_KB; tl += 8) {
+			for (unsigned tl = 0; tl < la->kb; tl += 8) {
 				uint16_t *dst = P + ((size_t)(tl / 8) * Mq + y) * 8;
-				unsigned t0 = b * LA_KB + tl;
+				unsigned t0 = b * la->kb + tl;
 
 				if (t0 + 7 <= pos) {
 #if LA_NEON
@@ -7035,14 +7311,14 @@ static int ld_emit(struct npu3588 *r, struct ld *d, unsigned p, const char **why
 
 	for (unsigned g = d->g0; g < d->g1; g++)
 		for (unsigned b = 0; b < d->nb; b++) {
-			unsigned c = la_owner(la, g, b), vb = d->T - b * LA_KB;
+			unsigned c = la_owner(la, g, b), vb = d->T - b * la->kb;
 			struct ld_core *k = &d->c[c];
 			struct charsiu_bo *blk = la_blk(la, d->l, b, c);
 			uint32_t base = (uint32_t)(blk->dma_address +
 						   (size_t)la_slot(la, g, b) * la->slotbytes);
 
-			if (vb > LA_KB)
-				vb = LA_KB;
+			if (vb > la->kb)
+				vb = la->kb;
 			for (unsigned sub = 0; sub < (p ? 1 : d->nsub); sub++) {
 				struct rk3588_mm mm = { .w = 1, .h = Mq, .f16 = 1 };
 				size_t nw;
@@ -7062,7 +7338,7 @@ static int ld_emit(struct npu3588 *r, struct ld *d, unsigned p, const char **why
 						(float *)((uint8_t *)k->s.map + off[c]);
 					off[c] += (size_t)Mq * d->ns * 4;
 				} else {
-					mm.k = LA_KB;
+					mm.k = la->kb;
 					mm.n = hd;
 					mm.input_addr = (uint32_t)(k->p.dma_address + off[c]);
 					mm.weight_addr = base + (uint32_t)la->kbytes;
@@ -7071,7 +7347,7 @@ static int ld_emit(struct npu3588 *r, struct ld *d, unsigned p, const char **why
 					d->pp[(size_t)g * nbm + b] = (uint16_t *)((uint8_t *)k->p.map + off[c]);
 					d->op[(size_t)g * nbm + b] = (float *)((uint8_t *)k->o.map +
 									       (size_t)at[c] * Mq * hd * 4);
-					off[c] += (size_t)Mq * LA_KB * 2;
+					off[c] += (size_t)Mq * la->kb * 2;
 				}
 				if (at[c] >= k->ntask[p]) {
 					*why = "the decode attention's task plan and its emission disagree";
@@ -7166,6 +7442,47 @@ static int ld_fail(struct npu3588 *r, struct ld *d, const char *why)
 	return -1;
 }
 
+/*
+ * CHARSIU_NPU3588_DATTN_DCC (default 1 since r530; =0 the FINI): the mirror's new positions go to
+ * the device by cleaning the cache lines they were written to (DC CVAC, which
+ * Linux lets user space run on arm64: SCTLR_EL1.UCI), not by FINI_BO on every
+ * touched block, which cleans the whole buffer (three cores, ~800 KiB each,
+ * 0.086 ms a layer in r519's all-NPU arm). The same bytes reach DRAM either
+ * way; a block allocated in this call still takes the FINI. Exact.
+ */
+static inline void ld_dcc(const void *p)
+{
+#if defined(__aarch64__)
+	__asm__ volatile("dc cvac, %0" : : "r"(p) : "memory");
+#else
+	(void)p;
+#endif
+}
+
+static void ld_clean_lines(struct la *la, const struct la_ctx *x)
+{
+	unsigned hd = la->hd, ks = la->ks;
+
+	for (unsigned g = 0; g < la->nkv; g++)
+		for (unsigned t = x->from; t < x->T; t++) {
+			unsigned b = t / la->kb, tl = t % la->kb;
+			unsigned c = la_owner(la, g, b);
+			uint16_t *base = (uint16_t *)la_blk(la, x->l, b, c)->map +
+					 la_slot(la, g, b) * (la->slotbytes / 2);
+			uint16_t *K = base + (size_t)(tl / 16) * 16 * ks + (tl % 16) * 32;
+			uint16_t *V = base + la->kbytes / 2 + (tl / 32) * 512 + tl % 32;
+
+			/* la_mirror_items' addresses: K runs of 8 halves, V one a channel */
+			for (unsigned d = 0; d < ks; d += 8)
+				ld_dcc(K + (d / 32) * 512 + d % 32);
+			for (unsigned d = 0; d < hd; d++)
+				ld_dcc(V + (size_t)(d / 16) * 16 * la->kb + (d % 16) * 32);
+		}
+#if defined(__aarch64__)
+	__asm__ volatile("dsb sy" : : : "memory");
+#endif
+}
+
 int npu3588_dattn_begin(struct npu3588 *r, const struct npu3588_attn_job *a,
 			unsigned layer, unsigned n_layer, unsigned n_ctx,
 			unsigned g0, unsigned g1)
@@ -7176,7 +7493,7 @@ int npu3588_dattn_begin(struct npu3588 *r, const struct npu3588_attn_job *a,
 	unsigned T, gqa, b0, b1;
 	const char *why = NULL;
 	double t0 = now_ms(), tp = t0;
-	int failed = 0;
+	int failed = 0, fresh_blk = 0;
 
 	if (!r || r->dead || !a || a->m != 1 || pend_busy(r) || !a->nkv ||
 	    a->n_head % a->nkv || g0 >= g1 || g1 > a->nkv)
@@ -7200,19 +7517,19 @@ int npu3588_dattn_begin(struct npu3588 *r, const struct npu3588_attn_job *a,
 	d->a = &d->aj;
 	d->l = layer;
 	d->T = T;
-	d->nb = (T + LA_KB - 1) / LA_KB;
+	d->nb = (T + la->kb - 1) / la->kb;
 	d->g0 = g0;
 	d->g1 = g1;
 	d->gqa = gqa;
 	d->Mq = ALIGN_UP(gqa, 4u);
 	d->failed = 0;
 	d->busy = 0;
-	for (d->ns = LA_KB; d->ns >= 16; d->ns /= 2)
+	for (d->ns = la->kb; d->ns >= 16; d->ns /= 2)
 		if (la_fits(d->Mq, la->ks, d->ns))
 			break;
-	if (d->ns < 16 || !la_fits(d->Mq, LA_KB, la->hd))
+	if (d->ns < 16 || !la_fits(d->Mq, la->kb, la->hd))
 		goto refuse;
-	d->nsub = LA_KB / d->ns;
+	d->nsub = la->kb / d->ns;
 	if (d->cap < (size_t)la->nkv * la->nbmax * d->nsub) {
 		size_t n = (size_t)la->nkv * la->nbmax * d->nsub;
 
@@ -7233,25 +7550,32 @@ int npu3588_dattn_begin(struct npu3588 *r, const struct npu3588_attn_job *a,
 	x.r = r; x.la = la; x.a = a; x.l = layer; x.T = T; x.gqa = gqa;
 	x.failed = &failed;
 	x.from = la->filled[layer];
-	b0 = x.from / LA_KB;
-	b1 = (T - 1) / LA_KB;
+	b0 = x.from / la->kb;
+	b1 = (T - 1) / la->kb;
 	for (unsigned b = b0; b <= b1 && x.from < T; b++)
 		for (unsigned c = 0; c < la->ncores; c++) {
 			struct charsiu_bo *blk = la_blk(la, layer, b, c);
 
 			/* no prep: the device never writes the mirror */
-			if (!blk->handle &&
-			    hw_alloc(r, &r->core[c], (size_t)la->slots * la->slotbytes, blk))
-				goto refuse;
+			if (!blk->handle) {
+				if (hw_alloc(r, &r->core[c], (size_t)la->slots * la->slotbytes, blk))
+					goto refuse;
+				fresh_blk = 1;
+			}
 		}
 	if (x.from < T) {
 		if (T - x.from < 8)
 			la_mirror_items(&x, 0, la->nkv);
 		else
 			charsiu_parallel_for(la_mirror_items, &x, la->nkv);
-		for (unsigned b = b0; b <= b1; b++)
-			for (unsigned c = 0; c < la->ncores; c++)
-				hw_fini(r, &r->core[c], la_blk(la, layer, b, c));
+		if (r->ld_dcc && !r->sim && !fresh_blk && T - x.from <= 8) {
+			ld_clean_lines(la, &x);
+			r->ld_dcc_calls++;
+		} else {
+			for (unsigned b = b0; b <= b1; b++)
+				for (unsigned c = 0; c < la->ncores; c++)
+					hw_fini(r, &r->core[c], la_blk(la, layer, b, c));
+		}
 		r->la_filled += T - x.from;
 		la->filled[layer] = T;
 	}
@@ -7268,14 +7592,14 @@ int npu3588_dattn_begin(struct npu3588 *r, const struct npu3588_attn_job *a,
 	for (unsigned g = g0; g < g1; g++)
 		for (unsigned b = 0; b < d->nb; b++) {
 			struct ld_core *k = &d->c[la_owner(la, g, b)];
-			unsigned vb = T - b * LA_KB;
+			unsigned vb = T - b * la->kb;
 
-			if (vb > LA_KB)
-				vb = LA_KB;
+			if (vb > la->kb)
+				vb = la->kb;
 			k->ntask[0] += (vb + d->ns - 1) / d->ns;
 			k->sb += (size_t)(vb + d->ns - 1) / d->ns * d->Mq * d->ns * 4;
 			k->ntask[1]++;
-			k->pb += (size_t)d->Mq * LA_KB * 2;
+			k->pb += (size_t)d->Mq * la->kb * 2;
 			k->ob += (size_t)d->Mq * la->hd * 4;
 		}
 	for (unsigned c = 0; c < la->ncores; c++) {

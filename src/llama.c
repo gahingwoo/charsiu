@@ -11504,6 +11504,25 @@ static void silu_rows(void *ctx, uint64_t r0, uint64_t nr)
 }
 
 /*
+ * CHARSIU_NPU3588_JOIN (default 1, exact; =0 the separate pass): the RK3588
+ * backend joins gate and up, hb = silu(hb) * hb2, itself (npu3588_join_next)
+ * -- inside its int4 sum items while the two outputs are in cache, or after
+ * its outlier fix -- with this file's own silu_mul, so the bits are the
+ * separate pass's. r519/r526's prompt tables put "silu * up" at 0.31-0.33
+ * ms a row of Qwen3-4B's 8.66-8.93, one more read of hb and hb2 and write of
+ * hb, 128 rows by 9728 a chunk, every layer. silu only: gelu models keep
+ * the pass.
+ */
+static int r88_join_on(const struct llama_state *s, const struct llama_model *m)
+{
+	static int v = -1;
+
+	if (v < 0)
+		v = charsiu_env_flag("CHARSIU_NPU3588_JOIN", 1);
+	return v && s->r88 && !m->ffn_gelu;
+}
+
+/*
  * The rest of the elementwise stages, on the same pool and behind the same
  * gate. Measured after silu went first: attn rmsnorm 0.10, the residual after
  * the o projection 0.16 (it carries the ffn rmsnorm too), the residual after
@@ -11876,14 +11895,24 @@ static int attn_lattn3588(struct attn_block_job *j)
 }
 
 /*
- * CHARSIU_NPU3588_DATTN=1 (NOT EXACT, default off): a DECODE row's attention
- * split between the NPU and the CPU, both at once. Kv heads [0, g) go to
- * npu3588_dattn_begin/_mid/_end (decode's own path over the long-prompt arm's
- * fp16 mirror; npu3588.c says what it rounds), the rest to the CPU's kernel,
- * which runs in two halves around the NPU's softmax step. From
- * CHARSIU_NPU3588_DATTN_MIN positions on (default 1024) and on full layers.
- * g is CHARSIU_NPU3588_DATTN_KV (default half the kv heads, rounded down; 0
- * is every head on the CPU, which is the exact arm).
+ * CHARSIU_NPU3588_DATTN (NOT EXACT: q, k and the probabilities in fp16; ON by
+ * default on the RK3588 from CHARSIU_NPU3588_DATTN_MIN = 3072 positions of
+ * context; =0 is the CPU kernel at every length): a DECODE row's attention
+ * on the NPU, npu3588_dattn_begin/_mid/_end over the long-prompt arm's fp16
+ * mirror (npu3588.c says what it rounds). Kv heads [0, g) go there and the
+ * rest to the CPU's kernel, which runs in two halves around the NPU's
+ * softmax step; g is CHARSIU_NPU3588_DATTN_KV, every kv head by default (0
+ * is every head on the CPU). Full layers only.
+ *
+ * WHY ON, AND FROM 3072. r530 (TaishanPi 4M, Qwen3-4B W4A8, 3800 tokens of
+ * history): every head on the NPU over 1024-position key blocks
+ * (CHARSIU_NPU3588_LATTN_KB) with the mirror appended by cache line
+ * (CHARSIU_NPU3588_DATTN_DCC) took 1.08-1.10 ms a layer against the CPU quad
+ * kernel's 1.31, 7.53-7.70 tok/s against 7.17; the splits lost. r532: even
+ * at ~2000 tokens, slower and noisy at ~1000, +5..9% at 3800. Perplexity of
+ * the token loop past a prompt (r532, gate-4b), NPU against CPU, WikiText-2
+ * 948 targets after 1100 tokens / p3800.txt 900 after 2900: Qwen3-0.6B
+ * -0.6% / +0.9%, Qwen3-1.7B +0.8% / +1.7%, Qwen3-4B +0.36% / +0.53%.
  *
  * WHY BOTH. r508 put Qwen3-4B's decode attention at 3800 tokens on the CPU's
  * four-query kernel at 47 ms a token, compute bound (one A76 3.2 GB/s of the
@@ -11898,7 +11927,7 @@ static int dattn_npu_on(void)
 	static int v = -1;
 
 	if (v < 0)
-		v = charsiu_env_flag("CHARSIU_NPU3588_DATTN", 0);
+		v = charsiu_env_flag("CHARSIU_NPU3588_DATTN", 1);
 	return v;
 }
 
@@ -11909,7 +11938,7 @@ static unsigned dattn_min(void)
 	if (v < 0) {
 		const char *e = getenv("CHARSIU_NPU3588_DATTN_MIN");
 
-		v = e && *e ? atoi(e) : 1024;
+		v = e && *e ? atoi(e) : 3072;
 		if (v < 1)
 			v = 1;
 	}
@@ -11926,7 +11955,7 @@ static unsigned dattn_kv(unsigned nkv)
 		v = e && *e ? atoi(e) : -1;
 	}
 	if (v < 0)
-		return nkv / 2;
+		return nkv;
 	return (unsigned)v < nkv ? (unsigned)v : nkv;
 }
 
@@ -13394,6 +13423,7 @@ struct pipe_ctx {
 	const struct gguf_tensor *ws[3];
 	float *ys[3];
 	const float *X;
+	int joined[2];       /* half c's gate and up already joined (npu3588_join_next) */
 };
 
 /* round op (0 q k v, 1 o, 2 gate up, 3 down) of layer l for half c */
@@ -13469,9 +13499,14 @@ static void pipe_begin(struct pipe_ctx *p, int c, uint32_t l, int op)
 			gy[ng] = p->ys[i];
 			gi[ng++] = i;
 		}
+	p->joined[c] = 0;
+	if (ng == 2 && op == 2 && gi[0] == 0 && gi[1] == 1 && r88_join_on(s, p->m))
+		npu3588_join_next(s->r88, silu_mul);
 	if (ng)
 		got = npu3588_group_begin(s->r88, gt, ng, p->X,
 					  (unsigned)p->nr[c], gy);
+	if (!got)
+		npu3588_join_next(s->r88, NULL);
 	for (unsigned j = 0; j < ng; j++)
 		if (got & (1u << j))
 			p->taken |= 1u << gi[j];
@@ -13492,12 +13527,16 @@ static void pipe_end(struct pipe_ctx *p)
 		p->on = 0;
 		/* a failed round turned the backend off: every member again,
 		 * now on the CPU */
-		if (npu3588_group_end(s->r88))
+		if (npu3588_group_end(s->r88)) {
 			for (unsigned i = 0; i < p->nw; i++)
 				if (p->taken & (1u << i))
 					matmul_rows(s, p->ws[i], p->X,
 						    p->nr[p->c], p->ys[i], p->k,
 						    (uint32_t)p->ws[i]->ne[1]);
+			npu3588_join_took(s->r88);
+		} else if (npu3588_join_took(s->r88) && p->taken == 3u) {
+			p->joined[p->c] = 1;
+		}
 	}
 	if (p->op == 0 && !L->wv) {
 		uint32_t hd = L->head_dim ? L->head_dim : p->hdmax;
@@ -13579,6 +13618,10 @@ static int pipe_stage(struct pipe_ctx *p, int c, uint32_t l, int op)
 	case 2: {
 		struct silu_rows_job sj = { s, m->ffn_gelu, nff };
 
+		if (p->joined[c]) {
+			p->joined[c] = 0;
+			return 0;
+		}
 		pipe_rows(silu_rows, &sj, r0, nr, 1);
 		return 0;
 	}
@@ -13668,6 +13711,7 @@ static int batch_layers(struct llama_state *s, const struct llama_model *m,
 	 */
 	uint32_t hdmax = m->head_dim ? m->head_dim : m->n_embd / m->n_head;
 	uint32_t kvdim = m->n_head_kv * hdmax;
+	int joined = 0;      /* this layer's gate and up joined by the backend */
 	/*
 	 * THE WIDEST LAYER'S FEED FORWARD, NOT LAYER ZERO'S. gemma4 states a
 	 * width PER LAYER and E2B uses two of them, so a buffer sized from
@@ -13904,7 +13948,7 @@ static int batch_layers(struct llama_state *s, const struct llama_model *m,
 			struct pipe_ctx pc = {
 				s, m, n, pos0, { 0, h }, { h, n - h },
 				hdmax, gqa, scale, freqf, 0, 0, 0, 0, 0, 0, 0,
-				{ NULL }, { NULL }, NULL
+				{ NULL }, { NULL }, NULL, { 0, 0 }
 			};
 
 			if (pipe_layers(&pc))
@@ -14177,6 +14221,7 @@ static int batch_layers(struct llama_state *s, const struct llama_model *m,
 		}
 		BSTAGE(ST_RES1);   /* the residual add and the ffn rmsnorm */
 
+		joined = 0;
 		/* gate and up read one norm as well: the same choice */
 		if (!prefill_grouped() || will_batch(s, L->gate)) {
 			/* gate's answer is gathered while UP's job runs:
@@ -14188,13 +14233,20 @@ static int batch_layers(struct llama_state *s, const struct llama_model *m,
 			const struct gguf_tensor *gw[2] = { L->gate, L->up };
 			float *gy[2] = { s->bhb, s->bhb2 };
 
+			if (r88_join_on(s, m))
+				npu3588_join_next(s->r88, silu_mul);
 			if (!matmul_rows_group(s, gw, gy, 2, s->bxb, n)) {
+				npu3588_join_next(s->r88, NULL);
 			matmul_rows_split(s, L->gate, s->bxb, n, s->bhb,
 					  m->n_embd, nff, 0, 0, 'f');
 			matmul_rows_split(s, L->up, s->bxb, n, s->bhb2,
 					  m->n_embd, nff, 'u', 1, 'f');
 			}
 			charsiu_npu_flush(s->pool.dev);
+			if (s->r88) {
+				joined = npu3588_join_took(s->r88);
+				npu3588_join_next(s->r88, NULL);
+			}
 		} else {
 			for (int r = 0; r < n; r++)
 				matvec_pair(s, s->bxb + (size_t)r * m->n_embd,
@@ -14203,7 +14255,7 @@ static int batch_layers(struct llama_state *s, const struct llama_model *m,
 					    NULL, NULL);
 		}
 		BSTAGE(ST_GATEUP);
-		{
+		if (!joined) {
 			struct silu_rows_job sj = { s, m->ffn_gelu, nff };
 
 			if (row_pool_for(n))

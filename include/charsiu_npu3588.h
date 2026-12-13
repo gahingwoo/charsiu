@@ -226,6 +226,20 @@ int npu3588_dattn_begin(struct npu3588 *r, const struct npu3588_attn_job *a,
 			unsigned layer, unsigned n_layer, unsigned n_ctx,
 			unsigned g0, unsigned g1);
 int npu3588_dattn_mid(struct npu3588 *r);
+
+/*
+ * THE GATE AND UP JOINED IN THE BACKEND (CHARSIU_NPU3588_JOIN, exact): the
+ * next npu3588_matmul_group or npu3588_group_begin of exactly two members,
+ * ts[0] and ts[1], leaves Ys[0] = join(Ys[0], Ys[1]) row by row, join being
+ * the caller's elementwise function (llama's silu_mul), applied in the sum
+ * items while the outputs are in cache when the two members lie alike and no
+ * row has an outlier half, and after the outlier fix otherwise.
+ * npu3588_join_took says whether the last call (or _group_end) did it for
+ * every row; when it says 0 the caller joins as before. Ys[1] is written as
+ * well in both cases.
+ */
+void npu3588_join_next(struct npu3588 *r, void (*join)(float *, const float *, uint32_t));
+int npu3588_join_took(struct npu3588 *r);
 int npu3588_dattn_end(struct npu3588 *r);
 
 /* ---- the simulator's side, present only under CHARSIU_RK3588_SIM ---- */

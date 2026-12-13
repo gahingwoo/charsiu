@@ -479,6 +479,63 @@ rk3588-decode4b-kit: $(BUILD)/charsiu_run.aarch64 $(BUILD)/dattn_bench.aarch64 $
 
 # the second probe (tools/rk3588_decode4b_probe2.sh): the split decode
 # attention and the pooled decode sums; only charsiu_run and the script
+# confirm the NPU decode attention default (tools/rk3588_dattn_confirm.sh)
+CONFKIT ?= $(HOME)/Desktop/charsiu-rk3588-kit-dattnconfirm
+rk3588-dattnconfirm-kit: $(BUILD)/charsiu_run.aarch64
+	rm -rf $(CONFKIT) && mkdir -p $(CONFKIT)
+	cp $(BUILD)/charsiu_run.aarch64 $(CONFKIT)/charsiu_run
+	cp tools/rk3588_dattn_confirm.sh $(CONFKIT)/run-dattn-confirm.sh
+	chmod 755 $(CONFKIT)/run-dattn-confirm.sh
+	cd $(CONFKIT) && sha256sum charsiu_run run-dattn-confirm.sh > SHA256SUMS
+
+# where a prompt's projection time goes (tools/rk3588_prompt_split.sh)
+SPLITKIT ?= $(HOME)/Desktop/charsiu-rk3588-kit-promptsplit
+rk3588-promptsplit-kit: $(BUILD)/charsiu_run.aarch64
+	rm -rf $(SPLITKIT) && mkdir -p $(SPLITKIT)
+	cp $(BUILD)/charsiu_run.aarch64 $(SPLITKIT)/charsiu_run
+	cp tools/rk3588_prompt_split.sh $(SPLITKIT)/run-prompt-split.sh
+	chmod 755 $(SPLITKIT)/run-prompt-split.sh
+	cd $(SPLITKIT) && sha256sum charsiu_run run-prompt-split.sh > SHA256SUMS
+
+# the gate for all-NPU decode attention (tools/rk3588_dattn_gate.sh): decode
+# against context, ppl past a prompt and chat quality on three Qwen3 sizes
+GATEKIT ?= $(HOME)/Desktop/charsiu-rk3588-kit-dattngate
+W4AB_KIT ?= $(HOME)/Desktop/charsiu-rk3588-kit-w4ab
+rk3588-dattngate-kit: $(BUILD)/charsiu_run.aarch64 $(BUILD)/charsiu_ppl.aarch64
+	rm -rf $(GATEKIT) && mkdir -p $(GATEKIT)
+	cp $(BUILD)/charsiu_run.aarch64 $(GATEKIT)/charsiu_run
+	cp $(BUILD)/charsiu_ppl.aarch64 $(GATEKIT)/charsiu_ppl
+	cp tests/chat_quality.sh tests/chat_quality.py tests/chat_quality.txt $(GATEKIT)/
+	cp $(W4AB_KIT)/Qwen3-0.6B-Q8_0.gguf.aclip $(W4AB_KIT)/Qwen3-1.7B-Q8_0.gguf.aclip $(GATEKIT)/
+	cp tools/rk3588_dattn_gate.sh $(GATEKIT)/run-dattn-gate.sh
+	chmod 755 $(GATEKIT)/run-dattn-gate.sh
+	cd $(GATEKIT) && sha256sum charsiu_run charsiu_ppl chat_quality.sh chat_quality.py \
+		chat_quality.txt Qwen3-0.6B-Q8_0.gguf.aclip Qwen3-1.7B-Q8_0.gguf.aclip \
+		run-dattn-gate.sh > SHA256SUMS
+
+# all-NPU decode attention with 1024-position blocks and the cache-line mirror
+# append (tools/rk3588_dattn_kb_probe.sh); only charsiu_run and the script
+DKBKIT ?= $(HOME)/Desktop/charsiu-rk3588-kit-dattnkb
+rk3588-dattnkb-kit: $(BUILD)/charsiu_run.aarch64
+	rm -rf $(DKBKIT) && mkdir -p $(DKBKIT)
+	cp $(BUILD)/charsiu_run.aarch64 $(DKBKIT)/charsiu_run
+	cp tools/rk3588_dattn_kb_probe.sh $(DKBKIT)/run-dattn-kb.sh
+	chmod 755 $(DKBKIT)/run-dattn-kb.sh
+	cd $(DKBKIT) && sha256sum charsiu_run run-dattn-kb.sh > SHA256SUMS
+
+# the Qwen3-4B prompt probe (tools/rk3588_prompt4b_probe.sh): int4 jobs past
+# 128 rows on the silicon, then the prompt at 128 tokens a job and with the
+# long-prompt NPU attention from 512 and 256 positions
+P4BKIT ?= $(HOME)/Desktop/charsiu-rk3588-kit-prompt4b
+rk3588-prompt4b-kit: $(BUILD)/charsiu_run.aarch64 $(BUILD)/charsiu_ppl.aarch64 $(BUILD)/rk3588_w4_probe.aarch64
+	rm -rf $(P4BKIT) && mkdir -p $(P4BKIT)
+	cp $(BUILD)/charsiu_run.aarch64 $(P4BKIT)/charsiu_run
+	cp $(BUILD)/charsiu_ppl.aarch64 $(P4BKIT)/charsiu_ppl
+	cp $(BUILD)/rk3588_w4_probe.aarch64 $(P4BKIT)/rk3588_w4_probe
+	cp tools/rk3588_prompt4b_probe.sh $(P4BKIT)/run-prompt4b.sh
+	chmod 755 $(P4BKIT)/run-prompt4b.sh
+	cd $(P4BKIT) && sha256sum charsiu_run charsiu_ppl rk3588_w4_probe run-prompt4b.sh > SHA256SUMS
+
 D4B2KIT ?= $(HOME)/Desktop/charsiu-rk3588-kit-decode4b2
 rk3588-decode4b2-kit: $(BUILD)/charsiu_run.aarch64
 	rm -rf $(D4B2KIT) && mkdir -p $(D4B2KIT)
@@ -951,7 +1008,9 @@ clean:
 	rm -rf $(BUILD)
 
 .PHONY: all board test clean rk3588-kit rk3588-w4-kit rk3588-w4ab-kit zoo-kit rk3588-q4b-kit \
-	rk3588-decode4b-kit rk3588-decode4b2-kit
+	rk3588-decode4b-kit rk3588-decode4b2-kit rk3588-prompt4b-kit \
+	rk3588-dattnkb-kit rk3588-dattngate-kit rk3588-promptsplit-kit \
+	rk3588-dattnconfirm-kit
 
 # THE POOL'S OWN PRICE, a dispatch with nothing in it. Named charsiu_run_pool*
 # on the board so the shared board's lock check sees it.
