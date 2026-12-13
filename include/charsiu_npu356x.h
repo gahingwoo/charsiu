@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Jiaxing Hu <gahing@gahingwoo.com>
+/*
+ * The RK3566/RK3568 prompt backend (src/npu356x.c): a prompt chunk's batched
+ * projections as fp16 matmuls on the RK356x NPU. Not bit-exact against the
+ * CPU (fp16 operands and output); decode stays on the CPU.
+ */
+#ifndef CHARSIU_NPU356X_H
+#define CHARSIU_NPU356X_H
+
+struct npu356x;
+struct gguf_tensor;
+
+/* NULL when CHARSIU_NPU356X=0 or there is no RK356x NPU */
+struct npu356x *npu356x_open(void);
+/* one line on stderr if it ran anything */
+void npu356x_close(struct npu356x *r);
+/*
+ * Y = X W^T: X is m x ne[0] floats, Y m x ne[1], both rows contiguous.
+ * 0 on success; anything else means Y is untouched (or partly written)
+ * and the caller computes it on the CPU. The first failure turns the
+ * backend off for the process.
+ */
+int npu356x_matmul(struct npu356x *r, const struct gguf_tensor *w,
+		   const float *X, unsigned m, float *Y);
+
+#endif

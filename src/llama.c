@@ -32,6 +32,7 @@
 #include "charsiu.h"
 #include "charsiu_llm.h"
 #include "charsiu_npu3588.h"
+#include "charsiu_npu356x.h"
 #include "argmaxrow.h"
 #include "samplerow.h"
 #include "fp16plan.h"
@@ -6047,6 +6048,16 @@ struct llama_state *llama_state_new(const struct llama_model *m, int n_ctx)
 		 * r88_stage_all), so the first prompt does not pay it.
 		 */
 		s->r88 = npu3588_open();
+	} else if (charsiu_env_flag("CHARSIU_NPU", 0) &&
+		   charsiu_soc(NULL, 0) == CHARSIU_SOC_RK356X) {
+		/*
+		 * THE RK3566/RK3568 TAKES ONLY THE PROMPT BACKEND. Its NPU has
+		 * no int32 output charsiu could make exact, so a prompt chunk's
+		 * batched projections run in fp16 there (src/npu356x.c) and
+		 * decode stays on the CPU, which is faster per token. No pool,
+		 * no npu_tensor copies: the weights come from the gguf.
+		 */
+		s->r356 = npu356x_open();
 	} else if (charsiu_env_flag("CHARSIU_NPU", 0)) {
 		/* 262144, not 8192: see pool_maxn() in npupool.c. The two
 		 * defaults have to agree or the gate and the open disagree
@@ -6235,6 +6246,10 @@ void llama_state_free(struct llama_state *s)
 			charsiu_pool_report_batch(&s->pool, stderr);
 	}
 	charsiu_npu_close(s->pool.dev);
+	if (s->r356) {
+		npu356x_close(s->r356);
+		s->r356 = NULL;
+	}
 	if (s->r88) {
 		npu3588_report(s->r88);
 		npu3588_close(s->r88);
@@ -12364,6 +12379,9 @@ static int matmul_rows_x(struct llama_state *s, const struct gguf_tensor *w,
 		}
 	}
 	if (r88_rows(s, w, X, n, Y, k, nout))
+		return 1;
+	if (s->r356 && w->ne[0] == k && w->ne[1] == nout &&
+	    !npu356x_matmul(s->r356, w, X, (unsigned)n, Y))
 		return 1;
 	if (stage_on > 0)
 		bmm_fell_rows += (unsigned long)n;
