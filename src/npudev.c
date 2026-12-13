@@ -32,12 +32,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 
 #include "reusekey.h"
 #include "argmaxrow.h"
 #include "kslice.h"
 #include "overlap.h"
 #include "cpuhold.h"
+#include "cpurows.h"
 #include "charsiu.h"
 #include "charsiu_llm.h"
 
@@ -187,6 +190,16 @@ struct npu_entry {
 	 *
 	 * The mechanism stays, default 0, because it is the instrument that
 	 * measured this and the next candidate second engine will want it.
+	 *
+	 * THE NEXT CANDIDATE IS THE SAME CPU ON FOUR CORES. The RK3588's share
+	 * paid (r462, +3..6%) only once it ran on the pool, and round 371 ran
+	 * this one on the calling thread alone. cpu_rows_n now cuts the rows
+	 * across the pool (CHARSIU_NPU_CPU_POOL, bit identical to one thread)
+	 * and close prints the share's price in us a row;
+	 * tests/board_cpu_share_3576.sh is the round that decides it. Two costs
+	 * stay whatever it finds: a split tensor refuses the batched path (the
+	 * prompt goes a row at a time, see batch_refused), and
+	 * early done is off for it (ed_entry_ok).
 	 *
 	 * cq holds those rows' weights packed two to a byte, row major. It has
 	 * to be packed, because the whole idea is bandwidth: reading rows at
@@ -454,6 +467,17 @@ struct charsiu_npu {
 	float *accf;
 	uint8_t *wpack;
 	double add_us, t_first;
+	/*
+	 * WHERE "pack and upload" GOES, a slot at a time: the three buffer
+	 * objects (st_alloc), packing the codes (st_pack, from the allocations
+	 * to the weight copy), the copy into the weight buffer with its syncs
+	 * (st_copy), the coefficients (st_coef) and the register stream
+	 * (st_reg). r507: 2.9 s of 0.6B staging and 5.1 s of 1.7B's were
+	 * "pack and upload" with nothing finer. Timers only.
+	 */
+	double st_alloc, st_pack, st_copy, st_coef, st_reg;
+	double st_cached;          /* both buffers copied from the packed cache */
+	unsigned long st_bos;
 	struct charsiu_task *tasks;
 	uint32_t *handles;
 	unsigned nmax, kmax, max_n;
@@ -935,6 +959,8 @@ struct charsiu_npu {
 	 * well as what it bought.
 	 */
 	double cpu_us;
+	/* the rows that share computed and the calls it ran in, for its price */
+	unsigned long cpu_rows_done, cpu_calls;
 	/*
 	 * THE WHOLE CALL, entry to return, so the residue stops being a
 	 * SUBTRACTION.
@@ -1350,7 +1376,7 @@ struct charsiu_npu {
 	 * AND every round since, because 371 measured the split and it lost 42%
 	 * at the first rung. See the withdrawal beside npu_entry.n_npu.
 	 */
-	double cpu_frac;
+	double cpu_frac, cpu_frac_head;
 	float *afscr;              /* the activation, rounded through fp16 */
 	unsigned long slices;
 };
@@ -1580,98 +1606,102 @@ static void convert_one(float *y, const float *fo, const float *sc, unsigned n)
  * y[r] = sum over groups of scale[r][g] * sum over the group of code * a,
  * which is the same arithmetic the hardware does: the same int4 codes, the
  * same per group scale, and an activation rounded through fp16 first so both
- * halves of the split see the same numbers.
+ * halves of the split see the same numbers. The kernel is
+ * charsiu_cpu_rows_w4 in cpurows.h.
  *
- * ONE THREAD, DELIBERATELY. Round 370 measured the CPU reading memory at
- * 7.13 GB/s on one thread, 6.65 on two and 6.32 on four: a single thread
- * already saturates the controller, so a fan out here would cost a
- * synchronisation and buy nothing. It is also why this is worth trying at all
- * -- the same round found the NPU and a CPU reader reaching 15.46 GB/s
- * together against 10.46 for the NPU alone.
+ * ONE THREAD WAS THE DESIGN, AND THE REASON GIVEN FOR IT WAS THE WRONG ONE.
+ * Round 370 measured the CPU reading memory at 7.13 GB/s on one thread, 6.65
+ * on two and 6.32 on four, and concluded that a fan out would buy nothing.
+ * Round 371 then found the rows COMPUTE bound -- one A72 dequantising int4 is
+ * about sixteen times slower a row than the NPU, at well under 1 GB/s -- so
+ * the controller figure was never the limit. The RK3588's share (r462) only
+ * paid once it ran on the pool's four cores.
+ *
+ * CHARSIU_NPU_CPU_POOL=1 (the default whenever there is a share at all, which
+ * there is not unless CHARSIU_NPU_CPU_FRAC is set) cuts the rows across the
+ * thread pool in items of CPU_POOL_GRAIN rows; =0 is the one thread control.
+ * Rows are independent, so the bits are the same either way: see the note on
+ * charsiu_cpu_rows_w4 and tests/cpu_rows_pool.c.
  */
-static void cpu_rows(const struct npu_entry *e, const float *af, float *y)
+#define CPU_POOL_GRAIN 8u
+/* wider than this is the output head, for CHARSIU_NPU_CPU_FRAC_HEAD */
+#define CPU_HEAD_N 32768u
+/* charsiu_npu_matvec_group refuses a group of more than eight */
+#define CPU_ROWS_MAXE 8u
+
+static int cpu_pool_on(void)
 {
-	const struct npu_tensor *t = e->t;
-	uint64_t k = t->k;
-	uint64_t grp = t->kgroup ? t->kgroup : k;
-	uint64_t ngrp = (k + grp - 1) / grp;
-	size_t per = ((size_t)k + 1) / 2;
-	unsigned nc = (unsigned)t->n - e->n_npu;
+	static int v = -1;
 
-	for (unsigned r = 0; r < nc; r++) {
-		const uint8_t *row = e->cq + (size_t)r * per;
-		const float *sc = t->scale + (size_t)(e->n_npu + r) * ngrp;
-		double acc = 0.0;
+	if (v < 0)
+		v = charsiu_env_flag("CHARSIU_NPU_CPU_POOL", 1);
+	return v;
+}
 
-		for (uint64_t gi = 0; gi < ngrp; gi++) {
-			uint64_t lo = gi * grp;
-			uint64_t hi = lo + grp < k ? lo + grp : k;
-			uint64_t i = lo;
-			float part = 0.0f;
+/* the CPU's rows of up to a group's members, as one row space for the pool */
+struct cpu_rows_job {
+	unsigned ne;
+	const struct npu_entry *e[CPU_ROWS_MAXE];
+	float *y[CPU_ROWS_MAXE];
+	unsigned base[CPU_ROWS_MAXE + 1];   /* prefix of the rows */
+	const float *af;
+};
 
-#if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
-			{
-			float32x4_t a0 = vdupq_n_f32(0.0f);
-			float32x4_t a1 = vdupq_n_f32(0.0f);
-			float32x4_t a2 = vdupq_n_f32(0.0f);
-			float32x4_t a3 = vdupq_n_f32(0.0f);
+static void cpu_rows_range(void *ctx, uint64_t r0, uint64_t nr)
+{
+	const struct cpu_rows_job *j = ctx;
+	unsigned lo = (unsigned)r0, hi = (unsigned)(r0 + nr);
 
-			/*
-			 * THE VECTOR PATH READS BYTE i/2 AND TAKES ITS LOW
-			 * NIBBLE AS WEIGHT i, so it only means that when i is
-			 * EVEN. Every group in this runtime starts on a
-			 * multiple of kmax and is even, but a group that
-			 * started odd would silently read every weight off by
-			 * one: at k = 34 with groups of 17 the test measured
-			 * 2.26 relative against 1e-6 elsewhere. One scalar
-			 * step fixes the alignment.
-			 */
-			if ((i & 1) && i < hi) {
-				part += (float)(((row[i >> 1] >> 4) >= 8)
-					? (row[i >> 1] >> 4) - 16
-					: (row[i >> 1] >> 4)) * af[i];
-				i++;
-			}
-			for (; i + 16 <= hi; i += 16) {
-				uint8x8_t b = vld1_u8(row + (i >> 1));
-				int8x8_t l = vshr_n_s8(vshl_n_s8(
-					vreinterpret_s8_u8(vand_u8(b,
-						vdup_n_u8(0x0f))), 4), 4);
-				int8x8_t h = vshr_n_s8(vreinterpret_s8_u8(b), 4);
-				int8x8x2_t z = vzip_s8(l, h);
-				int16x8_t w;
+	for (unsigned m = 0; m < j->ne && lo < hi; m++) {
+		unsigned b0 = j->base[m], b1 = j->base[m + 1];
+		const struct npu_entry *e = j->e[m];
+		const struct npu_tensor *t;
+		unsigned a, z;
 
-				w = vmovl_s8(z.val[0]);
-				a0 = vfmaq_f32(a0,
-					vcvtq_f32_s32(vmovl_s16(vget_low_s16(w))),
-					vld1q_f32(af + i));
-				a1 = vfmaq_f32(a1,
-					vcvtq_f32_s32(vmovl_s16(vget_high_s16(w))),
-					vld1q_f32(af + i + 4));
-				w = vmovl_s8(z.val[1]);
-				a2 = vfmaq_f32(a2,
-					vcvtq_f32_s32(vmovl_s16(vget_low_s16(w))),
-					vld1q_f32(af + i + 8));
-				a3 = vfmaq_f32(a3,
-					vcvtq_f32_s32(vmovl_s16(vget_high_s16(w))),
-					vld1q_f32(af + i + 12));
-			}
-			/* four accumulators, not two: it halves the
-			 * dependency chain and the summation error with it */
-			part += vaddvq_f32(vaddq_f32(vaddq_f32(a0, a1),
-						     vaddq_f32(a2, a3)));
-			}
-#endif
-			for (; i < hi; i++) {
-				uint8_t byte = row[i >> 1];
-				int v = (i & 1) ? (byte >> 4) : (byte & 0xf);
-
-				part += (float)(v >= 8 ? v - 16 : v) * af[i];
-			}
-			acc += (double)part * (double)sc[gi];
-		}
-		y[e->n_npu + r] = (float)acc;
+		if (hi <= b0 || lo >= b1)
+			continue;
+		t = e->t;
+		a = (lo > b0 ? lo : b0) - b0;
+		z = (hi < b1 ? hi : b1) - b0;
+		charsiu_cpu_rows_w4(e->cq, t->scale, t->k,
+				    t->kgroup ? t->kgroup : t->k, e->n_npu,
+				    a, z, j->af, j->y[m]);
 	}
+}
+
+/*
+ * Every member of es[] that has a CPU share computes it: on the pool when
+ * there is one and CHARSIU_NPU_CPU_POOL allows it, otherwise here. Returns
+ * the rows done, for the price line at close.
+ */
+static unsigned long cpu_rows_n(const struct npu_entry *const *es,
+				float **ys, unsigned n, const float *af)
+{
+	struct cpu_rows_job j;
+	unsigned total = 0;
+
+	j.ne = 0;
+	j.af = af;
+	for (unsigned i = 0; i < n && j.ne < CPU_ROWS_MAXE; i++) {
+		const struct npu_entry *e = es[i];
+
+		if (!e->cq || e->n_npu >= (unsigned)e->t->n)
+			continue;
+		j.e[j.ne] = e;
+		j.y[j.ne] = ys[i];
+		j.base[j.ne] = total;
+		total += (unsigned)e->t->n - e->n_npu;
+		j.ne++;
+	}
+	j.base[j.ne] = total;
+	if (!total)
+		return 0;
+	if (cpu_pool_on() && charsiu_threads() > 1 && total > CPU_POOL_GRAIN)
+		charsiu_parallel_for_grain(cpu_rows_range, &j, total,
+					   CPU_POOL_GRAIN);
+	else
+		cpu_rows_range(&j, 0, total);
+	return total;
 }
 
 /*
@@ -2150,6 +2180,12 @@ struct charsiu_npu *charsiu_npu_open_mode(unsigned max_k, unsigned max_n,
 			g->cpu_frac = 0.0;
 		if (g->cpu_frac > 0.9)
 			g->cpu_frac = 0.9;
+		e = getenv("CHARSIU_NPU_CPU_FRAC_HEAD");
+		g->cpu_frac_head = e ? atof(e) : g->cpu_frac;
+		if (g->cpu_frac_head < 0.0)
+			g->cpu_frac_head = 0.0;
+		if (g->cpu_frac_head > 0.9)
+			g->cpu_frac_head = 0.9;
 	}
 	g->midrise = g->w4 && charsiu_env_flag("CHARSIU_NPU_W4_MIDRISE", 0);
 	/*
@@ -2986,6 +3022,7 @@ static int solve3(double m[3][3], double *v, double *x)
 static void cp_report(void);
 static void ed_report(void);
 
+
 void charsiu_npu_report(const struct charsiu_npu *g)
 {
 	/*
@@ -3048,6 +3085,21 @@ void charsiu_npu_report(const struct charsiu_npu *g)
 			g->cpu_us / 1e3, (g->call_us + g->bwall_us) / 1e3,
 			(g->call_us + g->bwall_us - g->busy_us
 			 - g->pack_us - g->bpack_us) / 1e3);
+	/*
+	 * THE CPU SHARE'S PRICE, which round 371's note says must come first:
+	 * us a row on the CPU, against what the hardware path pays a row.
+	 * Both are wall clock of the calls the share ran in, so the second is
+	 * the call's whole hardware time over the rows it left the NPU.
+	 */
+	if (g->cpu_calls && g->cpu_rows_done)
+		fprintf(stderr,
+			"charsiu NPU: CPU share (CHARSIU_NPU_CPU_FRAC %.3f, "
+			"pool %s, %d threads): %lu rows in %lu calls, "
+			"%.1f ms, %.3f us a row, %.0f us a call\n",
+			g->cpu_frac, cpu_pool_on() ? "on" : "off",
+			charsiu_threads(), g->cpu_rows_done, g->cpu_calls,
+			g->cpu_us / 1e3, g->cpu_us / (double)g->cpu_rows_done,
+			g->cpu_us / (double)g->cpu_calls);
 	/*
 	 * AND IT SAYS SO WHEN THE ACCOUNTING DOES NOT CLOSE.
 	 *
@@ -3724,6 +3776,298 @@ static unsigned deal_pick(const struct charsiu_npu *g, double load[2],
 	return d;
 }
 
+/*
+ * THE PACKED CACHE: what add_slice writes into a slice's weight and
+ * coefficient buffers, kept beside the code cache as <CHARSIU_NPU_CACHE>.pk,
+ * so a warm start copies those bytes into the buffers instead of unpacking
+ * codes, packing them and building coefficients. r514 on the TaishanPi 3M,
+ * warm code cache: 0.6B pack and upload 2.9 s, 1.7B 5.1 s, of which packing
+ * 0.8 / 2.9 s and the copy 0.3 / 1.1 s.
+ *
+ * ONE SEQUENTIAL FILE, like the code cache: records in the order slices are
+ * staged (both devices and the int8 alt device share the stream), each
+ * checked against the slice asking for it -- tensor name, rows, columns,
+ * weight type and both byte counts. A record that does not match stops the
+ * reading and removes the file, so the next start writes it again.
+ *
+ * WHAT MAKES ITS BYTES THE SAME BYTES. They are a function of the codes and
+ * of how this binary packs them under this environment, so the header holds
+ * all three: the code cache's own header (model, variant, width, group), the
+ * executable's size and mtime (any relink of the packer rebuilds it), and a
+ * hash of every CHARSIU_ variable but the few that cannot touch staging. It
+ * is read only while the code cache is being read (the codes are the cached
+ * ones) and written whenever the code cache is written. The register streams
+ * are NOT cached: they hold this run's buffer addresses, and cost 12 ms.
+ *
+ * CHARSIU_NPU_PACK_CACHE=0 turns it off with the code cache still on.
+ */
+#define PK_MAGIC 0x4b505343u     /* "CSPK" */
+#define PK_FORMAT 1u
+
+struct pk_head {
+	uint32_t magic, format;
+	uint64_t exe_size, exe_mtime, env_hash;
+	unsigned char codes[128];       /* npu_wcache_ident(), zero padded */
+};
+
+struct pk_rec {
+	char name[80];
+	uint32_t n0, n, k0, k, wdtype, pad;
+	uint64_t wbytes, cbytes;
+};
+
+static struct {
+	int inited, mode;               /* mode: 0 off, 1 reading, 2 writing */
+	FILE *f;
+	unsigned char *map;
+	size_t size, off;
+	char path[1100], tmp[1200];
+	unsigned long hits, written, missed;
+} pk;
+
+/* staging cannot see these, so a change in them must not rebuild the file */
+static int pk_env_skip(const char *e)
+{
+	static const char *const skip[] = {
+		"CHARSIU_DIAG=", "CHARSIU_THREADS=", "CHARSIU_WCACHE=",
+		"CHARSIU_NPU_CACHE=", "CHARSIU_NPU_CACHE_STAMP=",
+		"CHARSIU_NPU_PACK_CACHE=", "CHARSIU_CPUS=", "CHARSIU_STAGES=",
+		"CHARSIU_RUN=", "CHARSIU_NPU_VERBOSE=", "CHARSIU_CPU_HOLD=",
+	};
+
+	for (size_t i = 0; i < sizeof(skip) / sizeof(skip[0]); i++)
+		if (!strncmp(e, skip[i], strlen(skip[i])))
+			return 1;
+	return 0;
+}
+
+static int pk_cmpstr(const void *a, const void *b)
+{
+	return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+extern char **environ;
+
+static uint64_t pk_env_hash(void)
+{
+	uint64_t h = 1469598103934665603ull;
+	const char *v[512];
+	unsigned n = 0;
+
+	for (char **e = environ; e && *e && n < 512; e++)
+		if (!strncmp(*e, "CHARSIU_", 8) && !pk_env_skip(*e))
+			v[n++] = *e;
+	qsort(v, n, sizeof(v[0]), pk_cmpstr);
+	for (unsigned i = 0; i < n; i++) {
+		for (const char *p = v[i]; *p; p++)
+			h = (h ^ (unsigned char)*p) * 1099511628211ull;
+		h = (h ^ 0xffu) * 1099511628211ull;
+	}
+	return h;
+}
+
+/*
+ * NEVER IN PLACE, the code cache's rule (wcache_commit in npuquant.c): the
+ * file is written as <path>.tmp.<pid> and renamed over <path> at exit, and
+ * the only other thing done to <path> is unlink. Another process may be
+ * copying out of its mapping.
+ */
+static void pk_drop(const char *why)
+{
+	if (pk.f)
+		fclose(pk.f);
+	pk.f = NULL;
+	if (pk.mode == 2)
+		remove(pk.tmp);
+	else if (pk.mode == 1 && why)
+		remove(pk.path);
+	if (pk.mode && why)
+		fprintf(stderr, "charsiu: packed cache %s: %s; removed, the "
+			"next start writes it again\n", pk.path, why);
+	pk.mode = 0;
+	pk.map = NULL;       /* not unmapped: nothing points into it, cheap */
+}
+
+static void pk_atexit(void)
+{
+	if (pk.mode != 2 || !pk.f)
+		return;
+	if (fclose(pk.f) || rename(pk.tmp, pk.path))
+		remove(pk.tmp);
+	pk.f = NULL;
+	pk.mode = 0;
+}
+
+static void pk_init(void)
+{
+	const char *cache = getenv("CHARSIU_NPU_CACHE");
+	struct pk_head want, h;
+	struct stat sb;
+	const void *id;
+	size_t idl;
+	int ws;
+
+	pk.inited = 1;
+	if (!cache || !*cache || !charsiu_env_flag("CHARSIU_NPU_PACK_CACHE", 1))
+		return;
+	ws = npu_wcache_state();
+	if (!ws)
+		return;
+	memset(&want, 0, sizeof(want));
+	want.magic = PK_MAGIC;
+	want.format = PK_FORMAT;
+	if (!stat("/proc/self/exe", &sb)) {
+		want.exe_size = (uint64_t)sb.st_size;
+		want.exe_mtime = (uint64_t)sb.st_mtime;
+	}
+	want.env_hash = pk_env_hash();
+	id = npu_wcache_ident(&idl);
+	memcpy(want.codes, id, idl < sizeof(want.codes) ? idl : sizeof(want.codes));
+	snprintf(pk.path, sizeof(pk.path), "%s.pk", cache);
+
+	if (ws == 1) {
+		FILE *f = fopen(pk.path, "rb");
+
+		if (f && fread(&h, sizeof(h), 1, f) == 1 &&
+		    !memcmp(&h, &want, sizeof(h)) &&
+		    !fstat(fileno(f), &sb) && sb.st_size > (off_t)sizeof(h)) {
+			void *m = mmap(NULL, (size_t)sb.st_size, PROT_READ,
+				       MAP_PRIVATE, fileno(f), 0);
+
+			if (m != MAP_FAILED) {
+				pk.f = f;
+				pk.map = m;
+				pk.size = (size_t)sb.st_size;
+				pk.off = sizeof(h);
+				pk.mode = 1;
+				if (charsiu_diag())
+					fprintf(stderr, "charsiu: packed cache "
+						"%s, reading\n", pk.path);
+				return;
+			}
+		}
+		if (f)
+			fclose(f);
+	}
+	snprintf(pk.tmp, sizeof(pk.tmp), "%s.tmp.%ld", pk.path, (long)getpid());
+	pk.f = fopen(pk.tmp, "wb");
+	if (!pk.f || fwrite(&want, sizeof(want), 1, pk.f) != 1) {
+		if (pk.f)
+			fclose(pk.f);
+		pk.f = NULL;
+		remove(pk.tmp);
+		return;
+	}
+	atexit(pk_atexit);   /* pk_init runs once a process */
+	pk.mode = 2;
+	if (charsiu_diag())
+		fprintf(stderr, "charsiu: packed cache %s, writing\n", pk.path);
+}
+
+static void pk_key(struct pk_rec *r, const struct npu_tensor *t,
+		   unsigned n0, unsigned n, unsigned k0, unsigned k,
+		   unsigned wdtype, size_t wb, size_t cb)
+{
+	memset(r, 0, sizeof(*r));
+	snprintf(r->name, sizeof(r->name), "%s", t->name);
+	r->n0 = n0; r->n = n; r->k0 = k0; r->k = k; r->wdtype = wdtype;
+	r->wbytes = wb; r->cbytes = cb;
+}
+
+/* the next record, if it is this slice's: pointers to its two payloads */
+static int pk_take(const struct npu_tensor *t, unsigned n0, unsigned n,
+		   unsigned k0, unsigned k, unsigned wdtype, size_t wb,
+		   size_t cb, const unsigned char **w, const unsigned char **c)
+{
+	struct pk_rec want, r;
+
+	if (!pk.inited)
+		pk_init();
+	if (pk.mode != 1)
+		return 0;
+	if (npu_wcache_state() != 1) {
+		pk_drop("the code cache stopped being read");
+		return 0;
+	}
+	pk_key(&want, t, n0, n, k0, k, wdtype, wb, cb);
+	if (pk.size - pk.off < sizeof(r)) {
+		pk.missed++;
+		pk_drop("it ended early");
+		return 0;
+	}
+	memcpy(&r, pk.map + pk.off, sizeof(r));
+	if (memcmp(&r, &want, sizeof(r)) ||
+	    pk.size - pk.off - sizeof(r) < wb + cb) {
+		pk.missed++;
+		pk_drop("a record does not match the slice asking for it");
+		return 0;
+	}
+	*w = pk.map + pk.off + sizeof(r);
+	*c = *w + wb;
+	pk.off += sizeof(r) + wb + cb;
+	pk.hits++;
+	return 1;
+}
+
+static void pk_put(const struct npu_tensor *t, unsigned n0, unsigned n,
+		   unsigned k0, unsigned k, unsigned wdtype,
+		   const void *w, size_t wb, const void *c, size_t cb)
+{
+	struct pk_rec r;
+
+	if (!pk.inited)
+		pk_init();
+	if (pk.mode != 2)
+		return;
+	if (npu_wcache_state() != 2) {
+		pk_drop("the code cache stopped being written");
+		return;
+	}
+	pk_key(&r, t, n0, n, k0, k, wdtype, wb, cb);
+	if (fwrite(&r, sizeof(r), 1, pk.f) != 1 ||
+	    fwrite(w, 1, wb, pk.f) != wb || fwrite(c, 1, cb, pk.f) != cb) {
+		pk_drop("it could not be written");
+		return;
+	}
+	pk.written++;
+}
+
+/*
+ * THE INT8 DEVICE COUNTS TOO. r514's 0.6B line left 1.4 s of "pack and
+ * upload" unaccounted and the 1.7B's nothing: the 0.6B's int8 mix tensors
+ * are staged on g->alt (charsiu_npu_add recurses into it), whose counters
+ * this did not print. Both devices' parts are summed now, and the alt
+ * device's share is named.
+ */
+void charsiu_npu_stage_report(const struct charsiu_npu *g, FILE *out)
+{
+	const struct charsiu_npu *a;
+	unsigned long bos;
+	double al, pa, co, cf, rg, ca;
+
+	if (!g)
+		return;
+	a = g->alt;
+	bos = g->st_bos + (a ? a->st_bos : 0);
+	al = g->st_alloc + (a ? a->st_alloc : 0);
+	pa = g->st_pack + (a ? a->st_pack : 0);
+	co = g->st_copy + (a ? a->st_copy : 0);
+	cf = g->st_coef + (a ? a->st_coef : 0);
+	rg = g->st_reg + (a ? a->st_reg : 0);
+	ca = g->st_cached + (a ? a->st_cached : 0);
+	fprintf(out, "charsiu: rk3576 pack and upload, by part: %lu buffer "
+		"objects in %.0f ms (%.2f ms each), packing %.0f ms, the weight "
+		"copy %.0f ms, coefficients %.0f ms, register streams %.0f ms, "
+		"from the packed cache %.0f ms (%lu slices, %lu written)%s\n",
+		bos, al / 1e3, bos ? al / 1e3 / (double)bos : 0.0,
+		pa / 1e3, co / 1e3, cf / 1e3, rg / 1e3, ca / 1e3,
+		pk.hits, pk.written, pk.missed ? ", it went out of step" : "");
+	if (a)
+		fprintf(out, "charsiu: of which the int8 device: %.0f ms in "
+			"charsiu_npu_add (%lu buffer objects)\n",
+			a->add_us / 1e3, a->st_bos);
+}
+
 /* One slice: rows [n0, n0+n) and columns [k0, k0+k) of t, writing region si. */
 static int add_slice(struct charsiu_npu *g, unsigned di,
 		     const struct npu_tensor *t,
@@ -3736,6 +4080,7 @@ static int add_slice(struct charsiu_npu *g, unsigned di,
 	charsiu_note("staging a slice", (unsigned long)n, (unsigned long)k);
 	int32_t *bias = NULL, *wsum = NULL;
 	int rc = -1;
+	double st0, st1;
 
 	memset(s, 0, sizeof(*s));
 	s->n0 = n0;
@@ -3769,6 +4114,7 @@ static int add_slice(struct charsiu_npu *g, unsigned di,
 	s->job.output_scale = 1.0f;
 	s->job.acc_out = 1;
 
+	st0 = now_us();
 	if (charsiu_bo_alloc(g->dev[di], charsiu_weight_bytes(&s->job.mm) + 4096, &s->wt) ||
 	    charsiu_bo_alloc(g->dev[di], charsiu_coef_bytes(&s->job.mm) + 4096, &s->coef) ||
 	    charsiu_bo_alloc(g->dev[di], 4096, &s->regcmd)) {
@@ -3793,6 +4139,9 @@ static int add_slice(struct charsiu_npu *g, unsigned di,
 		whine(g, "a buffer would not allocate", k, n);
 		goto out;
 	}
+	st1 = now_us();
+	g->st_alloc += st1 - st0;
+	g->st_bos += 3;
 
 	/*
 	 * Gather this slice's scales into the order the sum wants. Only a
@@ -3832,6 +4181,27 @@ static int add_slice(struct charsiu_npu *g, unsigned di,
 	 * shapes and five split counts.
 	 */
 	{
+		const unsigned char *pw, *pc;
+		size_t wb = charsiu_weight_bytes(&s->job.mm);
+		size_t cb = charsiu_coef_bytes(&s->job.mm);
+
+		if (pk_take(t, n0, n, k0, k, s->job.mm.wdtype, wb, cb,
+			    &pw, &pc)) {
+			st0 = now_us();
+			g->st_pack += st0 - st1;
+			charsiu_bo_prep(g->dev[di], &s->wt, 1000000000);
+			memcpy(s->wt.map, pw, wb);
+			charsiu_bo_fini(g->dev[di], &s->wt);
+			charsiu_bo_prep(g->dev[di], &s->coef, 1000000000);
+			memcpy(s->coef.map, pc, cb);
+			charsiu_bo_fini(g->dev[di], &s->coef);
+			st1 = now_us();
+			g->st_cached += st1 - st0;
+			st0 = st1;
+			goto regs;
+		}
+	}
+	{
 		struct wrows wr = { g, t, &s->job.mm, n0, k0, k };
 
 		memset(g->wpack, 0, charsiu_weight_bytes(&s->job.mm));
@@ -3849,9 +4219,13 @@ static int add_slice(struct charsiu_npu *g, unsigned di,
 	 * second a tensor, and int8 only escapes it because its layout is
 	 * nearly sequential. The copy afterwards is one sequential pass.
 	 */
+	st0 = now_us();
+	g->st_pack += st0 - st1;
 	charsiu_bo_prep(g->dev[di], &s->wt, 1000000000);
 	memcpy(s->wt.map, g->wpack, charsiu_weight_bytes(&s->job.mm));
 	charsiu_bo_fini(g->dev[di], &s->wt);
+	st1 = now_us();
+	g->st_copy += st1 - st0;
 
 	bias = calloc(n, sizeof(*bias));
 	wsum = calloc(n, sizeof(*wsum));
@@ -3873,10 +4247,17 @@ static int add_slice(struct charsiu_npu *g, unsigned di,
 	charsiu_build_coefs(&s->job, bias, wsum, s->coef.map);
 	charsiu_bo_fini(g->dev[di], &s->coef);
 	unsetenv("CHARSIU_NO_LIFT");
+	pk_put(t, n0, n, k0, k, s->job.mm.wdtype,
+	       g->wpack, charsiu_weight_bytes(&s->job.mm),
+	       s->coef.map, charsiu_coef_bytes(&s->job.mm));
+	st0 = now_us();
+	g->st_coef += st0 - st1;
 
+regs:
 	charsiu_bo_prep(g->dev[di], &s->regcmd, 1000000000);
 	s->nreg = (unsigned)charsiu_emit_job(&s->job, s->regcmd.map, 4096 / 8);
 	charsiu_bo_fini(g->dev[di], &s->regcmd);
+	g->st_reg += now_us() - st0;
 	if (!s->nreg) {
 		whine(g, "the register stream came back empty", k, n);
 		goto out;
@@ -4060,9 +4441,17 @@ int charsiu_npu_add(struct charsiu_npu *g, const struct npu_tensor *t)
 	 * go straight into y and the conversion at the end is skipped, which is
 	 * grouped int4 with the vector paths on.
 	 */
-	if (g->cpu_frac > 0.0 && w4_for(g, t) && !g->plain && tensor_grouped(g, t) &&
+	/*
+	 * THE OUTPUT HEAD HAS ITS OWN FRACTION, CHARSIU_NPU_CPU_FRAC_HEAD, for
+	 * a tensor wider than CPU_HEAD_N (the RK3588's split, r462: the head at
+	 * 0.2 added nothing there). Unset, it is CPU_FRAC, which is what this
+	 * did before it existed.
+	 */
+	double frac = t->n > CPU_HEAD_N ? g->cpu_frac_head : g->cpu_frac;
+
+	if (frac > 0.0 && w4_for(g, t) && !g->plain && tensor_grouped(g, t) &&
 	    t->n >= 64) {
-		unsigned keep = (unsigned)((double)t->n * (1.0 - g->cpu_frac));
+		unsigned keep = (unsigned)((double)t->n * (1.0 - frac));
 
 		keep &= ~15u;
 		if (keep < 16)
@@ -5441,10 +5830,14 @@ int charsiu_npu_matvec(struct charsiu_npu *g, int id,
 	if (e->cq && e->n_npu < (unsigned)e->t->n) {
 		double tc = now_us();
 
+		const struct npu_entry *es1[1] = { e };
+		float *ys1[1] = { y };
+
 		for (uint64_t i = 0; i < e->t->k; i++)
 			g->afscr[i] = charsiu_half_to_float(
 					charsiu_float_to_half(a->f[i]));
-		cpu_rows(e, g->afscr, y);
+		g->cpu_rows_done += cpu_rows_n(es1, ys1, 1, g->afscr);
+		g->cpu_calls++;
 		g->cpu_us += now_us() - tc;
 	}
 
@@ -11375,12 +11768,15 @@ int charsiu_npu_matvec_group(struct charsiu_npu *g, const int *ids, unsigned n,
 			for (uint64_t q = 0; q < e0->t->k; q++)
 				g->afscr[q] = charsiu_half_to_float(
 					charsiu_float_to_half(a->f[q]));
-			for (i = 0; i < n; i++) {
-				struct npu_entry *e = &g->ent[ids[i]];
+			{
+				const struct npu_entry *es[CPU_ROWS_MAXE];
 
-				if (e->cq && e->n_npu < (unsigned)e->t->n)
-					cpu_rows(e, g->afscr, ys[i]);
+				for (i = 0; i < n; i++)
+					es[i] = &g->ent[ids[i]];
+				g->cpu_rows_done += cpu_rows_n(es, ys, n,
+							       g->afscr);
 			}
+			g->cpu_calls++;
 			g->cpu_us += now_us() - tc;
 		}
 	}
