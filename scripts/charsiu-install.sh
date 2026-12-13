@@ -1361,9 +1361,9 @@ driver did not take it. The kernel log says why."
 # where a kernel with NPU support comes from, per chip
 #
 # THE RK3566/RK3568 IS IN NO KERNEL ANYONE SHIPS. Mainline rocket has no
-# RK356x compatible, and the chip needs three fixes in it besides (the
-# PC_DATA_AMOUNT scale of 1, the CMAC enable, a cap on the tasks in one job),
-# found on a TaishanPi 1M and not posted. They live, with the NPU node, the
+# RK356x compatible, and the chip needs fixes in it besides (the command
+# stream counted in single entries, task chaining, the job error and
+# completion paths), found on a TaishanPi 1M and not posted. They live, with the NPU node, the
 # dt binding and an OPP overlay, on one branch of the gahingwoo/build fork,
 # whose CI builds test kernels. Said plainly, with no offer to install
 # anything: nothing this installer can fetch drives that NPU. charsiu still
@@ -1377,8 +1377,7 @@ ArmSoM CM5, #11163 Radxa ROCK 4D)." ;;
 rk3588) KERNEL_NOTE="The RK3588 NPU driver (rocket) is mainline, and Armbian's edge kernel
 has it." ;;
 rk356x) KERNEL_NOTE="The RK3566/RK3568 NPU needs rocket with fixes that are not upstream,
-not posted and not in Armbian's kernel (the PC_DATA_AMOUNT scale, the
-CMAC enable, a cap on tasks per job), plus the NPU node. So far they
+not posted and not in Armbian's kernel, plus the NPU node. So far they
 are only on one branch, with test kernels built in CI there:
 
   $RK356X_BRANCH

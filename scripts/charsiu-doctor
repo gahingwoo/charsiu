@@ -186,8 +186,9 @@ hdr "the hardware"
 SOC=$(charsiu_soc)
 SOCNAME=$(charsiu_soc_label "${SOC:-}" 2>/dev/null || true)
 # THE RK3566/RK3568 NPU IS IN NO KERNEL BUT ONE BRANCH. Mainline rocket has no
-# RK356x support and the chip needs fixes in it that are not posted (the scale
-# of PC_DATA_AMOUNT, the CMAC enable, a cap on tasks a job); the NPU node and
+# RK356x support and the chip needs fixes in it that are not posted (the
+# command stream counted in single entries, task chaining, the job error and
+# completion paths); the NPU node and
 # the 200-700 MHz OPP overlay are on the same branch. Said wherever the fix
 # for a missing NPU would otherwise be "a kernel with rocket".
 RK356X_KERNEL="a kernel with rocket's RK356x fixes, so far only on the rk356x-npu-1m branch of github.com/gahingwoo/build (not posted, not in Armbian); charsiu runs on the CPU until then"
