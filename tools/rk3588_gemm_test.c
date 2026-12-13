@@ -39,6 +39,11 @@
  * its tiled shapes are M = 4 and 16 down the height, the layout
  * rocket-userspace runs. --no-slack drops the extra input bank.
  *
+ *   rk3588_gemm_test --rk356x [--i32] [K] [N]
+ *
+ * --rk356x runs the RK3566/RK3568 program (rk3588_mm.rk356x) on that NPU.
+ * The first timeout ends the run: no further job is submitted.
+ *
  *   rk3588_gemm_test --f16
  *
  * --f16 IS THE fp16 ARM (rk3588_mm.f16: fp16 in, fp32 out), at the shapes
@@ -67,6 +72,8 @@ static int g_i32;            /* --i32 */
 static int g_f16;            /* --f16 */
 static int g_f16_dead;       /* a timeout: no further submit */
 static unsigned g_slack = 1; /* --no-slack makes it 0; the int8 arm ignores it */
+static int g_rk356x;         /* --rk356x: the RK3566/RK3568 program, its device */
+static int g_dead;           /* a timeout: no further submit, the run stops */
 
 struct score {
 	unsigned exact, near, wrong, distinct;
@@ -234,6 +241,16 @@ static int score_i32(const struct rk3588_mm *mm, const void *raw, unsigned k,
 	}
 	rk3588_unpack_output_i32(mm, raw, C);
 	reference_i32(m, k, mm->n, A, B, 0, R);
+	/* CHARSIU_GEMM_RAWDUMP=FILE: the raw output buffer, then the reference */
+	if (getenv("CHARSIU_GEMM_RAWDUMP")) {
+		FILE *f = fopen(getenv("CHARSIU_GEMM_RAWDUMP"), "wb");
+
+		if (f) {
+			fwrite(raw, 1, rk3588_output_bytes(mm) + 32768, f);
+			fwrite(R, sizeof(*R), cells, f);
+			fclose(f);
+		}
+	}
 	s = compare_i32(C, R, cells);
 	ok = passes_i32(s, cells);
 	printf("%7u equal %6u wrong  %5u distinct  %s", s.exact, s.wrong, s.distinct,
@@ -266,9 +283,13 @@ static int run(struct charsiu_device *dev, unsigned w, unsigned h,
 		.w = w, .h = h, .k = k, .n = n,
 		.input_zp = 0x80, .weight_zp = 0x80, .output_zp = 0x80,
 		.input_scale = 1.0f, .weight_scale = 1.0f,
+		.rk356x = (unsigned)g_rk356x,
 	};
 	struct charsiu_bo in = { 0 }, wt = { 0 }, bs = { 0 }, ob = { 0 }, reg = { 0 };
 	unsigned m = w * h;
+
+	if (g_dead)
+		return -1;
 	uint8_t *A = NULL, *B = NULL, *Ap = NULL, *Bp = NULL;
 	uint8_t *C = malloc((size_t)m * n), *R = malloc((size_t)m * n);
 	uint8_t *X = malloc((size_t)m * n);
@@ -359,7 +380,8 @@ oom:
 		}
 	}
 	if (charsiu_bo_prep(dev, &ob, 2000000000)) {
-		printf("timed out waiting for the output\n");
+		printf("timed out waiting for the output; no further submit\n");
+		g_dead = 1;
 		goto out;
 	}
 	if (g_i32) {
@@ -442,6 +464,7 @@ static int run_tiled(struct charsiu_device *dev, unsigned w, unsigned h,
 		.w = w, .h = h, .k = k, .n = n,
 		.input_zp = 0x80, .weight_zp = 0x80, .output_zp = 0x80,
 		.input_scale = 1.0f, .weight_scale = 1.0f,
+		.rk356x = (unsigned)g_rk356x,
 	};
 	struct rk3588_tile tiles[MAX_TILES];
 	struct charsiu_task tasks[MAX_TILES];
@@ -556,7 +579,7 @@ static int run_tiled(struct charsiu_device *dev, unsigned w, unsigned h,
 				goto out;
 			}
 			if (charsiu_bo_prep(dev, &ob, 2000000000)) {
-				printf("timed out waiting for the output\n");
+				printf("timed out waiting for the output; no further submit\n"); g_dead = 1;
 				goto out;
 			}
 			if (rep >= 0)
@@ -629,8 +652,11 @@ static float h2f(uint16_t u)
 static int run_f16(struct charsiu_device *dev, unsigned h, unsigned k, unsigned n,
 		   const char *label)
 {
-	struct rk3588_mm mm = { .w = 1, .h = h, .k = k, .n = n, .f16 = 1 };
-	struct charsiu_bo in = { 0 }, wt = { 0 }, ob = { 0 }, reg = { 0 };
+	struct rk3588_mm mm = { .w = 1, .h = h, .k = k, .n = n, .f16 = 1,
+				.rk356x = (unsigned)g_rk356x };
+	struct charsiu_bo in = { 0 }, wt = { 0 }, ob = { 0 }, reg = { 0 }, bs = { 0 };
+	/* RK356x: fp16 out, rounded to fp16, so the tolerance is fp16's */
+	double tol = g_rk356x ? ldexp(1.0, -10) : ldexp(1.0, -18);
 	uint16_t *A = malloc((size_t)h * k * 2), *B = malloc((size_t)n * k * 2);
 	float *C = malloc((size_t)h * n * 4);
 	unsigned bad = 0, rbad = 0, eq32 = 0, cells = h * n;
@@ -651,13 +677,18 @@ static int run_f16(struct charsiu_device *dev, unsigned h, unsigned k, unsigned 
 	if (charsiu_bo_alloc(dev, rk3588_f16_input_bytes(&mm) + 4096, &in) ||
 	    charsiu_bo_alloc(dev, rk3588_f16_weight_bytes(&mm) + 4096, &wt) ||
 	    charsiu_bo_alloc(dev, rk3588_f16_output_bytes(&mm) + 32768, &ob) ||
-	    charsiu_bo_alloc(dev, REG_WORDS * 8, &reg)) {
+	    charsiu_bo_alloc(dev, REG_WORDS * 8, &reg) ||
+	    charsiu_bo_alloc(dev, 4096 + (size_t)n * 4, &bs)) {
 		printf("a buffer would not allocate\n");
 		goto out;
 	}
 	mm.input_addr = (uint32_t)in.dma_address;
 	mm.weight_addr = (uint32_t)wt.dma_address;
 	mm.output_addr = (uint32_t)ob.dma_address;
+	mm.bias_addr = (uint32_t)bs.dma_address;   /* RK356x: a zero bias, read */
+	charsiu_bo_prep(dev, &bs, 1000000000);
+	memset(bs.map, 0, bs.size);
+	charsiu_bo_fini(dev, &bs);
 	charsiu_bo_prep(dev, &in, 1000000000);
 	memset(in.map, 0, in.size);
 	rk3588_pack_input_f16(&mm, A, in.map);
@@ -679,10 +710,10 @@ static int run_f16(struct charsiu_device *dev, unsigned h, unsigned k, unsigned 
 		goto out;
 	}
 	{
-		uint32_t ins[2] = { in.handle, wt.handle };
+		uint32_t ins[3] = { in.handle, wt.handle, bs.handle };
 		uint32_t outs[1] = { ob.handle };
 
-		if (charsiu_submit(dev, &reg, (unsigned)nreg, ins, 2, outs, 1)) {
+		if (charsiu_submit(dev, &reg, (unsigned)nreg, ins, 3, outs, 1)) {
 			printf("the submit failed\n");
 			goto out;
 		}
@@ -692,7 +723,18 @@ static int run_f16(struct charsiu_device *dev, unsigned h, unsigned k, unsigned 
 		g_f16_dead = 1;
 		goto out;
 	}
-	rk3588_unpack_output_i32(&mm, ob.map, (int32_t *)C);
+	if (g_rk356x) {
+		uint16_t *H = malloc((size_t)h * n * 2);
+
+		if (H) {
+			rk356x_unpack_output_f16(&mm, ob.map, H);
+			for (size_t i = 0; i < (size_t)h * n; i++)
+				C[i] = h2f(H[i]);
+		}
+		free(H);
+	} else {
+		rk3588_unpack_output_i32(&mm, ob.map, (int32_t *)C);
+	}
 	charsiu_bo_fini(dev, &ob);
 	for (unsigned y = 0; y < h; y++)
 		for (unsigned o = 0; o < n; o++) {
@@ -709,11 +751,11 @@ static int run_f16(struct charsiu_device *dev, unsigned h, unsigned k, unsigned 
 				f32 += (float)a * (float)b;
 			}
 			e = fabs((double)got - want) / (mag > 0 ? mag : 1);
-			if (!(e <= ldexp(1.0, -18)))
+			if (!(e <= tol))
 				bad++;
 			if (e > worst || e != e)
 				worst = e;
-			if (!(fabs((double)got - rwant) <= ldexp(1.0, -18) * (rmag > 0 ? rmag : 1)))
+			if (!(fabs((double)got - rwant) <= tol * (rmag > 0 ? rmag : 1)))
 				rbad++;
 			eq32 += !memcmp(&got, &f32, sizeof(got));
 		}
@@ -726,6 +768,7 @@ out:
 	if (ob.handle) charsiu_bo_free(dev, &ob);
 	if (wt.handle) charsiu_bo_free(dev, &wt);
 	if (in.handle) charsiu_bo_free(dev, &in);
+	if (bs.handle) charsiu_bo_free(dev, &bs);
 	free(A); free(B); free(C);
 	return rc;
 }
@@ -740,7 +783,8 @@ static int f16_main(struct charsiu_device *dev)
 	};
 	int pass = 0, total = 0;
 
-	printf("RK3588 emitter, fp16 in, fp32 out (rocket-userspace's gen_matmul_fp16)\n\n");
+	printf(g_rk356x ? "RK356x emitter, fp16 in, fp16 out (the vendor's rk3566 fp16 convolution)\n\n"
+			: "RK3588 emitter, fp16 in, fp32 out (rocket-userspace's gen_matmul_fp16)\n\n");
 	printf("the control, M = 4, K = 128, N = 32:\n");
 	if (run_f16(dev, 4, 128, 32, "control") != 1) {
 		printf("\nTHE CONTROL DID NOT PASS; nothing below runs.\n");
@@ -750,7 +794,8 @@ static int f16_main(struct charsiu_device *dev)
 	printf("\nattention's shapes:\n");
 	for (unsigned i = 0; i < sizeof(ms) / sizeof(ms[0]); i++)
 		for (unsigned j = 0; j < sizeof(kn) / sizeof(kn[0]); j++) {
-			struct rk3588_mm t = { .w = 1, .h = ms[i], .k = kn[j][0], .n = kn[j][1], .f16 = 1 };
+			struct rk3588_mm t = { .w = 1, .h = ms[i], .k = kn[j][0], .n = kn[j][1], .f16 = 1,
+					       .rk356x = (unsigned)g_rk356x };
 
 			if (!rk3588_f16_fits(&t))
 				continue;
@@ -812,6 +857,8 @@ int main(int argc, char **argv)
 			g_f16 = 1;
 		else if (!strcmp(argv[i], "--no-slack"))
 			g_slack = 0;
+		else if (!strcmp(argv[i], "--rk356x"))
+			g_rk356x = 1;
 		else
 			argv[j++] = argv[i];
 	}
@@ -824,10 +871,17 @@ int main(int argc, char **argv)
 		return 0;
 	}
 	/* the reverse of charsiu_open's guard: only an rk3588 gets this stream */
-	dev = charsiu_open_rk3588(NULL);
+	dev = g_rk356x ? charsiu_open_rk356x(NULL) : charsiu_open_rk3588(NULL);
 	if (!dev) {
-		fprintf(stderr, "no RK3588 NPU: not an rk3588, or no accel node opened\n");
+		fprintf(stderr, "no %s NPU, or no accel node opened\n", g_rk356x ? "RK356x" : "RK3588");
 		return 1;
+	}
+	if (g_f16 && argc > 3) {
+		/* --f16 K N M: that one shape */
+		int rc = run_f16(dev, (unsigned)atoi(argv[3]), k, n, "shape") == 1 ? 0 : 1;
+
+		charsiu_close(dev);
+		return rc;
 	}
 	if (g_f16) {
 		int rc = f16_main(dev);
@@ -852,6 +906,10 @@ int main(int argc, char **argv)
 		return 2;
 	}
 
+	if (g_dead) {
+		charsiu_close(dev);
+		return 2;
+	}
 	printf("\nM on the height (w = 1):\n");
 	for (unsigned i = 0; i < sizeof(ms) / sizeof(ms[0]); i++, total++)
 		pass += run(dev, 1, ms[i], k, n, "height") == 1;
