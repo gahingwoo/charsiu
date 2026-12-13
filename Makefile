@@ -475,6 +475,22 @@ rk3588-decode4b-kit: $(BUILD)/charsiu_run.aarch64 $(BUILD)/dattn_bench.aarch64 $
 
 # the second probe (tools/rk3588_decode4b_probe2.sh): the split decode
 # attention and the pooled decode sums; only charsiu_run and the script
+# the gate for all-NPU decode attention (tools/rk3588_dattn_gate.sh): decode
+# against context, ppl past a prompt and chat quality on three Qwen3 sizes
+GATEKIT ?= $(HOME)/Desktop/charsiu-rk3588-kit-dattngate
+W4AB_KIT ?= $(HOME)/Desktop/charsiu-rk3588-kit-w4ab
+rk3588-dattngate-kit: $(BUILD)/charsiu_run.aarch64 $(BUILD)/charsiu_ppl.aarch64
+	rm -rf $(GATEKIT) && mkdir -p $(GATEKIT)
+	cp $(BUILD)/charsiu_run.aarch64 $(GATEKIT)/charsiu_run
+	cp $(BUILD)/charsiu_ppl.aarch64 $(GATEKIT)/charsiu_ppl
+	cp tests/chat_quality.sh tests/chat_quality.py tests/chat_quality.txt $(GATEKIT)/
+	cp $(W4AB_KIT)/Qwen3-0.6B-Q8_0.gguf.aclip $(W4AB_KIT)/Qwen3-1.7B-Q8_0.gguf.aclip $(GATEKIT)/
+	cp tools/rk3588_dattn_gate.sh $(GATEKIT)/run-dattn-gate.sh
+	chmod 755 $(GATEKIT)/run-dattn-gate.sh
+	cd $(GATEKIT) && sha256sum charsiu_run charsiu_ppl chat_quality.sh chat_quality.py \
+		chat_quality.txt Qwen3-0.6B-Q8_0.gguf.aclip Qwen3-1.7B-Q8_0.gguf.aclip \
+		run-dattn-gate.sh > SHA256SUMS
+
 # all-NPU decode attention with 1024-position blocks and the cache-line mirror
 # append (tools/rk3588_dattn_kb_probe.sh); only charsiu_run and the script
 DKBKIT ?= $(HOME)/Desktop/charsiu-rk3588-kit-dattnkb
@@ -971,7 +987,7 @@ clean:
 
 .PHONY: all board test clean rk3588-kit rk3588-w4-kit rk3588-w4ab-kit zoo-kit rk3588-q4b-kit \
 	rk3588-decode4b-kit rk3588-decode4b2-kit rk3588-prompt4b-kit \
-	rk3588-dattnkb-kit
+	rk3588-dattnkb-kit rk3588-dattngate-kit
 
 # THE POOL'S OWN PRICE, a dispatch with nothing in it. Named charsiu_run_pool*
 # on the board so the shared board's lock check sees it.
