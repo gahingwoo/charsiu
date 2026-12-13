@@ -23,7 +23,9 @@
 #      p512   base | spool0 (SUM_POOL=0, r508's serial sums) | fma (DATTN_FMA=1)
 #             | diag (W4DIAG=1)
 #      p3800  base | fma | kv3 | kv4 | kv5 (DATTN with 3, 4, 5 of the 8 kv
-#             heads on the NPU, from 1024 positions) | kv4fma | diag | diagkv4
+#             heads on the NPU, from 1024 positions) | kv8 (every head on the
+#             NPU: its device time is no longer hidden behind the CPU's
+#             heads) | kv4fma | diag | diagkv4
 #
 # base, spool0 and diag must print the same text hash (all three exact);
 # the DATTN and FMA arms may differ. A wait that times out turns the NPU off for
@@ -51,6 +53,7 @@ arm_env() { # ARM
 	kv3)    echo "$W4 CHARSIU_NPU3588_DATTN=1 CHARSIU_NPU3588_DATTN_KV=3" ;;
 	kv4)    echo "$W4 CHARSIU_NPU3588_DATTN=1 CHARSIU_NPU3588_DATTN_KV=4" ;;
 	kv5)    echo "$W4 CHARSIU_NPU3588_DATTN=1 CHARSIU_NPU3588_DATTN_KV=5" ;;
+	kv8)    echo "$W4 CHARSIU_NPU3588_DATTN=1 CHARSIU_NPU3588_DATTN_KV=8" ;;
 	kv4fma) echo "$W4 CHARSIU_NPU3588_DATTN=1 CHARSIU_NPU3588_DATTN_KV=4 CHARSIU_DATTN_FMA=1" ;;
 	diag)   echo "$W4 CHARSIU_NPU3588_W4DIAG=1" ;;
 	diagkv4) echo "$W4 CHARSIU_NPU3588_W4DIAG=1 CHARSIU_NPU3588_DATTN=1 CHARSIU_NPU3588_DATTN_KV=4" ;;
@@ -120,7 +123,7 @@ for rep in $(seq "$REPS"); do
 	for a in base spool0 fma diag; do
 		run "$a" p512 "D$rep-$a-p512"
 	done
-	for a in base fma kv3 kv4 kv5 kv4fma diag diagkv4; do
+	for a in base fma kv3 kv4 kv5 kv8 kv4fma diag diagkv4; do
 		run "$a" p3800 "D$rep-$a-p3800"
 	done
 	temps
