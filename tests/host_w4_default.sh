@@ -16,7 +16,7 @@
 # runs in make test.
 #
 # Hashes: charsiu_ppl long.txt -n 300 logits fnv64, the desk references the
-# board matched in r486 (tools/rk3588_w4_ab.sh, docs/w4a8-acc-notes.md), taken
+# board matched in r486 (tools/rk3588_w4_ab.sh, docs/rk3588-notes.md#board-results-and-the-default), taken
 # with CHARSIU_KV16=0 and CHARSIU_ATTN_PV_FMA=0, which the arms name, and
 # before the int8 activation's outlier split existed, so CHARSIU_NPU_ASPLIT=0
 # is named too: these hashes are the arithmetic the board matched, and the

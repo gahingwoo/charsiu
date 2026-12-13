@@ -446,7 +446,7 @@ zoo-kit:
 	cd $(ZOOKIT) && sha256sum run-zoo-sweep.sh chat_quality.sh chat_quality.py chat_quality.txt long.txt > SHA256SUMS
 
 # Qwen3-4B W4A8 (and w8a8 if it fits) on the TaishanPi 4M, for the
-# same-model table against open_rknpu2_lm_infer (docs/qwen3-4b-notes.md).
+# same-model table against open_rknpu2_lm_infer (docs/rk3588-notes.md#qwen3-4b-against-open_rknpu2_lm_infer).
 # The table, the two prompts and wiki.test.raw come from Q4B_DATA / WIKITEXT,
 # not from git.
 Q4BKIT ?= $(HOME)/Desktop/charsiu-rk3588-kit-q4b

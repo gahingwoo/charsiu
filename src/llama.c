@@ -4532,8 +4532,9 @@ static void aclip_auto(struct llama_model *m, const char *path)
  *
  * A model goes in only after a board ppl hash and a chat check on its own
  * file; plain RTN int4 without a table is 1.68x ppl on 0.6B
- * (docs/w4a8-acc-notes.md), so a model that is merely "Qwen3 at another
- * size" does not qualify, and neither does the Q4_0 file of the same model.
+ * (docs/rk3588-notes.md#w4a8-accuracy-and-the-step-tables), so a model
+ * that is merely "Qwen3 at another size" does not qualify, and neither does
+ * the Q4_0 file of the same model.
  * A caller's CHARSIU_NPU_INT8_LAYERS (even empty) always wins.
  */
 /*
@@ -4616,8 +4617,9 @@ const char *charsiu_r76_int8_default(const char *md5)
 /*
  * THE FIRST TWO LAYERS STAY EIGHT-BIT for a 4-bit gguf's int4: they carry a
  * large share of the quantisation damage for an eighth of the bytes or less
- * (docs/w4a8-acc-notes.md). Desk, charsiu_ppl_r88sim, wikitext-2 test,
- * 400 tokens, gemma-3-1b-it Q4_0 (whole-row groups for its K 1152 / 6912):
+ * (docs/rk3588-notes.md#self-made-step-tables). Desk, charsiu_ppl_r88sim,
+ * wikitext-2 test, 400 tokens, gemma-3-1b-it Q4_0 (whole-row groups for its
+ * K 1152 / 6912):
  * CPU 37.25, w8a8 39.35, W4A8 on its own table 50.90, with 0-1 in int8
  * 47.53 (the head in int8 as well: 45.41 for another 151 MB a token, not
  * taken), plain steps 104.24; the shipped form (short last groups, 0-1 in
