@@ -13,7 +13,8 @@
  * BY A TABLE. Off by default until a board round prices it
  * (tools/sched_ab.sh); every number to date was taken with the fixed splits.
  *
- * Three pieces, each with its own control, all exact in their output bits:
+ * Three pieces, all exact in their output bits; after r516 CHARSIU_SCHED=1
+ * means the chunks, the topology is on for everyone, the share is opt in:
  *
  *   TOPOLOGY (ON BY DEFAULT since r516, with or without CHARSIU_SCHED,
  *   because the pool's thread count is capped at the fast cluster's size;
@@ -44,8 +45,12 @@
  *   so it cannot move at run time, and r371 and r507 found it dead (sixteen
  *   times slower a row on one A72; at the DDR wall on the pool).
  *
- *   THE RK3588 CPU SHARE (CHARSIU_SCHED_SPLIT=0 is the control, and an
- *   explicit CHARSIU_NPU3588_CPU_FRAC wins over both): the CPU's channels of
+ *   THE RK3588 CPU SHARE (OPT IN: CHARSIU_SCHED_SPLIT=1 with CHARSIU_SCHED=1,
+ *   and an explicit CHARSIU_NPU3588_CPU_FRAC wins over both; r516 on the 4M
+ *   measured it 4.5% slower on Qwen3-1.7B decode, neutral on 0.6B, though
+ *   every share it kept beat no share in its own per call check -- the
+ *   call's wall time misses what the share costs the rest of the token).
+ *   The CPU's channels of
  *   a decode call are searched per call shape and per NPU core during the
  *   first decode tokens on one question -- when the CPU has finished its rows,
  *   is that core still running? -- then checked in rotating calls against one

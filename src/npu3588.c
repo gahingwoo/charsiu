@@ -552,7 +552,7 @@ struct npu3588 {
 	/* CHARSIU_NPU3588_FUSE: slabs given to the device by npu3588_flush and at a submit */
 	unsigned long slab_fini_flush, slab_fini_submit;
 	/*
-	 * CHARSIU_SCHED=1 (and CHARSIU_SCHED_SPLIT, default 1; an explicit
+	 * CHARSIU_SCHED=1 CHARSIU_SCHED_SPLIT=1 (opt in, see sched_open; an explicit
 	 * CHARSIU_NPU3588_CPU_FRAC wins): the CPU's share of a decode call is
 	 * no longer cpu_frac of every core's channels but what the call
 	 * shape's controller says, core by core; see src/sched.h and
@@ -1636,8 +1636,17 @@ static void sched_open(struct npu3588 *r)
 {
 	const char *sim = getenv("CHARSIU_SCHED_SIM_NPU");
 
+	/*
+	 * OPT IN, AND MEASURED TO STAY THAT WAY. r516 (TaishanPi 4M, three
+	 * reps): Qwen3-1.7B decode 128 tokens 6857-6924 ms against 6570-6602
+	 * with the fixed share (-4.5%), 0.6B neutral, prompts unchanged. The
+	 * check chose shares whose median call was 4-6% below no share's
+	 * (attn_q+k+v 112 vs 119 us) and the token was slower anyway: the
+	 * call's own wall time does not carry what the share costs the rest
+	 * of the token. CHARSIU_SCHED_SPLIT=1 runs it.
+	 */
 	r->sched = charsiu_env_flag("CHARSIU_SCHED", 0) &&
-		   charsiu_env_flag("CHARSIU_SCHED_SPLIT", 1) &&
+		   charsiu_env_flag("CHARSIU_SCHED_SPLIT", 0) &&
 		   !getenv("CHARSIU_NPU3588_CPU_FRAC");
 	/* the search asks a core whether it is done; the flag page is how */
 	if (r->sched && !r->flagwait) {
@@ -1681,7 +1690,7 @@ static void sched_open(struct npu3588 *r)
 	if (r->sched)
 		fprintf(stderr, "charsiu: sched: the CPU share of decode calls is searched per "
 			"call shape and core over the first tokens, then frozen "
-			"(CHARSIU_SCHED_SPLIT=0 or CHARSIU_NPU3588_CPU_FRAC for a fixed one)%s\n",
+			"(CHARSIU_SCHED_SPLIT=1; r516 measured it 4.5%% slower on 1.7B)%s\n",
 			r->sim_timed ? "; the simulator's cores are timed "
 			"(CHARSIU_SCHED_SIM_NPU)" : "");
 }

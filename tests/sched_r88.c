@@ -132,6 +132,7 @@ static int scenario(const char *label, const char *sim, int expect_none, int exp
 	unsigned sum[3] = { 0, 0, 0 };
 
 	setenv("CHARSIU_SCHED", "1", 1);
+	setenv("CHARSIU_SCHED_SPLIT", "1", 1);
 	setenv("CHARSIU_SCHED_SIM_NPU", sim, 1);
 	r = npu3588_open();
 	if (!r) {

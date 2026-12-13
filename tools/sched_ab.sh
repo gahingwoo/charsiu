@@ -7,15 +7,16 @@
 #
 #   sh sched_ab.sh MODELDIR [REPS] 2>&1 | tee sched.txt
 #
-# ARMS_OVERRIDE="fixed sched" runs a subset of the arms.
+# ARMS_OVERRIDE="fixed chunk" runs a subset of the arms.
 #
 # MODELDIR holds Qwen3-0.6B-Q8_0.gguf and Qwen3-1.7B-Q8_0.gguf (with their
 # .aclip tables beside them where the board has them: the runtime picks the
 # weights as the front door does). The kit directory (this script's) holds
 # charsiu_run (`make build/charsiu_run` on the desk), long.txt
 # (tests/corpus/long.txt) and, for p3400, longcat.txt (tools/kit-p128/).
-# REPS defaults to 3. Six arms x three workloads x two models is about
-# 36 runs a rep; ARMS_OVERRIDE and LONG=0 cut it down.
+# REPS defaults to 3. Five arms x three workloads x two models is 30
+# runs a rep (old8 at p3400 is ~3 min a run on the 3M); ARMS_OVERRIDE and
+# LONG=0 cut it down.
 #
 # The SoC comes from /proc/device-tree/compatible; every arm gets the front
 # door's NPU environment for it (scripts/charsiu-runner), named here:
@@ -23,24 +24,24 @@
 #   RK3576  CHARSIU_NPU=1 CHARSIU_NPU_QUANT=1 CHARSIU_NPU_W4V=1
 #           CHARSIU_NPU_KMAX=1024 CHARSIU_NPU_W4_GROUP=1024
 #           CHARSIU_NPU_MAXN=262144 CHARSIU_COEF_ELEMS=65536
-# plus CHARSIU_DIAG=1 (the one lines below are diag lines), -t 4 (but the
-# *8 arms), --spec 0, -c 2048 (4096 for p3400), no taskset. Arms, every one naming CHARSIU_SCHED:
-#   fixed   CHARSIU_SCHED=0: today (CPU_FRAC 0.35, 0.25 under W4; the pool's
-#           n / (4 threads) chunks; the fast cluster by equal max clock)
-#   sched   CHARSIU_SCHED=1: all three pieces
-#   chunk   CHARSIU_SCHED=1 CHARSIU_SCHED_SPLIT=0 CHARSIU_SCHED_TOPO=0:
-#           the guided, speed-scaled pool chunks alone
-#   split   CHARSIU_SCHED=1 CHARSIU_SCHED_CHUNK=0 CHARSIU_SCHED_TOPO=0:
-#           the searched CPU share alone (RK3588 only; the RK3576 has no
-#           runtime share, its CPU_FRAC is cut at the pack and r507 found it
-#           dead at the DDR wall)
-#   fixed8  fixed with -t 8 instead of -t 4
-#   sched8  sched with -t 8 instead of -t 4
-#           r510 (4M): -t 8 made 3842-token prompts 50-60% slower (0.6B 15.4
-#           -> 24.1-24.9 s, 4B 49.8 -> 77.8 s), almost all of it outside the
-#           long-prompt attention: pool threads on the A55s holding every
-#           other stage's barrier. sched8 asks whether chunks sized to each
-#           CPU's measured speed take that back; fixed8 is r510's arm.
+# plus CHARSIU_DIAG=1 (the one lines below are diag lines), -t 4 (but notd
+# and the *8 arms), --spec 0, -c 2048 (4096 for p3400), no taskset. Arms,
+# every one naming CHARSIU_SCHED:
+#   fixed   CHARSIU_SCHED=0: the pool's n / (4 threads) chunks
+#   chunk   CHARSIU_SCHED=1: guided chunks scaled by each CPU's measured
+#           speed (r516: prompts 1-2% faster on the 4M, decode equal; the
+#           candidate default). The CPU share search is opt in since r516
+#           (CHARSIU_SCHED_SPLIT=1, -4.5% on 1.7B decode) and not an arm.
+#   notd    fixed with no -t at all: the pool's own default, which is now
+#           the fast cluster's size (it was one thread a CPU)
+#   little8 fixed at -t 8 CHARSIU_POOL_LITTLE=1: eight threads on purpose,
+#           with the entered fan in (CHARSIU_POOL_JOIN, default on)
+#   old8    little8 with CHARSIU_POOL_JOIN=0: r516's -t 8 arm exactly
+#           (0.6B p3400 39-41 s at -t 4 -> 184-188 s; r510 on the 4M
+#           -50-60%). old8 against little8 is what the fan in fixed;
+#           little8 against fixed is what the little cores still cost.
+#   Every arm runs this build, so fixed already has the fast cluster cap
+#   and the entered fan in; old8 is the only arm with the old fan in.
 # Workloads, per model:
 #   dec   a short prompt, -n 128 --ignore-eos: decode tok/s
 #   p512  the first 2300 bytes of long.txt (about 512 Qwen3 tokens; the line
@@ -51,8 +52,8 @@
 #
 # One line a run:
 #   REP MODEL WORK ARM TEXT-SHA prompt N tok in T ms ... gen N tok in T ms, R tok/s
-# and, for the sched arms, what the scheduler chose (the frozen shares per
-# shape and core; the pool's measured speed per CPU). At the end, per model
+# and the scheduler's lines: the CPU classes found, the pool's measured
+# speed per CPU (chunk), a -t that was capped. At the end, per model
 # and workload, the text shas across every arm and rep: ONE value is the
 # claim (every adaptive choice is exact); two is a bug, and the run says so.
 #
@@ -81,11 +82,11 @@ if [ -z "${SOC:-}" ]; then
 fi
 if [ "${SOC:-}" = rk3588 ]; then
 	NPU="CHARSIU_NPU=1 CHARSIU_NPU_QUANT=1 CHARSIU_NPU3588_CORES=3"
-	ARMS="fixed sched chunk split fixed8 sched8"
+	ARMS="fixed chunk notd little8 old8"
 elif [ "${SOC:-}" = rk3576 ]; then
 	NPU="CHARSIU_NPU=1 CHARSIU_NPU_QUANT=1 CHARSIU_NPU_W4V=1 CHARSIU_NPU_KMAX=1024"
 	NPU="$NPU CHARSIU_NPU_W4_GROUP=1024 CHARSIU_NPU_MAXN=262144 CHARSIU_COEF_ELEMS=65536"
-	ARMS="fixed sched chunk fixed8 sched8"
+	ARMS="fixed chunk notd little8 old8"
 else
 	echo "neither an RK3588 nor an RK3576"; exit 2
 fi
@@ -93,10 +94,10 @@ ARMS=${ARMS_OVERRIDE:-$ARMS}
 
 arm_env() {
 	case $1 in
-	fixed|fixed8) echo "CHARSIU_SCHED=0" ;;
-	sched|sched8) echo "CHARSIU_SCHED=1" ;;
-	chunk) echo "CHARSIU_SCHED=1 CHARSIU_SCHED_SPLIT=0 CHARSIU_SCHED_TOPO=0" ;;
-	split) echo "CHARSIU_SCHED=1 CHARSIU_SCHED_CHUNK=0 CHARSIU_SCHED_TOPO=0" ;;
+	fixed|notd) echo "CHARSIU_SCHED=0" ;;
+	chunk) echo "CHARSIU_SCHED=1 CHARSIU_SCHED_SPLIT=0" ;;
+	little8) echo "CHARSIU_SCHED=0 CHARSIU_POOL_LITTLE=1 CHARSIU_POOL_JOIN=1" ;;
+	old8) echo "CHARSIU_SCHED=0 CHARSIU_POOL_LITTLE=1 CHARSIU_POOL_JOIN=0" ;;
 	esac
 }
 
@@ -134,8 +135,8 @@ for rep in $(seq "$REPS"); do
 		for w in $WORKS; do
 			for a in $ARMS; do
 				tag="$m-$w-$a-$rep"
-				t=4
-				case $a in *8) t=8 ;; esac
+				t="-t 4"
+				case $a in *8) t="-t 8" ;; notd) t="" ;; esac
 				case $w in
 				dec)  n=128; c=2048; p=$PDEC ;;
 				p512) n=16; c=2048; p=$P512 ;;
@@ -143,7 +144,7 @@ for rep in $(seq "$REPS"); do
 				esac
 				# shellcheck disable=SC2046
 				env $NPU CHARSIU_DIAG=1 $(arm_env $a) "$RUN" "$MD/$m.gguf" \
-					-n $n -c $c -t $t --spec 0 --ignore-eos -p "$p" \
+					-n $n -c $c $t --spec 0 --ignore-eos -p "$p" \
 					> "o-$tag.txt" 2> "e-$tag.txt"
 				dead "e-$tag.txt"
 				h=$(sed '/^\[load /,$d' "o-$tag.txt" | sha256sum | cut -c1-16)
@@ -151,7 +152,7 @@ for rep in $(seq "$REPS"); do
 					"o-$tag.txt" "e-$tag.txt" | sort -u | tr '\n' ' ')
 				echo "$rep $m $w $a $h $l"
 				echo "$m $w $h" >> shas.txt
-				grep -h 'sched: rk3588 CPU share in\|sched: pool speeds\|sched: CPUs' \
+				grep -h 'sched: rk3588 CPU share in\|sched: pool speeds\|charsiu: CPUs \|threads asked for' \
 					"e-$tag.txt" | sed 's/^charsiu: /    /'
 			done
 		done
