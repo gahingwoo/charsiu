@@ -95,6 +95,8 @@ charsiu $VERSION, an open LLM runtime for the RK3576 and RK3588 NPUs
   $SELF -p "..."              print mode; reads a pipe:  cat f | $SELF -p "sum up"
   $SELF --image FILE "..."    ask about a picture; needs a model that sees,
                               which "$SELF pull" marks as SEES PICTURES
+  $SELF --details "..."       also print the technical lines behind a short
+                              note (memory, weights); /details in a chat
 
   $SELF run MODEL [PROMPT]    use a particular model
   $SELF pull [NAME]           fetch one; no NAME opens the picker

@@ -19,6 +19,7 @@
  * ic = K, and never depthwise.
  */
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -437,6 +438,99 @@ int charsiu_diag(void)
 	int e = diag_env();
 
 	return e >= 0 ? e : diag_on;
+}
+
+/*
+ * THE TECHNICAL LINES OF THIS LOAD, kept so a person can ask for them after
+ * the short sentence they were shown instead (`/details` in a conversation).
+ * A fixed table, filled at load, a line once: charsiu_serve makes several
+ * states and each would say the same thing again. No pthread here (SRC links
+ * without it), so a spin on one int guards the table: the staging that may
+ * call this from a worker is not a hot path.
+ */
+#define DETAILS_MAX 64
+#define DETAILS_LEN 512
+static char details[DETAILS_MAX][DETAILS_LEN];
+static unsigned details_n;
+static int details_lock, details_chat;
+
+static void details_store(const char *fmt, va_list ap)
+{
+	char buf[DETAILS_LEN];
+	size_t l;
+
+	vsnprintf(buf, sizeof(buf), fmt, ap);
+	l = strlen(buf);
+	while (l && (buf[l - 1] == '\n' || buf[l - 1] == ' '))
+		buf[--l] = 0;
+	if (!l)
+		return;
+	while (__atomic_exchange_n(&details_lock, 1, __ATOMIC_ACQUIRE))
+		;
+	for (unsigned i = 0; i < details_n; i++)
+		if (!strcmp(details[i], buf))
+			goto out;
+	if (details_n < DETAILS_MAX)
+		memcpy(details[details_n++], buf, l + 1);
+out:
+	__atomic_store_n(&details_lock, 0, __ATOMIC_RELEASE);
+}
+
+void charsiu_details_add(const char *fmt, ...)
+{
+	va_list ap;
+
+	va_start(ap, fmt);
+	details_store(fmt, ap);
+	va_end(ap);
+}
+
+void charsiu_details_say(const char *fmt, ...)
+{
+	va_list ap;
+
+	va_start(ap, fmt);
+	details_store(fmt, ap);
+	va_end(ap);
+	va_start(ap, fmt);
+	vfprintf(stderr, fmt, ap);
+	va_end(ap);
+}
+
+unsigned charsiu_details_count(void)
+{
+	return __atomic_load_n(&details_n, __ATOMIC_ACQUIRE);
+}
+
+const char *charsiu_details_line(unsigned i)
+{
+	return i < charsiu_details_count() ? details[i] : NULL;
+}
+
+void charsiu_details_clear(void)
+{
+	while (__atomic_exchange_n(&details_lock, 1, __ATOMIC_ACQUIRE))
+		;
+	details_n = 0;
+	__atomic_store_n(&details_lock, 0, __ATOMIC_RELEASE);
+}
+
+/* --details, or CHARSIU_DETAILS=1: print them as they happen */
+int charsiu_details_on(void)
+{
+	const char *e = getenv("CHARSIU_DETAILS");
+
+	return e && *e && *e != '0';
+}
+
+void charsiu_details_chat(int on)
+{
+	details_chat = on;
+}
+
+int charsiu_details_in_chat(void)
+{
+	return details_chat;
 }
 
 /*

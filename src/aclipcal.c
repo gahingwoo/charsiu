@@ -166,13 +166,13 @@ void charsiu_aclip_selfcal(const char *model)
 	if (!charsiu_aclip_sealed_for(out, md5,
 				      (unsigned long long)sb.st_size)) {
 		setenv("CHARSIU_NPU_W4_ACLIP", out, 1);
-		fprintf(stderr, "charsiu: int4 steps from this model's own "
+		charsiu_details_say("charsiu: int4 steps from this model's own "
 			"calibration (%s); CHARSIU_NPU_W4_ACLIP=0 for the "
 			"plain ones\n", out);
 		return;
 	}
 	if (!charsiu_env_flag("CHARSIU_ACLIP_SELFCAL", 1)) {
-		fprintf(stderr, "charsiu: no int4 step table for this model "
+		charsiu_details_say("charsiu: no int4 step table for this model "
 			"and CHARSIU_ACLIP_SELFCAL=0: plain int4 steps, which "
 			"can loop in a chat\n");
 		return;
@@ -180,7 +180,7 @@ void charsiu_aclip_selfcal(const char *model)
 	/* a table is made at group and K slice 1024 and applies only there */
 	if ((grp && *grp && strcmp(grp, "1024")) ||
 	    (kmax && *kmax && strcmp(kmax, "1024"))) {
-		fprintf(stderr, "charsiu: no int4 step table for this model, "
+		charsiu_details_say("charsiu: no int4 step table for this model, "
 			"and one is made only for group and K slice 1024 "
 			"(this run: %s): plain int4 steps\n",
 			grp && *grp && strcmp(grp, "1024") ? grp : kmax);
@@ -198,7 +198,7 @@ void charsiu_aclip_selfcal(const char *model)
 	    !charsiu_aclip_sealed_for(out, md5,
 				      (unsigned long long)sb.st_size)) {
 		setenv("CHARSIU_NPU_W4_ACLIP", out, 1);
-		fprintf(stderr, "charsiu: int4 steps from this model's own "
+		charsiu_details_say("charsiu: int4 steps from this model's own "
 			"calibration, kept for every later load; "
 			"CHARSIU_NPU_W4_ACLIP=0 for the plain ones\n");
 		return;

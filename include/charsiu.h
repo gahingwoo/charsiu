@@ -549,6 +549,28 @@ int charsiu_m_axis_wide_for(int w4);
 void charsiu_diag_quiet(int on);
 int charsiu_diag(void);
 
+/*
+ * THE TECHNICAL LINES OF A LOAD, ON DEMAND. Where the runtime shows a person a
+ * short sentence instead of a technical line (the memory budget,
+ * src/membudget.c), the technical line is still recorded here, and so are the
+ * other lines that say why a load is the way it is (the weight width, the
+ * int4 steps, how many tensors reached the NPU). `/details` in a conversation
+ * prints them; --details (CHARSIU_DETAILS=1) prints them as they happen.
+ *
+ * charsiu_details_add records a line, charsiu_details_say records it and
+ * prints it to stderr unchanged. A trailing newline is not stored; a line
+ * already recorded is not recorded twice. charsiu_details_chat(1) is a
+ * conversation: the short sentences point at /details, not at --details.
+ */
+void charsiu_details_add(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void charsiu_details_say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+unsigned charsiu_details_count(void);
+const char *charsiu_details_line(unsigned i);
+void charsiu_details_clear(void);
+int charsiu_details_on(void);
+void charsiu_details_chat(int on);
+int charsiu_details_in_chat(void);
+
 
 
 /* ---- a complete, submittable stream --------------------------------------- */

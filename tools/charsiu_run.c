@@ -466,6 +466,10 @@ static void usage(void)
 "  --hold-secs N  after generating, stay alive N seconds with the model\n"
 "                 still mapped and the NPU still open, so an idle session\n"
 "                 can be measured from outside\n"
+"  --details     print the technical lines behind a short sentence (the\n"
+"                 memory plan when the model does not fit, the weight\n"
+"                 width, the int4 steps) as they happen; CHARSIU_DETAILS=1\n"
+"                 is the same. In a conversation /details shows them later\n"
 "  -q            do not echo the prompt\n");
 }
 
@@ -657,6 +661,8 @@ int main(int argc, char **argv)
 		else if (!strcmp(a, "--cache")) cache = "";
 		else if (!strcmp(a, "--cache-at")) cache = NEXT();
 		else if (!strcmp(a, "-q")) quiet = 1;
+		/* the technical lines the short sentences stand for */
+		else if (!strcmp(a, "--details")) setenv("CHARSIU_DETAILS", "1", 1);
 		else if (!strcmp(a, "--image")) image = NEXT();
 		else if (!strcmp(a, "--mmproj")) mmproj = NEXT();
 		/*
@@ -701,8 +707,11 @@ int main(int argc, char **argv)
 	 * BEFORE THE LOAD, because the thread pool pins and reports on its
 	 * way up and that happens inside it.
 	 */
-	if (interactive)
+	if (interactive) {
 		charsiu_diag_quiet(1);
+		/* a short sentence points at /details, not at --details */
+		charsiu_details_chat(1);
+	}
 
 	t0 = now_ms();
 	/*

@@ -5,7 +5,10 @@
  * board: the need of a plan, the order of the ladder (full, release, layers,
  * cpu), that the layer step takes the most layers that fit, and the three
  * environment knobs (CHARSIU_MEM_AVAIL_MB, CHARSIU_MEM_MARGIN_MB and the
- * CHARSIU_MEM_BUDGET=0 opt-out).
+ * CHARSIU_MEM_BUDGET=0 opt-out). And what a person is shown instead of the
+ * technical line: the sizes and their units, the context that would fit the
+ * whole model, the plain sentences, and the technical line kept for /details
+ * and printed only to whoever asked for it.
  *
  * The model is Phi-3.5-mini as the planner sees it on an RK3588 in w8a8 at
  * -c 2048, with the figures charsiu_run printed for it on the desk
@@ -15,6 +18,7 @@
  */
 #define _GNU_SOURCE
 #include <stdio.h>
+#include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -163,15 +167,306 @@ static void test_env(void)
 	unsetenv("CHARSIU_MEM_BUDGET");
 }
 
+
+static void sizes_is(uint64_t need, uint64_t room, const char *want)
+{
+	char got[96];
+
+	charsiu_mem_sizes(need, room, got, sizeof(got));
+	CHECK(!strcmp(got, want), "sizes %llu/%llu: \"%s\", want \"%s\"",
+	      (unsigned long long)need, (unsigned long long)room, got, want);
+}
+
+/* GB with one decimal from a gigabyte, MB below; need up, room down */
+static void test_sizes(void)
+{
+	/* the two lines the request quoted: 9554 of 6755, 4545 of 3256 */
+	sizes_is(9554 * MiB, 6755 * MiB, "needs 9.4 GB, 6.5 GB free");
+	sizes_is(4545 * MiB, 3256 * MiB, "needs 4.5 GB, 3.1 GB free");
+	/* one each side of a gigabyte: no "0.8 GB" */
+	sizes_is(2200 * MiB, 900 * MiB, "needs 2.2 GB, 900 MB free");
+	sizes_is(800 * MiB, 500 * MiB, "needs 800 MB, 500 MB free");
+	sizes_is(4545 * MiB, 0, "needs 4.5 GB, 0 MB free");
+	/* a need a hair over the room never prints as the same figure */
+	sizes_is(6800 * MiB + 1, 6800 * MiB - 1, "needs 6.7 GB, 6.6 GB free");
+	sizes_is(900 * MiB + 1, 900 * MiB - 1, "needs 901 MB, 899 MB free");
+	/* exactly a gigabyte is a gigabyte */
+	sizes_is(1024 * MiB, 1023 * MiB, "needs 1.0 GB, 1023 MB free");
+}
+
+/* phi3: 32 layers of 3072 KV floats, K and V, and 32 heads of scratch */
+#define PHI_PER_CTX (32ull * 3072 * 2 * 4 + 32 * 4)
+
+static uint64_t need_full_at(const struct charsiu_mem_in *in, unsigned c)
+{
+	struct charsiu_mem_in t = *in;
+
+	t.fixed = in->fixed - in->per_ctx * (in->n_ctx - c);
+	return charsiu_mem_need(&t, t.nunit, 0);
+}
+
+static void test_ctx_fit(void)
+{
+	struct charsiu_mem_in in;
+	uint64_t room;
+	unsigned c;
+
+	/* no per-token figure: no suggestion */
+	phi(&in, 9300);
+	CHECK(charsiu_mem_ctx_fit(&in, 0, 0) == 0, "per_ctx 0: no context");
+
+	/* 9300 MB: the weights leave room for 512 tokens and not 768 */
+	phi(&in, 9300);
+	in.n_ctx = 2048;
+	in.per_ctx = PHI_PER_CTX;
+	room = in.avail - in.margin;
+	c = charsiu_mem_ctx_fit(&in, 0, 0);
+	CHECK(c == 512, "9300 MB: context %u, want 512", c);
+	CHECK(need_full_at(&in, c) <= room, "512 fits");
+	CHECK(need_full_at(&in, c + 256) > room, "768 does not");
+
+	/* 10000 MB, the same check by arithmetic, a multiple of 256 */
+	phi(&in, 10000);
+	in.n_ctx = 2048;
+	in.per_ctx = PHI_PER_CTX;
+	room = in.avail - in.margin;
+	c = charsiu_mem_ctx_fit(&in, 0, 0);
+	CHECK(c && c % 256 == 0 && c < 2048, "10000 MB: context %u", c);
+	CHECK(need_full_at(&in, c) <= room, "%u fits", c);
+	CHECK(need_full_at(&in, c + 256) > room, "%u does not", c + 256);
+
+	/* the TSPI 4M, 7300 MB: the weights alone do not fit at any context */
+	phi(&in, 7300);
+	in.n_ctx = 2048;
+	in.per_ctx = PHI_PER_CTX;
+	CHECK(charsiu_mem_ctx_fit(&in, 0, 0) == 0, "7300 MB: no context fits");
+
+	/* 9000 MB: only about 290 tokens fit, too short to suggest */
+	phi(&in, 9000);
+	in.n_ctx = 2048;
+	in.per_ctx = PHI_PER_CTX;
+	CHECK(charsiu_mem_ctx_fit(&in, 0, 0) == 0, "9000 MB: under 512, none");
+
+	/* 16 GB: the full plan fits already, nothing smaller to suggest */
+	phi(&in, 16000);
+	in.n_ctx = 2048;
+	in.per_ctx = PHI_PER_CTX;
+	CHECK(charsiu_mem_ctx_fit(&in, 0, 0) == 0, "16 GB: fits, none");
+
+	/* an extra that grows with the context counts against it */
+	phi(&in, 10000);
+	in.n_ctx = 2048;
+	in.per_ctx = PHI_PER_CTX;
+	c = charsiu_mem_ctx_fit(&in, 0, 0);
+	CHECK(charsiu_mem_ctx_fit(&in, 2048ull * 393216, 393216) < c,
+	      "a mirror makes the context smaller");
+}
+
+static int has(const char *s, const char *what)
+{
+	return strstr(s, what) != NULL;
+}
+
+static int ascii(const char *s)
+{
+	for (; *s; s++)
+		if ((unsigned char)*s > 126 || (unsigned char)*s < 32)
+			return 0;
+	return 1;
+}
+
+static void test_plain(void)
+{
+	struct charsiu_mem_plan p;
+	char l1[512], l2[512];
+	unsigned n;
+
+	memset(&p, 0, sizeof(p));
+	p.need_full = 9554 * MiB;
+	p.need_cpu = 3000 * MiB;
+	p.room = 6755 * MiB;
+
+	/* the full plan, the mirror fitting: nothing to say */
+	p.mode = CHARSIU_MEM_FULL;
+	CHECK(charsiu_mem_plain(&p, 32, 0, 0, 0, l1, l2, sizeof(l1)) == 0 && !l1[0],
+	      "full: no line");
+	/* the mirror alone */
+	n = charsiu_mem_plain(&p, 32, 1, 0, 0, l1, l2, sizeof(l1));
+	CHECK(n == 1 && has(l1, "long prompts are slower") && !has(l1, "GB"),
+	      "full, mirror off: \"%s\"", l1);
+
+	/* release, one-shot, no context: one line ending with --details */
+	p.mode = CHARSIU_MEM_RELEASE;
+	p.release = 1;
+	n = charsiu_mem_plain(&p, 32, 0, 0, 0, l1, l2, sizeof(l1));
+	CHECK(n == 1 && !l2[0], "release: %u lines", n);
+	CHECK(!strcmp(l1, "charsiu: this model needs more memory than is free "
+		      "(needs 9.4 GB, 6.5 GB free), so it keeps one copy of its "
+		      "weights instead of two and runs a little slower. Run with "
+		      "--details to see why."), "release: \"%s\"", l1);
+	/* ... and in a conversation it points at /details */
+	charsiu_mem_plain(&p, 32, 0, 0, 1, l1, l2, sizeof(l1));
+	CHECK(has(l1, "/details shows why.") && !has(l1, "--details"),
+	      "release, chat: \"%s\"", l1);
+	/* the mirror too: still one line */
+	n = charsiu_mem_plain(&p, 32, 1, 0, 0, l1, l2, sizeof(l1));
+	CHECK(n == 1 && has(l1, "Long prompts are slower too."),
+	      "release + mirror: \"%s\"", l1);
+
+	/* layers, with a context that fits: two lines */
+	p.mode = CHARSIU_MEM_LAYERS;
+	p.units = 13;
+	n = charsiu_mem_plain(&p, 32, 0, 1024, 0, l1, l2, sizeof(l1));
+	CHECK(n == 2, "layers + context: %u lines", n);
+	CHECK(!strcmp(l1, "charsiu: this model is too big for the NPU here "
+		      "(needs 9.4 GB, 6.5 GB free): 12 of its 32 layers run on "
+		      "the NPU and the rest on the CPU, which is slower."),
+	      "layers: \"%s\"", l1);
+	CHECK(!strcmp(l2, "charsiu: With -c 1024 it would all fit on the NPU. "
+		      "Run with --details to see why."), "layers ctx: \"%s\"", l2);
+	charsiu_mem_plain(&p, 32, 0, 1024, 1, l1, l2, sizeof(l1));
+	CHECK(!strcmp(l2, "charsiu: With /set context 1024 it would all fit on "
+		      "the NPU. /details shows why."), "layers ctx, chat: \"%s\"", l2);
+	/* the head alone */
+	p.units = 1;
+	charsiu_mem_plain(&p, 32, 0, 0, 0, l1, l2, sizeof(l1));
+	CHECK(has(l1, "only its output layer runs on the NPU") &&
+	      has(l1, "much slower"), "head alone: \"%s\"", l1);
+
+	/* the CPU: the second request line, in the plain form */
+	p.mode = CHARSIU_MEM_CPU;
+	p.units = 0;
+	p.need_full = 4545 * MiB;
+	p.room = 3256 * MiB;
+	p.need_cpu = 4396 * MiB;
+	n = charsiu_mem_plain(&p, 28, 0, 0, 0, l1, l2, sizeof(l1));
+	CHECK(n == 1 && !strcmp(l1, "charsiu: this model is too big for the NPU "
+		      "here (needs 4.5 GB, 3.1 GB free), so it runs on the CPU, "
+		      "which is much slower, and it may run out of memory even "
+		      "there. Run with --details to see why."), "cpu: \"%s\"", l1);
+	p.need_cpu = 2000 * MiB;
+	charsiu_mem_plain(&p, 28, 0, 0, 0, l1, l2, sizeof(l1));
+	CHECK(!has(l1, "run out of memory"), "cpu that fits: \"%s\"", l1);
+	CHECK(ascii(l1) && ascii(l2), "plain lines are ASCII");
+
+	charsiu_mem_plain_floor(300 * MiB, 0, l1, sizeof(l1));
+	CHECK(!strcmp(l1, "charsiu: memory ran low while loading (300 MB free), "
+		      "so the rest of the model stays on the CPU, which is "
+		      "slower. Run with --details to see why."), "floor: \"%s\"", l1);
+	charsiu_mem_plain_floor(300 * MiB, 1, l1, sizeof(l1));
+	CHECK(has(l1, "/details shows why."), "floor, chat: \"%s\"", l1);
+}
+
+/* what charsiu_mem_say wrote to stderr, with the switches as they are */
+static void say_captured(const struct charsiu_mem_in *in,
+			 const struct charsiu_mem_plan *p, char *out, size_t max)
+{
+	char path[] = "/tmp/mem_budget.XXXXXX";
+	int fd = mkstemp(path), keep = dup(2);
+	ssize_t n;
+
+	fflush(stderr);
+	dup2(fd, 2);
+	charsiu_mem_say(in, p, 32, "int8 w8a8 at -c 2048 (rk3588)");
+	fflush(stderr);
+	dup2(keep, 2);
+	close(keep);
+	lseek(fd, 0, SEEK_SET);
+	n = read(fd, out, max - 1);
+	out[n > 0 ? n : 0] = 0;
+	close(fd);
+	unlink(path);
+}
+
+/*
+ * THE TECHNICAL LINE IS KEPT, word for word, and printed only to whoever asked:
+ * the running commentary is off here (CHARSIU_DIAG=0, what a conversation and
+ * a front-door question have), so nothing prints until --details.
+ */
+static void test_details(void)
+{
+	struct charsiu_mem_in in;
+	struct charsiu_mem_plan p;
+	char got[1024];
+	const char *line;
+	unsigned n0;
+	/* the request's first example, at this model's figures */
+	const char *want = "charsiu: memory: int8 w8a8 at -c 2048 (rk3588) needs "
+		"9753 MB with a host copy of every weight and 7300 MB is "
+		"available (6844 after the margin): the host copies are dropped "
+		"after staging (6199 MB)";
+
+	unsetenv("CHARSIU_DETAILS");
+	unsetenv("CHARSIU_MEM_VERBOSE");
+	CHECK(!charsiu_diag(), "CHARSIU_DIAG=0 is in force");
+	CHECK(!charsiu_mem_technical(), "nobody asked for the technical line");
+	charsiu_details_clear();
+
+	phi(&in, 7300);
+	charsiu_mem_plan(&in, &p);
+	say_captured(&in, &p, got, sizeof(got));
+	CHECK(!got[0], "quiet: the technical line is not printed (\"%s\")", got);
+	CHECK(charsiu_details_count() == 1, "it is recorded: %u",
+	      charsiu_details_count());
+	line = charsiu_details_line(0);
+	CHECK(line && !strncmp(line, want, strlen(want)) &&
+	      has(line, "CHARSIU_MEM_BUDGET=0 to keep them") && !has(line, "\n"),
+	      "recorded: \"%s\"", line ? line : "(none)");
+
+	/* the same line again is not a second line */
+	say_captured(&in, &p, got, sizeof(got));
+	CHECK(charsiu_details_count() == 1, "recorded once: %u",
+	      charsiu_details_count());
+
+	/* --details: printed as well, the same text plus its newline */
+	setenv("CHARSIU_DETAILS", "1", 1);
+	CHECK(charsiu_mem_technical(), "CHARSIU_DETAILS=1 asks for it");
+	say_captured(&in, &p, got, sizeof(got));
+	CHECK(line && !strncmp(got, line, strlen(line)) &&
+	      !strcmp(got + strlen(line), "\n"), "--details prints: \"%s\"", got);
+	unsetenv("CHARSIU_DETAILS");
+
+	/* the full plan records its line and prints nothing */
+	phi(&in, 16000);
+	charsiu_mem_plan(&in, &p);
+	n0 = charsiu_details_count();
+	say_captured(&in, &p, got, sizeof(got));
+	CHECK(!got[0], "full: nothing printed");
+	CHECK(charsiu_details_count() == n0 + 1 &&
+	      has(charsiu_details_line(n0), "all on the NPU"), "full: recorded");
+	/* still nothing printed with --details off and the commentary off,
+	 * and with --details on the full plan stays quiet too */
+	setenv("CHARSIU_DETAILS", "1", 1);
+	say_captured(&in, &p, got, sizeof(got));
+	CHECK(!got[0], "full, --details: nothing printed (\"%s\")", got);
+	unsetenv("CHARSIU_DETAILS");
+
+	/* charsiu_details_say records and prints; add only records */
+	charsiu_details_clear();
+	charsiu_details_add("charsiu: one %d\n", 1);
+	charsiu_details_add("charsiu: one 1");
+	CHECK(charsiu_details_count() == 1 &&
+	      !strcmp(charsiu_details_line(0), "charsiu: one 1"),
+	      "add: trailing newline dropped, once");
+	CHECK(charsiu_details_line(1) == NULL, "past the end is NULL");
+	charsiu_details_clear();
+}
+
 int main(void)
 {
+	/* the commentary off, as a conversation has it, before anything reads it */
+	setenv("CHARSIU_DIAG", "0", 1);
 	test_need();
 	test_ladder();
 	test_env();
+	test_sizes();
+	test_ctx_fit();
+	test_plain();
+	test_details();
 	if (fails) {
 		fprintf(stderr, "mem_budget: %d failed\n", fails);
 		return 1;
 	}
-	printf("mem_budget: need, ladder and knobs as specified\n");
+	printf("mem_budget: need, ladder, knobs, plain lines and details as specified\n");
 	return 0;
 }

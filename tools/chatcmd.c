@@ -15,6 +15,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "chatcmd.h"
+#include "charsiu.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -50,6 +51,8 @@ static const struct cmd cmds[] = {
 				  "shows them", 1, 0, 0 },
 	{ "/stats",  "",          "speed of the last reply, context used",
 	  0, 0, 0 },
+	{ "/details", "",         "the technical lines of this load: memory, "
+				  "weights, NPU", 0, 0, 0 },
 	{ "/save",   "[FILE]",    "write this conversation to a file", 1, 0, 0 },
 	{ "/load",   "FILE",      "carry on a saved conversation", 2, 0, 0 },
 	{ "/bye",    "",          "leave (also /quit, /exit)", 0, 0, 0 },
@@ -769,6 +772,25 @@ static void cmd_stats(const struct chat *c)
 	       (double)*c->top_p, th && *th ? th : "default");
 }
 
+/*
+ * THE LINES THE SHORT SENTENCES STAND FOR, recorded at load (charsiu.h,
+ * charsiu_details_add): the memory plan, the weight width and steps, how many
+ * tensors reached the NPU. A model that loaded with nothing to explain on the
+ * CPU has none, and says so.
+ */
+static void cmd_details(void)
+{
+	unsigned n = charsiu_details_count();
+
+	if (!n) {
+		printf("[no technical lines were recorded for this load]\n");
+		return;
+	}
+	printf("Technical details of this load:\n");
+	for (unsigned i = 0; i < n; i++)
+		printf("  %s\n", charsiu_details_line(i));
+}
+
 static void show_settings(const struct chat *c)
 {
 	printf("  temp     %g%s\n", (double)*c->temp,
@@ -974,6 +996,10 @@ int chat_command(struct chat *c, char *line, size_t linesz)
 	}
 	if (!strcmp(k->name, "/stats")) {
 		cmd_stats(c);
+		return CHAT_DONE;
+	}
+	if (!strcmp(k->name, "/details")) {
+		cmd_details();
 		return CHAT_DONE;
 	}
 	if (!strcmp(k->name, "/set")) {

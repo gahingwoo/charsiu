@@ -2958,7 +2958,7 @@ int npu_osplit_on(void)
 void npu_osplit_off(const char *why)
 {
 	if (npu_osplit_on())
-		fprintf(stderr, "charsiu: int8 activation outliers stay in the one "
+		charsiu_details_say("charsiu: int8 activation outliers stay in the one "
 			"scale (no float half): %s\n", why);
 	osplit_v = 0;
 }

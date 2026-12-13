@@ -14,7 +14,8 @@ not the bytes that happened to be written.
 
 Part two runs BUILD_DIR/charsiu_run on a model, on the CPU: a conversation
 driven through the menu, /stats, /save, /clear, /load, /retry, /model, a
-reply stopped with Ctrl-C, and the terminal checked after. It needs a gguf:
+reply stopped with Ctrl-C, and the terminal checked after; then the same
+model said not to fit the NPU, its plain sentence and /details. It needs a gguf:
 --model FILE, CHARSIU_TEST_MODEL, or the desk's Qwen3-0.6B. Without one it
 says SKIPPED on its own line rather than passing quietly.
 
@@ -379,6 +380,19 @@ def part_one(build, show):
     check("GOT [/help]" in p.raw.decode() and
           "Commands (type / to see them" in p.screen.history(),
           "a second Enter runs /help", p.screen)
+    check("/details" in p.screen.history(), "/help lists /details", p.screen)
+
+    # /details with nothing behind it says so
+    n_cmd = p.raw.count(b"CMD 1")
+    p.send("/det")
+    check(any(l.startswith("> /details") for l in p.screen.lines()),
+          "'/det' offers /details in the menu", p.screen)
+    p.send("\r")
+    p.send("\r")
+    p.wait_for("no technical lines were recorded", 10)
+    check(p.raw.count(b"CMD 1") > n_cmd,
+          "/details with no model loaded: nothing recorded, said so",
+          p.screen)
 
     # Esc closes the menu, and erases it
     p.send("/s")
@@ -707,6 +721,51 @@ def part_two(build, model, show=False):
 
 
 # ---------------------------------------------------------------------------
+# part two and a half: a model too big for the NPU, said plainly, /details
+# ---------------------------------------------------------------------------
+
+def part_details(build, model):
+    """
+    The memory budget on the desk: CHARSIU_MEM_AVAIL_MB stands in for
+    MemAvailable and the planner sends the model to the CPU before any device
+    is opened, so CHARSIU_NPU=1 runs here. A conversation sees the plain
+    sentence and not the technical line; /details prints the technical line.
+    """
+    run = os.path.join(build, "charsiu_run")
+    env = term_env(CHARSIU_NPU="1", CHARSIU_NPU_QUANT="1", CHARSIU_SOC="rk3576",
+                   CHARSIU_MEM_AVAIL_MB="1500", CHARSIU_THREADS="3")
+    for k in ("CHARSIU_DIAG", "CHARSIU_DETAILS", "CHARSIU_MEM_VERBOSE"):
+        env.pop(k, None)
+    print("charsiu_run on %s, 1500 MB said to be free, -c 4096 (CPU)"
+          % os.path.basename(model))
+    p = Pty([run, model, "-i", "-n", "4", "-c", "4096", "-t", "3"], 80, 24, env)
+    p.wait_for("> ", 180)
+    p.settle()
+    # the raw stream, not the screen: an 80 column wrap splits words
+    hist = p.raw.decode("utf-8", "replace")
+    flat = hist
+    check("too big for the NPU here" in flat and "/details shows why" in flat,
+          "the load says it plainly and points at /details", p.screen)
+    check("With /set context" in flat,
+          "... and offers a context that would fit, as a chat command",
+          p.screen)
+    check("charsiu: memory: " not in hist and "MB is available" not in hist,
+          "the technical line is not shown", p.screen)
+    p.send("/details\r")
+    p.wait_for("Technical details of this load", 20)
+    p.settle()
+    flat = p.raw[p.sent_at:].decode("utf-8", "replace")
+    check("charsiu: memory: " in flat and "(rk3576)" in flat and
+          "CHARSIU_MEM_BUDGET=0" in flat,
+          "/details prints the memory plan's technical line", p.screen)
+    p.send("/bye\r")
+    st = p.finish(30)
+    check(os.WIFEXITED(st) and os.WEXITSTATUS(st) == 0 and p.cooked(),
+          "/bye leaves cleanly")
+    p.close()
+
+
+# ---------------------------------------------------------------------------
 # part three: /image on a model that sees
 # ---------------------------------------------------------------------------
 
@@ -763,6 +822,7 @@ def main():
         print("slash_menu: part two SKIPPED (--no-model)")
     elif model and os.path.exists(model):
         part_two(build, model, show)
+        part_details(build, model)
     else:
         print("slash_menu: part two SKIPPED, no model "
               "(CHARSIU_TEST_MODEL=FILE runs it)")

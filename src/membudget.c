@@ -46,9 +46,14 @@
  * in for MemAvailable and CHARSIU_MEM_MARGIN_MB for the margin (tests, and a
  * board that wants a different reserve). CHARSIU_MEM_VERBOSE=1 prints the
  * breakdown and the live counters.
+ *
+ * A person who did not ask for the technical line gets one plain sentence
+ * (charsiu_mem_plain) and, when a smaller context would fit the whole model,
+ * that context; the technical line is recorded for /details and --details.
  */
 #define _GNU_SOURCE
 #include <inttypes.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -182,25 +187,56 @@ const char *charsiu_mem_mode_name(int mode)
 }
 
 /*
- * THE ONE LINE. Nothing for a plan that changes nothing, unless asked; every
- * other plan says what it chose, the bytes it needs against the bytes there
- * are, and the knob that turns it off.
+ * WHO SEES WHICH LINE. The technical line below is for a board log and for
+ * whoever asked: the running commentary (charsiu_diag(), on for a one-shot
+ * charsiu_run, which is what every board script runs), --details
+ * (CHARSIU_DETAILS=1) or CHARSIU_MEM_VERBOSE=1. Anyone else -- a
+ * conversation, a question through the front door -- gets one plain sentence
+ * from charsiu_mem_plain, and the technical line is recorded for /details.
+ */
+int charsiu_mem_technical(void)
+{
+	return charsiu_diag() || charsiu_details_on() ||
+	       charsiu_env_flag("CHARSIU_MEM_VERBOSE", 0);
+}
+
+/* record a technical line, and print it to whoever sees those */
+void charsiu_mem_tell(const char *fmt, ...)
+{
+	char buf[640];
+	va_list ap;
+
+	va_start(ap, fmt);
+	vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+	charsiu_details_add("%s", buf);
+	if (charsiu_mem_technical())
+		fputs(buf, stderr);
+}
+
+/*
+ * THE ONE LINE. Nothing printed for a plan that changes nothing, unless asked;
+ * every other plan says what it chose, the bytes it needs against the bytes
+ * there are, and the knob that turns it off. Recorded either way.
  */
 void charsiu_mem_say(const struct charsiu_mem_in *in, const struct charsiu_mem_plan *p,
 		     unsigned n_layer, const char *what)
 {
 	double full = p->need_full / MB, room = p->room / MB, need = p->need / MB;
 	double avail = in->avail / MB;
+	char buf[640];
 
 	switch (p->mode) {
 	case CHARSIU_MEM_FULL:
+		snprintf(buf, sizeof(buf), "charsiu: memory: %s needs %.0f MB, "
+			 "%.0f MB available (%.0f after the margin): all on the "
+			 "NPU\n", what, full, avail, room);
+		charsiu_details_add("%s", buf);
 		if (charsiu_env_flag("CHARSIU_MEM_VERBOSE", 0))
-			fprintf(stderr, "charsiu: memory: %s needs %.0f MB, %.0f MB "
-				"available (%.0f after the margin): all on the NPU\n",
-				what, full, avail, room);
+			fputs(buf, stderr);
 		return;
 	case CHARSIU_MEM_RELEASE:
-		fprintf(stderr, "charsiu: memory: %s needs %.0f MB with a host copy "
+		charsiu_mem_tell("charsiu: memory: %s needs %.0f MB with a host copy "
 			"of every weight and %.0f MB is available (%.0f after the "
 			"margin): the host copies are dropped after staging (%.0f MB)%s; "
 			"CHARSIU_MEM_BUDGET=0 to keep them\n",
@@ -216,7 +252,7 @@ void charsiu_mem_say(const struct charsiu_mem_in *in, const struct charsiu_mem_p
 			snprintf(which, sizeof(which), "and layers 0-%u", layers - 1);
 		else
 			snprintf(which, sizeof(which), "alone");
-		fprintf(stderr, "charsiu: memory: %s needs %.0f MB on the NPU and "
+		charsiu_mem_tell("charsiu: memory: %s needs %.0f MB on the NPU and "
 			"%.0f MB is available (%.0f after the margin): the output head "
 			"%s of %u on the NPU, the other %u layers on the CPU "
 			"(%.0f MB)%s; CHARSIU_MEM_BUDGET=0 to stage it all\n",
@@ -225,7 +261,7 @@ void charsiu_mem_say(const struct charsiu_mem_in *in, const struct charsiu_mem_p
 		return;
 	}
 	case CHARSIU_MEM_CPU:
-		fprintf(stderr, "charsiu: memory: %s needs %.0f MB on the NPU and "
+		charsiu_mem_tell("charsiu: memory: %s needs %.0f MB on the NPU and "
 			"%.0f MB is available (%.0f after the margin); not even one "
 			"layer fits beside the rest, so it runs on the CPU (%.0f MB%s); "
 			"CHARSIU_MEM_BUDGET=0 to try the NPU anyway\n",
@@ -233,6 +269,148 @@ void charsiu_mem_say(const struct charsiu_mem_in *in, const struct charsiu_mem_p
 			p->need_cpu > p->room ? ", which does not fit either" : "");
 		return;
 	}
+}
+
+/*
+ * TWO SIZES A PERSON CAN READ: "needs 9.4 GB, 6.5 GB free". Each in GB with
+ * one decimal from a gigabyte up and in MB below one ("needs 2.2 GB, 740 MB
+ * free", never "0.7 GB"). The need is rounded UP and the room DOWN, so a need
+ * larger than the room never prints as "needs 6.6 GB, 6.6 GB free", which
+ * reads as if it fits. "free" is what the plan may use: MemAvailable less the
+ * margin kept for the system.
+ */
+static void one_size(uint64_t b, int up, char *out, size_t max)
+{
+	int gb = b >= (1ull << 30);
+	uint64_t unit = gb ? 1ull << 30 : 1ull << 20;
+	uint64_t x = gb ? b * 10 : b;   /* tenths of a GB, or MB */
+	uint64_t q = up ? (x + unit - 1) / unit : x / unit;
+
+	if (gb)
+		snprintf(out, max, "%llu.%llu GB", (unsigned long long)(q / 10),
+			 (unsigned long long)(q % 10));
+	else
+		snprintf(out, max, "%llu MB", (unsigned long long)q);
+}
+
+void charsiu_mem_sizes(uint64_t need, uint64_t room, char *out, size_t max)
+{
+	char a[32], b[32];
+
+	one_size(need, 1, a, sizeof(a));
+	one_size(room, 0, b, sizeof(b));
+	snprintf(out, max, "needs %s, %s free", a, b);
+}
+
+/*
+ * THE CONTEXT AT WHICH THE WHOLE MODEL WOULD FIT ON THE NPU (the full plan),
+ * with `extra` more bytes at this context that grow by `extra_per` a token
+ * (the attention mirror, for the line that refuses it). in->per_ctx is what
+ * one token of context adds to in->fixed: the KV cache and the scratch. The
+ * answer is rounded down to a multiple of 256, and 0 means no suggestion:
+ * nothing smaller fits, or only a context under 512, too short for a chat to
+ * be worth suggesting.
+ */
+unsigned charsiu_mem_ctx_fit(const struct charsiu_mem_in *in, uint64_t extra,
+			     uint64_t extra_per)
+{
+	uint64_t room = in->avail > in->margin ? in->avail - in->margin : 0;
+	uint64_t full = charsiu_mem_need(in, in->nunit, 0) + extra;
+	uint64_t per = in->per_ctx + extra_per;
+	uint64_t ctx_part, base, c;
+
+	if (!per || !in->n_ctx)
+		return 0;
+	ctx_part = per * in->n_ctx;
+	if (ctx_part > full)
+		return 0;
+	base = full - ctx_part;
+	if (base >= room)
+		return 0;
+	c = (room - base) / per;
+	c &= ~255ull;
+	if (c < 512 || c >= in->n_ctx)
+		return 0;
+	return (unsigned)c;
+}
+
+static const char *details_hint(int chat)
+{
+	return chat ? "/details shows why." : "Run with --details to see why.";
+}
+
+/*
+ * THE PLAIN SENTENCE, for whoever does not see the technical line: what
+ * happened, in sizes a person reads, and what it costs them. At most two
+ * lines: the event, and a context that would fit when one would. The last
+ * line says how to see the technical one. Returns the number of lines, 0 for
+ * a plan that changes nothing (the full plan, the mirror fitting).
+ */
+unsigned charsiu_mem_plain(const struct charsiu_mem_plan *p, unsigned n_layer,
+			   int mirror_off, unsigned ctx_fit, int chat,
+			   char *l1, char *l2, size_t max)
+{
+	char sz[64], ev[400], fit[160];
+	const char *also = "";
+
+	l1[0] = l2[0] = 0;
+	charsiu_mem_sizes(p->need_full, p->room, sz, sizeof(sz));
+	if (mirror_off && p->mode != CHARSIU_MEM_FULL)
+		also = " Long prompts are slower too.";
+	switch (p->mode) {
+	case CHARSIU_MEM_FULL:
+		if (!mirror_off)
+			return 0;
+		snprintf(ev, sizeof(ev), "charsiu: there is not enough free "
+			 "memory for the long-prompt attention buffer, so long "
+			 "prompts are slower.");
+		break;
+	case CHARSIU_MEM_RELEASE:
+		snprintf(ev, sizeof(ev), "charsiu: this model needs more memory "
+			 "than is free (%s), so it keeps one copy of its weights "
+			 "instead of two and runs a little slower.%s", sz, also);
+		break;
+	case CHARSIU_MEM_LAYERS: {
+		unsigned layers = p->units ? p->units - 1 : 0;
+
+		if (layers)
+			snprintf(ev, sizeof(ev), "charsiu: this model is too big "
+				 "for the NPU here (%s): %u of its %u layers run "
+				 "on the NPU and the rest on the CPU, which is "
+				 "slower.%s", sz, layers, n_layer, also);
+		else
+			snprintf(ev, sizeof(ev), "charsiu: this model is too big "
+				 "for the NPU here (%s): only its output layer "
+				 "runs on the NPU and the rest on the CPU, which "
+				 "is much slower.%s", sz, also);
+		break;
+	}
+	case CHARSIU_MEM_CPU:
+	default:
+		snprintf(ev, sizeof(ev), "charsiu: this model is too big for the "
+			 "NPU here (%s), so it runs on the CPU, which is much "
+			 "slower%s.", sz, p->need_cpu > p->room
+			 ? ", and it may run out of memory even there" : "");
+		break;
+	}
+	if (!ctx_fit) {
+		snprintf(l1, max, "%s %s", ev, details_hint(chat));
+		return 1;
+	}
+	snprintf(fit, sizeof(fit), chat ? "With /set context %u it would all "
+		 "fit on the NPU." : "With -c %u it would all fit on the NPU.",
+		 ctx_fit);
+	snprintf(l1, max, "%s", ev);
+	snprintf(l2, max, "charsiu: %s %s", fit, details_hint(chat));
+	return 2;
+}
+
+/* the backstop's sentence: staging stopped under the floor */
+void charsiu_mem_plain_floor(uint64_t avail, int chat, char *out, size_t max)
+{
+	snprintf(out, max, "charsiu: memory ran low while loading (%.0f MB "
+		 "free), so the rest of the model stays on the CPU, which is "
+		 "slower. %s", avail / MB, details_hint(chat));
 }
 
 static void status_line(const char *key, char *out, size_t max)

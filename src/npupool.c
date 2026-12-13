@@ -179,12 +179,19 @@ const struct npu_tensor *charsiu_pool_get(struct charsiu_npu_pool *p,
 
 		if (avail && avail < p->mem_floor) {
 			p->mem_stopped = 1;
-			fprintf(stderr, "charsiu: memory: %llu MB available, under the "
+			charsiu_mem_tell("charsiu: memory: %llu MB available, under the "
 				"%llu MB floor, at %s: nothing more is staged and the "
 				"rest stays on the CPU (CHARSIU_MEM_BUDGET=0 to stage "
 				"anyway)\n",
 				(unsigned long long)(avail >> 20),
 				(unsigned long long)(p->mem_floor >> 20), w->name);
+			if (!charsiu_mem_technical()) {
+				char l[512];
+
+				charsiu_mem_plain_floor(avail,
+					charsiu_details_in_chat(), l, sizeof(l));
+				fprintf(stderr, "%s\n", l);
+			}
 		}
 	}
 	if (p->mem_stopped) {

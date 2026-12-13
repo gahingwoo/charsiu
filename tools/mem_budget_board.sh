@@ -33,6 +33,9 @@ else
 fi
 DEF="$DEF CHARSIU_NPU_KMAX=1024 CHARSIU_NPU_W4_GROUP=1024 CHARSIU_NPU_MAXN=262144"
 DEF="$DEF CHARSIU_COEF_ELEMS=65536 CHARSIU_CPUS=4-7 CHARSIU_DIAG=0 CHARSIU_MEM_VERBOSE=1"
+# the technical memory lines; with CHARSIU_DIAG=0 a run prints the plain
+# sentence instead, and this script reads the technical one
+DEF="$DEF CHARSIU_DETAILS=1"
 
 # /proc/vmstat, not dmesg: dmesg_restrict=1 on these boards makes an
 # unprivileged dmesg print nothing, which would read as zero kills

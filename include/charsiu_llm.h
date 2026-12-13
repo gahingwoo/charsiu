@@ -346,6 +346,9 @@ struct charsiu_mem_in {
 	int can_release;
 	unsigned nunit;
 	const struct charsiu_mem_unit *unit;
+	/* for the context that would fit (charsiu_mem_ctx_fit), 0 for none */
+	unsigned n_ctx;       /* the context `fixed` was priced at */
+	uint64_t per_ctx;     /* bytes of `fixed` one token of context adds */
 };
 
 enum { CHARSIU_MEM_FULL, CHARSIU_MEM_RELEASE, CHARSIU_MEM_LAYERS, CHARSIU_MEM_CPU };
@@ -366,6 +369,16 @@ const char *charsiu_mem_mode_name(int mode);
 void charsiu_mem_say(const struct charsiu_mem_in *in, const struct charsiu_mem_plan *p,
 		     unsigned n_layer, const char *what);
 void charsiu_mem_report(const char *when);
+/* who sees the technical lines, and the plain sentences everyone else sees */
+int charsiu_mem_technical(void);
+void charsiu_mem_tell(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void charsiu_mem_sizes(uint64_t need, uint64_t room, char *out, size_t max);
+unsigned charsiu_mem_ctx_fit(const struct charsiu_mem_in *in, uint64_t extra,
+			     uint64_t extra_per);
+unsigned charsiu_mem_plain(const struct charsiu_mem_plan *p, unsigned n_layer,
+			   int mirror_off, unsigned ctx_fit, int chat,
+			   char *l1, char *l2, size_t max);
+void charsiu_mem_plain_floor(uint64_t avail, int chat, char *out, size_t max);
 /* tensors CHARSIU_W4_FILE supplied, and (in *missed) the ones it did not */
 unsigned npu_w4file_count(unsigned *missed);
 /* tensors this process read back from the weight cache instead of building */

@@ -3387,6 +3387,9 @@ static void r88_stage_all(struct llama_state *s)
 	dq = charsiu_pool_stage_ms - q0;
 	dt = now_ms() - t0;
 	charsiu_pool_stage_ms += dt - dq;
+	charsiu_details_add("charsiu: rk3588 NPU staged at load: %u of %u tensors "
+			    "packed%s", on, seen, s->pool.refused_mem
+			    ? " (the memory plan kept the rest on the CPU)" : "");
 	if (charsiu_diag())
 		fprintf(stderr, "charsiu: rk3588 NPU staged at load: %u of %u tensors packed "
 			"in %.0f ms (quantise %.0f, pack %.0f); CHARSIU_NPU3588_EAGER=0 "
@@ -3456,6 +3459,9 @@ static void rk3576_stage_all(struct llama_state *s)
 	 * part worth porting. Timers only; nothing staged changes.
 	 */
 	dt = now_ms() - t0;
+	charsiu_details_add("charsiu: rk3576 NPU staged: %u tensors%s", s->pool.n,
+			    s->pool.refused_mem
+			    ? " (the memory plan kept the rest on the CPU)" : "");
 	if (charsiu_diag())
 		fprintf(stderr, "charsiu: rk3576 NPU staged: %.0f ms (quantise "
 			"%.0f, pack and upload %.0f, prewarm %.0f, the rest "
@@ -4488,7 +4494,7 @@ static void aclip_auto(struct llama_model *m, const char *path)
 
 		if (mix) {
 			setenv("CHARSIU_NPU_INT8_LAYERS", mix, 1);
-			fprintf(stderr, "charsiu: int4 steps chosen by "
+			charsiu_details_say("charsiu: int4 steps chosen by "
 				"calibration (%s), eight bits on %s; "
 				"CHARSIU_NPU_INT8_LAYERS= for all int4, "
 				"CHARSIU_NPU_W4_ACLIP=0 for the plain steps\n",
@@ -4496,7 +4502,7 @@ static void aclip_auto(struct llama_model *m, const char *path)
 			return;
 		}
 	}
-	fprintf(stderr, "charsiu: int4 steps chosen by calibration (%s); "
+	charsiu_details_say("charsiu: int4 steps chosen by calibration (%s); "
 		"CHARSIU_NPU_W4_ACLIP=0 for the plain ones\n", sib);
 }
 
@@ -4719,10 +4725,10 @@ static void r88_weights_auto(const char *path)
 		return;
 	if (!p.w4) {
 		if (getenv("CHARSIU_NPU3588_W4"))
-			fprintf(stderr, "charsiu: rk3588 int8 weights (w8a8): "
+			charsiu_details_say("charsiu: rk3588 int8 weights (w8a8): "
 				"%s\n", p.why);
 		else
-			fprintf(stderr, "charsiu: rk3588 int8 weights (w8a8): "
+			charsiu_details_say("charsiu: rk3588 int8 weights (w8a8): "
 				"%s; CHARSIU_NPU3588_W4=1 for int4\n", p.why);
 		return;
 	}
@@ -4736,10 +4742,10 @@ static void r88_weights_auto(const char *path)
 	if (p.int8_layers)
 		setenv("CHARSIU_NPU_INT8_LAYERS", p.int8_layers, 1);
 	if (!p.forced)
-		fprintf(stderr, "charsiu: rk3588 int4 weights (W4A8) with the "
+		charsiu_details_say("charsiu: rk3588 int4 weights (W4A8) with the "
 			"step table; CHARSIU_NPU3588_W4=0 for int8\n");
 	else
-		fprintf(stderr, "charsiu: rk3588 int4 weights (W4A8), %s, %s\n",
+		charsiu_details_say("charsiu: rk3588 int4 weights (W4A8), %s, %s\n",
 			p.why, p.table ? "with the step table"
 				       : "without a step table for this file");
 }
@@ -5674,6 +5680,12 @@ static unsigned mem_inputs(const struct llama_model *m, int n_ctx, int r88,
 	/* per-core input, output and register buffers */
 	in->npu_fixed = 64ull << 20;
 	*mirror = kvn * 2 * sizeof(uint16_t);
+	/* what one token of context adds to `fixed`: KV (and its fp16 copy)
+	 * and the attention scratch, for the context that would fit */
+	in->n_ctx = (unsigned)n_ctx;
+	in->per_ctx = (uint64_t)m->n_layer * m->n_head_kv * m->head_dim *
+		      (2 * sizeof(float) + (kv16_on() ? 2 * sizeof(uint16_t) : 0))
+		    + (uint64_t)m->n_head * sizeof(float);
 	in->nunit = m->n_layer + 1;
 	in->unit = u;
 	return in->nunit;
@@ -5692,6 +5704,31 @@ static void selfcal_once(const struct llama_model *m)
 }
 
 /*
+ * THE PLAIN SENTENCE (src/membudget.c), for whoever does not see the technical
+ * lines: a conversation, a question through the front door. The context that
+ * would fit the whole model is offered only when the weights moved; the
+ * mirror alone (all the weights on the NPU) gets no context.
+ */
+static void mem_plain(const struct charsiu_mem_in *in,
+		      const struct charsiu_mem_plan *p, unsigned n_layer,
+		      int mirror_off)
+{
+	char l1[512], l2[512];
+	unsigned n, fit = 0;
+
+	if (charsiu_mem_technical())
+		return;
+	if (p->mode != CHARSIU_MEM_FULL)
+		fit = charsiu_mem_ctx_fit(in, 0, 0);
+	n = charsiu_mem_plain(p, n_layer, mirror_off, fit,
+			      charsiu_details_in_chat(), l1, l2, sizeof(l1));
+	if (n)
+		fprintf(stderr, "%s\n", l1);
+	if (n > 1)
+		fprintf(stderr, "%s\n", l2);
+}
+
+/*
  * Before anything is quantised or staged: what fits, and the one line that
  * says so. Returns 1 when the plan is the CPU alone. Also where the int4
  * self-calibration runs, so a model that cannot run on the NPU is not
@@ -5707,7 +5744,7 @@ static int mem_budget(struct llama_state *s)
 	uint64_t mirror, left, host_dropped = 0;
 	const char *cf = getenv("CHARSIU_NPU3588_CPU_FRAC");
 	char what[160];
-	int cpu = 0;
+	int cpu = 0, mirror_off = 0;
 
 	if (!charsiu_mem_budget_on()) {
 		selfcal_once(m);
@@ -5756,8 +5793,9 @@ static int mem_budget(struct llama_state *s)
 		     : (npu_weight_bits("blk.0.ffn_down.weight") == 4 ? "int4" : "int8"),
 		 s->n_ctx, r88 ? "rk3588" : "rk3576");
 	charsiu_mem_say(&in, &p, m->n_layer, what);
-	if (charsiu_env_flag("CHARSIU_MEM_VERBOSE", 0)) {
+	{
 		uint64_t dev = 0, host = 0, keep = 0, gg = 0;
+		char line[640];
 
 		host = host_dropped;
 		for (unsigned i = 0; i < in.nunit; i++) {
@@ -5766,7 +5804,7 @@ static int mem_budget(struct llama_state *s)
 			keep += u[i].keep;
 			gg += u[i].gguf;
 		}
-		fprintf(stderr, "charsiu: memory plan %s: device %.0f MB, host codes "
+		snprintf(line, sizeof(line), "charsiu: memory plan %s: device %.0f MB, host codes "
 			"%.0f MB%s, host scales %.0f MB, gguf of the projections %.0f MB, "
 			"fixed %.0f MB (KV and scratch), NPU buffers %.0f MB, attention "
 			"mirror %.0f MB; avail %.0f MB, margin %.0f MB; need %.0f MB "
@@ -5776,6 +5814,10 @@ static int mem_budget(struct llama_state *s)
 			in.npu_fixed / 1048576.0, mirror / 1048576.0,
 			in.avail / 1048576.0, in.margin / 1048576.0, p.need / 1048576.0,
 			p.need_full / 1048576.0, p.need_cpu / 1048576.0, p.units, in.nunit);
+		/* recorded for /details always, printed when asked for */
+		charsiu_details_add("%s", line);
+		if (charsiu_env_flag("CHARSIU_MEM_VERBOSE", 0))
+			fputs(line, stderr);
 	}
 	switch (p.mode) {
 	case CHARSIU_MEM_CPU:
@@ -5784,10 +5826,11 @@ static int mem_budget(struct llama_state *s)
 		s->pool.lim_layers = 0;
 		s->pool.lim_head = 0;
 		if (m->selfcal[0]) {
-			fprintf(stderr, "charsiu: no int4 calibration either: "
+			charsiu_mem_tell("charsiu: no int4 calibration either: "
 				"the NPU path does not fit\n");
 			((struct llama_model *)m)->selfcal[0] = '\0';
 		}
+		mem_plain(&in, &p, m->n_layer, 0);
 		free(u);
 		return cpu;
 	case CHARSIU_MEM_LAYERS:
@@ -5819,18 +5862,25 @@ static int mem_budget(struct llama_state *s)
 	if (mirror > left) {
 		if (r88 && !getenv("CHARSIU_NPU3588_LATTN")) {
 			setenv("CHARSIU_NPU3588_LATTN", "0", 1);
-			fprintf(stderr, "charsiu: memory: the long-prompt attention "
+			charsiu_mem_tell("charsiu: memory: the long-prompt attention "
 				"mirror (%.0f MB at -c %d) does not fit beside the "
 				"weights; long prompts' attention stays on the CPU\n",
 				mirror / 1048576.0, s->n_ctx);
+			mirror_off = 1;
 		} else if (!r88 && !getenv("CHARSIU_ATTN_NPU_MB")) {
 			char buf[32];
 
 			snprintf(buf, sizeof(buf), "%llu",
 				 (unsigned long long)(left >> 20));
 			setenv("CHARSIU_ATTN_NPU_MB", buf, 1);
+			/* not printed, as before: recorded for /details */
+			charsiu_details_add("charsiu: memory: the fp16 attention "
+				"mirror (%.0f MB at -c %d) is held to the %s MB left "
+				"beside the weights (CHARSIU_ATTN_NPU_MB)",
+				mirror / 1048576.0, s->n_ctx, buf);
 		}
 	}
+	mem_plain(&in, &p, m->n_layer, mirror_off);
 	free(u);
 	selfcal_once(m);
 	return 0;
