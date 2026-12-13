@@ -91,6 +91,8 @@ kr=$(uname -r)
 # 1. a stock kernel's dtb: no NPU node at all
 r="$T/i66"; machine "$r" rk3566
 o=$(inst "$r" --no-build --no-model --no-demo)
+# a rehearsal that stopped early fails every line below: show why, once
+case "$o" in *"This board: RK3566"*) ;; *) printf '%s\n' "$o" | head -40 | sed 's/^/    | /' ;; esac
 has "$o" "This board: RK3566" install-nonode
 has "$o" "Mainline has none for the RK3566/RK3568 yet" install-nonode
 has "$o" "needs rocket with fixes that are not upstream" install-nonode
