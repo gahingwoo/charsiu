@@ -475,6 +475,16 @@ rk3588-decode4b-kit: $(BUILD)/charsiu_run.aarch64 $(BUILD)/dattn_bench.aarch64 $
 
 # the second probe (tools/rk3588_decode4b_probe2.sh): the split decode
 # attention and the pooled decode sums; only charsiu_run and the script
+# all-NPU decode attention with 1024-position blocks and the cache-line mirror
+# append (tools/rk3588_dattn_kb_probe.sh); only charsiu_run and the script
+DKBKIT ?= $(HOME)/Desktop/charsiu-rk3588-kit-dattnkb
+rk3588-dattnkb-kit: $(BUILD)/charsiu_run.aarch64
+	rm -rf $(DKBKIT) && mkdir -p $(DKBKIT)
+	cp $(BUILD)/charsiu_run.aarch64 $(DKBKIT)/charsiu_run
+	cp tools/rk3588_dattn_kb_probe.sh $(DKBKIT)/run-dattn-kb.sh
+	chmod 755 $(DKBKIT)/run-dattn-kb.sh
+	cd $(DKBKIT) && sha256sum charsiu_run run-dattn-kb.sh > SHA256SUMS
+
 # the Qwen3-4B prompt probe (tools/rk3588_prompt4b_probe.sh): int4 jobs past
 # 128 rows on the silicon, then the prompt at 128 tokens a job and with the
 # long-prompt NPU attention from 512 and 256 positions
@@ -960,7 +970,8 @@ clean:
 	rm -rf $(BUILD)
 
 .PHONY: all board test clean rk3588-kit rk3588-w4-kit rk3588-w4ab-kit zoo-kit rk3588-q4b-kit \
-	rk3588-decode4b-kit rk3588-decode4b2-kit rk3588-prompt4b-kit
+	rk3588-decode4b-kit rk3588-decode4b2-kit rk3588-prompt4b-kit \
+	rk3588-dattnkb-kit
 
 # THE POOL'S OWN PRICE, a dispatch with nothing in it. Named charsiu_run_pool*
 # on the board so the shared board's lock check sees it.
