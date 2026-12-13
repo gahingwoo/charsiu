@@ -703,6 +703,17 @@ static int score_i8f16(const struct rk3588_mm *mm, const void *raw,
 		goto out;
 	}
 	rk356x_unpack_output_f16(mm, raw, C);
+	/* CHARSIU_GEMM_RAWDUMP=FILE: the raw output buffer, then the int32 reference */
+	if (getenv("CHARSIU_GEMM_RAWDUMP")) {
+		FILE *f = fopen(getenv("CHARSIU_GEMM_RAWDUMP"), "wb");
+
+		reference_i32(m, mm->k, mm->n, A, B, 0, R);
+		if (f) {
+			fwrite(raw, 1, rk3588_output_bytes(mm) + 32768, f);
+			fwrite(R, sizeof(*R), cells, f);
+			fclose(f);
+		}
+	}
 	for (int pass = 0; pass < 2; pass++) {
 		reference_i32(m, mm->k, mm->n, A, B, (unsigned)pass, R);
 		for (size_t i = 0; i < cells; i++) {
