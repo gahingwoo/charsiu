@@ -48,8 +48,8 @@
  *
  * --i8f16 IS THE int8 PROGRAM WITH AN fp16 OUTPUT (rk356x_out_f16): DPU
  * DATA_FORMAT out precision fp16 with int8 in and proc, the word the vendor
- * puts on its int8 -> fp16 convert task, here on the convolution itself.
- * NOT KNOWN TO WORK. Operands are in [-8, 7] (CHARSIU_I8F16_WIDE=1: all of
+ * uses on its int8 convolutions with fp16 output. The K=256 control is
+ * exact on a TaishanPi 1M (r542). Operands are in [-8, 7] (CHARSIU_I8F16_WIDE=1: all of
  * int8); a cell passes when |got - acc * 2^-shift| <= 2^-10 |acc * 2^-shift|
  * + 1 (fp16 rounding, plus one unit for an integer shift ahead of the
  * conversion), the shift CHARSIU_I8F16_SHIFT (default 0). The rotated-B

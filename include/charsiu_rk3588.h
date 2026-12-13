@@ -172,12 +172,13 @@ struct rk3588_mm {
 
 	/*
 	 * rk356x_out_f16: the int8 program with a 16-bit float output (DPU
-	 * DATA_FORMAT out precision fp16, in and proc int8), the vendor's
-	 * int8 -> fp16 convert task's precision word on a convolution. The
-	 * accumulator goes through OUT_CVT (offset 0, scale 1, shift
-	 * rk356x_out_shift) and comes out in the fp16 program's layout
-	 * (rk356x_unpack_output_f16). NOT KNOWN TO WORK: a board probe
-	 * (rk3588_gemm_test --rk356x --i8f16) asks.
+	 * DATA_FORMAT out precision fp16, in and proc int8), the vendor
+	 * rk3566 compiler's int8-convolution fp16-out words: BS core
+	 * bypassed (so no bias), BS_OW_CFG SIZE_E 3, SURFACE_ADD four
+	 * surfaces. The accumulator goes through OUT_CVT (offset 0, scale 1,
+	 * shift rk356x_out_shift) and comes out in the fp16 program's layout
+	 * (rk356x_unpack_output_f16). The K=256 control is exact on a
+	 * TaishanPi 1M (r542); other shapes not yet run.
 	 */
 	unsigned rk356x_out_f16, rk356x_out_shift;
 };
