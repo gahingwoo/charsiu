@@ -896,6 +896,7 @@ struct charsiu_npu {
 	/* charsiu_npu_matmul_group: calls taken, their members, calls that
 	 * returned -1 and left the members to the per-tensor path */
 	unsigned long bgroup_n, bgroup_members, bgroup_fell;
+	unsigned long bgroup_mixed;   /* refused: on the int8 device (r533) */
 	double balloc_us;	/* the output BO allocation, inside prep */
 	unsigned balloc_n;
 	double bprewarm_us;	/* the same, done at staging by charsiu_npu_prewarm */
@@ -2830,6 +2831,10 @@ void charsiu_npu_close(struct charsiu_npu *g)
 		fprintf(stderr, "charsiu: grouped batches: %lu calls of %lu"
 			" members, %lu fell back to one tensor a call\n",
 			g->bgroup_n, g->bgroup_members, g->bgroup_fell);
+	if (g->bgroup_mixed)
+		fprintf(stderr, "charsiu: %lu grouped batches ran as one tensor a "
+			"call on the int8 device "
+			"(CHARSIU_NPU_GROUP_MIX, r528/r533)\n", g->bgroup_mixed);
 	/* THE POSITIVE TELL for the small-m bank, under the stage clock only:
 	 * zero swaps on a run that verified means every call shared one bank */
 	if (charsiu_env_flag("CHARSIU_STAGES", 0) && small_m())
@@ -11348,6 +11353,44 @@ out:
 	return rc;
 }
 
+/*
+ * NOT A GROUP ON THE INT8 DEVICE (r528, r533).
+ *
+ * TaishanPi 3M, Qwen3-0.6B Q8_0 with its default int8 mix (0-6:ffn_down,
+ * 14-27:attn on the int8 device g->alt): with the group call, a prompt
+ * past one chunk came out wrong -- charsiu_ppl --batch over 320 tokens in
+ * chunks of 160 read ppl 1766.78 (fnv64 d8ec692263cc8f6d) against 36.44
+ * (213fcf0dc5e4418c) with CHARSIU_NPU_BATCH_GROUP=0, and the greedy text of a
+ * 520-token prompt differed. Qwen3-1.7B and SmolLM2, which have no int8
+ * device, were identical either way. One chunk (r514's 255 tokens, short
+ * chats) never reached it.
+ *
+ * r533 localised it to the int8 device's OWN group: refusing only the
+ * groups whose members are on g->alt (the int4 device keeps its groups)
+ * equals BATCH_GROUP=0 on every check -- ppl 36.4403 at 320 tokens, 38.9231
+ * (f38dcd5f17f84adb) at 1000, greedy texts at ~520 and ~1500 tokens --
+ * and is the fastest correct arm: 0.6B p520 2431-2489 ms against 2658-2675
+ * refusing every group on a mixed model, p1500 8178-8181 against
+ * 8816-8923. The cause inside that group call is not found yet; those q,
+ * k and v run as the per tensor calls the int8 device has always made.
+ *
+ * CHARSIU_NPU_GROUP_MIX: "alt" (the default) as above; "off" refuses every
+ * group on a model with an int8 device (r533's def, correct, slower); "on"
+ * is the old behaviour, wrong, for reproducing it (r533: 1766.78 / 1312.80).
+ */
+static int group_mix(void)
+{
+	static int v = -1;
+
+	if (v < 0) {
+		const char *e = getenv("CHARSIU_NPU_GROUP_MIX");
+
+		v = e && !strcmp(e, "off") ? 0
+		  : e && !strcmp(e, "on") ? 2 : 1;
+	}
+	return v;
+}
+
 int charsiu_npu_matmul_group(struct charsiu_npu *g, const int *ids,
 			     unsigned n, const float *X, unsigned m,
 			     float *const *Ys)
@@ -11357,6 +11400,11 @@ int charsiu_npu_matmul_group(struct charsiu_npu *g, const int *ids,
 
 	if (!g)
 		return -1;
+	if (g->alt && (group_mix() == 0 ||
+		       (group_mix() == 1 && alt_ids(g, ids, n)))) {
+		g->bgroup_mixed++;
+		return -1;
+	}
 	if (alt_ids(g, ids, n)) {
 		int aids[NPU_GROUP_MAX];
 
