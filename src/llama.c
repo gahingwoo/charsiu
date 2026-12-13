@@ -13426,6 +13426,14 @@ struct pipe_ctx {
 	float *ys[3];
 	const float *X;
 	int joined[2];       /* half c's gate and up already joined (npu3588_join_next) */
+	/*
+	 * A round waited for whose sums the backend deferred
+	 * (npu3588_group_end_defer): its half, op, layer and members, finished
+	 * by pipe_finish after the next round is on the device.
+	 */
+	int dpend, dc, dop;
+	uint32_t dl;
+	unsigned dtaken;
 };
 
 /* round op (0 q k v, 1 o, 2 gate up, 3 down) of layer l for half c */
@@ -13519,35 +13527,82 @@ static void pipe_begin(struct pipe_ctx *p, int c, uint32_t l, int op)
 				    (uint32_t)p->ws[i]->ne[1]);
 }
 
-static void pipe_end(struct pipe_ctx *p)
+/* the round's own tail after its outputs exist: v as a copy of k (no wv) */
+static void pipe_tail(struct pipe_ctx *p, int c, uint32_t l, int op)
 {
 	struct llama_state *s = p->s;
 	const struct llama_model *m = p->m;
-	const struct llama_layer *L = &m->layers[p->l];
+	const struct llama_layer *L = &m->layers[l];
+
+	if (op == 0 && !L->wv) {
+		uint32_t hd = L->head_dim ? L->head_dim : p->hdmax;
+		size_t w = (size_t)m->n_head_kv * hd;
+
+		memcpy(s->bv + (size_t)p->r0[c] * w,
+		       s->bk + (size_t)p->r0[c] * w,
+		       (size_t)p->nr[c] * w * sizeof(float));
+	}
+}
+
+/*
+ * CHARSIU_NPU3588_DEFER (default 1, exact; =0 sums each round before the
+ * next is begun): pipe_end only waits for the round and the backend keeps
+ * its sums; pipe_finish does them after the next round is begun and before
+ * this round's CPU stage reads them. See npu3588_group_end_defer.
+ */
+static int pipe_defer_on(void)
+{
+	static int v = -1;
+
+	if (v < 0)
+		v = charsiu_env_flag("CHARSIU_NPU3588_DEFER", 1);
+	return v;
+}
+
+static void pipe_finish(struct pipe_ctx *p)
+{
+	struct llama_state *s = p->s;
+
+	if (!p->dpend)
+		return;
+	p->dpend = 0;
+	npu3588_group_complete(s->r88);
+	if (npu3588_join_took(s->r88) && p->dtaken == 3u)
+		p->joined[p->dc] = 1;
+	pipe_tail(p, p->dc, p->dl, p->dop);
+}
+
+static void pipe_end(struct pipe_ctx *p)
+{
+	struct llama_state *s = p->s;
 
 	if (p->on) {
+		int rc;
+
 		p->on = 0;
+		rc = pipe_defer_on() ? npu3588_group_end_defer(s->r88)
+				     : npu3588_group_end(s->r88);
 		/* a failed round turned the backend off: every member again,
 		 * now on the CPU */
-		if (npu3588_group_end(s->r88)) {
+		if (rc < 0) {
 			for (unsigned i = 0; i < p->nw; i++)
 				if (p->taken & (1u << i))
 					matmul_rows(s, p->ws[i], p->X,
 						    p->nr[p->c], p->ys[i], p->k,
 						    (uint32_t)p->ws[i]->ne[1]);
 			npu3588_join_took(s->r88);
+		} else if (rc == 1) {
+			p->dpend = 1;
+			p->dc = p->c;
+			p->dop = p->op;
+			p->dl = p->l;
+			p->dtaken = p->taken;
+			return;
 		} else if (npu3588_join_took(s->r88) && p->taken == 3u) {
 			p->joined[p->c] = 1;
 		}
 	}
-	if (p->op == 0 && !L->wv) {
-		uint32_t hd = L->head_dim ? L->head_dim : p->hdmax;
-		size_t w = (size_t)m->n_head_kv * hd;
-
-		memcpy(s->bv + (size_t)p->r0[p->c] * w,
-		       s->bk + (size_t)p->r0[p->c] * w,
-		       (size_t)p->nr[p->c] * w * sizeof(float));
-	}
+	pipe_tail(p, p->c, p->l, p->op);
 }
 
 struct pipe_rows_job {
@@ -13671,6 +13726,8 @@ static int pipe_layers(struct pipe_ctx *p)
 
 		if (dev)
 			pipe_begin(p, c, (uint32_t)(i / 4), i % 4);
+		/* the previous round's sums, under this round's device time */
+		pipe_finish(p);
 		if (pc >= 0 && !rc)
 			rc = pipe_stage(p, pc, (uint32_t)(pi / 4), pi % 4);
 		if (dev)
@@ -13678,6 +13735,7 @@ static int pipe_layers(struct pipe_ctx *p)
 		pc = dev ? c : -1;
 		pi = i;
 	}
+	pipe_finish(p);
 	return rc;
 }
 
@@ -13950,7 +14008,7 @@ static int batch_layers(struct llama_state *s, const struct llama_model *m,
 			struct pipe_ctx pc = {
 				s, m, n, pos0, { 0, h }, { h, n - h },
 				hdmax, gqa, scale, freqf, 0, 0, 0, 0, 0, 0, 0,
-				{ NULL }, { NULL }, NULL, { 0, 0 }
+				{ NULL }, { NULL }, NULL, { 0, 0 }, 0, 0, 0, 0, 0
 			};
 
 			if (pipe_layers(&pc))

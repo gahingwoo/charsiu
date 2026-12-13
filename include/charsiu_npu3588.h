@@ -137,6 +137,17 @@ unsigned npu3588_matmul_group(struct npu3588 *r, const struct npu_tensor *const 
 unsigned npu3588_group_begin(struct npu3588 *r, const struct npu_tensor *const *ts,
 			     unsigned n, const float *X, unsigned m, float *const *Ys);
 int npu3588_group_end(struct npu3588 *r);
+/*
+ * _group_end's wait without its sums (CHARSIU_NPU3588_DEFER, default on,
+ * exact): 1 when the round was waited for and its sums deferred to
+ * npu3588_group_complete, which the caller runs before it reads the Ys
+ * (after it has begun the next round, so the sums run under that round's
+ * device time); 0 when the round was finished here as _group_end would
+ * (it could not be deferred); -1 as _group_end's failure. Any other entry
+ * of the backend completes a deferred round first.
+ */
+int npu3588_group_end_defer(struct npu3588 *r);
+int npu3588_group_complete(struct npu3588 *r);
 
 /*
  * Pack t now (at load) rather than on its first call. 0 if it is packed,

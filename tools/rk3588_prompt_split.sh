@@ -19,7 +19,12 @@
 #           split, the prompt pipeline off (STAGES turns it off)
 #   pipe    CHARSIU_NPU3588_PROF=1 alone: the split as the prompt really
 #           runs, the pipeline on (its prompt ms is the real one)
+#   nodefer pipe with CHARSIU_NPU3588_DEFER=0 (each round's sums before the
+#           next round is begun, as r544)
+#   rowloop pipe with CHARSIU_NPU3588_W4_SLICE_OUTER=0 (the row-major sums)
+#   both0   pipe with both off: r544's build, the control
 #   plain   neither: the prompt ms with no clocks at all
+# Every arm must print the same text hash: all of it is exact.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 QK=${1:?usage: run-prompt-split.sh Q4BKIT MODEL [REPS]}
@@ -38,6 +43,9 @@ arm_env() {
 	case $1 in
 	stages) echo "$W4 CHARSIU_STAGES=1 CHARSIU_NPU3588_PROF=1" ;;
 	pipe)   echo "$W4 CHARSIU_NPU3588_PROF=1" ;;
+	nodefer) echo "$W4 CHARSIU_NPU3588_PROF=1 CHARSIU_NPU3588_DEFER=0" ;;
+	rowloop) echo "$W4 CHARSIU_NPU3588_PROF=1 CHARSIU_NPU3588_W4_SLICE_OUTER=0" ;;
+	both0)  echo "$W4 CHARSIU_NPU3588_PROF=1 CHARSIU_NPU3588_DEFER=0 CHARSIU_NPU3588_W4_SLICE_OUTER=0" ;;
 	plain)  echo "$W4" ;;
 	esac
 }
@@ -52,7 +60,7 @@ echo "# run-prompt-split $(sha256sum "$RUN" | cut -c1-12) charsiu_run ($("$RUN" 
 echo "# other NPU users: $(pgrep -a 'charsiu|rknn' | grep -v run-prompt || echo none)"
 temps
 for rep in $(seq "$REPS"); do
-	for a in stages pipe plain; do
+	for a in stages pipe nodefer rowloop both0 plain; do
 		tag=R$rep-$a
 		# shellcheck disable=SC2046
 		env $(arm_env $a) "$RUN" "$MF" -n 4 -c 4096 -t 4 --spec 0 --ignore-eos \

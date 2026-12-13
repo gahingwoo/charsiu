@@ -197,7 +197,7 @@ struct r88_rc {
 };
 
 /* the alternate scratch sets a call may swap in, below */
-enum { SCR_BIG, SCR_BATCH, SCR_ALT };
+enum { SCR_BIG, SCR_BATCH, SCR_BATCH2, SCR_ALT };
 
 /* CHARSIU_NPU3588_SIZED's classes: 64 KiB to 16 MiB in half octaves */
 #define SZ_CLASSES 17u
@@ -223,6 +223,8 @@ struct r88_core {
 	 * gate+up's sync. See sets_enter.
 	 */
 	struct charsiu_bo bin[SZ_CLASSES], bout[SZ_CLASSES];
+	/* the same for the odd rounds of the prompt pipeline (npu3588_group_end_defer) */
+	struct charsiu_bo bin2[SZ_CLASSES], bout2[SZ_CLASSES];
 	struct charsiu_task *tasks;          /* this core's job of this call */
 	unsigned taskcap, ntask;
 	uint32_t ins[1 + NPU3588_GROUP_MAX], outs[2];
@@ -265,6 +267,8 @@ struct r88_core {
 
 struct r88_pend;
 struct la;
+struct npu3588;
+static void defer_flush(struct npu3588 *r);
 
 /*
  * The scratch a round runs in: the alternate set swapped in (or -1), and
@@ -272,7 +276,7 @@ struct la;
  * sets_enter fills it and swaps them in, sets_leave swaps them back.
  */
 struct r88_sets {
-	int set;
+	int set, par;            /* par: the odd scratch (SCR_BATCH2, bin2, bout2) */
 	int ci[NPU3588_CORES_MAX], co[NPU3588_CORES_MAX];
 };
 
@@ -531,6 +535,25 @@ struct npu3588 {
 	 */
 	void (*join)(float *, const float *, uint32_t);
 	int join_now, join_took, pend_join;
+	/*
+	 * npu3588_group_end_defer / _group_complete: the waited round whose
+	 * sums wait for the caller (defer_on), in dpend, with its Ys, its rows'
+	 * activation scales and outlier halves copied (dd1, dono, dooi, doov:
+	 * the next round's begin rewrites the backend's own), its fuse and join;
+	 * set_par: the next sets_enter takes the odd scratch; par_next: the
+	 * parity the next pipelined round gets.
+	 */
+	struct r88_pend *dpend;
+	int defer_on, dfuse, djoin, set_par, par_next;
+	unsigned dmc, dne;
+	float *dys[NPU3588_GROUP_MAX];
+	void (*djoin_fn)(float *, const float *, uint32_t);
+	float *dd1;
+	unsigned char *dono;
+	int *dooi;
+	float *doov;
+	unsigned long deferred;
+	int defer;                           /* CHARSIU_NPU3588_DEFER (1): _end_defer may defer */
 	unsigned long join_in, join_after;   /* rounds joined in the sum items, after */
 	int join_inline;                     /* CHARSIU_NPU3588_JOIN_INLINE (1): 0 joins after */
 	/*
@@ -1259,6 +1282,7 @@ struct npu3588 *npu3588_open(void)
 	r->w4diag = charsiu_env_flag("CHARSIU_NPU3588_W4DIAG", 0);
 	r->ld_dcc = charsiu_env_flag("CHARSIU_NPU3588_DATTN_DCC", 1);
 	r->join_inline = charsiu_env_flag("CHARSIU_NPU3588_JOIN_INLINE", 1);
+	r->defer = charsiu_env_flag("CHARSIU_NPU3588_DEFER", 1);
 	{
 		const char *e = getenv("CHARSIU_NPU3588_SUM_POOL");
 
@@ -1464,6 +1488,7 @@ void npu3588_close(struct npu3588 *r)
 {
 	if (!r)
 		return;
+	defer_flush(r);
 	/* its buffers are on the cores' fds, so before those close */
 	la_free(r);
 #ifndef CHARSIU_RK3588_SIM
@@ -1495,6 +1520,8 @@ void npu3588_close(struct npu3588 *r)
 		for (unsigned a = 0; a < SZ_CLASSES; a++) {
 			hw_free(r, k, &k->bin[a]);
 			hw_free(r, k, &k->bout[a]);
+			hw_free(r, k, &k->bin2[a]);
+			hw_free(r, k, &k->bout2[a]);
 		}
 		for (unsigned a = 0; a < SCR_ALT; a++) {
 			hw_free(r, k, &k->alt[a].in);
@@ -1521,6 +1548,11 @@ void npu3588_close(struct npu3588 *r)
 	free(r->e);
 	free(r->q1);
 	free(r->pend);
+	free(r->dpend);
+	free(r->dd1);
+	free(r->dono);
+	free(r->dooi);
+	free(r->doov);
 	free(r->d1);
 	free(r->ono);
 	free(r->ooi);
@@ -1574,6 +1606,9 @@ void npu3588_report(const struct npu3588 *r)
 			"of packed ones on the CPU (int16 not certified), %lu extra rounds for "
 			"groups of two widths\n", r->w4_tensors, r->w4_uncert, r->w4_badch,
 			r->w4_split_rounds);
+	if (r->deferred)
+		fprintf(stderr, "charsiu: rk3588 NPU %lu prompt rounds summed under the next round "
+			"(CHARSIU_NPU3588_DEFER)\n", r->deferred);
 	if (r->join_in || r->join_after)
 		fprintf(stderr, "charsiu: rk3588 NPU gate and up joined in the backend: %lu rounds in "
 			"the sum items, %lu after the outlier fix\n", r->join_in, r->join_after);
@@ -3335,13 +3370,13 @@ static int sized_class(size_t need)
 
 static void sized_swap(struct r88_core *k, const struct r88_sets *sw, unsigned c)
 {
-	struct charsiu_bo t;
+	struct charsiu_bo t, *bi = sw->par ? k->bin2 : k->bin, *bo = sw->par ? k->bout2 : k->bout;
 
 	if (sw->ci[c] >= 0) {
-		t = k->in; k->in = k->bin[sw->ci[c]]; k->bin[sw->ci[c]] = t;
+		t = k->in; k->in = bi[sw->ci[c]]; bi[sw->ci[c]] = t;
 	}
 	if (sw->co[c] >= 0) {
-		t = k->out; k->out = k->bout[sw->co[c]]; k->bout[sw->co[c]] = t;
+		t = k->out; k->out = bo[sw->co[c]]; bo[sw->co[c]] = t;
 	}
 }
 
@@ -3366,11 +3401,15 @@ static void sets_enter(struct npu3588 *r, struct r88_ent *const *es, unsigned ne
 		       unsigned m, int batched, struct r88_sets *sw)
 {
 	sw->set = run_job_set(r, es, ne, m, batched);
+	sw->par = r->set_par && sw->set == SCR_BATCH;
+	if (sw->par)
+		sw->set = SCR_BATCH2;
 	for (unsigned c = 0; c < NPU3588_CORES_MAX; c++)
 		sw->ci[c] = sw->co[c] = -1;
 	if (sw->set >= 0)
 		swap_set(r, (unsigned)sw->set);
-	if (r->sized && sw->set == SCR_BATCH && ne && es[0]->ks <= 64) {
+	if (r->sized && (sw->set == SCR_BATCH || sw->set == SCR_BATCH2) && ne &&
+	    es[0]->ks <= 64) {
 		unsigned stream = streams_m(r, batched, m), w, h;
 		size_t in_need = 0;
 
@@ -3389,11 +3428,14 @@ static void sets_enter(struct npu3588 *r, struct r88_ent *const *es, unsigned ne
 				if (es[i]->cn[c])
 					o += out_bytes(es[i], es[i]->cn[c], w * h, 0);
 			b = sized_class(o + OUT_MARGIN);
-			if (a >= 0 && !k->bin[a].handle &&
-			    hw_alloc(r, k, sized_bytes((unsigned)a), &k->bin[a]))
+			struct charsiu_bo *bi = sw->par ? k->bin2 : k->bin;
+			struct charsiu_bo *bo = sw->par ? k->bout2 : k->bout;
+
+			if (a >= 0 && !bi[a].handle &&
+			    hw_alloc(r, k, sized_bytes((unsigned)a), &bi[a]))
 				a = -1;
-			if (b >= 0 && !k->bout[b].handle &&
-			    hw_alloc(r, k, sized_bytes((unsigned)b), &k->bout[b]))
+			if (b >= 0 && !bo[b].handle &&
+			    hw_alloc(r, k, sized_bytes((unsigned)b), &bo[b]))
 				b = -1;
 			sw->ci[c] = a;
 			sw->co[c] = b;
@@ -3769,6 +3811,16 @@ struct r88_pend {
 	unsigned scl;
 	int sarm;
 	double nbytes, cbytes;
+	/*
+	 * What the sums read, taken when they cannot be read from the backend
+	 * any more (npu3588_group_end_defer): each busy core's output mapping
+	 * at the wait, each member's Y and the rows' activation scales as the
+	 * round was begun. defer: the finish stops after the wait.
+	 */
+	const void *omap[NPU3588_CORES_MAX];
+	float *fys[NPU3588_GROUP_MAX];
+	const float *d1;
+	int defer;
 };
 
 /* CHARSIU_SCHED: whether core c's job is still running tcpu_us after the submits */
@@ -4239,6 +4291,10 @@ static int run_job_start(struct npu3588 *r, struct r88_ent *const *es, unsigned 
 	p->tq = tq;
 	p->scl = scl;
 	p->sarm = sarm;
+	p->defer = 0;
+	p->d1 = batched ? r->d1 : &r->dec_d1;
+	for (unsigned i = 0; i < ne; i++)
+		p->fys[i] = r->fys[i];
 	p->nbytes = p->cbytes = 0;
 	if (scl || r->sim_timed) {
 		double cb[NPU3588_CORES_MAX];
@@ -4260,14 +4316,15 @@ static int run_job_start(struct npu3588 *r, struct r88_ent *const *es, unsigned 
 	return 0;
 }
 
+static int run_job_sums(struct npu3588 *r, struct r88_pend *p, double tq);
+
 static int run_job_finish(struct npu3588 *r, struct r88_pend *p)
 {
 	struct r88_ent *const *es = p->es;
 	const struct r88_ent *e0 = p->e0;
-	unsigned ne = p->ne, m = p->m, mp = p->mp, busy = p->busy, nsub = p->nsub;
+	unsigned ne = p->ne, m = p->m, busy = p->busy, nsub = p->nsub;
 	unsigned failcore = p->failcore, nwaited = 0, ntask = 0;
 	unsigned *mtask = p->mtask;
-	size_t (*ooff)[NPU3588_GROUP_MAX] = p->ooff;
 	int failed = p->failed, diag = p->diag, batched = p->batched, hyb = p->hyb;
 	const int8_t *q1 = p->q1;
 	const char *why = p->why;
@@ -4408,11 +4465,29 @@ static int run_job_finish(struct npu3588 *r, struct r88_pend *p)
 		r->grouped++;
 		r->gcalls += ne;
 	}
+	for (unsigned c = 0; c < r->ncores; c++)
+		p->omap[c] = (busy & (1u << c)) ? r->core[c].out.map : NULL;
+	if (p->defer)
+		return 0;
+	return run_job_sums(r, p, tq);
+}
 
-	/*
-	 * Each channel from the one core that owns it, the slices summed in
-	 * slice order; an int32 sum is exact in any order.
-	 */
+/*
+ * THE SUMS OF A WAITED ROUND: each channel from the one core that owns it,
+ * the slices summed in slice order (an int32 sum is exact in any order), out
+ * of the output mappings, the Ys and the activation scales the round kept
+ * (p->omap, p->fys, p->d1), so a deferred round can be summed while the next
+ * one runs (npu3588_group_complete). tq: when the PROF clock started.
+ */
+static int run_job_sums(struct npu3588 *r, struct r88_pend *p, double tq)
+{
+	struct r88_ent *const *es = p->es;
+	const struct r88_ent *e0 = p->e0;
+	unsigned ne = p->ne, m = p->m, mp = p->mp, busy = p->busy;
+	size_t (*ooff)[NPU3588_GROUP_MAX] = p->ooff;
+	int diag = p->diag, batched = p->batched, hyb = p->hyb;
+	const int8_t *q1 = p->q1;
+
 	{
 		size_t need = 0;
 		struct sum_ctx sc;
@@ -4436,7 +4511,7 @@ static int run_job_finish(struct npu3588 *r, struct r88_pend *p)
 		}
 		sc.nseg = 0;
 		sc.m = m;
-		sc.d1 = batched ? r->d1 : &r->dec_d1;
+		sc.d1 = p->d1;
 		sc.join = r->join_now ? r->join : NULL;
 		/* the diagonal's pixel s of kernel s * cn + j: see diag_ok */
 		sc.mp = diag ? (e0->w4 ? diag_w4_px(e0) : e0->ks) : mp;
@@ -4452,8 +4527,7 @@ static int run_job_finish(struct npu3588 *r, struct r88_pend *p)
 					continue;
 				g->e = e;
 				g->partner = NULL;
-				g->raw = (const int32_t *)((const uint8_t *)r->core[c].out.map +
-							   ooff[c][i]);
+				g->raw = (const int32_t *)((const uint8_t *)p->omap[c] + ooff[c][i]);
 				/*
 				 * The diagonal: slice s's pixel row is s (int8) or 2s
 				 * (int4) past where its kernels start, one atom row
@@ -4466,7 +4540,7 @@ static int run_job_finish(struct npu3588 *r, struct r88_pend *p)
 				g->c0 = e->c0[c];
 				g->first = items;
 				/* int4 always writes Y (w4_item); its slice_words are int16 */
-				g->y = r->fuse_now || e->w4 ? r->fys[i] : NULL;
+				g->y = r->fuse_now || e->w4 ? p->fys[i] : NULL;
 				if (sc.join && i == 1) {
 					/* member 1 rides with member 0's items (join_ok) */
 					sc.pseg[c] = *g;
@@ -4502,8 +4576,8 @@ static int run_job_finish(struct npu3588 *r, struct r88_pend *p)
 				continue;
 			for (unsigned y = 0; y < m; y++) {
 				const int8_t *row = q1 + (size_t)y * p->stride;
-				float d = batched ? r->d1[y] : r->dec_d1;
-				float *yr = r->fys[i] + (size_t)y * e->n;
+				float d = batched ? p->d1[y] : r->dec_d1;
+				float *yr = p->fys[i] + (size_t)y * e->n;
 
 				for (unsigned j = 0; j < e->nbad; j++)
 					yr[e->bad[j]] = w4_cpu_channel(e, e->bad[j], row, d, r->hyb_dot);
@@ -4623,6 +4697,7 @@ int npu3588_matvec(struct npu3588 *r, const struct npu_tensor *t,
 {
 	struct r88_ent *e;
 
+	defer_flush(r);
 	if (!r || r->dead || !a || !a->q1_valid || pend_busy(r))
 		return -1;
 	e = ent_get(r, t);
@@ -4701,6 +4776,7 @@ unsigned npu3588_matvec_group(struct npu3588 *r, const struct npu_tensor *const 
 	struct r88_ent *es[NPU3588_GROUP_MAX];
 	unsigned idx[NPU3588_GROUP_MAX], ne, done = 0;
 
+	defer_flush(r);
 	if (!r || r->dead || !a || !a->q1_valid || !n || n > NPU3588_GROUP_MAX ||
 	    pend_busy(r))
 		return 0;
@@ -4948,6 +5024,7 @@ int npu3588_matmul(struct npu3588 *r, const struct npu_tensor *t,
 	struct r88_ent *e;
 	size_t stride;
 
+	defer_flush(r);
 	if (!r || r->dead || !m || pend_busy(r))
 		return -1;
 	e = ent_get(r, t);
@@ -5068,10 +5145,10 @@ unsigned npu3588_matmul_group(struct npu3588 *r, const struct npu_tensor *const 
 	struct r88_ent *es[NPU3588_GROUP_MAX];
 	unsigned idx[NPU3588_GROUP_MAX], ne, done = 0;
 	size_t stride;
-
 	void (*join)(float *, const float *, uint32_t) = r ? r->join : NULL;
 	int joined = 1;
 
+	defer_flush(r);
 	if (r)
 		r->join = NULL;
 	if (!r || r->dead || !m || !n || n > NPU3588_GROUP_MAX || !ts[0] ||
@@ -5204,7 +5281,11 @@ unsigned npu3588_group_begin(struct npu3588 *r, const struct npu_tensor *const *
 		join = NULL;
 	r->pend_join = join != NULL;
 	r->join = join;
+	/* every other pipelined round on the odd scratch: a deferred round's stays put */
+	r->set_par = r->par_next;
+	r->par_next ^= 1;
 	sets_enter(r, es, ne, m, 1, &r->pend_sets);
+	r->set_par = 0;
 	if (run_job_start(r, es, ne, r->q1, stride, m, 1, r->pend)) {
 		r->pend_join = 0;
 		r->join = NULL;
@@ -5231,6 +5312,7 @@ int npu3588_group_end(struct npu3588 *r)
 
 	if (!r || !r->pend_on)
 		return -1;
+	defer_flush(r);
 	r->pend_on = 0;
 	ne = r->pend->ne;
 	mc = r->pend_mc;
@@ -5261,6 +5343,169 @@ int npu3588_group_end(struct npu3588 *r)
 	r->async_wait_ms += r->last_wait_ms;
 	r->async_ms += now_ms() - t0;
 	return 0;
+}
+
+/*
+ * THE SUMS OF ONE ROUND UNDER THE NEXT ROUND'S DEVICE TIME (CHARSIU_NPU3588_DEFER).
+ *
+ * r544 (Qwen3-4B, 512 tokens, the prompt pipeline): the slice sums and
+ * dequant were about 1.5 s of a 4.5 s prompt, done in npu3588_group_end
+ * before the next round could be begun, so the NPU sat idle through them
+ * (1.1 s of the device's own time was exposed as wait as well). The
+ * pipeline's next round is the other half's and never reads this round's
+ * outputs; only this round's own CPU stage does, and it runs after the next
+ * round is on the device.
+ *
+ * _end_defer waits for the round, as _end does, and stops there: the
+ * outputs stay in the round's own scratch (every other pipelined round is
+ * packed into the odd one, SCR_BATCH2 and bin2 / bout2, so the next round
+ * writes elsewhere), and what the sums read that the next begin rewrites --
+ * the rows' activation scales and outlier halves -- is copied. _complete
+ * then does exactly what _end would have done after its wait, in the same
+ * order (sums and dequant, deq_rows, the outlier fix, the join), out of the
+ * kept mappings and copies. Every bit is the same; only the moment moves.
+ * A round that cannot be deferred (not lean sync, uncertified channels whose
+ * CPU recompute reads q1, the big scratch) is finished at once and
+ * _end_defer says so. Every other entry of the backend finishes a deferred
+ * round first (defer_flush).
+ */
+static int defer_bufs(struct npu3588 *r)
+{
+	if (r->dd1)
+		return 0;
+	r->dd1 = calloc(NPU3588_MMAX, sizeof(*r->dd1));
+	r->dono = calloc(NPU3588_MMAX, sizeof(*r->dono));
+	r->dooi = calloc((size_t)NPU3588_MMAX * CHARSIU_ACT_OMAX, sizeof(*r->dooi));
+	r->doov = calloc((size_t)NPU3588_MMAX * CHARSIU_ACT_OMAX, sizeof(*r->doov));
+	r->dpend = calloc(1, sizeof(*r->dpend));
+	if (!r->dd1 || !r->dono || !r->dooi || !r->doov || !r->dpend)
+		return -1;
+	return 0;
+}
+
+static int defer_ok(struct npu3588 *r)
+{
+	const struct r88_pend *p = r->pend;
+
+	if (!r->defer || !r->lean || r->pend_sets.set == SCR_BIG || !p->batched ||
+	    r->pend_mc > NPU3588_MMAX || !r->ono || !r->d1 || defer_bufs(r))
+		return 0;
+	for (unsigned i = 0; i < p->ne; i++)
+		if (p->es[i]->nbad)
+			return 0;
+	return 1;
+}
+
+int npu3588_group_end_defer(struct npu3588 *r)
+{
+	struct r88_pend *t;
+	unsigned ne, mc;
+	double t0 = now_ms();
+	int rc;
+
+	if (!r || !r->pend_on)
+		return -1;
+	defer_flush(r);
+	if (!defer_ok(r))
+		return npu3588_group_end(r);
+	r->pend_on = 0;
+	ne = r->pend->ne;
+	mc = r->pend_mc;
+	r->pend->defer = 1;
+	rc = run_job_finish(r, r->pend);
+	sets_leave(r, &r->pend_sets);
+	if (rc) {
+		r->fuse_now = r->join_now = r->pend_join = 0;
+		r->join = NULL;
+		r->refused += ne;
+		return -1;
+	}
+	/* what the next begin rewrites: the rows' scales and outlier halves */
+	memcpy(r->dd1, r->d1, mc * sizeof(*r->dd1));
+	memcpy(r->dono, r->ono, mc * sizeof(*r->dono));
+	memcpy(r->dooi, r->ooi, (size_t)mc * CHARSIU_ACT_OMAX * sizeof(*r->dooi));
+	memcpy(r->doov, r->oov, (size_t)mc * CHARSIU_ACT_OMAX * sizeof(*r->doov));
+	for (unsigned j = 0; j < ne; j++)
+		r->dys[j] = r->pend_ys[j];
+	r->dmc = mc;
+	r->dne = ne;
+	r->dfuse = r->pend_fuse;
+	r->djoin = r->pend_join;
+	r->djoin_fn = r->join;
+	r->fuse_now = r->join_now = r->pend_join = 0;
+	r->join = NULL;
+	t = r->dpend;
+	r->dpend = r->pend;
+	r->pend = t;
+	r->defer_on = 1;
+	r->deferred++;
+	r->async_wait_ms += r->last_wait_ms;
+	r->async_ms += now_ms() - t0;
+	return 1;
+}
+
+int npu3588_group_complete(struct npu3588 *r)
+{
+	struct r88_pend *p;
+	unsigned ne, mc;
+	double t0 = now_ms(), tq;
+	float *sd1;
+	unsigned char *sono;
+	int *sooi;
+	float *soov;
+	/* the round in flight (if any) keeps its own fuse and join for its end */
+	void (*fjoin)(float *, const float *, uint32_t);
+	int ffuse, fjoin_now;
+
+	if (!r || !r->defer_on)
+		return 0;
+	r->defer_on = 0;
+	fjoin = r->join;
+	ffuse = r->fuse_now;
+	fjoin_now = r->join_now;
+	p = r->dpend;
+	ne = r->dne;
+	mc = r->dmc;
+	/* the round's own rows in place of the next round's, for this call */
+	sd1 = r->d1; r->d1 = r->dd1; r->dd1 = sd1;
+	sono = r->ono; r->ono = r->dono; r->dono = sono;
+	sooi = r->ooi; r->ooi = r->dooi; r->dooi = sooi;
+	soov = r->oov; r->oov = r->doov; r->doov = soov;
+	p->d1 = r->d1;
+	r->fuse_now = r->dfuse;
+	r->join = r->djoin ? r->djoin_fn : NULL;
+	r->join_now = r->djoin && join_ok(r, p->es, ne, mc);
+	tq = now_ms();
+	run_job_sums(r, p, tq);
+	if (!r->dfuse)
+		deq_rows(r, p->es, ne, r->dys, mc);
+	ofix_rows(r, p->es, ne, r->dys, mc);
+	if (r->djoin && !r->join_now) {
+		join_rows(r, r->dys[0], r->dys[1], p->es[0]->n, mc);
+		r->join_after++;
+	} else if (r->djoin) {
+		r->join_in++;
+	}
+	r->join_took = r->djoin;
+	r->djoin = 0;
+	r->join = fjoin;
+	r->fuse_now = ffuse;
+	r->join_now = fjoin_now;
+	sd1 = r->d1; r->d1 = r->dd1; r->dd1 = sd1;
+	sono = r->ono; r->ono = r->dono; r->dono = sono;
+	sooi = r->ooi; r->ooi = r->dooi; r->dooi = sooi;
+	soov = r->oov; r->oov = r->doov; r->doov = soov;
+	r->rows += (unsigned long)mc * ne;
+	r->calls += ne;
+	r->async_jobs++;
+	r->async_ms += now_ms() - t0;
+	return 0;
+}
+
+static void defer_flush(struct npu3588 *r)
+{
+	if (r && r->defer_on)
+		npu3588_group_complete(r);
 }
 
 int npu3588_prepare(struct npu3588 *r, const struct npu_tensor *t)
@@ -5643,6 +5888,7 @@ int npu3588_attn(struct npu3588 *r, const struct npu3588_attn_job *a)
 	double t0 = now_ms();
 	int rc = -1;
 
+	defer_flush(r);
 	if (!npu3588_attn_on(r) || !a || !a->m || pend_busy(r))
 		return -1;
 	H = a->n_head; hd = a->hd; nkv = a->nkv;
@@ -6933,6 +7179,7 @@ int npu3588_lattn(struct npu3588 *r, const struct npu3588_attn_job *a,
 	double t0 = now_ms(), tp;
 	int rc = -1;
 
+	defer_flush(r);
 	if (!r || r->dead || !r->lattn || !a || !a->m || pend_busy(r))
 		goto refuse;
 	T = (unsigned)a->pos0 + a->m;
@@ -7635,6 +7882,7 @@ int npu3588_dattn_begin(struct npu3588 *r, const struct npu3588_attn_job *a,
 	double t0 = now_ms(), tp = t0;
 	int failed = 0, fresh_blk = 0;
 
+	defer_flush(r);
 	if (!r || r->dead || !a || a->m != 1 || pend_busy(r) || !a->nkv ||
 	    a->n_head % a->nkv || g0 >= g1 || g1 > a->nkv)
 		goto refuse;

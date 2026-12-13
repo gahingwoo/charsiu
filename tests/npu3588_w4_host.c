@@ -273,8 +273,51 @@ static void grp(struct npu3588 *r, const struct npu_tensor *const *g, unsigned n
 			got = r0 ? got & d : d;
 		}
 	}
+	if (via == 3) {
+		/*
+		 * The prompt pipeline's order under CHARSIU_NPU3588_DEFER: begin
+		 * round k, complete round k - 1 (its sums under round k's device
+		 * time), end round k with its sums deferred; complete the last.
+		 */
+		unsigned mj = npu3588_rows_a_job(r), ndef = 0;
+		int pending = 0;
+
+		for (unsigned r0 = 0; r0 < m; r0 += mj) {
+			unsigned mc = m - r0 < mj ? m - r0 : mj, d;
+			float *ys[NPU3588_GROUP_MAX];
+			int rc;
+
+			for (unsigned i = 0; i < ng; i++)
+				ys[i] = Y[i] + (size_t)r0 * g[i]->n;
+			if (g_join)
+				npu3588_join_next(r, g_join);
+			d = npu3588_group_begin(r, g, ng, X + (size_t)r0 * k, mc, ys);
+			if (pending) {
+				npu3588_group_complete(r);
+				took &= npu3588_join_took(r);
+				pending = 0;
+			}
+			rc = d ? npu3588_group_end_defer(r) : -1;
+			if (rc < 0)
+				d = 0;
+			else if (rc == 1)
+				pending = 1, ndef++;
+			else
+				took &= npu3588_join_took(r);
+			got = r0 ? got & d : d;
+		}
+		if (pending) {
+			npu3588_group_complete(r);
+			took &= npu3588_join_took(r);
+		}
+		/* every round of an all-int4 group defers (lean sync, no bad rows) */
+		if (!ndef) {
+			printf("  group %-12s M=%-3u defer: no round was deferred  FAIL\n", what, m);
+			fails++;
+		}
+	}
 	printf("  group %-12s M=%-3u %-6s mask %#x (want %#x)  %s\n", what, m,
-	       via == 1 ? "matvec" : via ? "async" : "matmul", got, want,
+	       via == 1 ? "matvec" : via == 3 ? "defer" : via ? "async" : "matmul", got, want,
 	       got == want ? "ok" : "FAIL");
 	if (got != want)
 		fails++;
@@ -401,6 +444,8 @@ int main(void)
 				grp(r, g3, 3, 70, 0, 7, "q,k,v");
 				grp(r, g2, 2, 2, 1, 3, "gate,up");
 				grp(r, g2, 2, 70, 2, 3, "gate,up");
+				grp(r, g2, 2, 200, 3, 3, "gate,up");
+				grp(r, g3, 3, 140, 3, 7, "q,k,v");
 				grp(r, gm, 2, 2, 1, 3, "int4+int8");
 				grp(r, gm, 2, 70, 0, 3, "int4+int8");
 				grp(r, gr, 2, 9, 0, 3, "int8+int4");
@@ -530,6 +575,7 @@ int main(void)
 			grp(r, g2, 2, 9, 0, 3, "gate,up join");
 			grp(r, g2, 2, 130, 0, 3, "gate,up join");
 			grp(r, g2, 2, 70, 2, 3, "gate,up join");
+			grp(r, g2, 2, 200, 3, 3, "gate,up join");
 			grp(r, gr2, 2, 9, 0, 3, "ragged join");
 			g_join = NULL;
 			/* no join asked: a plain group after a joined one */
