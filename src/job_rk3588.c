@@ -892,6 +892,8 @@ static size_t rk356x_emit(const struct rk3588_mm *mm, uint64_t *out, size_t max)
 	struct em e = { out, max, 0 };
 	unsigned w = mm->w, h = mm->h, i32 = !!mm->out_i32;
 	unsigned f16o = !i32 && mm->rk356x_out_f16;
+	const char *vbs = getenv("CHARSIU_RK356X_F16O_BS");
+	unsigned f16o_vbs = f16o && vbs && !strcmp(vbs, "vendor");
 	unsigned ic = in_channels(mm), oc = out_channels(mm);
 	unsigned kernels = ALIGN_UP(mm->n, 2);
 	unsigned spx = surf_px(mm);
@@ -993,7 +995,13 @@ static size_t rk356x_emit(const struct rk3588_mm *mm, uint64_t *out, size_t max)
 	EMIT(0x4034, h - 1);                            /* DPU_DATA_CUBE_HEIGHT */
 	EMIT(0x4038, 0);                                /* DPU_DATA_CUBE_NOTCH_ADDR */
 	EMIT(0x403c, ((mm->n - 1) << 16) | (oc - 1));   /* DPU_DATA_CUBE_CHANNEL */
-	EMIT(0x4040, i32 ? 0x53 : 0x158);               /* DPU_BS_CFG */
+	/*
+	 * f16o with CHARSIU_RK356X_F16O_BS=vendor: the vendor's int8-conv
+	 * fp16-out words (rk3566 compiler, conv3x3p/midgy5x5 streams): every
+	 * BS stage bypassed (0x53) and BS_OW_CFG 0x36c. Only right when the
+	 * zero points need no bias, as the gemm test's 0x80 do.
+	 */
+	EMIT(0x4040, i32 || f16o_vbs ? 0x53 : 0x158);   /* DPU_BS_CFG */
 	EMIT(0x4044, 0);                                /* DPU_BS_ALU_CFG */
 	EMIT(0x4048, 0);                                /* DPU_BS_MUL_CFG */
 	EMIT(0x404c, 0);                                /* DPU_BS_RELUX_CMP_VALUE */
@@ -1002,7 +1010,7 @@ static size_t rk356x_emit(const struct rk3588_mm *mm, uint64_t *out, size_t max)
 	 * convolution writes 0x126, SIZE_E 1 and OD_BYPASS; the RK3588's 7
 	 * for int32 is not what this DPU takes), OD_BYPASS for int32.
 	 */
-	EMIT(0x4050, (1 << 8) | (1 << 5) | (1 << 2) | (i32 ? 1 << 1 : 0));
+	EMIT(0x4050, f16o_vbs ? 0x36c : (1 << 8) | (1 << 5) | (1 << 2) | (i32 ? 1 << 1 : 0));
 	EMIT(0x4054, i32 ? 0 : (uint32_t)(0x80 - (int32_t)mm->weight_zp)); /* DPU_BS_OW_OP */
 	EMIT(0x4060, 0x53);                             /* DPU_BN_CFG, bypassed */
 	EMIT(0x4064, 0);
@@ -1017,8 +1025,15 @@ static size_t rk356x_emit(const struct rk3588_mm *mm, uint64_t *out, size_t max)
 	EMIT(0x4088, shift - 1);                        /* DPU_OUT_CVT_SHIFT */
 	for (unsigned r = 0x4090; r <= 0x40ac; r += 4)
 		EMIT(r, 0);
-	/* DPU_SURFACE_ADD: the step to the next group of 16 output channels */
-	EMIT(0x40c0, (i32 ? 16 / RK356X_I32_C2 * spx * RK356X_I32_C2 * 4 / 16 : spx) << 4);
+	/*
+	 * DPU_SURFACE_ADD: the step to the next group of 16 output channels.
+	 * f16o: four 4-half surfaces, as the vendor's int8-conv fp16-out tasks
+	 * (40c0 = 64 px * 32 B for a 64-pixel cube). With two (the int8
+	 * value) a TaishanPi 1M wrote channels 0-7 of every group, packed at
+	 * that step, and never 8-15 (r540 dump, all 128 halves accounted for).
+	 */
+	EMIT(0x40c0, (i32 ? 16 / RK356X_I32_C2 * spx * RK356X_I32_C2 * 4 / 16 :
+		      f16o ? 2 * spx : spx) << 4);
 	raw(&e, T_DPU, 0x40c4, 0);
 	for (unsigned r = 0x4100; r <= 0x412c; r += 4)
 		EMIT(r, 0);
