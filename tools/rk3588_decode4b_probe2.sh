@@ -17,7 +17,8 @@
 #
 #   C  stage tables and backend lines (CHARSIU_STAGES=1 CHARSIU_NPU3588_PROF=1):
 #      a one-word prompt with the sums pooled, not pooled, and with the
-#      diagonal (decode's per call lines alone), and p3800 with DATTN_KV=4
+#      diagonal (decode's per call lines alone), p3800 with DATTN_KV=4, and
+#      base at p512 for the PROMPT's batched stage table (where the 4.2 s go)
 #   D  timing, REPS interleaved, no stage clocks:
 #      p512   base | spool0 (SUM_POOL=0, r508's serial sums) | fma (DATTN_FMA=1)
 #             | diag (W4DIAG=1)
@@ -108,6 +109,10 @@ for spec in "base short" "spool0 short" "diag short" "kv4 p3800"; do
 	awk '/^--- and the last/ {f=1} f && /^charsiu stages:/ {g=1} g' "e-C-$1-$2.txt" | sed -n '1,17p'
 	grep -E "NPU rounds|NPU per call|CPU share of decode|out prep at the end|wait by shape|K diagonal" "e-C-$1-$2.txt" | head -15
 done
+echo "### C-base-p512: the PROMPT's batched stage table (512 tokens) and the backend's lines"
+run base p512 C-base-p512 CHARSIU_STAGES=1 CHARSIU_NPU3588_PROF=1
+awk '/^charsiu batched stages:/ {f=1} f' "e-C-base-p512.txt" | sed -n '1,40p'
+grep -E "prompt pipeline|long-prompt attention|NPU per call|wait by shape" "e-C-base-p512.txt" | head -12
 temps
 
 echo "## D: timing, $REPS reps interleaved"
