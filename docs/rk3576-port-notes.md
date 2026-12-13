@@ -243,3 +243,53 @@ would leave the gain to the few who find the variable.
     scp -O tests/board_startup_3576.sh tests/corpus/long.txt gahingwoo@<3M>:sq/
     # on the board (sudo for part C, the dropped page cache):
     sh ~/sq/board_startup_3576.sh 2>&1 | tee ~/startup-3576.txt
+
+## r517 and round 4: the 1.7B warm start is a read
+
+r517: text and charsiu_ppl logits hashes identical everywhere. Staging: 0.6B
+warm 1.03 s (off 4.6-6.2 s), after drop_caches 2.66 s; 1.7B warm 5.9 s on
+the first warm start, 2.4-3.3 s on the second, 5.9 s after drop_caches.
+File sizes:
+
+| | .wq (codes) | .wq.pk (packed, format 1) |
+|---|---|---|
+| Qwen3-0.6B Q8_0 | 357,261,960 | 436,192,200 |
+| Qwen3-1.7B Q8_0 | 869,869,704 | 1,015,952,560 |
+
+The 1.7B's packed file is about 860 MB of int4 weights (1.41 G projection
+weights and 0.31 G of head at half a byte) and about 156 MB of coefficient
+buffers. A coefficient buffer is sized for what the DPU may read, not for
+what is written (job.c charsiu_coef_bytes), so most of it is zero.
+
+What changed (format 2, exact):
+- A payload is stored without its trailing zero bytes. A new buffer object
+  is zero already, so the warm start writes only the stored bytes and the
+  buffer ends up byte for byte what the cold start left in it. This drops
+  most of the coefficient bytes from the file.
+- It is read with pread straight into the buffer object's mapping (one
+  pread per payload), not memcpy'd out of a mapping of the file: no page
+  faults over a 1 GB file mapping.
+- At open the kernel is told to read the whole file ahead
+  (POSIX_FADV_SEQUENTIAL + WILLNEED), so the eMMC read runs while the
+  buffer objects are allocated (0.87 s on the 1.7B) instead of after.
+- The code cache's mapping is marked POSIX_MADV_RANDOM when the packed cache
+  is read: only record headers and scales are touched, and readahead around
+  them was pulling the codes in. The .wq codes are not read on a hit.
+
+Slabs, checked against mainline rocket and not done: rocket_job.c locks
+every in/out handle with drm_gem_lock_reservations, which takes the
+reservation of each listed object in turn, and the same object twice in one
+acquire context is -EALREADY, so the submit fails. A slab would need the
+handle lists deduplicated (five sites list a slice's weight and coefficient
+handles). And the buffer object time looks like bytes, not calls: 897
+objects took 0.37 s on the 0.6B and 1626 took 0.87 s on the 1.7B, a ratio
+of 2.35 against 1.81 in count and about 2.4 in bytes. That is page
+allocation, zeroing and IOMMU mapping, which a slab still pays. The
+readahead overlap above hides it behind the read instead.
+
+The floor for a 1.7B start with a cold page cache is now reading ~0.86 GB
+of weights at the eMMC's ~220 MB/s (r517: 1016 MB in 4.6 s): about 4 s,
+against 11-15 s with no cache, which also reads the 1.8 GB gguf.
+
+Board: the same tests/board_startup_3576.sh (format 1 files are rebuilt on
+the cold arm).

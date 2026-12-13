@@ -373,6 +373,7 @@ unsigned npu_wcache_hits(void);
 /* 1 reading, 2 writing, 0 off; and the identity of its codes */
 int npu_wcache_state(void);
 const void *npu_wcache_ident(size_t *len);
+void npu_wcache_advise_random(void);
 /*
  * y[r] += W[r][oi[j]] * ov[j] over the j < no outliers charsiu_act_q1 took out
  * of an activation, for rows row0 .. row0 + nrows of t, with W as t holds it

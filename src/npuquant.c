@@ -541,6 +541,18 @@ int npu_wcache_state(void)
 }
 
 /*
+ * The packed cache serves every slice, so nothing reads the codes in the
+ * mapping: tell the kernel not to read ahead around the few pages that are
+ * read (record headers, scales). Without this a fault on a header pulled in
+ * the codes beside it.
+ */
+void npu_wcache_advise_random(void)
+{
+	if (wc.map && wc.size)
+		posix_madvise(wc.map, wc.size, POSIX_MADV_RANDOM);
+}
+
+/*
  * The code cache's header, the identity of the codes it holds (model stamp,
  * variant, width, group). Valid while npu_wcache_state() is not 0.
  */
