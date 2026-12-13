@@ -158,7 +158,7 @@ prompt at about the same rate, with lower perplexity. It is behind
 open_rknpu2_lm_infer by 5% and 10% in decode and by about 40% in the prompt.
 Most of that prompt gap is host time: summing and scaling the NPU's int4
 slices takes about 1.5 s of a 4.5 s prompt (r547). charsiu's 4B rows use a
-step table and `CHARSIU_NPU3588_W4=1` (r519, r547, p4b2 in r547). The table is
+step table, `CHARSIU_NPU3588_W4=1` and `CHARSIU_NPU_ASPLIT=0` (r519, r547). The table is
 not in a release yet, so a plain `charsiu` on this file runs w8a8.
 
 ## RK3588
@@ -236,7 +236,7 @@ measured). Decode is 1.29x and 1.46x in the table, and the price is perplexity: 
 +2.6% on 1.7B against w8a8. Every board perplexity hash equals the desk's
 W4A8 reference. `tests/chat_quality.sh` passes on both (0.6B 29/30, 1.7B
 30/30). Plain int4 without a table is 1.68x the w8a8 perplexity on 0.6B
-(docs/rk3588-notes.md), so every other 8-bit or 16-bit model, and these
+(docs/rk3588-notes.md#w4a8-accuracy-and-the-step-tables), so every other 8-bit or 16-bit model, and these
 two without their table, stays on w8a8. A 4-bit gguf (Q4_0/Q4_1) is the
 exception: in int8 its weights are twice the bytes the CPU reads from the
 file, and gemma-3-1b Q4_0 decoded at 1.00x its CPU rate (SmolLM2-1.7B Q4_0
