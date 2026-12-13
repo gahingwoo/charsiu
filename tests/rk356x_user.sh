@@ -10,7 +10,7 @@
 #                    compatible, and are named RK3566 or RK3568
 #   charsiu-runner   passes CHARSIU_NPU=1 and none of the RK3576/RK3588
 #                    knobs (activation quantising, int4, the weight cache)
-#   the installer    (--dry-run) says the NPU needs the out-of-tree rocket
+#   the installer    (--dry-run, aarch64 only, as the installer is) says the NPU needs the out-of-tree rocket
 #                    fixes and where they are, never offers Armbian's kernel
 #                    or any other on this chip, tells a rocket that does not
 #                    know the chip from one that is only not loaded, and
@@ -79,6 +79,14 @@ hasnt "$o" "CHARSIU_NPU=1" runner-rk356x-noaccel
 echo "ok  charsiu-runner: CHARSIU_NPU=1 alone on rk356x"
 
 # ---- the installer, rehearsed ------------------------------------------------
+# THE INSTALLER STOPS ON ANYTHING BUT aarch64, before the kernel step, and the
+# Scripts workflow runs on x86_64. `make test` runs on an arm64 runner and
+# takes this half there; elsewhere it is skipped, and says so.
+if [ "$(uname -m)" != aarch64 ]; then
+	echo "skip the installer rehearsals: it runs on aarch64 only, this is $(uname -m) (make test has them)"
+	[ "$FAIL" = 0 ] && echo "rk356x_user: ok (without the installer)"
+	exit "$FAIL"
+fi
 # --no-build --no-model --no-demo: only the kernel step and the checks around
 # it matter here. stdin is empty, so any question would be answered by the
 # plain-mode default; the assertions make sure none is asked.
