@@ -169,6 +169,17 @@ struct rk3588_mm {
 	 * difference was found.
 	 */
 	unsigned rk356x;
+
+	/*
+	 * rk356x_out_f16: the int8 program with a 16-bit float output (DPU
+	 * DATA_FORMAT out precision fp16, in and proc int8), the vendor's
+	 * int8 -> fp16 convert task's precision word on a convolution. The
+	 * accumulator goes through OUT_CVT (offset 0, scale 1, shift
+	 * rk356x_out_shift) and comes out in the fp16 program's layout
+	 * (rk356x_unpack_output_f16). NOT KNOWN TO WORK: a board probe
+	 * (rk3588_gemm_test --rk356x --i8f16) asks.
+	 */
+	unsigned rk356x_out_f16, rk356x_out_shift;
 };
 
 #define RK356X_CBUF_BANKS   8

@@ -99,7 +99,8 @@ size_t rk3588_input_bytes(const struct rk3588_mm *mm)
 size_t rk3588_output_bytes(const struct rk3588_mm *mm)
 {
 	if (mm->rk356x)
-		return (size_t)surf_px(mm) * out_channels(mm) * (mm->out_i32 ? 4 : 1);
+		return (size_t)surf_px(mm) * out_channels(mm) *
+		       (mm->out_i32 ? 4 : mm->rk356x_out_f16 ? 2 : 1);
 	if (mm->w4)
 		return (size_t)mm->w * mm->h * ALIGN_UP(mm->n, RK3588_W4_NALIGN) *
 		       (mm->w4_out32 ? 4 : 2);
@@ -890,6 +891,7 @@ static size_t rk356x_emit(const struct rk3588_mm *mm, uint64_t *out, size_t max)
 {
 	struct em e = { out, max, 0 };
 	unsigned w = mm->w, h = mm->h, i32 = !!mm->out_i32;
+	unsigned f16o = !i32 && mm->rk356x_out_f16;
 	unsigned ic = in_channels(mm), oc = out_channels(mm);
 	unsigned kernels = ALIGN_UP(mm->n, 2);
 	unsigned spx = surf_px(mm);
@@ -918,8 +920,12 @@ static size_t rk356x_emit(const struct rk3588_mm *mm, uint64_t *out, size_t max)
 		return 0;
 	if (!fits_one_task(mm, mm->n))
 		return 0;
-	if (!i32)
+	if (f16o) {
+		scale = 1;
+		shift = mm->rk356x_out_shift + 1;
+	} else if (!i32) {
 		rk3588_out_cvt(mm, &scale, &shift);
+	}
 	con0 = ((RK356X_CBUF_BANKS - in_banks) << 4) | in_banks;
 	if (mm->data_reuse)
 		con0 |= 1u << 12;
@@ -977,7 +983,8 @@ static size_t rk356x_emit(const struct rk3588_mm *mm, uint64_t *out, size_t max)
 	raw(&e, T_CORE, 0x302c, 0);
 
 	EMIT(0x400c, 0x108);                            /* DPU_FEATURE_MODE_CFG */
-	EMIT(0x4010, i32 ? 4u << 29 : 0);               /* DPU_DATA_FORMAT */
+	/* DPU_DATA_FORMAT: out precision int32 (4) or fp16 (2), in and proc int8 */
+	EMIT(0x4010, i32 ? 4u << 29 : f16o ? 2u << 29 : 0);
 	EMIT(0x4014, 0);                                /* DPU_OFFSET_PEND */
 	EMIT(0x4020, mm->output_addr);                  /* DPU_DST_BASE_ADDR */
 	/* DPU_DST_SURF_STRIDE, units of 16 bytes: one surface */
@@ -1005,7 +1012,7 @@ static size_t rk356x_emit(const struct rk3588_mm *mm, uint64_t *out, size_t max)
 	EMIT(0x4074, 0);
 	EMIT(0x4078, 1);
 	EMIT(0x407c, 0);
-	EMIT(0x4080, i32 ? 0 : (uint32_t)((int32_t)mm->output_zp - 0x80));
+	EMIT(0x4080, i32 || f16o ? 0 : (uint32_t)((int32_t)mm->output_zp - 0x80));
 	EMIT(0x4084, i32 ? 1 : scale);                  /* DPU_OUT_CVT_SCALE */
 	EMIT(0x4088, shift - 1);                        /* DPU_OUT_CVT_SHIFT */
 	for (unsigned r = 0x4090; r <= 0x40ac; r += 4)
