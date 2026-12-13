@@ -58,7 +58,7 @@
 # claim (every adaptive choice is exact); two is a bug, and the run says so.
 #
 # A wait that times out turns the NPU off for that process ("failed on
-# core"); this script then STOPS. Reboot is the user's call.
+# core"); this script then STOPS. Reboot the board before using the NPU again.
 set -u
 KIT=$(cd "$(dirname "$0")" && pwd)
 MD=${1:?usage: sched_ab.sh MODELDIR [REPS]}
@@ -105,7 +105,7 @@ dead() {
 	if grep -q "failed on core" "$1"; then
 		echo "STOP: an NPU job failed in $1:"
 		grep "failed on core" "$1"
-		echo "the NPU is off for that process; nothing else is run. Reboot is the user's call."
+		echo "the NPU is off for that process; nothing else is run. Reboot the board before using the NPU again."
 		exit 3
 	fi
 }

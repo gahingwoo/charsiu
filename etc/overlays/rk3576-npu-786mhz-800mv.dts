@@ -3,7 +3,7 @@
  * RK3576 NPU at 786.432 MHz with the NPU rail floor at 800 mV.
  *
  * PREPARED, NOT INSTALLED, NOT RUN ON A TAISHANPI 3M. A boot-time hardware
- * change is the user's call. If it is made, it goes in the way
+ * change needs care. If it is made, it goes in the way
  * feedback "a boot-time change needs a clean next boot" says: blacklist
  * rocket first (echo "blacklist rocket" > /etc/modprobe.d/rocket-786.conf),
  * add the overlay, reboot, read the clock and the rail, then

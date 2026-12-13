@@ -10,7 +10,7 @@ no vendor library is in the execution path.
 | RK3588 | `dev` | int4 (W4A8) for Qwen3-0.6B and Qwen3-1.7B Q8_0 with their step table; int8 (w8a8) for every other model | mainline `rocket`; full speed needs NPU DVFS (below) | LCKFB TaishanPi 4M |
 
 The kernel and Mesa work is in
-[linux-rk3576-npu](https://github.com/gahingwoo/linux-rk3576-npu). charsiu also
+[linux-rockchip-npu](https://github.com/gahingwoo/linux-rockchip-npu). charsiu also
 runs under Windows on Arm through
 [woa-rk3576-npu](https://github.com/gahingwoo/woa-rk3576-npu).
 
@@ -269,7 +269,7 @@ Q8_0 file moves it by under 6%, either way.
 Every number a paper may cite, with how it was measured, is in
 [docs/paper-evidence.md](docs/paper-evidence.md). A round number such as r468
 names a board log in
-[linux-rk3576-npu/board-logs](https://github.com/gahingwoo/linux-rk3576-npu/tree/main/board-logs).
+[linux-rockchip-npu/board-logs](https://github.com/gahingwoo/linux-rockchip-npu/tree/main/board-logs).
 The lab notebook is in the git history (removed 2026-11-26).
 
 ## Name and licence

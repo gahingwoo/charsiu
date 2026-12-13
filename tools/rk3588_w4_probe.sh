@@ -9,8 +9,8 @@
 #
 # Every step prints one "w4probe ..." or "bench ..." line. It STOPS at the
 # first line that says the NPU timed out: an int4 program the chip does not
-# accept can leave the NPU or its IOMMU needing a reboot, and that is the
-# user's call, not this script's.
+# accept can leave the NPU or its IOMMU needing a reboot; this script does
+# not reboot.
 #
 #   A  does it compute at all, and in which nibble order. A tiny task first
 #      (K 128, N 64, one core, resident weights), then K 1024. hh is the
@@ -64,7 +64,7 @@ step() {
 	echo "${line:-NO RESULT LINE: $* :: $(printf '%s\n' "$out" | tail -1)}"
 	if printf '%s\n' "$out" | grep -q 'timed out'; then
 		echo "# STOP: the NPU timed out on: $*"
-		echo "# do not run anything else on the NPU; a reboot is the user's call"
+		echo "# do not run anything else on the NPU; reboot the board before using the NPU again"
 		exit 3
 	fi
 	printf '%s\n' "$line" | grep -q ' PASS '

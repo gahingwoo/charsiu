@@ -6,7 +6,7 @@
 # interleaved, every knob named in every arm, a cool gate before each run.
 #
 #   built on the desk:   sh tools/rk3576_squeeze_build.sh   (-> ~/Desktop/charsiu-wf/r76-squeeze-kit)
-#   copied:              scp -O -r ~/Desktop/charsiu-wf/r76-squeeze-kit gahingwoo@192.168.2.58:
+#   copied:              scp -O -r ~/Desktop/charsiu-wf/r76-squeeze-kit gahingwoo@<board-ip>:
 #   run on the board:    cd r76-squeeze-kit && sudo ./rk3576_squeeze_kit.sh > ~/r483.txt 2>&1
 #
 # Root is wanted for part A's hold arm (scaling_min_freq is root's unless

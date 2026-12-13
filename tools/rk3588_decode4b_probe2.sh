@@ -29,7 +29,7 @@
 #
 # base, spool0 and diag must print the same text hash (all three exact);
 # the DATTN and FMA arms may differ. A wait that times out turns the NPU off for
-# that process ("failed"); this script then STOPS. A reboot is the user's call.
+# that process ("failed"); this script then STOPS. Reboot the board before using the NPU again.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 QK=${1:?usage: run-decode4b2.sh Q4BKIT MODEL [REPS]}
@@ -64,7 +64,7 @@ dead() { # FILE
 	if grep -q "failed on core\|attention failed" "$1"; then
 		echo "STOP: an NPU job failed in $1:"
 		grep "failed on core\|attention failed" "$1"
-		echo "the NPU is off for that process; nothing else is run. Reboot is the user's call."
+		echo "the NPU is off for that process; nothing else is run. Reboot the board before using the NPU again."
 		exit 3
 	fi
 }

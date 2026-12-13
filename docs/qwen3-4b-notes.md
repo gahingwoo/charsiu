@@ -290,13 +290,13 @@ CHARSIU_NO_WCACHE=1`. w8 arm: the same without W4/W4V/ACLIP.
 
 
 
-Commands (the 4M is gahingwoo@192.168.2.55; the model needs 4.3 GB free in
+Commands (the 4M is gahingwoo@<board-ip>; the model needs 4.3 GB free in
 /home/gahingwoo/r466-models):
 
     scp -O ~/Desktop/charsiu-models-src/unsloth_Qwen3-4B-GGUF/Qwen3-4B-Q8_0.gguf \
-        gahingwoo@192.168.2.55:/home/gahingwoo/r466-models/
-    scp -O -r ~/Desktop/charsiu-rk3588-kit-q4b gahingwoo@192.168.2.55:
-    ssh gahingwoo@192.168.2.55
+        gahingwoo@<board-ip>:/home/gahingwoo/r466-models/
+    scp -O -r ~/Desktop/charsiu-rk3588-kit-q4b gahingwoo@<board-ip>:
+    ssh gahingwoo@<board-ip>
     cd ~/charsiu-rk3588-kit-q4b && sha256sum -c SHA256SUMS
     ./run-q4b.sh /home/gahingwoo/r466-models 3 2>&1 | tee q4b.txt
 

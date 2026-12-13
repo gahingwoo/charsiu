@@ -41,7 +41,7 @@
 #   CHARSIU    the front door (default: charsiu on PATH, then /usr/bin/charsiu)
 #
 # It drives the NPU one process at a time and stops if a job fails on a
-# core ("failed on core"): what happens next is the user's call.
+# core ("failed on core"): reboot the board before going on.
 set -u
 KIT=$(cd "$(dirname "$0")" && pwd)
 MD=${1:?usage: run-zoo-sweep.sh MODELDIR [REPS]}
@@ -72,7 +72,7 @@ dead() { # FILE: did the NPU turn itself off in this run?
 	if grep -q "failed on core" "$1" 2>/dev/null; then
 		echo "STOP: an NPU job failed in $1:"
 		grep "failed on core" "$1"
-		echo "nothing else is run; a reboot is the user's call."
+		echo "nothing else is run; reboot the board before using the NPU again."
 		exit 3
 	fi
 }

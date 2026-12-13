@@ -39,7 +39,7 @@
 # CHAT=0 keeps it to the speed table.
 #
 # A wait that times out turns the NPU off for the rest of that process
-# ("failed"); this script then STOPS, and a reboot is the user's call.
+# ("failed"); this script then STOPS, and reboot the board before using the NPU again.
 set -u
 KIT=$(cd "$(dirname "$0")" && pwd)
 MF=${1:?usage: rk3588_lattn_soft.sh MODEL.gguf [REPS]}
@@ -89,7 +89,7 @@ for r in $(seq 1 "$REPS"); do
 			if grep -q "failed" "e-$a-$n-$r.txt"; then
 				echo "STOP: an NPU job failed in e-$a-$n-$r.txt:"
 				grep "failed" "e-$a-$n-$r.txt"
-				echo "the NPU is off for that process; nothing else is run. Reboot is the user's call."
+				echo "the NPU is off for that process; nothing else is run. Reboot the board before using the NPU again."
 				exit 3
 			fi
 			echo "$r $n $a text $(sed '/^\[load/,$d' o.txt | sha256sum | cut -c1-8)" \

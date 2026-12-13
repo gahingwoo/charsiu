@@ -427,7 +427,7 @@ there is no dialog to show you, and the rehearsal would be text."
 	fi
 fi
 
-REPO="${CHARSIU_REPO:-gahingwoo/linux-rk3576-npu}"
+REPO="${CHARSIU_REPO:-gahingwoo/linux-rockchip-npu}"
 # WHERE THE MODULE TREE GOES, for rehearsing the kernel step without
 # touching this system's /lib/modules. Empty is the real thing.
 MODROOT="${CHARSIU_MODROOT:-}"
