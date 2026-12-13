@@ -38,7 +38,8 @@
  *     padded), QK 1 and 3, 1 to 3 cores. The heads outside [g0, g1) must not
  *     be written, and the answer must miss the reference of the window one
  *     position shorter;
- *   - the same at key blocks of 1024 positions (CHARSIU_NPU3588_LATTN_KB).
+ *   - the same at key blocks of 512 positions (CHARSIU_NPU3588_LATTN_KB=512;
+ *     1024, the default, is every case above).
  */
 #define _POSIX_C_SOURCE 200809L
 #include <math.h>
@@ -355,8 +356,8 @@ int main(void)
 	dec_walk("2", "1", 2e-3, 16);
 	dec_walk("1", "3", 2e-3, 16);
 	dec_walk("3", "1", 2e-3, 16);
-	/* key blocks of 1024 (CHARSIU_NPU3588_LATTN_KB): the walks cross one at 1024 */
-	setenv("CHARSIU_NPU3588_LATTN_KB", "1024", 1);
+	/* key blocks of 512 (CHARSIU_NPU3588_LATTN_KB=512; the default is 1024) */
+	setenv("CHARSIU_NPU3588_LATTN_KB", "512", 1);
 	walk("3", "1", 6e-3, 32, 10, 1);
 	walk("2", "3", 4e-3, 16, 10, 1);
 	dec_walk("3", "1", 2e-3, 32);

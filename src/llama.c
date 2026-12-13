@@ -11674,14 +11674,24 @@ static int attn_lattn3588(struct attn_block_job *j)
 }
 
 /*
- * CHARSIU_NPU3588_DATTN=1 (NOT EXACT, default off): a DECODE row's attention
- * split between the NPU and the CPU, both at once. Kv heads [0, g) go to
- * npu3588_dattn_begin/_mid/_end (decode's own path over the long-prompt arm's
- * fp16 mirror; npu3588.c says what it rounds), the rest to the CPU's kernel,
- * which runs in two halves around the NPU's softmax step. From
- * CHARSIU_NPU3588_DATTN_MIN positions on (default 1024) and on full layers.
- * g is CHARSIU_NPU3588_DATTN_KV (default half the kv heads, rounded down; 0
- * is every head on the CPU, which is the exact arm).
+ * CHARSIU_NPU3588_DATTN (NOT EXACT: q, k and the probabilities in fp16; ON by
+ * default on the RK3588 from CHARSIU_NPU3588_DATTN_MIN = 3072 positions of
+ * context; =0 is the CPU kernel at every length): a DECODE row's attention
+ * on the NPU, npu3588_dattn_begin/_mid/_end over the long-prompt arm's fp16
+ * mirror (npu3588.c says what it rounds). Kv heads [0, g) go there and the
+ * rest to the CPU's kernel, which runs in two halves around the NPU's
+ * softmax step; g is CHARSIU_NPU3588_DATTN_KV, every kv head by default (0
+ * is every head on the CPU). Full layers only.
+ *
+ * WHY ON, AND FROM 3072. r530 (TaishanPi 4M, Qwen3-4B W4A8, 3800 tokens of
+ * history): every head on the NPU over 1024-position key blocks
+ * (CHARSIU_NPU3588_LATTN_KB) with the mirror appended by cache line
+ * (CHARSIU_NPU3588_DATTN_DCC) took 1.08-1.10 ms a layer against the CPU quad
+ * kernel's 1.31, 7.53-7.70 tok/s against 7.17; the splits lost. r532: even
+ * at ~2000 tokens, slower and noisy at ~1000, +5..9% at 3800. Perplexity of
+ * the token loop past a prompt (r532, gate-4b), NPU against CPU, WikiText-2
+ * 948 targets after 1100 tokens / p3800.txt 900 after 2900: Qwen3-0.6B
+ * -0.6% / +0.9%, Qwen3-1.7B +0.8% / +1.7%, Qwen3-4B +0.36% / +0.53%.
  *
  * WHY BOTH. r508 put Qwen3-4B's decode attention at 3800 tokens on the CPU's
  * four-query kernel at 47 ms a token, compute bound (one A76 3.2 GB/s of the
@@ -11696,7 +11706,7 @@ static int dattn_npu_on(void)
 	static int v = -1;
 
 	if (v < 0)
-		v = charsiu_env_flag("CHARSIU_NPU3588_DATTN", 0);
+		v = charsiu_env_flag("CHARSIU_NPU3588_DATTN", 1);
 	return v;
 }
 
@@ -11707,7 +11717,7 @@ static unsigned dattn_min(void)
 	if (v < 0) {
 		const char *e = getenv("CHARSIU_NPU3588_DATTN_MIN");
 
-		v = e && *e ? atoi(e) : 1024;
+		v = e && *e ? atoi(e) : 3072;
 		if (v < 1)
 			v = 1;
 	}
@@ -11724,7 +11734,7 @@ static unsigned dattn_kv(unsigned nkv)
 		v = e && *e ? atoi(e) : -1;
 	}
 	if (v < 0)
-		return nkv / 2;
+		return nkv;
 	return (unsigned)v < nkv ? (unsigned)v : nkv;
 }
 

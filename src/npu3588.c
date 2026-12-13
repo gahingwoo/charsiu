@@ -1197,7 +1197,7 @@ struct npu3588 *npu3588_open(void)
 	 */
 	r->kdiag = charsiu_env_flag("CHARSIU_NPU3588_KDIAG", 0);
 	r->w4diag = charsiu_env_flag("CHARSIU_NPU3588_W4DIAG", 0);
-	r->ld_dcc = charsiu_env_flag("CHARSIU_NPU3588_DATTN_DCC", 0);
+	r->ld_dcc = charsiu_env_flag("CHARSIU_NPU3588_DATTN_DCC", 1);
 	r->join_inline = charsiu_env_flag("CHARSIU_NPU3588_JOIN_INLINE", 1);
 	{
 		const char *e = getenv("CHARSIU_NPU3588_SUM_POOL");
@@ -5850,7 +5850,8 @@ static struct la *la_get(struct npu3588 *r, unsigned n_layer, unsigned nkv,
 	la->ks = la_qk_cols(la->qk, hd);
 	la->ncores = r->ncores;
 	/*
-	 * CHARSIU_NPU3588_LATTN_KB=1024 (default 512): positions a key block.
+	 * CHARSIU_NPU3588_LATTN_KB (default 1024 since r530; =512 the old
+	 * blocks): positions a key block.
 	 * Each NPU task is one (kv head, block), and rocket raises an
 	 * interrupt a task: r519's all-NPU decode attention (DATTN_KV=8) spent
 	 * 0.91 of its 1.46 ms a layer waiting on 128 tasks, ~21 us a task, for
@@ -5860,7 +5861,7 @@ static struct la *la_get(struct npu3588 *r, unsigned n_layer, unsigned nkv,
 	 * rows (la->mt below). The arithmetic of a task does not change, so
 	 * the answer is the same to fp32 summation order of the blocks.
 	 */
-	la->kb = env_uint("CHARSIU_NPU3588_LATTN_KB", 512, 512, 1024, 512);
+	la->kb = env_uint("CHARSIU_NPU3588_LATTN_KB", 1024, 512, 1024, 512);
 	la->nbmax = (n_ctx + la->kb - 1) / la->kb;
 	la->slots = (nkv + la->ncores - 1) / la->ncores;
 	la->kbytes = (size_t)la->kb * la->ks * 2;
@@ -7442,7 +7443,7 @@ static int ld_fail(struct npu3588 *r, struct ld *d, const char *why)
 }
 
 /*
- * CHARSIU_NPU3588_DATTN_DCC=1 (default 0): the mirror's new positions go to
+ * CHARSIU_NPU3588_DATTN_DCC (default 1 since r530; =0 the FINI): the mirror's new positions go to
  * the device by cleaning the cache lines they were written to (DC CVAC, which
  * Linux lets user space run on arm64: SCTLR_EL1.UCI), not by FINI_BO on every
  * touched block, which cleans the whole buffer (three cores, ~800 KiB each,
