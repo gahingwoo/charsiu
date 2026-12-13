@@ -52,17 +52,20 @@ int charsiu_aclip_cache_path(const char *model, const char *md5, char *out,
 	const char *dir = getenv("CHARSIU_ACLIP_DIR");
 	const char *xdg = getenv("XDG_CACHE_HOME"), *home = getenv("HOME");
 	const char *base = strrchr(model, '/');
+	/* a table with short last groups is another table: its own name */
+	const char *ext = charsiu_env_flag("CHARSIU_NPU_W4_GROUP_TAIL", 0)
+			  ? "tail.aclip" : "aclip";
 	int len;
 
 	base = base ? base + 1 : model;
 	if (dir && *dir)
-		len = snprintf(out, max, "%s/%s.%s.aclip", dir, base, md5);
+		len = snprintf(out, max, "%s/%s.%s.%s", dir, base, md5, ext);
 	else if (xdg && *xdg)
-		len = snprintf(out, max, "%s/charsiu/aclip/%s.%s.aclip", xdg,
-			       base, md5);
+		len = snprintf(out, max, "%s/charsiu/aclip/%s.%s.%s", xdg,
+			       base, md5, ext);
 	else if (home && *home)
-		len = snprintf(out, max, "%s/.cache/charsiu/aclip/%s.%s.aclip",
-			       home, base, md5);
+		len = snprintf(out, max, "%s/.cache/charsiu/aclip/%s.%s.%s",
+			       home, base, md5, ext);
 	else
 		return -1;
 	return len > 0 && (size_t)len < max ? 0 : -1;
@@ -140,7 +143,7 @@ static void exec_calibrator(const char *model, const char *out)
  * model and nothing in the environment chose the steps. Points
  * CHARSIU_NPU_W4_ACLIP at this model's own table, making it first if need be.
  */
-void charsiu_aclip_selfcal(const char *model)
+int charsiu_aclip_selfcal(const char *model)
 {
 	const char *grp = getenv("CHARSIU_NPU_W4_GROUP");
 	const char *kmax = getenv("CHARSIU_NPU_KMAX");
@@ -152,30 +155,30 @@ void charsiu_aclip_selfcal(const char *model)
 	/* the desk's simulations keep meaning what they always meant: only
 	 * a run that drives the NPU calibrates by itself */
 	if (!charsiu_env_flag("CHARSIU_NPU", 0))
-		return;
+		return -1;
 	/* on an RK3588 int4 runs only where r88_weights_auto chose it or the
 	 * caller forced it (CHARSIU_NPU3588_W4); CHARSIU_NPU_W4V alone keeps
 	 * that backend on int8, so there are no int4 steps to make */
 	if (charsiu_soc(NULL, 0) == CHARSIU_SOC_RK3588 &&
 	    !charsiu_env_flag("CHARSIU_NPU3588_W4", 0))
-		return;
+		return -1;
 	if (stat(model, &sb) || charsiu_model_md5(model, md5))
-		return;
+		return -1;
 	if (charsiu_aclip_cache_path(model, md5, out, sizeof(out)))
-		return;
+		return -1;
 	if (!charsiu_aclip_sealed_for(out, md5,
 				      (unsigned long long)sb.st_size)) {
 		setenv("CHARSIU_NPU_W4_ACLIP", out, 1);
 		charsiu_details_say("charsiu: int4 steps from this model's own "
 			"calibration (%s); CHARSIU_NPU_W4_ACLIP=0 for the "
 			"plain ones\n", out);
-		return;
+		return 0;
 	}
 	if (!charsiu_env_flag("CHARSIU_ACLIP_SELFCAL", 1)) {
 		charsiu_details_say("charsiu: no int4 step table for this model "
 			"and CHARSIU_ACLIP_SELFCAL=0: plain int4 steps, which "
 			"can loop in a chat\n");
-		return;
+		return -1;
 	}
 	/* a table is made at group and K slice 1024 and applies only there */
 	if ((grp && *grp && strcmp(grp, "1024")) ||
@@ -184,12 +187,12 @@ void charsiu_aclip_selfcal(const char *model)
 			"and one is made only for group and K slice 1024 "
 			"(this run: %s): plain int4 steps\n",
 			grp && *grp && strcmp(grp, "1024") ? grp : kmax);
-		return;
+		return -1;
 	}
 	fflush(stderr);
 	pid = fork();
 	if (pid < 0)
-		return;
+		return -1;
 	if (pid == 0)
 		exec_calibrator(model, out);
 	while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
@@ -201,7 +204,7 @@ void charsiu_aclip_selfcal(const char *model)
 		charsiu_details_say("charsiu: int4 steps from this model's own "
 			"calibration, kept for every later load; "
 			"CHARSIU_NPU_W4_ACLIP=0 for the plain ones\n");
-		return;
+		return 0;
 	}
 	if (WIFEXITED(st) && WEXITSTATUS(st) == 0)
 		fprintf(stderr, "charsiu: the int4 calibration wrote %s, and it "
@@ -211,4 +214,5 @@ void charsiu_aclip_selfcal(const char *model)
 		fprintf(stderr, "charsiu: the int4 calibration did not finish "
 			"(status %d): plain int4 steps this time\n",
 			WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st));
+	return -1;
 }

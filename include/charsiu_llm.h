@@ -375,6 +375,8 @@ void charsiu_mem_tell(const char *fmt, ...) __attribute__((format(printf, 1, 2))
 void charsiu_mem_sizes(uint64_t need, uint64_t room, char *out, size_t max);
 unsigned charsiu_mem_ctx_fit(const struct charsiu_mem_in *in, uint64_t extra,
 			     uint64_t extra_per);
+unsigned charsiu_mem_ctx_npu(const struct charsiu_mem_in *in, unsigned floor,
+			     struct charsiu_mem_in *out);
 unsigned charsiu_mem_plain(const struct charsiu_mem_plan *p, unsigned n_layer,
 			   int mirror_off, unsigned ctx_fit, int chat,
 			   char *l1, char *l2, size_t max);
@@ -1310,6 +1312,7 @@ int charsiu_pool_rows3(struct charsiu_npu_pool *p,
 struct llama_state {
 	const struct llama_model *m;
 	int n_ctx;
+	int ctx_auto;          /* n_ctx was not the caller's: the budget may lower it */
 	int pos;               /* how many tokens are in the cache */
 	/*
 	 * HOW LONG THE PROMPT IS, WHICH NOTHING INSIDE THIS FILE CAN SEE.
@@ -1524,7 +1527,7 @@ int charsiu_aclip_cache_path(const char *model, const char *md5, char *out,
 			     size_t max);
 int charsiu_aclip_sealed_for(const char *table, const char *md5,
 			     unsigned long long size);
-void charsiu_aclip_selfcal(const char *model);
+int charsiu_aclip_selfcal(const char *model);
 
 /*
  * RK3588 int4 weights (W4A8) by default, only for a model W4A8 was validated
@@ -1544,9 +1547,12 @@ struct charsiu_r88_w4 {
 	int table;              /* use the table beside the model */
 	const char *model;      /* validated model the md5 names, or NULL */
 	const char *int8_layers;/* CHARSIU_NPU_INT8_LAYERS to set, or NULL */
+	int selfcal;            /* int4 on this model's own step table (src/aclipcal.c) */
 	char why[160];
 };
-void charsiu_r88_w4_pick(int table, const char *md5, struct charsiu_r88_w4 *p);
+/* src4: the gguf's projections are 4-bit already (q4_0 / q4_1) */
+void charsiu_r88_w4_pick(int table, const char *md5, int src4,
+			 struct charsiu_r88_w4 *p);
 /*
  * The RK3576's CHARSIU_NPU_INT8_LAYERS default for the gguf with this md5
  * (llama.c, model_defaults), NULL when it has none or the caller set the

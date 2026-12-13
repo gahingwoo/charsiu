@@ -334,6 +334,49 @@ unsigned charsiu_mem_ctx_fit(const struct charsiu_mem_in *in, uint64_t extra,
 	return (unsigned)c;
 }
 
+/*
+ * THE CONTEXT AT WHICH EVERY WEIGHT STAYS ON THE NPU (the full plan or the
+ * release plan), for a context nobody chose. r513: charsiu_run with no -c
+ * prices Phi-3.5-mini's float KV at 4096 tokens (3.2 GB), the 8 GB RK3588
+ * then has no NPU plan at all, and the whole model runs on the CPU (a
+ * 558-token prompt 90 s) where at 2816 it runs w8a8 on the NPU. Returns the
+ * largest multiple of 256 in [floor, n_ctx) whose plan stages every unit, 0
+ * when n_ctx already does or nothing down to floor does. *out gets that
+ * context's inputs (fixed priced at it).
+ */
+unsigned charsiu_mem_ctx_npu(const struct charsiu_mem_in *in, unsigned floor,
+			     struct charsiu_mem_in *out)
+{
+	struct charsiu_mem_plan p;
+	unsigned c;
+
+	if (!in->per_ctx || !in->n_ctx || !in->nunit)
+		return 0;
+	charsiu_mem_plan(in, &p);
+	if (p.mode == CHARSIU_MEM_FULL || p.mode == CHARSIU_MEM_RELEASE)
+		return 0;
+	if (floor < 256)
+		floor = 256;
+	for (c = (in->n_ctx - 1) & ~255u; c >= floor; c -= 256) {
+		struct charsiu_mem_in t = *in;
+		uint64_t less = in->per_ctx * (uint64_t)(in->n_ctx - c);
+
+		if (less > t.fixed)
+			break;
+		t.fixed -= less;
+		t.n_ctx = c;
+		charsiu_mem_plan(&t, &p);
+		if (p.mode == CHARSIU_MEM_FULL || p.mode == CHARSIU_MEM_RELEASE) {
+			if (out)
+				*out = t;
+			return c;
+		}
+		if (c < 256 + floor)
+			break;
+	}
+	return 0;
+}
+
 static const char *details_hint(int chat)
 {
 	return chat ? "/details shows why." : "Run with --details to see why.";
