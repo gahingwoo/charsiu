@@ -437,6 +437,36 @@ struct pool {
 	 * what is computed for each row does not, so the bits cannot.
 	 */
 	_Alignas(64) unsigned fgen;
+	/*
+	 * A DYNAMIC JOB DOES NOT WAIT FOR A WORKER THAT DID NOTHING
+	 * (CHARSIU_POOL_JOIN, default on; =0 is the old fan in).
+	 *
+	 * The fan in counted every worker in: fdone had to reach nw, so a
+	 * dispatch ended only when the last worker had seen the generation,
+	 * even one that found the cursor exhausted and took nothing. A worker
+	 * the kernel has descheduled -- a little core's time slice, any other
+	 * runnable thread on a machine with as many pool threads as CPUs --
+	 * holds every dispatch for a scheduler slice. r516 (TaishanPi 3M,
+	 * -t 8 on eight CPUs): 3407-token prompts 39-41 s -> 184-188 s, and
+	 * chunks sized to each CPU's speed took none of it back. The desk
+	 * shows the same with tools/pool_bench at as many threads as CPUs:
+	 * 64 items of 2 us, 34 us a dispatch at 4 of 6 threads, 2.9 ms at 6.
+	 *
+	 * So a dynamic job (the cursor hands out the items, chunk != 0) is
+	 * entered, not counted: fjob holds the job's generation in its high
+	 * half, bit 31 once the caller has closed it, and the workers inside it
+	 * in the rest. A worker enters only while its generation is open,
+	 * takes chunks until the cursor runs out and leaves; the caller, once
+	 * its own share has run the cursor out, waits until nobody is inside
+	 * and closes the job in the same compare and swap. Every item was
+	 * taken by somebody inside, so every item is done; a worker that comes
+	 * late finds the job closed and touches nothing of it. The generation
+	 * carries the kind of job in its low bit (1 entered, 0 counted), read
+	 * with it in one load. A static split still counts everybody in,
+	 * because its shares are by thread.
+	 */
+	_Alignas(64) uint64_t fjob;
+	int join;                       /* CHARSIU_POOL_JOIN, fixed at pool_start */
 	_Alignas(64) unsigned fdone;
 	_Alignas(64) int fsleepers;     /* workers parked on fgen */
 	int fcaller_sleep;              /* the caller parked on fdone */
@@ -872,6 +902,9 @@ static void pool_share(long id)
 	}
 }
 
+#define POOL_CLOSED  0x80000000ull
+#define POOL_INSIDE  0x7fffffffull
+
 static void *worker_fast(void *arg)
 {
 	long id = (long)arg;
@@ -914,6 +947,21 @@ static void *worker_fast(void *arg)
 			}
 		}
 		mygen = g;
+		if (g & 1u) {
+			/* an entered job: in while it is open, or not at all */
+			uint64_t st = __atomic_load_n(&g_pool.fjob, __ATOMIC_ACQUIRE);
+
+			while ((unsigned)(st >> 32) == g && !(st & POOL_CLOSED)) {
+				if (__atomic_compare_exchange_n(&g_pool.fjob, &st, st + 1, 0,
+								__ATOMIC_ACQ_REL,
+								__ATOMIC_ACQUIRE)) {
+					pool_share(id);
+					__atomic_fetch_sub(&g_pool.fjob, 1, __ATOMIC_RELEASE);
+					break;
+				}
+			}
+			continue;
+		}
 		pool_share(id);
 		if (__atomic_add_fetch(&g_pool.fdone, 1, __ATOMIC_SEQ_CST)
 		    == (unsigned)g_pool.nw &&
@@ -929,15 +977,46 @@ static void *worker_fast(void *arg)
  */
 static void pool_go_fast(void)
 {
-	unsigned d;
+	unsigned d, g = ((g_pool.fgen >> 1) + 1) << 1;
+	int entered = g_pool.join && g_pool.chunk;
 
+	if (entered) {
+		g |= 1u;
+		/* open, nobody inside; published by the generation's store */
+		__atomic_store_n(&g_pool.fjob, (uint64_t)g << 32, __ATOMIC_RELAXED);
+	}
 	__atomic_store_n(&g_pool.fdone, 0, __ATOMIC_RELAXED);
-	__atomic_store_n(&g_pool.fgen, g_pool.fgen + 1, __ATOMIC_SEQ_CST);
+	__atomic_store_n(&g_pool.fgen, g, __ATOMIC_SEQ_CST);
 	if (__atomic_load_n(&g_pool.fsleepers, __ATOMIC_SEQ_CST))
 		futex_op(&g_pool.fgen, FUTEX_WAKE_PRIVATE, INT_MAX);
 
 	/* the caller is the last share */
 	pool_share(g_pool.n - 1);
+
+	if (entered) {
+		/*
+		 * The cursor is out. Wait for whoever is inside to finish
+		 * the chunks they took, then close: a worker still on its way
+		 * in finds the job closed. A worker the kernel took off its
+		 * core mid-chunk holds the job, as it must; past the spin the
+		 * caller yields its core to it.
+		 */
+		uint64_t t0 = pool_ticks(), st;
+		unsigned k = 0;
+
+		for (;;) {
+			st = __atomic_load_n(&g_pool.fjob, __ATOMIC_ACQUIRE);
+			if (!(st & POOL_INSIDE) &&
+			    __atomic_compare_exchange_n(&g_pool.fjob, &st, st | POOL_CLOSED, 0,
+							__ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+				break;
+			pool_relax();
+			if ((++k & 63) == 0 && pool_ticks() - t0 >= pool_spin_now())
+				sched_yield();
+		}
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+		return;
+	}
 
 	/*
 	 * THE TAIL. The caller spins: it is one of the n threads the job was
@@ -1226,6 +1305,8 @@ static int cpus_parse(const char *spec, cpu_set_t *setp)
  */
 static cpu_set_t g_cpus_inherited;
 static int g_cpus_autopinned;
+/* the fast cluster's size when the board has one and no CHARSIU_CPUS was given */
+static int g_fast_n;
 
 /*
  * CHARSIU_SCHED's fast cluster (src/sched.h): every allowed CPU within
@@ -1236,9 +1317,19 @@ static int g_cpus_autopinned;
  * two cores. Seeds the pool's per CPU speeds with the capacity ratio. One
  * line says what it found, every run: CHARSIU_SCHED is a measurement arm.
  */
+/*
+ * /sys/devices/system/cpu, or CHARSIU_SYSFS_CPU: a fake tree, so the desk
+ * (which has no cpufreq) can be a big.LITTLE board for both rules below.
+ */
+static const char *sysfs_cpu_root(void)
+{
+	const char *r = getenv("CHARSIU_SYSFS_CPU");
+
+	return r && *r ? r : "/sys/devices/system/cpu";
+}
+
 static int cpus_sched_cluster(const cpu_set_t *allowed, cpu_set_t *out)
 {
-	const char *root = getenv("CHARSIU_SCHED_SYSFS");
 	struct sched_topo t;
 	uint64_t am = 0;
 	char desc[512];
@@ -1247,7 +1338,7 @@ static int cpus_sched_cluster(const cpu_set_t *allowed, cpu_set_t *out)
 	for (int c = 0; c < SCHED_CPUS; c++)
 		if (CPU_ISSET((size_t)c, allowed))
 			am |= 1ull << c;
-	n = sched_topo_read(&t, root && *root ? root : "/sys/devices/system/cpu", am);
+	n = sched_topo_read(&t, sysfs_cpu_root(), am);
 	sched_topo_describe(&t, desc, sizeof(desc));
 	CPU_ZERO(out);
 	for (int c = 0; c < t.ncpu; c++)
@@ -1256,8 +1347,9 @@ static int cpus_sched_cluster(const cpu_set_t *allowed, cpu_set_t *out)
 			if (n && (t.big >> c & 1))
 				CPU_SET((size_t)c, out);
 		}
-	fprintf(stderr, "charsiu: sched: CPUs %s; %s\n", desc[0] ? desc : "(no sysfs)",
-		n ? "decode on the fast ones" : "one class, nothing to pin");
+	if (g_sched_on || charsiu_diag())
+		fprintf(stderr, "charsiu: CPUs %s; %s\n", desc[0] ? desc : "(no sysfs)",
+			n ? "decode and the pool on the fast ones" : "one class, nothing to pin");
 	return n;
 }
 
@@ -1271,18 +1363,25 @@ static int cpus_fastest_cluster(cpu_set_t *out)
 	if (sched_getaffinity(0, sizeof(allowed), &allowed))
 		return 0;
 	sched_init_once();
-	if (g_sched_on && charsiu_env_flag("CHARSIU_SCHED_TOPO", 1))
+	/*
+	 * THE TOLERANT RULE BY DEFAULT NOW, not only under CHARSIU_SCHED: the
+	 * pool's thread count is capped at this cluster's size (pool_start),
+	 * and the equal-clock rule below would make that two threads on an
+	 * RK3588 whose A76 pairs are binned apart. Where the clocks of the
+	 * fast cores are equal (the TaishanPi 3M and 4M, r516) both rules give
+	 * the same CPUs. CHARSIU_SCHED_TOPO=0 is the old rule.
+	 */
+	if (charsiu_env_flag("CHARSIU_SCHED_TOPO", 1))
 		return cpus_sched_cluster(&allowed, out);
 	for (int c = 0; c < CPU_SETSIZE; c++) {
-		char path[128];
+		char path[384];
 		FILE *f;
 
 		khz[c] = 0;
 		if (!CPU_ISSET((size_t)c, &allowed))
 			continue;
-		snprintf(path, sizeof(path),
-			 "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq",
-			 c);
+		snprintf(path, sizeof(path), "%s/cpu%d/cpufreq/cpuinfo_max_freq",
+			 sysfs_cpu_root(), c);
 		f = fopen(path, "r");
 		if (!f)
 			continue;
@@ -1352,9 +1451,10 @@ static void cpus_pin(void)
 		cpu_set_t fast;
 		int n;
 
+		n = cpus_fastest_cluster(&fast);
+		g_fast_n = n > 0 ? n : 0;
 		if (!charsiu_env_flag("CHARSIU_AFFINITY", 1))
 			return;
-		n = cpus_fastest_cluster(&fast);
 		if (n < 1)
 			return;
 		if (sched_getaffinity(0, sizeof(g_cpus_inherited),
@@ -1412,10 +1512,34 @@ static void pool_start(int nthreads)
 	cpus_pin();
 	if (nthreads < 1 && env)
 		nthreads = atoi(env);
+	/*
+	 * NO MORE POOL THREADS THAN FAST CPUS, unless asked for in so many
+	 * words (CHARSIU_POOL_LITTLE=1). A thread on a little core holds every
+	 * barrier it is part of at a little core's pace, and threads beyond the
+	 * CPUs left free get descheduled and hold them for a time slice.
+	 * r516 (TaishanPi 3M, RK3576): -t 8 made 3407-token prompts 39-41 s ->
+	 * 184-188 s and 512-token ones three times slower, decode 27.2 ->
+	 * 25.3 tok/s; r510 (4M): -t 8 cost 50-60% of a 3842-token prompt. With
+	 * no -t at all it was one thread a CPU, so the plain command was the
+	 * -t 8 arm. Now it is the fast cluster's size on a big.LITTLE board
+	 * (4 on both), every CPU on a homogeneous one, as before. Which thread
+	 * computes which items moves and no bit does: every pool item writes
+	 * its own outputs (the desk's logits hash is the same at 3 and 6
+	 * threads). An explicit CHARSIU_CPUS is an operator's choice and is
+	 * not second-guessed.
+	 */
 	if (nthreads < 1) {
 		long c = sysconf(_SC_NPROCESSORS_ONLN);
 
 		nthreads = c > 0 ? (int)c : 1;
+		if (g_fast_n > 0 && nthreads > g_fast_n)
+			nthreads = g_fast_n;
+	} else if (g_fast_n > 0 && nthreads > g_fast_n &&
+		   !charsiu_env_flag("CHARSIU_POOL_LITTLE", 0)) {
+		fprintf(stderr, "charsiu: %d threads asked for, %d used: one a fast CPU "
+			"(CHARSIU_POOL_LITTLE=1 puts the rest on the little cores)\n",
+			nthreads, g_fast_n);
+		nthreads = g_fast_n;
 	}
 	g_pool.n = nthreads;
 	if (nthreads == 1)
@@ -1425,6 +1549,7 @@ static void pool_start(int nthreads)
 	pthread_cond_init(&g_pool.cv_work, NULL);
 	pthread_cond_init(&g_pool.cv_done, NULL);
 	g_pool.fast = pool_fast_on();
+	g_pool.join = charsiu_env_flag("CHARSIU_POOL_JOIN", 1);
 	g_pool.nw = g_pool.fast ? nthreads - 1 : nthreads;
 	g_pool.spin_ticks = (uint64_t)pool_spin_decode_us() * pool_ticks_per_us();
 	g_pool.th = calloc((size_t)g_pool.nw, sizeof(*g_pool.th));

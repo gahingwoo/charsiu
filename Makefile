@@ -651,11 +651,17 @@ test: $(BUILD)/pack_int4 $(BUILD)/reuse_key $(BUILD)/argmax_fused $(BUILD)/sampl
 # synthetic cores; the real pool's coverage under the fixed and the adaptive
 # split with three CPUs emulated three times slower; and the RK3588 CPU share
 # searched and frozen over 640 simulated decode calls on three emulated
-# boards, every output held to the CPU reference bit for bit. 4 s.
+# boards, every output held to the CPU reference bit for bit. Then the pool
+# at twelve threads on the desk's six CPUs, with the entered fan in and
+# without (every item once, as threads get descheduled mid-job), and the
+# thread count capped at the fast cluster on a fake big.LITTLE sysfs.
 #
 	./$(BUILD)/sched_unit
 	CHARSIU_SCHED_SLOW=0-2:3 ./$(BUILD)/sched_pool 4 100
 	CHARSIU_SCHED=1 CHARSIU_SCHED_SLOW=0-2:3 ./$(BUILD)/sched_pool 4 100
+	./$(BUILD)/sched_pool 12 50
+	CHARSIU_POOL_JOIN=0 ./$(BUILD)/sched_pool 12 50
+	./tests/sched_cap.sh $(BUILD)/sched_pool
 	./$(BUILD)/sched_r88
 	./$(BUILD)/charsiu_calibrate --print-text | cmp - tests/corpus/calib.txt
 	./$(BUILD)/rk3588_i32_host

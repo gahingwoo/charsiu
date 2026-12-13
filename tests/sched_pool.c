@@ -8,7 +8,10 @@
  * dynamic split and as CHARSIU_SCHED=1, both under CHARSIU_SCHED_SLOW (some
  * CPUs made slower, the desk being homogeneous), and compares.
  *
- *   sched_pool THREADS [REPS]
+ *   sched_pool [THREADS [REPS]]     (0 threads: the pool's own default)
+ *
+ * SCHED_POOL_THREADS_ONLY=1 prints how many threads the pool started with
+ * and stops (tests/sched_cap.sh).
  */
 #define _GNU_SOURCE
 #include <stdint.h>
@@ -66,11 +69,16 @@ int main(int argc, char **argv)
 {
 	static const uint64_t ns[] = { 1, 2, 7, 64, 333, 1000, 4099 };
 	static const unsigned gs[] = { 1, 2, 4 };
-	int t = argc > 1 ? atoi(argv[1]) : 4, reps = argc > 2 ? atoi(argv[2]) : 300;
+	int t = argc > 1 ? atoi(argv[1]) : 0, reps = argc > 2 ? atoi(argv[2]) : 300;
 	unsigned jobs = 0;
 	double *d;
 
 	charsiu_threads_start(t);
+	t = charsiu_threads();
+	if (getenv("SCHED_POOL_THREADS_ONLY")) {
+		printf("%d\n", t);
+		return 0;
+	}
 	g_count = calloc(4099, sizeof(*g_count));
 	for (int r = 0; r < 20; r++)
 		for (unsigned a = 0; a < sizeof(ns) / sizeof(ns[0]); a++)

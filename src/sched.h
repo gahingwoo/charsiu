@@ -15,7 +15,9 @@
  *
  * Three pieces, each with its own control, all exact in their output bits:
  *
- *   TOPOLOGY (CHARSIU_SCHED_TOPO=0 is the control): the fast cluster is every
+ *   TOPOLOGY (ON BY DEFAULT since r516, with or without CHARSIU_SCHED,
+ *   because the pool's thread count is capped at the fast cluster's size;
+ *   CHARSIU_SCHED_TOPO=0 is the old rule): the fast cluster is every
  *   CPU whose speed is within SCHED_BIG_TOL of the fastest, speed being
  *   cpu_capacity when every CPU has one and cpuinfo_max_freq otherwise. The
  *   fixed arm takes the CPUs whose cpuinfo_max_freq EQUALS the maximum, so an
@@ -133,7 +135,7 @@ static inline int sched_topo_classify(struct sched_topo *t)
 /*
  * Read root/cpuN/cpu_capacity and root/cpuN/cpufreq/cpuinfo_max_freq for the
  * CPUs in `allowed` (a mask; ~0 for all). root is normally
- * /sys/devices/system/cpu; CHARSIU_SCHED_SYSFS replaces it so the test can
+ * /sys/devices/system/cpu; CHARSIU_SYSFS_CPU replaces it so the test can
  * walk a fake RK3588 on a desk that has no cpufreq at all.
  */
 static inline int sched_topo_read(struct sched_topo *t, const char *root, uint64_t allowed)
