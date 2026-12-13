@@ -94,6 +94,7 @@ static struct tfl {
 	int (*Invoke)(void *);
 	void *(*GetInputTensor)(const void *, int32_t);
 	const void *(*GetOutputTensor)(const void *, int32_t);
+	int32_t (*OutputCount)(const void *);
 	int (*TensorType)(const void *);
 	int32_t (*TensorNumDims)(const void *);
 	int32_t (*TensorDim)(const void *, int32_t);
@@ -127,6 +128,7 @@ static int tfl_open(const char *path, char *why, size_t n)
 	SYM(Invoke, "TfLiteInterpreterInvoke");
 	SYM(GetInputTensor, "TfLiteInterpreterGetInputTensor");
 	SYM(GetOutputTensor, "TfLiteInterpreterGetOutputTensor");
+	SYM(OutputCount, "TfLiteInterpreterGetOutputTensorCount");
 	SYM(TensorType, "TfLiteTensorType");
 	SYM(TensorNumDims, "TfLiteTensorNumDims");
 	SYM(TensorDim, "TfLiteTensorDim");
@@ -858,7 +860,7 @@ static void usage(FILE *f)
 "  --raw           print every output as 'index value' (the quantized\n"
 "                  integer for an int8/uint8 model), for comparisons\n"
 "  --dump-input F  write the input tensor's bytes to F\n"
-"  --dump-output F write the output tensor's bytes to F\n"
+"  --dump-output F write the output tensor's bytes to F (output k > 0 to F.k)\n"
 "  --input-raw F   no IMAGE: the input tensor's bytes from F (its exact size)\n");
 }
 
@@ -873,8 +875,6 @@ int main(int argc, char **argv)
 	int anyway = 0, compare = 0;
 	char msha[65] = "";
 	const char *evidence = NULL;
-	unsigned char *npu_out = NULL;
-	size_t npu_out_n = 0;
 	char **labels = NULL;
 	void *model = NULL, *delegate = NULL;
 	struct run r;
@@ -1176,55 +1176,71 @@ int main(int argc, char **argv)
 
 	/* --dump-output: the bytes of the output this run printed */
 	if (dump_out) {
-		const void *o = T.GetOutputTensor(r.it, 0);
-		FILE *f = fopen(dump_out, "wb");
+		int k, nout = T.OutputCount(r.it);
 
-		if (!f || fwrite(T.TensorData(o), 1, T.TensorByteSize(o), f) !=
-				T.TensorByteSize(o))
-			fprintf(stderr, "charsiu: could not write %s\n", dump_out);
-		if (f)
-			fclose(f);
+		/* output 0 to FILE, output k to FILE.k */
+		for (k = 0; k < nout; k++) {
+			const void *o = T.GetOutputTensor(r.it, k);
+			char path[600];
+			FILE *f;
+
+			if (k)
+				snprintf(path, sizeof(path), "%.580s.%d", dump_out, k);
+			else
+				snprintf(path, sizeof(path), "%.599s", dump_out);
+			f = fopen(path, "wb");
+			if (!f || fwrite(T.TensorData(o), 1, T.TensorByteSize(o), f) !=
+					T.TensorByteSize(o))
+				fprintf(stderr, "charsiu: could not write %s\n", path);
+			if (f)
+				fclose(f);
+		}
 	}
 
-	/* --compare: the NPU's output against the CPU's, same input */
+	/*
+	 * --compare: every output of the NPU run against the CPU's, same input.
+	 * The NPU interpreter is still alive, so its outputs are read in place.
+	 * Output 0's line keeps its old form; any further output (an
+	 * intermediate tensor made a graph output) gets its own line.
+	 */
 	if (compare && on_npu) {
-		const void *o = T.GetOutputTensor(r.it, 0);
 		struct run c;
-		size_t j, eq = 0;
-		int maxd = 0, t1n = 0, t1c = 0;
+		int k, nout = T.OutputCount(r.it);
 
-		npu_out_n = T.TensorByteSize(o);
-		npu_out = malloc(npu_out_n);
-		if (npu_out && r.out_type != TFL_FLOAT32) {
-			memcpy(npu_out, T.TensorData(o), npu_out_n);
-			quiet_begin();
-			i = run_once(&c, model, NULL, threads, chw, 0, NULL, why,
-				     sizeof(why));
-			quiet_end();
-			if (i == 0) {
-				const unsigned char *cp = T.TensorData(T.GetOutputTensor(c.it, 0));
-				int sgn = r.out_type == TFL_INT8;
+		quiet_begin();
+		i = run_once(&c, model, NULL, threads, chw, 0, NULL, why, sizeof(why));
+		quiet_end();
+		for (k = 0; i == 0 && k < nout; k++) {
+			const void *on = T.GetOutputTensor(r.it, k);
+			const void *oc = T.GetOutputTensor(c.it, k);
+			const unsigned char *np = T.TensorData(on), *cp = T.TensorData(oc);
+			size_t j, eq = 0, nb = T.TensorByteSize(on);
+			int sgn = T.TensorType(on) == TFL_INT8, maxd = 0, t1n = 0, t1c = 0;
+			char lab[32] = "";
 
-				for (j = 0; j < npu_out_n; j++) {
-					int a = sgn ? (int8_t)npu_out[j] : npu_out[j];
-					int b = sgn ? (int8_t)cp[j] : cp[j];
-					int d = a > b ? a - b : b - a;
+			if (T.TensorType(on) == TFL_FLOAT32 || nb != T.TensorByteSize(oc))
+				continue;
+			for (j = 0; j < nb; j++) {
+				int a = sgn ? (int8_t)np[j] : np[j];
+				int b = sgn ? (int8_t)cp[j] : cp[j];
+				int d = a > b ? a - b : b - a;
 
-					eq += d == 0;
-					if (d > maxd)
-						maxd = d;
-					if (a > (sgn ? (int8_t)npu_out[t1n] : npu_out[t1n]))
-						t1n = (int)j;
-					if (b > (sgn ? (int8_t)cp[t1c] : cp[t1c]))
-						t1c = (int)j;
-				}
-				fprintf(stderr, "charsiu: NPU against CPU: top-1 %d / %d, "
-					"%zu of %zu outputs equal, largest difference %d\n",
-					t1n, t1c, eq, npu_out_n, maxd);
-				run_free(&c);
+				eq += d == 0;
+				if (d > maxd)
+					maxd = d;
+				if (a > (sgn ? (int8_t)np[t1n] : np[t1n]))
+					t1n = (int)j;
+				if (b > (sgn ? (int8_t)cp[t1c] : cp[t1c]))
+					t1c = (int)j;
 			}
+			if (k)
+				snprintf(lab, sizeof(lab), " (output %d)", k);
+			fprintf(stderr, "charsiu: NPU against CPU%s: top-1 %d / %d, "
+				"%zu of %zu outputs equal, largest difference %d\n",
+				lab, t1n, t1c, eq, nb, maxd);
 		}
-		free(npu_out);
+		if (i == 0)
+			run_free(&c);
 	}
 
 	fflush(stdout);
