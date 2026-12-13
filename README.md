@@ -1,13 +1,14 @@
 # charsiu
 
-An open LLM runtime for the Rockchip RK3576 and RK3588 NPUs on a mainline
-Linux kernel. It drives the NPU through the mainline `rocket` DRM-accel driver;
+An open LLM runtime for the Rockchip RK3566/RK3568, RK3576 and RK3588 NPUs
+on a mainline Linux kernel. It drives the NPU through the mainline `rocket` DRM-accel driver;
 no vendor library is in the execution path.
 
 | SoC | Channel | NPU weights | Kernel | Tested on |
 |---|---|---|---|---|
 | RK3576 | `stable` | int4, one scale per 1024 inputs | `rocket` with RK3576 support ([PATCH v18](https://lore.kernel.org/all/cover.1795478392.git.gahing@gahingwoo.com/), carried by Armbian edge) | ArmSoM CM5-IO, Radxa ROCK 4D, LCKFB TaishanPi 3M |
 | RK3588 | `dev` | int4 (W4A8) for Qwen3-0.6B and Qwen3-1.7B Q8_0 with their step table and for any 4-bit (Q4_0/Q4_1) gguf on its own step table; int8 (w8a8) for every other model | mainline `rocket`; full speed needs NPU DVFS (below) | LCKFB TaishanPi 4M |
+| RK3566 / RK3568 | `dev` | fp16 for the prompt; decode on the CPU | `rocket` with the RK356x fixes (not posted yet, below); without them charsiu runs on the CPU | LCKFB TaishanPi 1M (RK3566) |
 
 The kernel and Mesa work is in
 [linux-rockchip-npu](https://github.com/gahingwoo/linux-rockchip-npu). charsiu also
@@ -21,6 +22,7 @@ runs under Windows on Arm through
 | RK3576 on Armbian (ArmSoM CM5-IO, Radxa ROCK 4D) | Armbian edge | `sudo apt install charsiu && charsiu pull` |
 | Other RK3576 boards | one with the RK3576 `rocket` series; the installer says how to get Armbian's edge kernel | the installer |
 | RK3588 (TaishanPi 4M) | mainline `rocket`; full speed needs Igor Paunovic's NPU DVFS series and the IOMMU-attach patch (see "RK3588 against llama.cpp") | the installer with `--dev` |
+| RK3566 / RK3568 (TaishanPi 1M) | `rocket` with the RK356x fixes, built from the `rk356x-npu-1m` branch of [gahingwoo/build](https://github.com/gahingwoo/build/tree/rk356x-npu-1m); any kernel for the CPU path | the installer with `--dev` |
 
 ```
 curl -fsSL https://raw.githubusercontent.com/gahingwoo/charsiu/stable/scripts/charsiu-install.sh | sh
@@ -68,6 +70,8 @@ then. An install from the installer switches with `charsiu update release`,
 | `CHARSIU_KV16=0` | fp32 KV cache for decode attention (default: an fp16 copy) |
 | `CHARSIU_ATTN_PV_FMA=0` / `=1` | the exact two-rounding / the fused prompt attention values (default: fused on both boards; exact on the desk) |
 | `CHARSIU_NPU3588_LATTN=0` | RK3588: prompt attention on the CPU at any length (default: on the NPU once the context reaches 1024 tokens, `CHARSIU_NPU3588_LATTN_MIN`) |
+| `CHARSIU_NPU3588_DATTN=0` | RK3588: decode attention on the CPU at any length (default: on the NPU from 3072 positions, `CHARSIU_NPU3588_DATTN_MIN`) |
+| `CHARSIU_NPU356X=0` | RK3566/RK3568: the prompt on the CPU too |
 | `CHARSIU_CPU_HOLD=0` | leave the CPU clock to the governor (default: held at max while the NPU is open) |
 | `CHARSIU_NPU_INT8_LAYERS=` | all int4 (default on Qwen3-0.6B Q8_0 with its table: eight bits in `ffn_down` 0-6 and attention 14-27) |
 
@@ -81,7 +85,10 @@ until its 0.6B chat check passes with them; the CPU clock hold is exact
 and +2..8% decode (r487); the RK3588's NPU attention for long prompts
 (below) halves a 3407-token prompt for +0.3% ppl (r493); on the RK3576 Qwen3-0.6B Q8_0 with its table keeps
 eight bits in `ffn_down` of blocks 0-6 and attention of blocks 14-27, ppl -7..-14%, chat 30/30 against
-26/30, decode -10% (r487). The clock hold needs
+26/30, decode -10% (r487); the RK3588's NPU decode attention from 3072
+positions gives Qwen3-4B 7.63-7.76 tok/s at 3800 tokens against 7.13-7.23 on
+the CPU, the same text below 3072, ppl +0.4..0.5% on 4B and up to +1.7% on
+1.7B (r547, 2026-12-13). The clock hold needs
 `62-charsiu-cpufreq.rules` (installed with charsiu) when not run as root;
 without it the governor keeps the clock. Tables below that predate these name
 their date and round.
@@ -119,6 +126,42 @@ charsiu is the median of three runs (a79ff74, 2026-11-26), every run ahead of
 the vendor at 950 MHz; the vendor rows (board log r431) are from another boot
 of the same board, which drifts about 3% between boots. Speculative decoding is on by default on
 the RK3576 and gives the same text as with it off.
+
+## RK3588 against the vendor
+
+Rockchip's runtime (rknn-llm) has not been run on the RK3588 here; its
+numbers below are cited, and so are open_rknpu2_lm_infer's, an open runtime
+on the vendor rknpu driver. Both ran with the CPU pinned at 2.4 GHz, the NPU
+at 1 GHz and the DDR at 2112 MHz. charsiu ran on a TaishanPi 4M on mainline
+`rocket` with Igor Paunovic's NPU DVFS, governor `performance`.
+
+Qwen3-0.6B:
+
+| | Decode tok/s | Prompt |
+|---|---:|---:|
+| rknn-llm, w8a8 (its benchmark.md, cited) | 32.9 | 128 tokens in 199 ms |
+| charsiu, w8a8 | 34.7 | 127 tokens in 201-204 ms |
+| charsiu, W4A8 (the default with its step table) | **44.8 - 46.9** | **127 tokens in 198 ms** |
+
+charsiu rows: r468, r476, r486 and r491, speculation off.
+
+Qwen3-4B (the numbers from open_rknpu2_lm_infer's README, its protocol: decode
+of 128 tokens after a history of 512 or 3800, a 512-token prompt, WikiText-2
+perplexity over 32 windows of 512):
+
+| | Decode at 512 | Decode at 3800 | 512-token prompt | WikiText-2 ppl |
+|---|---:|---:|---:|---:|
+| rknn-llm 1.3.1, W8A8 (cited) | 5.77 tok/s | 2.31 tok/s | 105 tok/s | 12.87 |
+| open_rknpu2_lm_infer, W4A8 (cited) | **10.73** | **8.54** | **191** (222 with two ubatches) | **12.59** |
+| charsiu, W4A8 | 10.05 - 10.18 | 7.63 - 7.76 | 109 - 123 | 12.62 |
+
+charsiu decodes 1.7x (512) and 3.3x (3800) as fast as rknn-llm and reads its
+prompt at about the same rate, with lower perplexity. It is behind
+open_rknpu2_lm_infer by 5% and 10% in decode and by about 40% in the prompt.
+Most of that prompt gap is host time: summing and scaling the NPU's int4
+slices takes about 1.5 s of a 4.5 s prompt (r547). charsiu's 4B rows use a
+step table and `CHARSIU_NPU3588_W4=1` (r519, r547, p4b2 in r547). The table is
+not in a release yet, so a plain `charsiu` on this file runs w8a8.
 
 ## RK3588
 
@@ -195,7 +238,7 @@ measured). Decode is 1.29x and 1.46x in the table, and the price is perplexity: 
 +2.6% on 1.7B against w8a8. Every board perplexity hash equals the desk's
 W4A8 reference. `tests/chat_quality.sh` passes on both (0.6B 29/30, 1.7B
 30/30). Plain int4 without a table is 1.68x the w8a8 perplexity on 0.6B
-(docs/w4a8-acc-notes.md), so every other 8-bit or 16-bit model, and these
+(docs/rk3588-notes.md), so every other 8-bit or 16-bit model, and these
 two without their table, stays on w8a8. A 4-bit gguf (Q4_0/Q4_1) is the
 exception: in int8 its weights are twice the bytes the CPU reads from the
 file, and gemma-3-1b Q4_0 decoded at 1.00x its CPU rate (SmolLM2-1.7B Q4_0
@@ -241,6 +284,32 @@ governor a prompt starts at 200 MHz, so charsiu raises the NPU's devfreq
 (a third off the 0.6B prompt, r447). That file is root's: the installer and a `.deb` built from `dev` (the release
 `.deb` is RK3576 only) install `etc/udev/61-charsiu-npu-devfreq.rules` to give it to the `render` group. Weights are packed for the NPU at load (about 0.7 s for 0.6B, 1.4 s
 for 1B, 2.1 s for 1.7B, r468). AWQ stays on the CPU there.
+
+## RK3566 / RK3568
+
+The RK356x NPU has one core and no int32 output, so charsiu runs the prompt's
+matmuls on it in fp16 and decodes on the four A55s. The CPU decode reads at
+82-87% of the board's memory rate (r538), so moving decode to the NPU would
+gain little. TaishanPi 1M (RK3566), Qwen3-0.6B Q8_0, NPU at 700 MHz, a
+141-token prompt, two runs per row in one boot (r536):
+
+| | Prompt tok/s | Decode tok/s |
+|---|---:|---:|
+| CPU | 10.3 - 10.4 | 7.07 - 7.10 |
+| NPU, fp16 | **12.6 - 12.8** | 7.06 - 7.09 |
+
+Perplexity changes by +0.4% (long.txt 34.28 to 34.43) and the 30-reply chat
+check passes, 29/30. A Q4_0 file decodes 1.33x faster on the CPU (9.33-9.38
+tok/s, r540) at +27% perplexity, so Q8_0 stays the recommended file. On the
+A55 the CPU kernels take one row at a time; that alone took decode from 2.2 to
+5.5 tok/s and gives the same bits.
+
+The kernel needs fixes to rocket that are not posted yet (a register field
+the RK356x scales differently from the RK3588, the CMAC enable, and the job
+chaining and error paths) and an OPP overlay for 200-700 MHz. They are on the
+`rk356x-npu-1m` branch of
+[gahingwoo/build](https://github.com/gahingwoo/build/tree/rk356x-npu-1m),
+which builds the kernel in CI. Notes: [docs/rk356x-notes.md](docs/rk356x-notes.md).
 
 ## Quality (RK3576)
 
