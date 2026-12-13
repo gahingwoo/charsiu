@@ -7,7 +7,7 @@ no vendor library is in the execution path.
 | SoC | Channel | NPU weights | Kernel | Tested on |
 |---|---|---|---|---|
 | RK3576 | `stable` | int4, one scale per 1024 inputs | `rocket` with RK3576 support ([PATCH v18](https://lore.kernel.org/all/cover.1795478392.git.gahing@gahingwoo.com/), carried by Armbian edge) | ArmSoM CM5-IO, Radxa ROCK 4D, LCKFB TaishanPi 3M |
-| RK3588 | `dev` | int4 (W4A8) for Qwen3-0.6B and Qwen3-1.7B Q8_0 with their step table; int8 (w8a8) for every other model | mainline `rocket`; full speed needs NPU DVFS (below) | LCKFB TaishanPi 4M |
+| RK3588 | `dev` | int4 (W4A8) for Qwen3-0.6B and Qwen3-1.7B Q8_0 with their step table and for any 4-bit (Q4_0/Q4_1) gguf on its own step table; int8 (w8a8) for every other model | mainline `rocket`; full speed needs NPU DVFS (below) | LCKFB TaishanPi 4M |
 
 The kernel and Mesa work is in
 [linux-rockchip-npu](https://github.com/gahingwoo/linux-rockchip-npu). charsiu also
@@ -64,7 +64,7 @@ then. An install from the installer switches with `charsiu update release`,
 |---|---|
 | `CHARSIU_NPU=0` | CPU only |
 | `CHARSIU_SPEC=0` | speculation off |
-| `CHARSIU_NPU3588_W4=0` / `=1` | RK3588: int8 weights (w8a8) / int4 weights (W4A8) on any model (default: int4 only for Qwen3-0.6B and Qwen3-1.7B Q8_0 with their step table) |
+| `CHARSIU_NPU3588_W4=0` / `=1` | RK3588: int8 weights (w8a8) / int4 weights (W4A8) on any model (default: int4 for Qwen3-0.6B and Qwen3-1.7B Q8_0 with their step table and for 4-bit ggufs on their own step table) |
 | `CHARSIU_KV16=0` | fp32 KV cache for decode attention (default: an fp16 copy) |
 | `CHARSIU_ATTN_PV_FMA=0` / `=1` | the exact two-rounding / the fused prompt attention values (default: fused on both boards; exact on the desk) |
 | `CHARSIU_NPU3588_LATTN=0` | RK3588: prompt attention on the CPU at any length (default: on the NPU once the context reaches 1024 tokens, `CHARSIU_NPU3588_LATTN_MIN`) |
@@ -195,9 +195,17 @@ measured). Decode is 1.29x and 1.46x in the table, and the price is perplexity: 
 +2.6% on 1.7B against w8a8. Every board perplexity hash equals the desk's
 W4A8 reference. `tests/chat_quality.sh` passes on both (0.6B 29/30, 1.7B
 30/30). Plain int4 without a table is 1.68x the w8a8 perplexity on 0.6B
-(docs/w4a8-acc-notes.md), so every other model, and these two without
-their table or from their Q4_0 file, stays on w8a8. The runtime prints one
-line saying which weights run and why. `CHARSIU_NPU3588_W4=0` forces w8a8,
+(docs/w4a8-acc-notes.md), so every other 8-bit or 16-bit model, and these
+two without their table, stays on w8a8. A 4-bit gguf (Q4_0/Q4_1) is the
+exception: in int8 its weights are twice the bytes the CPU reads from the
+file, and gemma-3-1b Q4_0 decoded at 1.00x its CPU rate (SmolLM2-1.7B Q4_0
+1.10x). Such a file runs int4 on a step table made from the model itself
+on its first load and cached (the RK3576 int4 recipe), with layers 0-1 at
+eight bits; without a table it stays w8a8. Desk perplexity (400 tokens of
+WikiText-2): gemma-3-1b Q4_0 CPU 37.25, w8a8 39.35, this int4 48.81;
+SmolLM2-1.7B Q4_0 10.40, 10.88, 14.27; the RK3576's int4 default gives
+49.99 and 14.25 on the same text. The runtime prints one line saying
+which weights run and why. `CHARSIU_NPU3588_W4=0` forces w8a8,
 `=1` forces int4 on any model.
 
 Speculation is on by default and gives the same text as without it

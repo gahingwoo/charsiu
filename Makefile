@@ -191,6 +191,10 @@ $(BUILD)/calib_text.h: tests/corpus/calib.txt | $(BUILD)
 $(BUILD)/charsiu_calibrate: tools/charsiu_calibrate.c $(BUILD)/calib_text.h $(LLM) | $(BUILD)
 	$(CC) $(CFLAGS) -I$(BUILD) -o $@ tools/charsiu_calibrate.c $(LLM) -lm -lpthread
 
+# static, for a board kit: charsiu_run finds it beside itself
+$(BUILD)/charsiu_calibrate.aarch64: tools/charsiu_calibrate.c $(BUILD)/calib_text.h $(LLM) | $(BUILD)
+	$(CROSS)gcc $(CFLAGS) -I$(BUILD) -static -o $@ tools/charsiu_calibrate.c $(LLM) -lm -lpthread
+
 # its plumbing with no model, in `make test` (the exactness is host_selfcal.sh)
 $(BUILD)/aclip_selfcal: tests/aclip_selfcal.c $(LLM) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ -lm -lpthread

@@ -4612,7 +4612,21 @@ const char *charsiu_r76_int8_default(const char *md5)
  *                                CHARSIU_NPU_W4V=1 alone keeps its old meaning
  *                                (w4 = -1: nothing decided here).
  */
-void charsiu_r88_w4_pick(int table, const char *md5, struct charsiu_r88_w4 *p)
+/*
+ * THE FIRST TWO LAYERS STAY EIGHT-BIT for a 4-bit gguf's int4: they carry a
+ * large share of the quantisation damage for an eighth of the bytes or less
+ * (docs/w4a8-acc-notes.md). Desk, charsiu_ppl_r88sim, wikitext-2 test,
+ * 400 tokens, gemma-3-1b-it Q4_0 (whole-row groups for its K 1152 / 6912):
+ * CPU 37.25, w8a8 39.35, W4A8 on its own table 50.90, with 0-1 in int8
+ * 47.53 (the head in int8 as well: 45.41 for another 151 MB a token, not
+ * taken), plain steps 104.24; the shipped form (short last groups, 0-1 in
+ * int8) 48.81, the RK3576's int4 default 49.99. SmolLM2-1.7B Q4_0: CPU
+ * 10.40, w8a8 10.88, W4A8 table 14.63, with 0-1 14.27, RK3576 int4 14.25.
+ */
+#define SRC4_INT8 "0-1"
+
+void charsiu_r88_w4_pick(int table, const char *md5, int src4,
+			 struct charsiu_r88_w4 *p)
 {
 	const char *knob = getenv("CHARSIU_NPU3588_W4");
 	const char *w4v = getenv("CHARSIU_NPU_W4V");
@@ -4662,8 +4676,33 @@ void charsiu_r88_w4_pick(int table, const char *md5, struct charsiu_r88_w4 *p)
 	}
 	switch (table) {
 	case CHARSIU_ACLIP_TABLE_NONE:
+		/*
+		 * A 4-BIT GGUF RUNS 4-BIT ON THE NPU, ON ITS OWN STEP TABLE.
+		 * In int8 its weights are twice the bytes the CPU reads from
+		 * the q4_0 itself, and a decode token is a read of every
+		 * weight: r524, TaishanPi 4M, gemma-3-1b Q4_0 decoded at
+		 * 1.00x its CPU rate and SmolLM2-1.7B Q4_0 at 1.10x. Whoever
+		 * made the file chose 4-bit weights already (in blocks of 32;
+		 * these are groups of 1024, so the steps matter): they come
+		 * from the model's own calibration, made once and cached
+		 * (src/aclipcal.c, the RK3576's int4 recipe), and
+		 * never plain round-to-nearest (which loops in a chat): with
+		 * CHARSIU_ACLIP_SELFCAL=0, or when the calibration does not
+		 * finish, the run stays int8.
+		 */
+		if (src4 && charsiu_env_flag("CHARSIU_ACLIP_SELFCAL", 1)) {
+			p->w4 = 1;
+			p->selfcal = 1;
+			if (!getenv("CHARSIU_NPU_INT8_LAYERS"))
+				p->int8_layers = SRC4_INT8;
+			snprintf(p->why, sizeof(p->why), "the gguf is 4-bit "
+				 "(q4_0/q4_1), steps from this model's own "
+				 "calibration, eight bits on layers " SRC4_INT8);
+			return;
+		}
 		snprintf(p->why, sizeof(p->why), "no step table (.aclip) "
-			 "beside the model");
+			 "beside the model%s", src4 ? " and "
+			 "CHARSIU_ACLIP_SELFCAL=0" : "");
 		return;
 	case CHARSIU_ACLIP_TABLE_BAD:
 		snprintf(p->why, sizeof(p->why), "the .aclip beside the model "
@@ -4672,6 +4711,18 @@ void charsiu_r88_w4_pick(int table, const char *md5, struct charsiu_r88_w4 *p)
 	case CHARSIU_ACLIP_TABLE_OTHER:
 		snprintf(p->why, sizeof(p->why), "the .aclip beside the model "
 			 "was recorded on another file");
+		return;
+	}
+	if (!p->model && src4) {
+		/* a 4-bit gguf with a table made for it: the same reasoning
+		 * as above, on the published steps */
+		p->w4 = 1;
+		p->table = 1;
+		if (!getenv("CHARSIU_NPU_INT8_LAYERS"))
+			p->int8_layers = SRC4_INT8;
+		snprintf(p->why, sizeof(p->why), "the gguf is 4-bit "
+			 "(q4_0/q4_1) and its step table validates, eight "
+			 "bits on layers " SRC4_INT8);
 		return;
 	}
 	if (!p->model) {
@@ -4688,10 +4739,53 @@ void charsiu_r88_w4_pick(int table, const char *md5, struct charsiu_r88_w4 *p)
 }
 
 /*
+ * Are the gguf's layer projections 4-bit already? q4_0 or q4_1 on more than
+ * half of the 2-D blk.* weights (a Q4_0 file keeps a few q4_1/q6_K/q8_0
+ * tensors; the embedding and head are not blk.*).
+ */
+static int gguf_src4(const struct gguf *g)
+{
+	uint64_t q4 = 0, all = 0;
+
+	for (uint64_t i = 0; i < g->n_tensors; i++) {
+		const struct gguf_tensor *t = &g->t[i];
+
+		if (strncmp(t->name, "blk.", 4) || t->n_dims < 2 || t->ne[1] < 2)
+			continue;
+		all++;
+		if (t->type == GGML_Q4_0 || t->type == GGML_Q4_1)
+			q4++;
+	}
+	return all && q4 * 2 > all;
+}
+
+/*
+ * Does a layer projection have a K wider than the 1024 group that the group
+ * does not divide (gemma-3-1b: 1152 and 6912)? The RK3588 int4 arm takes a
+ * group only as wide as its K slice, so such a tensor needs the short last
+ * group (CHARSIU_NPU_W4_GROUP_TAIL) or it stays on the CPU.
+ */
+static int gguf_ragged_k(const struct gguf *g)
+{
+	for (uint64_t i = 0; i < g->n_tensors; i++) {
+		const struct gguf_tensor *t = &g->t[i];
+
+		if (strncmp(t->name, "blk.", 4) || t->n_dims < 2 || t->ne[1] < 2)
+			continue;
+		if (t->ne[0] > 1024 && t->ne[0] % 1024)
+			return 1;
+	}
+	return 0;
+}
+
+/* r88_weights_auto chose int4 for a 4-bit gguf on its own calibration */
+static int r88_w4_selfcal;
+
+/*
  * Apply charsiu_r88_w4_pick on an RK3588 with the NPU on: set what the int4
  * path needs and say in one line which weights run and why. Once a process.
  */
-static void r88_weights_auto(const char *path)
+static void r88_weights_auto(const struct gguf *g, const char *path)
 {
 	static int done;
 	struct charsiu_r88_w4 p;
@@ -4704,7 +4798,7 @@ static void r88_weights_auto(const char *path)
 		return;
 	table = aclip_table_state(path, sib, md5);
 	charsiu_r88_w4_pick(table, table == CHARSIU_ACLIP_TABLE_MATCH ? md5 : NULL,
-			    &p);
+			    gguf_src4(g), &p);
 	/*
 	 * The validated configuration of a model_defaults entry keeps the
 	 * arithmetic it was validated with: the outlier split as the entry
@@ -4720,6 +4814,14 @@ static void r88_weights_auto(const char *path)
 				"CHARSIU_NPU_ASPLIT=1 turns it on\n",
 				model_defaults[mi].name);
 		}
+	}
+	/* a published table was made with whole-row groups for a ragged K,
+	 * which the int4 arm refuses: such a file stays int8 */
+	if (p.w4 > 0 && p.table && !p.model && !p.forced && gguf_ragged_k(g)) {
+		p.w4 = 0;
+		p.int8_layers = NULL;
+		snprintf(p.why, sizeof(p.why), "the step table beside this 4-bit "
+			 "gguf has whole-row groups its K needs short ones for");
 	}
 	if (p.w4 < 0)
 		return;
@@ -4741,7 +4843,18 @@ static void r88_weights_auto(const char *path)
 		setenv("CHARSIU_NPU_W4_ACLIP", sib, 1);
 	if (p.int8_layers)
 		setenv("CHARSIU_NPU_INT8_LAYERS", p.int8_layers, 1);
-	if (!p.forced)
+	if (p.selfcal) {
+		r88_w4_selfcal = 1;
+		if (gguf_ragged_k(g))
+			setenv("CHARSIU_NPU_W4_GROUP_TAIL", "1", 0);
+		charsiu_details_say("charsiu: rk3588 int4 weights (W4A8): %s; "
+			"CHARSIU_NPU3588_W4=0 for int8\n", p.why);
+		return;
+	}
+	if (!p.forced && !p.model)
+		charsiu_details_say("charsiu: rk3588 int4 weights (W4A8): %s; "
+			"CHARSIU_NPU3588_W4=0 for int8\n", p.why);
+	else if (!p.forced)
 		charsiu_details_say("charsiu: rk3588 int4 weights (W4A8) with the "
 			"step table; CHARSIU_NPU3588_W4=0 for int8\n");
 	else
@@ -4790,7 +4903,7 @@ int llama_load(struct llama_model *m, const char *path)
 		}
 	}
 
-	r88_weights_auto(path);
+	r88_weights_auto(&m->gguf, path);
 	aclip_auto(m, path);
 
 	gguf_get_str(&m->gguf, "general.architecture", arch, sizeof(arch));
@@ -5700,7 +5813,15 @@ static void selfcal_once(const struct llama_model *m)
 		return;
 	memcpy(path, m->selfcal, sizeof(path));
 	((struct llama_model *)m)->selfcal[0] = '\0';
-	charsiu_aclip_selfcal(path);
+	if (charsiu_aclip_selfcal(path) < 0 && r88_w4_selfcal) {
+		/* int4 for a 4-bit gguf only on its own steps: without
+		 * them, int8, as before (r88_weights_auto) */
+		r88_w4_selfcal = 0;
+		setenv("CHARSIU_NPU3588_W4", "0", 1);
+		unsetenv("CHARSIU_NPU_W4V");
+		fprintf(stderr, "charsiu: rk3588 int8 weights (w8a8): no step "
+			"table for this model's int4\n");
+	}
 }
 
 /*
@@ -5720,6 +5841,10 @@ static void mem_plain(const struct charsiu_mem_in *in,
 		return;
 	if (p->mode != CHARSIU_MEM_FULL)
 		fit = charsiu_mem_ctx_fit(in, 0, 0);
+	/* no context fits two copies of the weights: one that fits every
+	 * weight on the NPU once (the release plan) is still worth saying */
+	if (!fit && (p->mode == CHARSIU_MEM_LAYERS || p->mode == CHARSIU_MEM_CPU))
+		fit = charsiu_mem_ctx_npu(in, 512, NULL);
 	n = charsiu_mem_plain(p, n_layer, mirror_off, fit,
 			      charsiu_details_in_chat(), l1, l2, sizeof(l1));
 	if (n)
@@ -5727,6 +5852,43 @@ static void mem_plain(const struct charsiu_mem_in *in,
 	if (n > 1)
 		fprintf(stderr, "%s\n", l2);
 }
+
+/*
+ * The buffers llama_state_new sized by the context, at a smaller one. Run
+ * before anything wrote to them (the memory budget), so nothing is copied;
+ * calloc'd pages were never touched, so nothing was paid for the old size.
+ */
+static int state_ctx_shrink(struct llama_state *s, int n_ctx)
+{
+	const struct llama_model *m = s->m;
+	size_t kvn = (size_t)m->n_layer * (size_t)n_ctx * m->n_head_kv * m->head_dim;
+	float *k = calloc(kvn, sizeof(float)), *v = calloc(kvn, sizeof(float));
+	float *att = calloc((size_t)m->n_head * n_ctx, sizeof(float));
+	uint16_t *k16 = NULL, *v16 = NULL;
+
+	if (s->kc16) {
+		k16 = calloc(kvn, sizeof(uint16_t));
+		v16 = calloc(kvn, sizeof(uint16_t));
+	}
+	if (!k || !v || !att || (s->kc16 && (!k16 || !v16))) {
+		free(k); free(v); free(att); free(k16); free(v16);
+		return -1;
+	}
+	free(s->kcache); free(s->vcache); free(s->att);
+	s->kcache = k;
+	s->vcache = v;
+	s->att = att;
+	if (s->kc16) {
+		free(s->kc16); free(s->vc16);
+		s->kc16 = k16;
+		s->vc16 = v16;
+	}
+	s->n_ctx = n_ctx;
+	return 0;
+}
+
+/* the smallest context the budget lowers an unchosen one to */
+#define MEM_CTX_FLOOR 1024u
 
 /*
  * Before anything is quantised or staged: what fits, and the one line that
@@ -5743,9 +5905,13 @@ static int mem_budget(struct llama_state *s)
 	struct charsiu_mem_plan p;
 	uint64_t mirror, left, host_dropped = 0;
 	const char *cf = getenv("CHARSIU_NPU3588_CPU_FRAC");
-	char what[160];
+	char what[160], wname[64];
 	int cpu = 0, mirror_off = 0;
 
+	/* which weights the model runs, read off its last layer: an
+	 * INT8_LAYERS default keeps the first ones at eight bits */
+	snprintf(wname, sizeof(wname), "blk.%u.ffn_down.weight",
+		 m->n_layer ? m->n_layer - 1 : 0);
 	if (!charsiu_mem_budget_on()) {
 		selfcal_once(m);
 		return 0;
@@ -5756,6 +5922,8 @@ static int mem_budget(struct llama_state *s)
 	u = calloc(m->n_layer + 1, sizeof(*u));
 	if (!u)
 		return 0;
+again:
+	memset(u, 0, (m->n_layer + 1) * sizeof(*u));
 	mem_inputs(m, s->n_ctx, r88, &in, u, &mirror);
 	in.avail = charsiu_mem_available();
 	in.margin = charsiu_mem_margin(in.avail);
@@ -5785,12 +5953,49 @@ static int mem_budget(struct llama_state *s)
 		s->pool.release = 1;
 	}
 	charsiu_mem_plan(&in, &p);
+	/*
+	 * A CONTEXT NOBODY CHOSE DOES NOT PUSH THE MODEL OFF THE NPU. With no
+	 * -c the context is the model's (at most CHARSIU_DEFAULT_CTX), and its
+	 * float KV is priced in full; when that alone leaves no plan with
+	 * every weight on the NPU, the largest context that does (at least
+	 * MEM_CTX_FLOOR) is taken instead, out loud. r513: Phi-3.5-mini at
+	 * 4096 ran on the CPU alone (a 558-token prompt 90 s). A -c the
+	 * caller gave is kept, and the plain sentence offers the context.
+	 */
+	if (s->ctx_auto && (p.mode == CHARSIU_MEM_LAYERS || p.mode == CHARSIU_MEM_CPU)) {
+		struct charsiu_mem_in t;
+		unsigned c = charsiu_mem_ctx_npu(&in, MEM_CTX_FLOOR, &t);
+		int was = s->n_ctx;
+
+		if (c && !state_ctx_shrink(s, (int)c)) {
+			in = t;
+			mirror = mirror / (unsigned)was * c;
+			charsiu_mem_plan(&in, &p);
+			charsiu_mem_tell("charsiu: memory: context %u instead of "
+				"%d, so every weight stays on the NPU (the KV "
+				"cache at %d does not fit beside them); -c "
+				"chooses it\n", c, was, was);
+		}
+	}
+	/*
+	 * THE INT4 OF A 4-BIT GGUF NEEDS ITS STEP TABLE BEFORE THE PLAN IS
+	 * FINAL: the weights are int8 when the calibration does not finish,
+	 * and int8 weights are twice the bytes (selfcal_once switches them).
+	 * Not for a plan with no NPU in it.
+	 */
+	if (r88 && r88_w4_selfcal && m->selfcal[0] && p.mode != CHARSIU_MEM_CPU) {
+		selfcal_once(m);
+		if (!r88_w4_selfcal) {
+			host_dropped = 0;
+			goto again;
+		}
+	}
 	/* half the margin; CHARSIU_MEM_FLOOR_MB moves it (0 is off) */
 	s->pool.mem_floor = getenv("CHARSIU_MEM_FLOOR_MB")
 		? env_u64("CHARSIU_MEM_FLOOR_MB", 0) << 20 : in.margin / 2;
 	snprintf(what, sizeof(what), "%s at -c %d (%s)",
-		 r88 ? (npu_weight_bits("blk.0.ffn_down.weight") == 4 ? "int4 W4A8" : "int8 w8a8")
-		     : (npu_weight_bits("blk.0.ffn_down.weight") == 4 ? "int4" : "int8"),
+		 r88 ? (npu_weight_bits(wname) == 4 ? "int4 W4A8" : "int8 w8a8")
+		     : (npu_weight_bits(wname) == 4 ? "int4" : "int8"),
 		 s->n_ctx, r88 ? "rk3588" : "rk3576");
 	charsiu_mem_say(&in, &p, m->n_layer, what);
 	{
@@ -5848,7 +6053,7 @@ static int mem_budget(struct llama_state *s)
 		 * back from the gguf (npu_outlier_recomputable); an int4 one
 		 * went through the step search and does not.
 		 */
-		if (p.release && r88 && npu_weight_bits("blk.0.ffn_down.weight") == 4)
+		if (p.release && r88 && npu_weight_bits(wname) == 4)
 			npu_osplit_off("the memory plan frees int4 host codes");
 		break;
 	default:
@@ -5905,6 +6110,7 @@ struct llama_state *llama_state_new(const struct llama_model *m, int n_ctx)
 	s->n_ctx = n_ctx > 0 ? n_ctx : (int)m->n_ctx_train;
 	if (n_ctx <= 0 && s->n_ctx > CHARSIU_DEFAULT_CTX)
 		s->n_ctx = CHARSIU_DEFAULT_CTX;
+	s->ctx_auto = n_ctx <= 0;
 	s->pos = 0;
 
 	kvn = (size_t)m->n_layer * (size_t)s->n_ctx * m->n_head_kv * m->head_dim;

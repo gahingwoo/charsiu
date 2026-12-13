@@ -3,9 +3,10 @@
  * Copyright (c) 2026 Jiaxing Hu <gahing@gahingwoo.com>
  *
  * The RK3588 weights rule (llama.c, charsiu_r88_w4_pick): int4 (W4A8) by
- * default ONLY when a step table that validates for this exact gguf sits
- * beside it AND the gguf is one W4A8 was validated on; int8 (w8a8) for every
- * other case, and the two knobs that force either side. No model, no board:
+ * default when a step table that validates for this exact gguf sits beside
+ * it AND the gguf is one W4A8 was validated on, or when the gguf is 4-bit
+ * already (on its own calibration or its table); int8 (w8a8) for every other
+ * case, and the two knobs that force either side. No model, no board:
  * the table state and the md5 are the inputs llama.c computes from the files.
  */
 #define _POSIX_C_SOURCE 200809L
@@ -36,12 +37,14 @@ static void clear(void)
 		unsetenv(v[i]);
 }
 
+static int src4;        /* the gguf is q4_0/q4_1 (want4) */
+
 static void want(const char *what, int table, const char *md5, int w4,
 		 int forced, int tab, const char *layers)
 {
 	struct charsiu_r88_w4 p;
 
-	charsiu_r88_w4_pick(table, md5, &p);
+	charsiu_r88_w4_pick(table, md5, src4, &p);
 	if (p.w4 != w4 || (w4 == 1 && (p.forced != forced || p.table != tab)) ||
 	    (layers ? !p.int8_layers || strcmp(layers, p.int8_layers)
 		    : p.int8_layers != NULL) ||
@@ -113,6 +116,44 @@ int main(void)
 	setenv("CHARSIU_NPU_W4V", "0", 1);
 	want("knob 1 beats CHARSIU_NPU_W4V=0", OTHER, NULL, 1, 1, 0, NULL);
 	clear();
+
+	/*
+	 * A 4-bit gguf (q4_0 / q4_1): int4 on its own calibration with no
+	 * table beside it, on the published steps with one, and int8 where
+	 * neither can be had or the caller said so.
+	 */
+	src4 = 1;
+	{
+		struct charsiu_r88_w4 p;
+
+		charsiu_r88_w4_pick(NONE, NULL, 1, &p);
+		if (p.w4 != 1 || !p.selfcal || p.table || p.forced ||
+		    !p.int8_layers || strcmp(p.int8_layers, "0-1")) {
+			printf("  FAIL 4-bit gguf, no table: w4 %d selfcal %d (%s)\n",
+			       p.w4, p.selfcal, p.why);
+			bad++;
+		} else {
+			printf("  ok   %-44s w4 %2d %s\n", "4-bit gguf, no table",
+			       p.w4, p.why);
+		}
+	}
+	want("4-bit gguf, its own published table", MATCH, Q06Q4, 1, 0, 1, "0-1");
+	setenv("CHARSIU_NPU_INT8_LAYERS", "", 1);
+	want("4-bit gguf, the caller's INT8_LAYERS= kept", MATCH, Q06Q4, 1, 0, 1, NULL);
+	clear();
+	want("4-bit gguf, table for another file", OTHER, NULL, 0, 0, 0, NULL);
+	want("4-bit gguf, not a charsiu table", BADT, NULL, 0, 0, 0, NULL);
+	setenv("CHARSIU_ACLIP_SELFCAL", "0", 1);
+	want("4-bit gguf, CHARSIU_ACLIP_SELFCAL=0", NONE, NULL, 0, 0, 0, NULL);
+	unsetenv("CHARSIU_ACLIP_SELFCAL");
+	setenv("CHARSIU_NPU3588_W4", "0", 1);
+	want("4-bit gguf, knob 0", NONE, NULL, 0, 0, 0, NULL);
+	clear();
+	setenv("CHARSIU_NPU_W4_GROUP", "2048", 1);
+	want("4-bit gguf, group 2048", NONE, NULL, 0, 0, 0, NULL);
+	clear();
+	want("4-bit 0.6B, validated entry still gets its mix", MATCH, Q06, 1, 0, 1, MIX);
+	src4 = 0;
 
 	/* the RK3576's half of the same table: the 0.6B's mix, nobody else's */
 	{

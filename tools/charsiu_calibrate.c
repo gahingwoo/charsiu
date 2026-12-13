@@ -96,6 +96,10 @@ static void desk_env(void)
 				      "CHARSIU_POOL_CPUS=" };
 	char name[128];
 	int again = 1;
+	/* the short last group (RK3588 int4 of a K the group does not
+	 * divide, llama.c r88_weights_auto) changes the groups the steps are
+	 * for, so it survives the clean environment */
+	int tail = charsiu_env_flag("CHARSIU_NPU_W4_GROUP_TAIL", 0);
 
 	while (again) {
 		again = 0;
@@ -143,6 +147,8 @@ static void desk_env(void)
 	 * otherwise take a <model>.gguf.aclip or .awq it finds there */
 	setenv("CHARSIU_NPU_W4_ACLIP", "0", 1);
 	setenv("CHARSIU_AWQ_STATS", "", 1);
+	if (tail)
+		setenv("CHARSIU_NPU_W4_GROUP_TAIL", "1", 1);
 }
 
 static int encode(struct llama_model *m, const char *text, size_t tlen,

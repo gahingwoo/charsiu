@@ -262,6 +262,58 @@ static void test_ctx_fit(void)
 	      "a mirror makes the context smaller");
 }
 
+/*
+ * The context an unchosen one is lowered to (charsiu_mem_ctx_npu). Phi-3.5 on
+ * the TaishanPi 4M, 7205 MB available, priced at 4096 tokens as charsiu_run
+ * with no -c did in r513: the CPU plan, and at 2816 the release plan.
+ */
+static void test_ctx_npu(void)
+{
+	struct charsiu_mem_in in, t;
+	struct charsiu_mem_plan p;
+	unsigned c;
+
+	phi(&in, 7205);
+	in.n_ctx = 4096;
+	in.per_ctx = PHI_PER_CTX;
+	in.fixed += PHI_PER_CTX * 2048;
+	charsiu_mem_plan(&in, &p);
+	CHECK(p.mode == CHARSIU_MEM_CPU || p.mode == CHARSIU_MEM_LAYERS,
+	      "4096 on 7205 MB: no plan with every weight, got %s",
+	      charsiu_mem_mode_name(p.mode));
+	c = charsiu_mem_ctx_npu(&in, 1024, &t);
+	CHECK(c && c % 256 == 0 && c < 4096 && c >= 2048,
+	      "7205 MB: context %u", c);
+	CHECK(t.n_ctx == c && t.fixed == in.fixed - PHI_PER_CTX * (4096 - c),
+	      "the inputs are priced at %u", c);
+	charsiu_mem_plan(&t, &p);
+	CHECK(p.mode == CHARSIU_MEM_RELEASE, "%u: release, got %s", c,
+	      charsiu_mem_mode_name(p.mode));
+	t.fixed += PHI_PER_CTX * 256;
+	t.n_ctx += 256;
+	charsiu_mem_plan(&t, &p);
+	CHECK(p.mode != CHARSIU_MEM_RELEASE && p.mode != CHARSIU_MEM_FULL,
+	      "%u: does not fit every weight", c + 256);
+
+	/* a plan that fits already: nothing to lower */
+	phi(&in, 7205);
+	in.n_ctx = 2048;
+	in.per_ctx = PHI_PER_CTX;
+	CHECK(charsiu_mem_ctx_npu(&in, 1024, NULL) == 0, "2048 fits: none");
+
+	/* the floor: 4 GB has no NPU plan down to 1024 */
+	phi(&in, 4000);
+	in.n_ctx = 4096;
+	in.per_ctx = PHI_PER_CTX;
+	in.fixed += PHI_PER_CTX * 2048;
+	CHECK(charsiu_mem_ctx_npu(&in, 1024, NULL) == 0, "4000 MB: none");
+
+	/* no per-token figure: none */
+	phi(&in, 7205);
+	in.fixed += PHI_PER_CTX * 2048;
+	CHECK(charsiu_mem_ctx_npu(&in, 1024, NULL) == 0, "per_ctx 0: none");
+}
+
 static int has(const char *s, const char *what)
 {
 	return strstr(s, what) != NULL;
@@ -461,6 +513,7 @@ int main(void)
 	test_env();
 	test_sizes();
 	test_ctx_fit();
+	test_ctx_npu();
 	test_plain();
 	test_details();
 	if (fails) {
