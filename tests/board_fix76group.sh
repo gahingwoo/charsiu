@@ -16,6 +16,14 @@
 # def and mixoff must equal group0 everywhere; mixon wrong confirms the
 # build still reproduces r528.
 #
+# For the root cause inside the int8 device's group (not run by default;
+# ARMS="mixon mz mp mc" picks them), mixon with one existing knob each:
+#   mz   CHARSIU_NPU_BATCH_ZERO=1: Y zeroed before the gather. If this alone
+#        fixes it, the gather adds into the previous chunk's Y (a first
+#        write taken as an add) -- which would explain "only past one chunk".
+#   mp   CHARSIU_NPU_MM_PIPE=0: no read of one core while the other computes
+#   mc   CHARSIU_NPU_PACK2_COPY=0: the second core packs its own input
+#
 # Qwen3-0.6B: charsiu_ppl --batch at 320 and 1000 tokens (chunks of 160),
 # greedy text of ~520 and ~1500-token prompts (-n 64, 2 reps), and
 # chat_quality (30 replies) on def. Qwen3-1.7B (no int8 device, keeps the
@@ -57,6 +65,9 @@ arm_env() {
 	group0) echo "CHARSIU_NPU_BATCH_GROUP=0" ;;
 	mixoff) echo "CHARSIU_NPU_GROUP_MIX=off" ;;
 	mixon)  echo "CHARSIU_NPU_GROUP_MIX=on" ;;
+	mz)     echo "CHARSIU_NPU_GROUP_MIX=on CHARSIU_NPU_BATCH_ZERO=1" ;;
+	mp)     echo "CHARSIU_NPU_GROUP_MIX=on CHARSIU_NPU_MM_PIPE=0" ;;
+	mc)     echo "CHARSIU_NPU_GROUP_MIX=on CHARSIU_NPU_PACK2_COPY=0" ;;
 	esac
 }
 
