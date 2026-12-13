@@ -437,6 +437,37 @@ int main(void)
 	unsetenv("CHARSIU_NPU3588_W4DIAG");
 	unsetenv("CHARSIU_NPU3588_CPU_FRAC");
 
+	/*
+	 * CHARSIU_NPU3588_W4_TOKENS / _HH: 128 tokens a batched job (256 nibble
+	 * rows) at heights 1, 8 and 32; a 130-row matmul is two jobs, a 65-row
+	 * one is one job of 132 rows, and a group goes through the same cube.
+	 */
+	{
+		static const char *const hhs[] = { "1", "8", "32" };
+
+		setenv("CHARSIU_NPU3588_W4_TOKENS", "128", 1);
+		setenv("CHARSIU_NPU3588_CORES", "3", 1);
+		for (unsigned hi = 0; hi < 3; hi++) {
+			const struct npu_tensor *g2[2] = { &gu[0], &gu[1] };
+
+			setenv("CHARSIU_NPU3588_W4_HH", hhs[hi], 1);
+			printf("W4_TOKENS 128, W4_HH %s\n", hhs[hi]);
+			r = npu3588_open();
+			if (!r) {
+				printf("  the backend would not open  FAIL\n");
+				return 1;
+			}
+			one(r, &ts[3], 130, 0, 0);
+			one(r, &ts[3], 65, 0, 0);
+			one(r, &tail[1], 128, 0, 0);
+			one(r, &ts[0], 2, 1, 0);
+			grp(r, g2, 2, 130, 0, 3, "gate,up");
+			npu3588_close(r);
+		}
+		unsetenv("CHARSIU_NPU3588_W4_TOKENS");
+		unsetenv("CHARSIU_NPU3588_W4_HH");
+	}
+
 	/* the layout knobs are int8's: an int4 round keeps the probe's cube */
 	setenv("CHARSIU_NPU3588_CORES", "3", 1);
 	setenv("CHARSIU_NPU3588_LAYOUT", "h", 1);

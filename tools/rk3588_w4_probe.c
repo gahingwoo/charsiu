@@ -7,6 +7,7 @@
  *   rk3588_w4_probe [--k K] [--n N] [--m M] [--cores C] [--kslice KS]
  *                   [--stream NT] [--reps R] [--slack S]
  *                   [--nib hh|ll|hl|lh] [--out 16|32] [--wdist q4|max] [--reuse 0|1]
+ *                   [--hh H]
  *
  *   M   tokens; each is an int8 activation row, split into two int4 rows
  *       (rk3588_w4_split), so a job has 2 M rows, padded to 4, on the
@@ -27,6 +28,12 @@
  *   --reuse 1: DATA_REUSE on every tile after a slice's first (the
  *       backend's default for int8); 0, the default here, fetches the input
  *       for every task, so a first contact has one variable fewer
+ *   --hh H: the 2 M rows as a cube H pixels high and 2 M / H wide (default
+ *       1, the backend's width layout). Pixel (y, x) is row y * w + x, so the
+ *       bytes are the same at every H; only the register program differs.
+ *       M goes to 256 tokens (512 rows): r448 saw int8 jobs above 128 rows
+ *       come out as garbage text in the width layout, and this asks the same
+ *       of int4 at each height, a cell at a time against the CPU
  *
  * THE CHECK. The first run's output, every slice unpacked and recombined
  * (16 hi + lo + 8 sum w), must EQUAL the CPU's int32 sum of the int8
@@ -272,7 +279,7 @@ int main(int argc, char **argv)
 {
 	unsigned k = 1024, n = 1024, m = 1, ncores = 1, ks = 1024, snt = 4096, reps = 50;
 	unsigned slack = 1, out32 = 0, niblo = 0, wmax = 0, reuse = 0;
-	unsigned rows, mp, nsl;
+	unsigned rows, mp, nsl, hh = 1;
 	struct core cores[CORES_MAX];
 	int8_t *A, *B, *S;
 	int32_t *Y, *R, *T;
@@ -303,6 +310,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "--reps")) reps = (unsigned)atoi(v);
 		else if (!strcmp(argv[i], "--slack")) slack = (unsigned)atoi(v);
 		else if (!strcmp(argv[i], "--reuse")) reuse = (unsigned)atoi(v) != 0;
+		else if (!strcmp(argv[i], "--hh")) hh = (unsigned)atoi(v);
 		else if (!strcmp(argv[i], "--nib") && strlen(v) == 2 &&
 			 strchr("hl", v[0]) && strchr("hl", v[1]))
 			niblo = (v[0] == 'l') | (v[1] == 'l') << 1;
@@ -316,10 +324,10 @@ int main(int argc, char **argv)
 		}
 		i++;
 	}
-	if (!k || k % RK3588_W4_KALIGN || !n || n % RK3588_W4_NALIGN || !m || m > 64 ||
+	if (!k || k % RK3588_W4_KALIGN || !n || n % RK3588_W4_NALIGN || !m || m > 256 ||
 	    ncores < 1 || ncores > CORES_MAX || !ks || ks % RK3588_W4_KALIGN ||
 	    snt % 64 || snt > RK3588_STREAM_NMAX || !reps) {
-		fprintf(stderr, "K a multiple of 128, N of 64, M 1..64 (2 M rows a job), "
+		fprintf(stderr, "K a multiple of 128, N of 64, M 1..256 (2 M rows a job), "
 			"KS a multiple of 128, NT of 64 up to %u\n", RK3588_STREAM_NMAX);
 		usage();
 		return 2;
@@ -335,6 +343,11 @@ int main(int argc, char **argv)
 		return 2;
 	rows = 2 * m;
 	mp = ALIGN_UP(rows, 4u);
+	if (!hh || mp % hh || (mp / hh) % 4) {
+		fprintf(stderr, "--hh %u: the %u padded rows must be H rows of a multiple of 4\n",
+			hh, mp);
+		return 2;
+	}
 
 	A = malloc((size_t)m * k);
 	B = malloc((size_t)n * k);
@@ -381,7 +394,7 @@ int main(int argc, char **argv)
 	for (unsigned c = 0; c < ncores; c++) {
 		struct core *co = &cores[c];
 		unsigned g = n / 64, a = g * c / ncores, b = g * (c + 1) / ncores;
-		struct rk3588_mm base = { .w = mp, .h = 1, .k = ks, .out_i32 = 1,
+		struct rk3588_mm base = { .w = mp / hh, .h = hh, .k = ks, .out_i32 = 1,
 					  .in_slack = slack, .stream = snt != 0,
 					  .w4 = 1, .w4_out32 = out32, .w4_nib_lo = niblo };
 		struct rk3588_tile tile[256];
@@ -490,7 +503,7 @@ int main(int argc, char **argv)
 			return 1;
 		}
 		for (unsigned s = 0; s < nsl; s++) {
-			struct rk3588_mm um = { .w = mp, .h = 1, .k = ks, .n = co->cn,
+			struct rk3588_mm um = { .w = mp / hh, .h = hh, .k = ks, .n = co->cn,
 						.w4 = 1, .w4_out32 = out32 };
 
 			rk3588_w4_unpack_output(&um, (const uint8_t *)co->out.map +
@@ -537,8 +550,8 @@ int main(int argc, char **argv)
 		/* --wdist max is one value everywhere: the distinct and rotation
 		 * checks cannot apply, the cells must simply all be 49 K */
 		if (wrong || (!wmax && (distinct < floor || rwrong * 2 <= cells))) {
-			printf("w4probe K=%u N=%u M=%u kslice=%u stream=%u cores=%u nib=%s out=%u "
-			       "wdist=%s tasks=%s FAIL: %s\n", k, n, m, ks, snt, ncores,
+			printf("w4probe K=%u N=%u M=%u hh=%u kslice=%u stream=%u cores=%u nib=%s out=%u "
+			       "wdist=%s tasks=%s FAIL: %s\n", k, n, m, hh, ks, snt, ncores,
 			       nibs[niblo], out32 ? 32 : 16, wmax ? "max" : "q4", tl,
 			       wrong ? "the output is not the CPU's" :
 			       distinct < floor ? "too few distinct values to tell" :
@@ -569,9 +582,9 @@ int main(int argc, char **argv)
 				dev_fini(&cores[c], &cores[c].out);
 	}
 	qsort(t_sw, reps, sizeof(*t_sw), cmp_d);
-	printf("w4probe K=%u N=%u M=%u kslice=%u stream=%u cores=%u nib=%s out=%u wdist=%s "
+	printf("w4probe K=%u N=%u M=%u hh=%u kslice=%u stream=%u cores=%u nib=%s out=%u wdist=%s "
 	       "reuse=%u tasks=%s PASS submit+wait med %.0f min %.0f us, weights %.2f GB/s (int4 bytes), "
-	       "%.1f us a task%s\n", k, n, m, ks, snt, ncores, nibs[niblo],
+	       "%.1f us a task%s\n", k, n, m, hh, ks, snt, ncores, nibs[niblo],
 	       out32 ? 32 : 16, wmax ? "max" : "q4", reuse, tl, t_sw[reps / 2], t_sw[0],
 	       (double)n * k / 2 / t_sw[reps / 2] / 1e3,
 	       t_sw[reps / 2] * ncores / (double)tasks_all,

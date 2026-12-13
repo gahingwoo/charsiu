@@ -435,6 +435,7 @@ struct npu3588 {
 	 */
 	int stream;
 	unsigned stream_nt, dec_h, kslice, mmax;
+	unsigned w4_hh;                      /* CHARSIU_NPU3588_W4_HH, see npu3588_open */
 	int regcache, flagwait;
 	/*
 	 * CHARSIU_NPU3588_KDIAG=1: a decode call whose K is more than one slice
@@ -1248,6 +1249,29 @@ struct npu3588 *npu3588_open(void)
 	sched_open(r);
 	if (r->w4)
 		r->mmax = r->mmax / 2 / 2 * 2;
+	/*
+	 * CHARSIU_NPU3588_W4_TOKENS=t (default 0, the 64 above) and
+	 * CHARSIU_NPU3588_W4_HH=h (default 1): a batched int4 job of up to t
+	 * tokens (2 t nibble rows, t <= NPU3588_MMAX), the rows as a cube h
+	 * high and 2 t / h wide. Pixel (y, x) is row y * w + x, so the packed
+	 * input, the output and every sum are the same bytes at any h; only the
+	 * register program moves, and the bits with it never do. A prompt of
+	 * 512 tokens streams every weight eight times at 64 tokens a job, four
+	 * at 128. r448 saw int8 jobs above 128 rows come out as garbage in the
+	 * width layout and the simulator cannot see that, so this stays off
+	 * until rk3588_w4_probe --m 128 --hh h is exact on the board.
+	 */
+	if (r->w4) {
+		const char *e = getenv("CHARSIU_NPU3588_W4_TOKENS");
+		unsigned t = e && *e ? (unsigned)atoi(e) : 0;
+
+		e = getenv("CHARSIU_NPU3588_W4_HH");
+		r->w4_hh = e && *e ? (unsigned)atoi(e) : 1;
+		if (!r->w4_hh || r->w4_hh > 64)
+			r->w4_hh = 1;
+		if (t >= 4 && t <= NPU3588_MMAX)
+			r->mmax = t / 2 * 2;
+	}
 #ifdef CHARSIU_RK3588_SIM
 	r->sim = 1;
 	r->fail_core = -1;
@@ -2461,8 +2485,14 @@ static void round_dims(const struct npu3588 *r, const struct r88_ent *e0, int ba
 		       unsigned m, unsigned *w, unsigned *h)
 {
 	if (e0->w4) {
-		*w = ALIGN_UP(2 * m, 4u);
+		unsigned px = ALIGN_UP(2 * m, 4u), hh = batched ? r->w4_hh : 1;
+
+		*w = px;
 		*h = 1;
+		if (hh > 1 && px % (4 * hh) == 0) {
+			*w = px / hh;
+			*h = hh;
+		}
 		return;
 	}
 	lay_dims(r, batched, m, w, h);
