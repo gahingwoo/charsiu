@@ -2116,6 +2116,45 @@ int charsiu_cpu_sdot(void)
 	return v;
 }
 
+/*
+ * 1 when every CPU is an in-order Cortex-A53 or A55 (MIDR part 0xd03, 0xd05;
+ * the RK3566 and RK3568). There the four-row SDOT kernel below is three
+ * times slower than the same kernel a row at a time: a TaishanPi 1M (4x A55)
+ * decoded Qwen3-0.6B Q8_0 at 0.73 tok/s on one thread with four rows and
+ * 2.43 a row at a time (1.61 with the scalar kernel). The one-row kernel is
+ * the four-row one's tail, the same expression in the same order, so the
+ * bits do not change (tests/sdot_exact.c). CHARSIU_CPU_SDOT_ROWS4=1 or =0
+ * overrides. A big.LITTLE board runs on its out-of-order cores and keeps
+ * the four rows.
+ */
+static int sdot_rows4(void)
+{
+	static int v = -1;
+	char line[256];
+	FILE *f;
+	int seen = 0, inorder = 0;
+
+	if (v >= 0)
+		return v;
+	v = charsiu_env_flag("CHARSIU_CPU_SDOT_ROWS4", -1);
+	if (v >= 0)
+		return v;
+	f = fopen("/proc/cpuinfo", "r");
+	while (f && fgets(line, sizeof(line), f)) {
+		unsigned part;
+
+		if (sscanf(line, "CPU part : %x", &part) == 1 ||
+		    sscanf(line, "CPU part\t: %x", &part) == 1) {
+			seen++;
+			inorder += part == 0xd03 || part == 0xd05;
+		}
+	}
+	if (f)
+		fclose(f);
+	v = !(seen && inorder == seen);
+	return v;
+}
+
 static inline float h2f_hw(uint16_t h)
 {
 	__fp16 f;
@@ -2202,7 +2241,7 @@ SDOT_FN static void sdot_rows_##T(const uint8_t *base, uint64_t nc,	\
 	const uint64_t nb = nc / 32, rs = nb * (BYTES);			\
 	uint64_t r = 0;							\
 									\
-	for (; r + 4 <= n; r += 4) {					\
+	for (; sdot_rows4() && r + 4 <= n; r += 4) {			\
 		const struct block_##T *b0 = (const void *)(base + (r0 + r) * rs); \
 		const struct block_##T *b1 = (const void *)((const uint8_t *)b0 + rs); \
 		const struct block_##T *b2 = (const void *)((const uint8_t *)b1 + rs); \
