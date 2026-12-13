@@ -401,6 +401,42 @@ int main(void)
 			npu3588_close(r);
 		}
 
+	/*
+	 * CHARSIU_NPU3588_W4DIAG: the decode rows of every whole-sliced tensor
+	 * (two slices, three, ten with a zero-padded last one) through the K
+	 * diagonal, alone and as a group, and the same packs at m > 1 (sliced,
+	 * the padded columns included). The CPU share is off in a diagonal
+	 * round, so 0.35 also checks that the dn split does not leak into it.
+	 */
+	setenv("CHARSIU_NPU3588_W4DIAG", "1", 1);
+	for (unsigned ci = 0; ci < 2; ci++)
+		for (unsigned fi = 0; fi < 2; fi++) {
+			const struct npu_tensor *gd[2] = { &ts[3], &fewbad2 };
+
+			setenv("CHARSIU_NPU3588_CORES", cores[ci], 1);
+			setenv("CHARSIU_NPU3588_CPU_FRAC", frac[fi], 1);
+			printf("W4DIAG, cores %s, CPU share %s\n", cores[ci], frac[fi]);
+			r = npu3588_open();
+			if (!r) {
+				printf("  the backend would not open  FAIL\n");
+				return 1;
+			}
+			one(r, &ts[1], 2, 1, 0);
+			one(r, &ts[3], 2, 1, 0);
+			one(r, &fewbad2, 2, 1, 0);
+			one(r, &tail[1], 2, 1, 0);
+			one(r, &tail[3], 2, 1, 0);       /* 1536: padding a third, sliced */
+			one(r, &tail[1], 9, 0, 0);
+			one(r, &tail[1], 70, 0, 0);
+			one(r, &ts[3], 65, 0, 0);
+			grp(r, gd, 2, 2, 1, 3, "diag pair");
+			grp(r, gd, 2, 70, 2, 3, "diag pair");
+			npu3588_report(r);
+			npu3588_close(r);
+		}
+	unsetenv("CHARSIU_NPU3588_W4DIAG");
+	unsetenv("CHARSIU_NPU3588_CPU_FRAC");
+
 	/* the layout knobs are int8's: an int4 round keeps the probe's cube */
 	setenv("CHARSIU_NPU3588_CORES", "3", 1);
 	setenv("CHARSIU_NPU3588_LAYOUT", "h", 1);

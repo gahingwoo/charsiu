@@ -4,9 +4,11 @@
 #
 # Qwen3-4B W4A8 decode on the RK3588 (TaishanPi 4M), the second probe: the
 # decode attention split between the NPU and the CPU (CHARSIU_NPU3588_DATTN,
-# not exact) and the decode slice sums on the pool (CHARSIU_NPU3588_SUM_POOL,
-# exact, default 1024), on top of r508's quad kernel and CPU share 0.15 (both
-# defaults in this binary). One boot, nothing else on the NPU.
+# not exact), the decode slice sums on the pool (CHARSIU_NPU3588_SUM_POOL,
+# exact, default 1024) and the int4 K diagonal for down and o
+# (CHARSIU_NPU3588_W4DIAG=1, exact, off by default), on top of r508's quad
+# kernel and CPU share 0.15 (both defaults in this binary). One boot, nothing
+# else on the NPU.
 #
 #   ./run-decode4b2.sh Q4BKIT MODEL [REPS] 2>&1 | tee d4b2.txt
 #
@@ -14,15 +16,16 @@
 # MODEL is Qwen3-4B-Q8_0.gguf; charsiu_run comes from this directory.
 #
 #   C  stage tables and backend lines (CHARSIU_STAGES=1 CHARSIU_NPU3588_PROF=1):
-#      a one-word prompt with the sums pooled and not (decode's per call
-#      lines alone), and p3800 with DATTN_KV=4 (the decode attention line)
+#      a one-word prompt with the sums pooled, not pooled, and with the
+#      diagonal (decode's per call lines alone), and p3800 with DATTN_KV=4
 #   D  timing, REPS interleaved, no stage clocks:
 #      p512   base | spool0 (SUM_POOL=0, r508's serial sums) | fma (DATTN_FMA=1)
+#             | diag (W4DIAG=1)
 #      p3800  base | fma | kv3 | kv4 | kv5 (DATTN with 3, 4, 5 of the 8 kv
-#             heads on the NPU, from 1024 positions) | kv4fma
+#             heads on the NPU, from 1024 positions) | kv4fma | diag | diagkv4
 #
-# base and spool0 must print the same text hash (the pool is exact); the
-# DATTN and FMA arms may differ. A wait that times out turns the NPU off for
+# base, spool0 and diag must print the same text hash (all three exact);
+# the DATTN and FMA arms may differ. A wait that times out turns the NPU off for
 # that process ("failed"); this script then STOPS. A reboot is the user's call.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -48,6 +51,8 @@ arm_env() { # ARM
 	kv4)    echo "$W4 CHARSIU_NPU3588_DATTN=1 CHARSIU_NPU3588_DATTN_KV=4" ;;
 	kv5)    echo "$W4 CHARSIU_NPU3588_DATTN=1 CHARSIU_NPU3588_DATTN_KV=5" ;;
 	kv4fma) echo "$W4 CHARSIU_NPU3588_DATTN=1 CHARSIU_NPU3588_DATTN_KV=4 CHARSIU_DATTN_FMA=1" ;;
+	diag)   echo "$W4 CHARSIU_NPU3588_W4DIAG=1" ;;
+	diagkv4) echo "$W4 CHARSIU_NPU3588_W4DIAG=1 CHARSIU_NPU3588_DATTN=1 CHARSIU_NPU3588_DATTN_KV=4" ;;
 	esac
 }
 
@@ -96,21 +101,21 @@ echo "# other NPU users: $(pgrep -a 'charsiu|rknn' | grep -v run-decode4b || ech
 temps
 
 echo "## C: stage tables (CHARSIU_STAGES=1 CHARSIU_NPU3588_PROF=1)"
-for spec in "base short" "spool0 short" "kv4 p3800"; do
+for spec in "base short" "spool0 short" "diag short" "kv4 p3800"; do
 	set -- $spec
 	run "$1" "$2" "C-$1-$2" CHARSIU_STAGES=1 CHARSIU_NPU3588_PROF=1
 	echo "### C-$1-$2, the decode table (the last 64 tokens) and the backend's lines"
 	awk '/^--- and the last/ {f=1} f && /^charsiu stages:/ {g=1} g' "e-C-$1-$2.txt" | sed -n '1,17p'
-	grep -E "NPU rounds|NPU per call|CPU share of decode|out prep at the end|wait by shape" "e-C-$1-$2.txt" | head -14
+	grep -E "NPU rounds|NPU per call|CPU share of decode|out prep at the end|wait by shape|K diagonal" "e-C-$1-$2.txt" | head -15
 done
 temps
 
 echo "## D: timing, $REPS reps interleaved"
 for rep in $(seq "$REPS"); do
-	for a in base spool0 fma; do
+	for a in base spool0 fma diag; do
 		run "$a" p512 "D$rep-$a-p512"
 	done
-	for a in base fma kv3 kv4 kv5 kv4fma; do
+	for a in base fma kv3 kv4 kv5 kv4fma diag diagkv4; do
 		run "$a" p3800 "D$rep-$a-p3800"
 	done
 	temps

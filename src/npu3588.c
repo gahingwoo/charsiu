@@ -139,6 +139,12 @@ struct r88_ent {
 	 * recomputed on the CPU after every round (w4_fix). nbad of them.
 	 */
 	unsigned *bad, nbad;
+	/*
+	 * CHARSIU_NPU3588_W4DIAG: every slice packed at the full K slice, the
+	 * last one's missing columns as zero codes, so the pack is one cube of
+	 * ks * cn kernels and a decode call can take the K diagonal (diag_ok).
+	 */
+	unsigned kpad;
 	unsigned char *isbad;    /* n flags, for the packer */
 };
 
@@ -422,6 +428,12 @@ struct npu3588 {
 	 * task a slice. See diag_ok.
 	 */
 	int kdiag;
+	/*
+	 * CHARSIU_NPU3588_W4DIAG=1 (exact, default off): the K diagonal for int4
+	 * decode calls. See diag_ok.
+	 */
+	int w4diag;
+	unsigned long diag_rounds;           /* rounds that took the diagonal */
 	/*
 	 * CHARSIU_NPU3588_ATTN=1: a prompt chunk's attention on the NPU in
 	 * fp16 (npu3588_attn). OFF BY DEFAULT, AND MEASURED TO STAY OFF (r450,
@@ -1116,6 +1128,7 @@ struct npu3588 *npu3588_open(void)
 	 * pool is on and the other two stay opt-in.
 	 */
 	r->kdiag = charsiu_env_flag("CHARSIU_NPU3588_KDIAG", 0);
+	r->w4diag = charsiu_env_flag("CHARSIU_NPU3588_W4DIAG", 0);
 	{
 		const char *e = getenv("CHARSIU_NPU3588_SUM_POOL");
 
@@ -1403,6 +1416,9 @@ void npu3588_report(const struct npu3588 *r)
 			"of packed ones on the CPU (int16 not certified), %lu extra rounds for "
 			"groups of two widths\n", r->w4_tensors, r->w4_uncert, r->w4_badch,
 			r->w4_split_rounds);
+	if (r->kdiag || r->w4diag)
+		fprintf(stderr, "charsiu: rk3588 NPU K diagonal (KDIAG %d, W4DIAG %d): %lu of %lu "
+			"rounds\n", r->kdiag, r->w4diag, r->diag_rounds, r->rounds);
 	if (r->data_reuse)
 		fprintf(stderr, "charsiu: rk3588 NPU DATA_REUSE on %lu of %lu tasks emitted\n",
 			r->reuse_tasks, r->emitted_tasks);
@@ -1596,6 +1612,8 @@ static unsigned slice_kw(const struct r88_ent *e, unsigned s)
 
 static unsigned slice_kp(const struct r88_ent *e, unsigned s)
 {
+	if (e->kpad)
+		return ALIGN_UP(e->kslice, e->w4 ? RK3588_W4_KALIGN : RK3588_I32_KALIGN);
 	return ALIGN_UP(slice_kw(e, s), e->w4 ? RK3588_W4_KALIGN : RK3588_I32_KALIGN);
 }
 
@@ -1897,6 +1915,14 @@ static int ent_pack(struct npu3588 *r, struct r88_ent *e, const char **why)
 	e->np = ALIGN_UP(e->n, ent_cgroup(e));
 	e->kslice = r->kslice;
 	e->ks = (e->k + e->kslice - 1) / e->kslice;
+	/*
+	 * The diagonal's pack (CHARSIU_NPU3588_W4DIAG): only where the padding
+	 * costs at most a sixteenth of the bytes, which is down (K 9728, ten
+	 * slices, 5.3%) and o (K 4096, none) on Qwen3-4B, and not q k v, gate
+	 * and up (K 2560: 20% more bytes for two tasks a member).
+	 */
+	e->kpad = r->w4diag && e->w4 && e->ks >= 2 && e->kslice % RK3588_W4_KALIGN == 0 &&
+		  (size_t)(e->ks * e->kslice - e->k) * 16 <= e->k;
 	if (e->w4) {
 		/*
 		 * A slice must be exactly one scale group: the host applies a
@@ -2361,7 +2387,53 @@ static struct rk3588_mm diag_mm(const struct r88_ent *e, unsigned cn)
 		.out_i32 = 1, .in_slack = 1, .stream = 1,
 	};
 
+	if (e->w4) {
+		/* the nibble rows on the width, as round_dims lays a decode row */
+		mm.w = ALIGN_UP(2 * e->ks, 4u);
+		mm.h = 1;
+		mm.k = slice_kp(e, 0);
+		mm.w4 = 1;
+	}
 	return mm;
+}
+
+/* the int4 diagonal cube's width: slice s's hi and lo rows are pixels 2s, 2s + 1 */
+static unsigned diag_w4_px(const struct r88_ent *e)
+{
+	return ALIGN_UP(2 * e->ks, 4u);
+}
+
+/*
+ * The int4 diagonal's input: column group c1 (32 columns, 16 bytes) of pixel
+ * p at (c1 * px + p) * 16, pack_items_w4's layout for a px-pixel cube; pixel
+ * 2s is slice s's hi nibbles, 2s + 1 its lo nibbles xor 8, the columns past K
+ * and the pixels past 2 ks zero. Decode's one row.
+ */
+static void pack_diag_w4(const struct pack_ctx *p)
+{
+	const struct r88_ent *e = p->e;
+	unsigned px = diag_w4_px(e), gps = slice_kp(e, 0) / 32;
+
+	for (unsigned c1 = 0; c1 < gps; c1++) {
+		uint8_t rows[2 * 64][16];
+
+		memset(rows, 0, (size_t)px * 16);
+		for (unsigned s = 0; s < e->ks; s++) {
+			unsigned kw = slice_kw(e, s), col = c1 * 32;
+			unsigned take = col >= kw ? 0 : kw - col < 32 ? kw - col : 32;
+			const uint8_t *a = (const uint8_t *)p->q1 + slice_k0(e, s) + col;
+			uint8_t *hb = rows[2 * s], *lb = rows[2 * s + 1];
+
+			for (unsigned j = 0; j < take; j++) {
+				unsigned sh = (j & 1) ? 0 : 4;
+
+				hb[j / 2] |= (uint8_t)((a[j] >> 4) << sh);
+				lb[j / 2] |= (uint8_t)(((a[j] & 15u) ^ 8u) << sh);
+			}
+		}
+		for (unsigned d = 0; d < p->ndst; d++)
+			memcpy(p->dst[d] + p->inoff[0] + (size_t)c1 * px * 16, rows, (size_t)px * 16);
+	}
 }
 
 /*
@@ -2634,11 +2706,40 @@ static void swap_set(struct npu3588 *r, unsigned a)
  * Decode only, streamed only (a cube of ks * cn kernels is far past the
  * weight banks), and only when every slice is full (k % kslice == 0); any
  * other call runs as before.
+ *
+ * AND FOR INT4 (CHARSIU_NPU3588_W4DIAG=1, off by default, exact). r508's
+ * stage table of Qwen3-4B fits about 18 us a task a core on top of 28 GB/s
+ * of weights (four shapes, three parameters: a description, not a proof),
+ * and down's ten slices made it 10.6 tasks a core a call. The int4 cube's
+ * pixels are the nibble rows, so pixel 2s and 2s + 1 are slice s's hi and lo
+ * rows (pack_diag_w4) and the cube is ALIGN_UP(2 ks, 4) pixels wide; the
+ * output is int16 as before, slice s's partials at kernels s * cn .. and
+ * pixels 2s, 2s + 1, which are the same int16 sums of the same codes as the
+ * slice's own task: the dequant is w4_item's, unchanged, so the bits are the
+ * sliced path's. Every slice has to be the full K slice (kpad, the last
+ * one's columns past K zero codes against zero input), and a task holds at
+ * most CHARSIU_NPU3588_STREAM_NT kernels (int4's N <= 8128 rule), so down is
+ * three tasks a core where it was ten, o one where it was four. A diagonal
+ * round has no CPU share. The other products (pixel s against slice s'
+ * kernels) are computed and never read: 2 ks times the MACs, at M = 1.
+ * r447 measured the int8 diagonal at -5.7% on Qwen3-1.7B, so this stays off
+ * until a board says otherwise.
  */
 static int diag_ok(const struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 		   int batched)
 {
-	if (!r->kdiag || batched || !streams(r, 0) || es[0]->ks < 2 || es[0]->w4)
+	if (batched || !streams(r, 0) || es[0]->ks < 2)
+		return 0;
+	if (es[0]->w4) {
+		/* int4: every member packed whole-sliced (kpad), the same ks */
+		if (!r->w4diag)
+			return 0;
+		for (unsigned i = 0; i < ne; i++)
+			if (!es[i]->w4 || !es[i]->kpad || es[i]->ks != es[0]->ks)
+				return 0;
+		return 1;
+	}
+	if (!r->kdiag)
 		return 0;
 	for (unsigned i = 0; i < ne; i++)
 		if (es[i]->k % es[i]->kslice || es[i]->ks != es[0]->ks)
@@ -2689,6 +2790,8 @@ static int fuse_ok(const struct npu3588 *r, struct r88_ent *const *es, unsigned 
 /* member e's int32 output on core c: per slice, or the ks x ks diagonal cube */
 static size_t out_bytes(const struct r88_ent *e, unsigned cn, unsigned mp, int diag)
 {
+	if (e->w4 && diag)
+		return (size_t)diag_w4_px(e) * cn * 2 * e->ks;
 	if (e->w4)
 		return (size_t)mp * cn * 2 * e->ks;      /* int16, C2 = 8 */
 	return diag ? (size_t)e->ks * e->ks * cn * 4
@@ -2705,7 +2808,7 @@ static size_t out_bytes(const struct r88_ent *e, unsigned cn, unsigned mp, int d
 static int run_job_set(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 		       unsigned m, int batched)
 {
-	int diag = diag_ok(r, es, ne, batched);
+	int diag = diag_ok(r, es, ne, batched) && (m == 1 || !es[0]->w4);
 	size_t most = 0;
 	unsigned w, h;
 
@@ -3190,7 +3293,7 @@ static int run_job_start(struct npu3588 *r, struct r88_ent *const *es, unsigned 
 	unsigned nsub = 0, failcore = 0;
 	unsigned mtask[NPU3588_GROUP_MAX];
 	unsigned stream = streams_m(r, batched, m);
-	int diag = diag_ok(r, es, ne, batched);
+	int diag = diag_ok(r, es, ne, batched) && (m == 1 || !es[0]->w4);
 	int fused = fuse_ok(r, es, ne, batched);
 	/* CHARSIU_NPU3588_CPU_FRAC: a decode call shares its channels with the CPU */
 	int hyb = !batched && m == 1 && !diag && !fused
@@ -3368,7 +3471,9 @@ static int run_job_start(struct npu3588 *r, struct r88_ent *const *es, unsigned 
 		for (unsigned c = 0; c < r->ncores; c++)
 			if (busy & (1u << c))
 				pc.dst[pc.ndst++] = r->core[c].in.map;
-		if (e0->w4) {
+		if (e0->w4 && diag) {
+			pack_diag_w4(&pc);
+		} else if (e0->w4) {
 			if (batched)
 				charsiu_parallel_for(pack_items_w4, &pc, items);
 			else
@@ -3433,7 +3538,7 @@ static int run_job_start(struct npu3588 *r, struct r88_ent *const *es, unsigned 
 			 */
 			fdone = fused;
 			for (unsigned s = 0; s < (diag ? 1 : e->ks); s++) {
-				unsigned kp = diag ? e->kslice : slice_kp(e, s);
+				unsigned kp = diag ? slice_kp(e, 0) : slice_kp(e, s);
 				struct rk3588_mm mm = diag ? diag_mm(e, CN(e, c))
 						    : slice_mm(e, s, w, h, fused ? fall : CN(e, c), stream);
 				unsigned nt = tile_n(r, &mm), nall = mm.n;
@@ -3676,6 +3781,7 @@ static int run_job_finish(struct npu3588 *r, struct r88_pend *p)
 		}
 	r->ntasks += ntask;
 	r->rounds++;
+	r->diag_rounds += diag != 0;
 	if (ne > 1) {
 		r->grouped++;
 		r->gcalls += ne;
@@ -3710,7 +3816,7 @@ static int run_job_finish(struct npu3588 *r, struct r88_pend *p)
 		sc.m = m;
 		sc.d1 = batched ? r->d1 : &r->dec_d1;
 		/* the diagonal's pixel s of kernel s * cn + j: see diag_ok */
-		sc.mp = diag ? e0->ks : mp;
+		sc.mp = diag ? (e0->w4 ? diag_w4_px(e0) : e0->ks) : mp;
 		for (unsigned c = 0; c < r->ncores; c++) {
 			if (!(busy & (1u << c)))
 				continue;
@@ -3724,7 +3830,14 @@ static int run_job_finish(struct npu3588 *r, struct r88_pend *p)
 				g->e = e;
 				g->raw = (const int32_t *)((const uint8_t *)r->core[c].out.map +
 							   ooff[c][i]);
-				g->slice_words = diag ? (size_t)CN(e, c) * e->ks + 4 : (size_t)mp * CN(e, c);
+				/*
+				 * The diagonal: slice s's pixel row is s (int8) or 2s
+				 * (int4) past where its kernels start, one atom row
+				 * further a slice: 4 int32 or 16 int16.
+				 */
+				g->slice_words = !diag ? (size_t)mp * CN(e, c)
+					: e->w4 ? (size_t)CN(e, c) * diag_w4_px(e) + 16
+					: (size_t)CN(e, c) * e->ks + 4;
 				g->acc = r->acc + r->accoff[i];
 				g->c0 = e->c0[c];
 				g->first = items;
@@ -3732,7 +3845,7 @@ static int run_job_finish(struct npu3588 *r, struct r88_pend *p)
 				g->y = r->fuse_now || e->w4 ? r->fys[i] : NULL;
 				items += e->w4 ? (end - e->c0[c] + 7) / 8 : (end - e->c0[c] + 3) / 4;
 				work += (uint64_t)(e->w4 ? (end - e->c0[c] + 7) / 8 :
-						   (end - e->c0[c] + 3) / 4) * (diag ? 1 : e->ks);
+						   (end - e->c0[c] + 3) / 4) * (diag && !e->w4 ? 1 : e->ks);
 				sc.nseg++;
 			}
 		}
