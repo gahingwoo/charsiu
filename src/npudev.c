@@ -3802,7 +3802,16 @@ static unsigned deal_pick(const struct charsiu_npu *g, double load[2],
  * CHARSIU_NPU_PACK_CACHE=0 turns it off with the code cache still on.
  */
 #define PK_MAGIC 0x4b505343u     /* "CSPK" */
-#define PK_FORMAT 1u
+/*
+ * 1 -> 2 (r517): a payload is stored without its trailing zero bytes (wlen,
+ * clen), because a new buffer object is already zero: the coefficient
+ * buffer is sized for what the DPU may read, not for what is written, and
+ * was 156 MB of the 1.7B's 1016 MB file. And it is read with pread straight
+ * into the buffer object's mapping, not copied out of a mapping of the file:
+ * no page table for a 1 GB file, and the kernel was told at open to read the
+ * whole file ahead (POSIX_FADV_WILLNEED) while the buffers are allocated.
+ */
+#define PK_FORMAT 2u
 
 struct pk_head {
 	uint32_t magic, format;
@@ -3813,7 +3822,8 @@ struct pk_head {
 struct pk_rec {
 	char name[80];
 	uint32_t n0, n, k0, k, wdtype, pad;
-	uint64_t wbytes, cbytes;
+	uint64_t wbytes, cbytes;       /* the buffers' payload sizes: the key */
+	uint64_t wlen, clen;           /* what is stored: the rest is zero */
 };
 
 static struct {
@@ -3931,20 +3941,19 @@ static void pk_init(void)
 		if (f && fread(&h, sizeof(h), 1, f) == 1 &&
 		    !memcmp(&h, &want, sizeof(h)) &&
 		    !fstat(fileno(f), &sb) && sb.st_size > (off_t)sizeof(h)) {
-			void *m = mmap(NULL, (size_t)sb.st_size, PROT_READ,
-				       MAP_PRIVATE, fileno(f), 0);
-
-			if (m != MAP_FAILED) {
-				pk.f = f;
-				pk.map = m;
-				pk.size = (size_t)sb.st_size;
-				pk.off = sizeof(h);
-				pk.mode = 1;
-				if (charsiu_diag())
-					fprintf(stderr, "charsiu: packed cache "
-						"%s, reading\n", pk.path);
-				return;
-			}
+			pk.f = f;
+			pk.size = (size_t)sb.st_size;
+			pk.off = sizeof(h);
+			pk.mode = 1;
+			/* the whole file, ahead, while buffers are allocated */
+			posix_fadvise(fileno(f), 0, 0, POSIX_FADV_SEQUENTIAL);
+			posix_fadvise(fileno(f), 0, 0, POSIX_FADV_WILLNEED);
+			/* and the codes it replaces are not to be read ahead */
+			npu_wcache_advise_random();
+			if (charsiu_diag())
+				fprintf(stderr, "charsiu: packed cache "
+					"%s, reading\n", pk.path);
+			return;
 		}
 		if (f)
 			fclose(f);
@@ -3974,12 +3983,21 @@ static void pk_key(struct pk_rec *r, const struct npu_tensor *t,
 	r->wbytes = wb; r->cbytes = cb;
 }
 
-/* the next record, if it is this slice's: pointers to its two payloads */
+/* is the packed cache being read? (opens it on first asking) */
+static int pk_reading(void)
+{
+	if (!pk.inited)
+		pk_init();
+	return pk.mode == 1;
+}
+
+/* the next record, if it is this slice's: its payloads read into the maps */
 static int pk_take(const struct npu_tensor *t, unsigned n0, unsigned n,
 		   unsigned k0, unsigned k, unsigned wdtype, size_t wb,
-		   size_t cb, const unsigned char **w, const unsigned char **c)
+		   size_t cb, unsigned char *wmap, unsigned char *cmap)
 {
 	struct pk_rec want, r;
+	int fd;
 
 	if (!pk.inited)
 		pk_init();
@@ -3995,18 +4013,43 @@ static int pk_take(const struct npu_tensor *t, unsigned n0, unsigned n,
 		pk_drop("it ended early");
 		return 0;
 	}
-	memcpy(&r, pk.map + pk.off, sizeof(r));
-	if (memcmp(&r, &want, sizeof(r)) ||
-	    pk.size - pk.off - sizeof(r) < wb + cb) {
+	fd = fileno(pk.f);
+	if (pread(fd, &r, sizeof(r), (off_t)pk.off) != (ssize_t)sizeof(r)) {
+		pk.missed++;
+		pk_drop("it could not be read");
+		return 0;
+	}
+	want.wlen = r.wlen;
+	want.clen = r.clen;
+	if (memcmp(&r, &want, sizeof(r)) || r.wlen > wb || r.clen > cb ||
+	    pk.size - pk.off - sizeof(r) < r.wlen + r.clen) {
 		pk.missed++;
 		pk_drop("a record does not match the slice asking for it");
 		return 0;
 	}
-	*w = pk.map + pk.off + sizeof(r);
-	*c = *w + wb;
-	pk.off += sizeof(r) + wb + cb;
+	/* the buffers are new, so zero past what is stored */
+	if ((r.wlen && pread(fd, wmap, r.wlen, (off_t)(pk.off + sizeof(r)))
+		       != (ssize_t)r.wlen) ||
+	    (r.clen && pread(fd, cmap, r.clen,
+			     (off_t)(pk.off + sizeof(r) + r.wlen))
+		       != (ssize_t)r.clen)) {
+		pk.missed++;
+		pk_drop("a payload could not be read");
+		return -1;
+	}
+	pk.off += sizeof(r) + r.wlen + r.clen;
 	pk.hits++;
 	return 1;
+}
+
+/* the length without trailing zero bytes */
+static size_t pk_trim(const void *p, size_t n)
+{
+	const unsigned char *b = p;
+
+	while (n && !b[n - 1])
+		n--;
+	return n;
 }
 
 static void pk_put(const struct npu_tensor *t, unsigned n0, unsigned n,
@@ -4024,8 +4067,11 @@ static void pk_put(const struct npu_tensor *t, unsigned n0, unsigned n,
 		return;
 	}
 	pk_key(&r, t, n0, n, k0, k, wdtype, wb, cb);
+	r.wlen = pk_trim(w, wb);
+	r.clen = pk_trim(c, cb);
 	if (fwrite(&r, sizeof(r), 1, pk.f) != 1 ||
-	    fwrite(w, 1, wb, pk.f) != wb || fwrite(c, 1, cb, pk.f) != cb) {
+	    fwrite(w, 1, r.wlen, pk.f) != r.wlen ||
+	    fwrite(c, 1, r.clen, pk.f) != r.clen) {
 		pk_drop("it could not be written");
 		return;
 	}
@@ -4181,26 +4227,36 @@ static int add_slice(struct charsiu_npu *g, unsigned di,
 	 * shapes and five split counts.
 	 */
 	{
-		const unsigned char *pw, *pc;
 		size_t wb = charsiu_weight_bytes(&s->job.mm);
 		size_t cb = charsiu_coef_bytes(&s->job.mm);
+		int got;
 
-		if (pk_take(t, n0, n, k0, k, s->job.mm.wdtype, wb, cb,
-			    &pw, &pc)) {
-			st0 = now_us();
-			g->st_pack += st0 - st1;
-			charsiu_bo_prep(g->dev[di], &s->wt, 1000000000);
-			memcpy(s->wt.map, pw, wb);
+		if (!pk_reading())
+			goto pack;
+		st0 = now_us();
+		g->st_pack += st0 - st1;
+		charsiu_bo_prep(g->dev[di], &s->wt, 1000000000);
+		charsiu_bo_prep(g->dev[di], &s->coef, 1000000000);
+		got = pk_take(t, n0, n, k0, k, s->job.mm.wdtype, wb, cb,
+			      s->wt.map, s->coef.map);
+		if (got < 0) {
+			/* part written: put the zeros back before packing */
+			memset(s->wt.map, 0, wb);
+			memset(s->coef.map, 0, cb);
+		}
+		if (got > 0) {
 			charsiu_bo_fini(g->dev[di], &s->wt);
-			charsiu_bo_prep(g->dev[di], &s->coef, 1000000000);
-			memcpy(s->coef.map, pc, cb);
 			charsiu_bo_fini(g->dev[di], &s->coef);
 			st1 = now_us();
 			g->st_cached += st1 - st0;
 			st0 = st1;
 			goto regs;
 		}
+		charsiu_bo_fini(g->dev[di], &s->wt);
+		charsiu_bo_fini(g->dev[di], &s->coef);
+		st1 = now_us();
 	}
+pack:
 	{
 		struct wrows wr = { g, t, &s->job.mm, n0, k0, k };
 
