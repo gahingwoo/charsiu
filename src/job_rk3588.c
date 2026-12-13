@@ -1050,10 +1050,18 @@ static size_t rk356x_emit(const struct rk3588_mm *mm, uint64_t *out, size_t max)
 	EMIT(0x5010, h - 1);                            /* RDMA_DATA_CUBE_HEIGHT */
 	EMIT(0x5014, oc - 1);                           /* RDMA_DATA_CUBE_CHANNEL */
 	EMIT(0x5018, 0);                                /* RDMA_SRC_BASE_ADDR */
-	EMIT(0x501c, i32 ? 0 : 1 << 1);                 /* RDMA_BRDMA_CFG */
-	EMIT(0x5020, i32 ? 0 : mm->bias_addr);          /* RDMA_BS_BASE_ADDR */
+	/*
+	 * The bias read: int8 only. i32 and f16o bypass the BS core, and a
+	 * BS fetch nobody consumes leaves DPU_RDMA busy after the job (the
+	 * hazard in docs/rk356x-notes.md): r544 ran f16o jobs with the fetch
+	 * still on, and the next int8 job, the first to use the RDMA again,
+	 * failed and timed out. The vendor's fp16-out convolutions do not
+	 * enable the RDMA at all (op_en below); BRDMA_CFG 0 as well.
+	 */
+	EMIT(0x501c, i32 || f16o ? 0 : 1 << 1);         /* RDMA_BRDMA_CFG */
+	EMIT(0x5020, i32 || f16o ? 0 : mm->bias_addr);  /* RDMA_BS_BASE_ADDR */
 	/* the BS fetch length, 8-byte units less one */
-	raw(&e, T_RDMA, 0x5024, i32 ? 0 : DIV_ROUND_UP(oc * 4, 8) - 1);
+	raw(&e, T_RDMA, 0x5024, i32 || f16o ? 0 : DIV_ROUND_UP(oc * 4, 8) - 1);
 	EMIT(0x5028, 1);                                /* RDMA_NRDMA_CFG */
 	raw(&e, T_RDMA, 0x5030, 0);
 	EMIT(0x502c, 0);                                /* RDMA_BN_BASE_ADDR */
@@ -1070,7 +1078,12 @@ static size_t rk356x_emit(const struct rk3588_mm *mm, uint64_t *out, size_t max)
 	word(&e, 0);                                    /* no next task */
 	EMIT(0x0014, 0);                                /* PC_REGISTER_AMOUNTS */
 	word(&e, 0x0041000000000000ull);
-	raw(&e, 0x81, 0x0008, 0x1f);                    /* op_en: CNA CMAC CORE DPU RDMA */
+	/*
+	 * op_en: CNA CMAC CORE DPU RDMA. f16o leaves the RDMA out (0x0f), as
+	 * the vendor's fp16-out convolution tasks do: they write no RDMA
+	 * register at all and enable four units.
+	 */
+	raw(&e, 0x81, 0x0008, f16o ? 0x0f : 0x1f);
 
 	return e.n > max ? 0 : e.n;
 }
