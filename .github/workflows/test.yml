@@ -23,12 +23,7 @@ jobs:
             sleep 20
           done
           exit 1
-      # the whole history: tools/check_consistency.py checks that every
-      # commit docs/paper-evidence.md names for checkout exists, and a
-      # depth-1 clone has none of them
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
       - name: make test
         run: |
           set -o pipefail
