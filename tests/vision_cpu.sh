@@ -98,6 +98,16 @@ ih=$(sha256sum "$TMP/in.bin" | cut -c1-16)
 if [ -s "$TMP/s1" ] && cmp -s "$TMP/s1" "$TMP/s2"; then ok "--synthetic runs without a picture, the same output twice"
 else fail "--synthetic: outputs missing or different"; fi
 
+# --dump-output then --input-raw: the input bytes of one run fed to the next
+"$CLS" "$M" "$IMG" --cpu --runtime "$RT" --runs 0 --dump-input "$TMP/in.raw" --dump-output "$TMP/o1" >/dev/null 2>&1
+"$CLS" "$M" --input-raw "$TMP/in.raw" --cpu --runtime "$RT" --runs 0 --dump-output "$TMP/o2" >/dev/null 2>&1
+if [ -s "$TMP/o1" ] && cmp -s "$TMP/o1" "$TMP/o2"; then ok "--input-raw of the picture's bytes gives the picture's output"
+else fail "--input-raw / --dump-output round trip"; fi
+head -c 100 "$TMP/in.raw" > "$TMP/short.raw"
+rc=0; "$CLS" "$M" --input-raw "$TMP/short.raw" --cpu --runtime "$RT" --runs 0 >/dev/null 2>"$TMP/r" || rc=$?
+[ "$rc" != 0 ] && grep -q "is not the input's 150528 bytes" "$TMP/r" && ok "--input-raw refuses a file of the wrong size" \
+	|| fail "--input-raw short file: exit $rc, said: $(cat "$TMP/r")"
+
 # each way of not reaching the NPU, with its own reason
 reason() {   # reason LABEL PATTERN ENV...   (RUNTIME= picks the runtime dir)
 	_l=$1; _p=$2; shift 2

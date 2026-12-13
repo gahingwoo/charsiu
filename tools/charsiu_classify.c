@@ -683,6 +683,7 @@ static void run_free(struct run *r)
  * the interpreter. 0, or -1 with a reason.
  */
 static int synthetic;   /* --synthetic: no picture, fixed pseudo-random input */
+static const char *input_raw;   /* --input-raw FILE: the input tensor's bytes */
 
 static int run_once(struct run *r, void *model, void *delegate, int threads,
 		    const float *chw, int runs, const char *dump, char *why,
@@ -712,7 +713,26 @@ static int run_once(struct run *r, void *model, void *delegate, int threads,
 	}
 	in = T.GetInputTensor(r->it, 0);
 	type = T.TensorType(in);
-	if (synthetic && (type == TFL_UINT8 || type == TFL_INT8)) {
+	if (input_raw) {
+		/*
+		 * --input-raw: the input tensor's bytes from a file, exactly as
+		 * many as it holds (a --dump-output of the operator before it,
+		 * say), so one operator can be fed the data it sees in a graph.
+		 */
+		FILE *f = fopen(input_raw, "rb");
+		size_t nb = T.TensorByteSize(in), got = 0;
+
+		if (f) {
+			got = fread(T.TensorData(in), 1, nb, f);
+			if (fgetc(f) != EOF)
+				got = 0;
+			fclose(f);
+		}
+		if (got != nb) {
+			snprintf(why, n, "%.200s is not the input's %zu bytes", input_raw, nb);
+			return -1;
+		}
+	} else if (synthetic && (type == TFL_UINT8 || type == TFL_INT8)) {
 		/*
 		 * --synthetic: the same pseudo-random bytes on every call (a
 		 * fixed-seed LCG), so the NPU and the CPU see one input; for
@@ -743,7 +763,7 @@ static int run_once(struct run *r, void *model, void *delegate, int threads,
 		return -1;
 	}
 	side = T.TensorDim(in, 1);
-	if (!synthetic && fill_input(T.TensorData(in), type, chw, side)) {
+	if (!synthetic && !input_raw && fill_input(T.TensorData(in), type, chw, side)) {
 		snprintf(why, n, "this model's input type (%d) is not uint8, int8 "
 			 "or float32", type);
 		return -1;
@@ -837,13 +857,15 @@ static void usage(FILE *f)
 "  --details       the technical lines too (also CHARSIU_DETAILS=1)\n"
 "  --raw           print every output as 'index value' (the quantized\n"
 "                  integer for an int8/uint8 model), for comparisons\n"
-"  --dump-input F  write the input tensor's bytes to F\n");
+"  --dump-input F  write the input tensor's bytes to F\n"
+"  --dump-output F write the output tensor's bytes to F\n"
+"  --input-raw F   no IMAGE: the input tensor's bytes from F (its exact size)\n");
 }
 
 int main(int argc, char **argv)
 {
 	const char *model_path = NULL, *image = NULL, *labels_path = NULL;
-	const char *rt_opt = NULL, *dump = NULL, *soc, *env;
+	const char *rt_opt = NULL, *dump = NULL, *dump_out = NULL, *soc, *env;
 	char rtdir[512], lib[600] = "", tflib[600], why[512], node[512] = "", what[600] = "";
 	char npu_why[640] = "";
 	int top = 5, runs = 3, threads = 0, cpu_only = 0, details = 0, raw = 0;
@@ -893,6 +915,11 @@ int main(int argc, char **argv)
 			rt_opt = argv[++i];
 		} else if (i + 1 < argc && !strcmp(a, "--dump-input")) {
 			dump = argv[++i];
+		} else if (i + 1 < argc && !strcmp(a, "--dump-output")) {
+			dump_out = argv[++i];
+		} else if (i + 1 < argc && !strcmp(a, "--input-raw")) {
+			input_raw = argv[++i];
+			synthetic = 1;   /* no picture either */
 		} else if (a[0] == '-' && a[1]) {
 			fprintf(stderr, "charsiu_classify: unknown option %s\n", a);
 			usage(stderr);
@@ -1145,6 +1172,18 @@ int main(int argc, char **argv)
 					       100.0 * shown(&r, data, idx[k]));
 			}
 		free(idx);
+	}
+
+	/* --dump-output: the bytes of the output this run printed */
+	if (dump_out) {
+		const void *o = T.GetOutputTensor(r.it, 0);
+		FILE *f = fopen(dump_out, "wb");
+
+		if (!f || fwrite(T.TensorData(o), 1, T.TensorByteSize(o), f) !=
+				T.TensorByteSize(o))
+			fprintf(stderr, "charsiu: could not write %s\n", dump_out);
+		if (f)
+			fclose(f);
 	}
 
 	/* --compare: the NPU's output against the CPU's, same input */
