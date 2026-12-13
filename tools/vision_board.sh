@@ -13,6 +13,11 @@
 # and top-5 of each, and how far the two output vectors are apart (largest
 # difference in quantized steps, share of outputs exactly equal).
 #
+# THE NPU ARM IGNORES THE ALLOW-LIST (--npu-anyway): a PASS here is the
+# evidence for adding this model and SoC to the table in
+# tools/charsiu_classify.c, and the "model sha256" line says whether it is
+# already there.
+#
 # PASS needs all three: the NPU arm really ran on the NPU (an arm that fell
 # back to the CPU would agree with the CPU and prove nothing), the same top-1,
 # and the same top-5 set. A top-5 in a different order is reported, not
@@ -76,7 +81,7 @@ top5() { sort -k2,2nr -k1,1n "$1" | head -5 | awk '{ printf "%s%s", (NR > 1 ? " 
 bad=0
 for M in "$@"; do
 	echo "-- $(basename "$M")"
-	"$CLS" "$M" "$IMG" --raw --runs "$RUNS" --details ${LABELS:+--labels "$LABELS"} \
+	"$CLS" "$M" "$IMG" --raw --runs "$RUNS" --details --npu-anyway ${LABELS:+--labels "$LABELS"} \
 		>"$TMP/npu.out" 2>"$TMP/npu.err"
 	rn=$?
 	"$CLS" "$M" "$IMG" --raw --runs "$RUNS" --cpu ${LABELS:+--labels "$LABELS"} \
@@ -102,7 +107,7 @@ for M in "$@"; do
 	echo "   top-1  NPU $t1n ($(lab "$t1n"))  CPU $t1c ($(lab "$t1c"))"
 	echo "   top-5  NPU $t5n   CPU $t5c"
 	echo "   $cmp"
-	grep -E '^  (delegate|first run|SoC|NPU delegate):' "$TMP/npu.err" | sed 's/^  /   /'
+	grep -E '^  (delegate|first run|SoC|NPU delegate|model sha256)' "$TMP/npu.err" | sed 's/^  /   /'
 	why=""
 	[ $on_npu = 1 ] || why="the NPU arm did not run on the NPU"
 	[ -n "$why" ] || [ "$t1n" = "$t1c" ] || why="top-1 differs"

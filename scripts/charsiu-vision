@@ -35,6 +35,7 @@ charsiu vision IMAGE [options]     what is in a picture (JPEG, PNG, BMP, GIF)
   --model NAME|FILE   mobilenet-v1 (the default) or mobilenet-v2, or a .tflite
   --top N             how many answers (default 5)
   --cpu               the CPU even when the NPU is there
+  --npu-anyway        the NPU for a model not yet checked on this one (testing)
   --details           the technical lines: libraries, operations on the NPU,
                       first-run time, what the libraries printed
 

@@ -108,7 +108,11 @@ branches of it), each file checked against a sha256 in `scripts/charsiu-get`.
 whether it ran on the NPU, how long a picture took, and, when it was the CPU,
 why; `--details` adds the libraries, how many operations the NPU took and what
 the libraries printed. With no NPU (or `--cpu`) TensorFlow Lite runs it on the
-CPU with XNNPACK. `tools/vision_board.sh` puts the NPU against the CPU on one
+CPU with XNNPACK. A model uses the NPU only on a SoC where it has been checked
+against the CPU on a board (a table in `tools/charsiu_classify.c`, by sha256):
+MobileNet V1 on the RK3576 so far (r534: top-5 identical, 5.0 ms against 18.0
+ms on the CPU). MobileNet V2 computes wrong on the RK3576 NPU (r534), so it
+runs on the CPU there; `--npu-anyway` skips the table, for testing. `tools/vision_board.sh` puts the NPU against the CPU on one
 picture; `tools/vision_runtime_build.sh` rebuilds the runtime from the commits
 it names. Mesa and libdrm are MIT, TensorFlow Lite is Apache-2.0; the runtime
 carries their licences in `LICENSES`.

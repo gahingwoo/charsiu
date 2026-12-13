@@ -102,19 +102,27 @@ reason() {   # reason LABEL PATTERN ENV...   (RUNTIME= picks the runtime dir)
 reason "a board with no known NPU says so" "this board has no NPU that charsiu" \
 	CHARSIU_SOC_ROOT="$TMP/root" CHARSIU_SOC=
 reason "no /dev/accel node says the driver is not loaded" "there is no NPU device" \
-	CHARSIU_SOC_ROOT="$TMP/root" CHARSIU_SOC=rk3588
+	CHARSIU_SOC_ROOT="$TMP/root" CHARSIU_SOC=rk3576
 : > "$TMP/root/dev/accel/accel0"
 mkdir -p "$TMP/rt"; ln -s "$RT/libtensorflowlite_c.so" "$TMP/rt/"
 RUNTIME=$TMP/rt reason "no delegate for the SoC says which and how to get it" \
 	"the NPU delegate for the RK3576 is not installed" \
 	CHARSIU_SOC_ROOT="$TMP/root" CHARSIU_SOC=rk3576
-if [ -f "$RT/libteflon-rk3588.so" ] && [ ! -e /dev/accel/accel0 ]; then
+if [ -f "$RT/libteflon-rk3576.so" ] && [ ! -e /dev/accel/accel0 ]; then
 	reason "a delegate with no NPU behind it says Mesa could not open it" "Mesa's NPU delegate could not open the NPU" \
-		CHARSIU_SOC_ROOT="$TMP/root" CHARSIU_SOC=rk3588
+		CHARSIU_SOC_ROOT="$TMP/root" CHARSIU_SOC=rk3576
 fi
+# THE ALLOW-LIST: V1 is verified on the RK3576 only (r534), so on the
+# RK3588 it stays on the CPU and says so -- before the delegate is opened --
+# and --npu-anyway goes past it to the next reason.
+reason "a model not verified on this NPU stays on the CPU" "this model is not verified on the RK3588 NPU yet" \
+	CHARSIU_SOC_ROOT="$TMP/root" CHARSIU_SOC=rk3588
+RUNTIME=$TMP/rt reason "--npu-anyway goes past the allow-list" "the NPU delegate for the RK3588 is not installed" \
+	CHARSIU_SOC_ROOT="$TMP/root" CHARSIU_SOC=rk3588 CHARSIU_VISION_NPU_ANYWAY=1
 
 # THE NPU PATH, with XNNPACK standing in for Teflon (tests/vision_shim.c):
-# the delegate is loaded by SoC name, its Prepare is wrapped, and the count
+# the delegate is loaded by SoC name (with --npu-anyway: V1 is not verified
+# on the RK3566), its Prepare is wrapped, and the count
 # it prints is what XNNPACK takes of MobileNet V1 (29 of the 31 operations
 # in two partitions, on this TensorFlow Lite 2.18.1). XNNPACK's
 # uint8 rounding is not the reference's, so only top-1 is held to it here.
@@ -124,12 +132,16 @@ if [ -f "$B/vision_shim.so" ]; then
 	cp "$B/vision_shim.so" "$TMP/rt/libteflon-rk356x.so"
 	rc=0
 	CHARSIU_SOC_ROOT="$TMP/root" CHARSIU_SOC=rk3566 VISION_SHIM_TFLITE="$TMP/rt/libtensorflowlite_c.so" \
-		"$CLS" "$M" "$IMG" --runtime "$TMP/rt" --labels "$LAB" --runs 1 >"$TMP/out" 2>"$TMP/err" || rc=$?
+		"$CLS" "$M" "$IMG" --runtime "$TMP/rt" --labels "$LAB" --runs 1 --npu-anyway --compare \
+		>"$TMP/out" 2>"$TMP/err" || rc=$?
 	if [ "$rc" = 0 ] && grep -q '^charsiu: ran on the RK3566/RK3568 NPU, .* (29 of 31 operations on the NPU)\.$' "$TMP/err"; then
 		ok "a delegate that takes most of the graph: 29 of 31 on the NPU, said so"
 	else fail "the stand-in delegate: exit $rc, said: $(cat "$TMP/err")"; fi
 	t=$(sed -n '1s/.*(class \([0-9]*\))$/\1/p' "$TMP/out")
 	[ "$t" = "${REF_TOP5%% *}" ] && ok "and the same top-1" || fail "the stand-in delegate's top-1 '$t'"
+	grep -q '^charsiu: NPU against CPU: top-1 653 / 653, [0-9]* of 1001 outputs equal, largest difference [0-9]*$' "$TMP/err" \
+		&& ok "--compare: $(sed -n 's/^charsiu: NPU against CPU: //p' "$TMP/err")" \
+		|| fail "--compare line: $(cat "$TMP/err")"
 else
 	echo "  SKIP  the NPU path: $B/vision_shim.so is not built"
 fi

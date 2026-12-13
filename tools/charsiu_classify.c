@@ -482,6 +482,111 @@ static void *teflon_open(const char *rtdir, const char *soc, char *why,
 	return d;
 }
 
+/* ---- which models are verified on which NPU ----------------------------- */
+
+/*
+ * A MODEL RUNS ON AN NPU ONLY WHERE IT HAS BEEN CHECKED THERE. Teflon takes
+ * every operation it believes it can do, and believing is not computing:
+ * on the RK3576, MobileNet V2 goes 63 of 65 operations to the NPU and comes
+ * back "stole" for a military uniform (r534: 26 of 1001 outputs equal),
+ * where V1 on the same board is top-5 identical to the CPU. So the NPU is
+ * used for a model only when its sha256 and this SoC are in this table,
+ * each row a tools/vision_board.sh PASS on that board; anything else runs
+ * on the CPU and says why. --npu-anyway (CHARSIU_VISION_NPU_ANYWAY=1) skips
+ * the table, which is how a new row gets its board run.
+ */
+static const struct {
+	const char *sha256, *soc, *evidence;
+} verified[] = {
+	/* mobilenet_v1_1.0_224_quant.tflite */
+	{ "ecc3a67c47c5a609ec35f6a58a7d97532834e43df4cb7d3f1204a8164b7d20dd",
+	  "rk3576", "r534: top-5 = CPU, 997 of 1001 outputs equal, 5.0 ms" },
+};
+
+static const uint32_t sha_k[64] = {
+	0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
+	0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+	0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
+	0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+	0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
+	0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+	0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+	0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+	0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
+	0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+	0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+};
+
+#define ROR(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
+
+static void sha_block(uint32_t h[8], const unsigned char *p)
+{
+	uint32_t w[64], a, b, c, d, e, f, g, k, t1, t2;
+	int i;
+
+	for (i = 0; i < 16; i++)
+		w[i] = (uint32_t)p[4 * i] << 24 | (uint32_t)p[4 * i + 1] << 16 |
+		       (uint32_t)p[4 * i + 2] << 8 | p[4 * i + 3];
+	for (i = 16; i < 64; i++)
+		w[i] = w[i - 16] + (ROR(w[i - 15], 7) ^ ROR(w[i - 15], 18) ^ (w[i - 15] >> 3)) +
+		       w[i - 7] + (ROR(w[i - 2], 17) ^ ROR(w[i - 2], 19) ^ (w[i - 2] >> 10));
+	a = h[0]; b = h[1]; c = h[2]; d = h[3]; e = h[4]; f = h[5]; g = h[6]; k = h[7];
+	for (i = 0; i < 64; i++) {
+		t1 = k + (ROR(e, 6) ^ ROR(e, 11) ^ ROR(e, 25)) + ((e & f) ^ (~e & g)) +
+		     sha_k[i] + w[i];
+		t2 = (ROR(a, 2) ^ ROR(a, 13) ^ ROR(a, 22)) + ((a & b) ^ (a & c) ^ (b & c));
+		k = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
+	}
+	h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+	h[4] += e; h[5] += f; h[6] += g; h[7] += k;
+}
+
+/* the file's sha256 as 64 hex digits, or -1 */
+static int sha256_file(const char *path, char out[65])
+{
+	uint32_t h[8] = { 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+			  0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19 };
+	unsigned char buf[65536], tail[128];
+	uint64_t total = 0;
+	size_t n, i, r = 0;
+	FILE *f = fopen(path, "rb");
+
+	if (!f)
+		return -1;
+	while ((n = fread(buf + r, 1, sizeof(buf) - r, f)) > 0) {
+		total += n;
+		n += r;
+		for (i = 0; i + 64 <= n; i += 64)
+			sha_block(h, buf + i);
+		r = n - i;
+		memmove(buf, buf + i, r);
+	}
+	fclose(f);
+	memset(tail, 0, sizeof(tail));
+	memcpy(tail, buf, r);
+	tail[r] = 0x80;
+	n = r + 1 + 8 <= 64 ? 64 : 128;
+	for (i = 0; i < 8; i++)
+		tail[n - 1 - i] = (unsigned char)((total * 8) >> (8 * i));
+	sha_block(h, tail);
+	if (n == 128)
+		sha_block(h, tail + 64);
+	for (i = 0; i < 8; i++)
+		snprintf(out + 8 * i, 9, "%08x", h[i]);
+	return 0;
+}
+
+/* the evidence for this model on this SoC, or NULL */
+static const char *verified_on(const char *sha, const char *soc)
+{
+	size_t i;
+
+	for (i = 0; i < sizeof(verified) / sizeof(verified[0]); i++)
+		if (!strcmp(verified[i].sha256, sha) && !strcmp(verified[i].soc, soc))
+			return verified[i].evidence;
+	return NULL;
+}
+
 /* ---- the picture ------------------------------------------------------- */
 
 /*
@@ -674,6 +779,16 @@ static float score_at(const struct run *r, const void *data, int i)
 	}
 }
 
+/* the printed score: the output itself, or its softmax (see main) */
+static double norm_max, norm_sum;
+
+static double shown(const struct run *r, const void *data, int i)
+{
+	if (norm_sum > 0)
+		return exp(score_at(r, data, i) - norm_max) / norm_sum;
+	return score_at(r, data, i);
+}
+
 static void usage(FILE *f)
 {
 	fprintf(f,
@@ -681,6 +796,10 @@ static void usage(FILE *f)
 "  --labels FILE   one label per line (index 0 = output 0)\n"
 "  --top N         how many answers (default 5)\n"
 "  --cpu           run on the CPU even when the NPU is there\n"
+"  --npu-anyway    use the NPU for a model not verified on it (testing; also\n"
+"                  CHARSIU_VISION_NPU_ANYWAY=1)\n"
+"  --compare       after an NPU run, run the CPU too and print how far apart\n"
+"                  the two outputs are\n"
 "  --runs N        timed runs after the first (default 3); the median is shown\n"
 "  --threads N     CPU threads (default: the CPU count, at most 4)\n"
 "  --runtime DIR   where libtensorflowlite_c.so and libteflon-<soc>.so are\n"
@@ -698,6 +817,11 @@ int main(int argc, char **argv)
 	char npu_why[640] = "";
 	int top = 5, runs = 3, threads = 0, cpu_only = 0, details = 0, raw = 0;
 	int i, nlab = 0, on_npu = 0, tried_npu = 0, side, rc = 1;
+	int anyway = 0, compare = 0;
+	char msha[65] = "";
+	const char *evidence = NULL;
+	unsigned char *npu_out = NULL;
+	size_t npu_out_n = 0;
 	char **labels = NULL;
 	void *model = NULL, *delegate = NULL;
 	struct run r;
@@ -716,6 +840,10 @@ int main(int argc, char **argv)
 			return 0;
 		} else if (!strcmp(a, "--cpu")) {
 			cpu_only = 1;
+		} else if (!strcmp(a, "--npu-anyway")) {
+			anyway = 1;
+		} else if (!strcmp(a, "--compare")) {
+			compare = 1;
 		} else if (!strcmp(a, "--details")) {
 			details = 1;
 		} else if (!strcmp(a, "--raw")) {
@@ -749,6 +877,9 @@ int main(int argc, char **argv)
 		usage(stderr);
 		return 2;
 	}
+	env = getenv("CHARSIU_VISION_NPU_ANYWAY");
+	if (env && *env && strcmp(env, "0"))
+		anyway = 1;
 	env = getenv("CHARSIU_DETAILS");
 	if (env && *env && strcmp(env, "0"))
 		details = 1;
@@ -827,6 +958,11 @@ int main(int argc, char **argv)
 		   strcmp(soc, "rk356x")) {
 		snprintf(npu_why, sizeof(npu_why), "this board has no NPU that "
 			 "charsiu's vision path knows (RK3588, RK3576, RK3566/RK3568)");
+	} else if (sha256_file(model_path, msha)) {
+		snprintf(npu_why, sizeof(npu_why), "%s could not be read", model_path);
+	} else if (!(evidence = verified_on(msha, soc)) && !anyway) {
+		snprintf(npu_why, sizeof(npu_why), "this model is not verified on the "
+			 "%s NPU yet (--npu-anyway tries it)", soc_label(soc));
 	} else if (npu_node(why, sizeof(why), node, sizeof(node))) {
 		snprintf(npu_why, sizeof(npu_why), "%s", why);
 	} else {
@@ -932,6 +1068,35 @@ int main(int argc, char **argv)
 			}
 			idx[k] = best;
 		}
+		/*
+		 * PROBABILITIES, NOT LOGITS. MobileNet V1 ends in a softmax and
+		 * V2 (quantized) does not: its outputs are logits, which printed
+		 * as a percentage read "1196.6%". When the outputs are not
+		 * already a distribution (all in 0..1, summing to about 1), the
+		 * printed score is their softmax; the ranking is the same.
+		 */
+		{
+			double sum = 0, mx = -1e30;
+			int dist = 1;
+
+			for (j = 0; j < r.out_n; j++) {
+				double v = score_at(&r, data, j);
+
+				if (v < -1e-6 || v > 1.0 + 1e-6)
+					dist = 0;
+				sum += v;
+				if (v > mx)
+					mx = v;
+			}
+			if (sum < 0.9 || sum > 1.1)
+				dist = 0;
+			if (!dist) {
+				norm_max = mx;
+				norm_sum = 0;
+				for (j = 0; j < r.out_n; j++)
+					norm_sum += exp(score_at(&r, data, j) - mx);
+			}
+		}
 		if (!raw)
 			for (k = 0; k < top; k++) {
 				const char *name = NULL;
@@ -941,12 +1106,53 @@ int main(int argc, char **argv)
 					name = labels[li];
 				if (name)
 					printf("  %-40.40s %5.1f%%  (class %d)\n", name,
-					       100.0 * score_at(&r, data, idx[k]), idx[k]);
+					       100.0 * shown(&r, data, idx[k]), idx[k]);
 				else
 					printf("  class %-34d %5.1f%%\n", idx[k],
-					       100.0 * score_at(&r, data, idx[k]));
+					       100.0 * shown(&r, data, idx[k]));
 			}
 		free(idx);
+	}
+
+	/* --compare: the NPU's output against the CPU's, same input */
+	if (compare && on_npu) {
+		const void *o = T.GetOutputTensor(r.it, 0);
+		struct run c;
+		size_t j, eq = 0;
+		int maxd = 0, t1n = 0, t1c = 0;
+
+		npu_out_n = T.TensorByteSize(o);
+		npu_out = malloc(npu_out_n);
+		if (npu_out && r.out_type != TFL_FLOAT32) {
+			memcpy(npu_out, T.TensorData(o), npu_out_n);
+			quiet_begin();
+			i = run_once(&c, model, NULL, threads, chw, 0, NULL, why,
+				     sizeof(why));
+			quiet_end();
+			if (i == 0) {
+				const unsigned char *cp = T.TensorData(T.GetOutputTensor(c.it, 0));
+				int sgn = r.out_type == TFL_INT8;
+
+				for (j = 0; j < npu_out_n; j++) {
+					int a = sgn ? (int8_t)npu_out[j] : npu_out[j];
+					int b = sgn ? (int8_t)cp[j] : cp[j];
+					int d = a > b ? a - b : b - a;
+
+					eq += d == 0;
+					if (d > maxd)
+						maxd = d;
+					if (a > (sgn ? (int8_t)npu_out[t1n] : npu_out[t1n]))
+						t1n = (int)j;
+					if (b > (sgn ? (int8_t)cp[t1c] : cp[t1c]))
+						t1c = (int)j;
+				}
+				fprintf(stderr, "charsiu: NPU against CPU: top-1 %d / %d, "
+					"%zu of %zu outputs equal, largest difference %d\n",
+					t1n, t1c, eq, npu_out_n, maxd);
+				run_free(&c);
+			}
+		}
+		free(npu_out);
 	}
 
 	fflush(stdout);
@@ -966,6 +1172,10 @@ int main(int argc, char **argv)
 	if (details) {
 		fprintf(stderr, "  TensorFlow Lite %s, %s\n", T.Version(), tflib);
 		fprintf(stderr, "  SoC: %s (%s)\n", soc, what);
+		if (msha[0])
+			fprintf(stderr, "  model sha256 %.16s...: %s%s\n", msha,
+				evidence ? "verified on this NPU, " : "not verified on this NPU",
+				evidence ? evidence : (anyway ? " (--npu-anyway)" : ""));
 		if (lib[0] && delegate)
 			fprintf(stderr, "  NPU delegate: %s, device %s\n", lib, node);
 		if (TF.counted)
