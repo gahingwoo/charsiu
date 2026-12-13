@@ -47,10 +47,11 @@ PPLB=$KIT/charsiu_ppl
 M=Qwen3-4B-Q8_0
 MF=$MD/$M.gguf
 
-# the desk's choice; see docs/qwen3-4b-notes.md
+# the board arm; see docs/rk3588-notes.md#qwen3-4b-against-open_rknpu2_lm_infer
 W4_EXTRA="CHARSIU_NPU_W4_GROUP_TAIL=1 CHARSIU_NPU_INT8_LAYERS=1:ffn_down"
 # w8a8 needs about this much MemAvailable (MB) at the start, by the desk
-# estimate in docs/qwen3-4b-notes.md
+# estimate; r499 showed it misses the host copy of the staged weights (see
+# docs/rk3588-notes.md#qwen3-4b-against-open_rknpu2_lm_infer)
 W8_NEED=6000
 
 # desk references, logits fnv64: charsiu_ppl with CHARSIU_NPU=0 and the
