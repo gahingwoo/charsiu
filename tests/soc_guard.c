@@ -70,8 +70,11 @@ static void want_open(const char *cs, int rk3588_side, int expect_open)
 
 	snprintf(root, sizeof(root), "%s/%s", base, cs);
 	setenv("CHARSIU_SOC_ROOT", root, 1);
-	d = rk3588_side ? charsiu_open_rk3588(NULL) : charsiu_open(NULL);
+	/* 2: the RK356x open */
+	d = rk3588_side == 2 ? charsiu_open_rk356x(NULL) :
+	    rk3588_side ? charsiu_open_rk3588(NULL) : charsiu_open(NULL);
 	printf("  %-14s %-20s %-8s %s\n", cs,
+	       rk3588_side == 2 ? "charsiu_open_rk356x" :
 	       rk3588_side ? "charsiu_open_rk3588" : "charsiu_open",
 	       d ? "opens" : "refuses", !!d == expect_open ? "ok" : "WRONG");
 	if (!!d != expect_open)
@@ -93,8 +96,11 @@ int main(void)
 	PUT("core3576", CORE, "rockchip,rk3576-rknn-core\0");
 	PUT("core3588", CORE88, "rockchip,rk3588-rknn-core\0");
 	/* a core the guard does not know beats a board that says rk3576 */
-	PUT("core-other", CORE, "rockchip,rk3568-rknn-core\0");
+	PUT("core-other", CORE, "rockchip,rk3562-rknn-core\0");
 	PUT("core-other", BOARD, "radxa,rock-4d\0rockchip,rk3576\0");
+	/* the RK3566/RK3568 core, and a TaishanPi 1M board with rocket not bound */
+	PUT("core356x", CORE, "rockchip,rk3568-rknn-core\0");
+	PUT("board3566", BOARD, "lckfb,tspi-rk3566\0rockchip,rk3566\0");
 	/* rocket loaded, no core bound: the driver directory has only files */
 	PUT("board3576", "sys/bus/platform/drivers/rocket/uevent", "");
 	PUT("board3576", BOARD, "radxa,rock-4d\0rockchip,rk3576\0");
@@ -107,6 +113,8 @@ int main(void)
 	want("core3576", CHARSIU_SOC_RK3576);
 	want("core3588", CHARSIU_SOC_RK3588);
 	want("core-other", CHARSIU_SOC_OTHER);
+	want("core356x", CHARSIU_SOC_RK356X);
+	want("board3566", CHARSIU_SOC_RK356X);
 	want("board3576", CHARSIU_SOC_RK3576);
 	want("board3588s", CHARSIU_SOC_RK3588);
 	want("board-near", CHARSIU_SOC_OTHER);
@@ -121,6 +129,11 @@ int main(void)
 	want_open("core3588", 1, 1);
 	want_open("core-other", 0, 0);
 	want_open("core-other", 1, 0);
+	want_open("core-other", 2, 0);
+	want_open("core356x", 0, 0);
+	want_open("core356x", 1, 0);
+	want_open("core356x", 2, 1);
+	want_open("core3588", 2, 0);
 	want_open("empty", 0, 0);
 	setenv("CHARSIU_SOC", "rk3576", 1);
 	printf("  and with CHARSIU_SOC=rk3576:\n");
