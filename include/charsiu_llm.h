@@ -144,6 +144,8 @@ const char *ggml_type_name(uint32_t type);
  * input_scale and an input_zero_point for exactly this -- so the CPU path and
  * the NPU path can take the same operand.
  */
+#define CHARSIU_ACT_OMAX 8
+
 struct charsiu_act {
 	const float *f;      /* the f32 original, always valid */
 	int n;
@@ -171,6 +173,22 @@ struct charsiu_act {
 	 * are different questions and only one of them gates routing.
 	 */
 	int npu_ok;
+	/*
+	 * OUTLIER CHANNELS, TAKEN OUT OF THE ONE SCALE (osplit, set by the
+	 * owner; 0 leaves q1 exactly as it always was). A few channels many
+	 * times the vector's RMS -- the "massive activations" most LLMs grow
+	 * at their attention sink tokens -- set d1 alone and every other
+	 * channel rounds to zero. With osplit on, charsiu_act_q1 takes up to
+	 * CHARSIU_ACT_OMAX such channels out: their codes are 0, d1 is set by
+	 * what is left, and their float values are in ov at channels oi[0..no).
+	 * Whoever multiplies q1 then adds W[:, oi] * ov in float
+	 * (npu_outlier_add), so the outliers lose nothing and the rest keep
+	 * their bits. See charsiu_act_q1 for the rule.
+	 */
+	int osplit;
+	int no;
+	int oi[CHARSIU_ACT_OMAX];
+	float ov[CHARSIU_ACT_OMAX];
 };
 
 /* `max_n` is the widest vector this will ever hold: one allocation serves
@@ -191,6 +209,10 @@ void charsiu_act_set(struct charsiu_act *a, const float *x, int n);
  */
 void charsiu_act_blocks(struct charsiu_act *a);
 void charsiu_act_q1(struct charsiu_act *a);
+/* the outlier split's threshold, and how often it fired (process totals) */
+float charsiu_act_split_t(void);
+void charsiu_act_split_stats(unsigned long *acts, unsigned long *asked,
+			     unsigned long *split, unsigned long *chans);
 
 /* ---- the NPU's number format, on the CPU ---------------------------------- */
 
@@ -219,6 +241,8 @@ struct npu_tensor {
 	 * read-modify-write one shared byte.
 	 */
 	int8_t *q;
+	int q_mapped;      /* q points into the code cache's mapping (npuquant.c
+			    * wcache_read): not ours to free, read lazily */
 	int packed;        /* two codes a byte -- a property of THIS tensor's
 			    * width, not of the process. It used to be
 			    * npu_q_packed(), one global bool, which is why
@@ -226,11 +250,17 @@ struct npu_tensor {
 	float *scale;      /* n * ngroup, per output channel per k group */
 	uint64_t kgroup;   /* k per scale; 0 or k means one scale a row */
 	float *kscale;     /* k, a factor shared by every channel; NULL when off */
+	unsigned rot;      /* CHARSIU_NPU_ROT: K rotated in blocks of rot by an
+			    * orthonormal Hadamard, weights at build and the
+			    * activation per call; 0 when off (desk only) */
 	uint64_t kshash;   /* a hash of kscale, so a group can compare factors
 			    * in one integer instead of memcmp-ing 32 KB a
 			    * tensor a call; 0 when kscale is NULL */
 	double *astat;     /* k, the running sum of |x| over a calibration run */
 	uint64_t acalls;
+	double *asq;       /* k, the running sums of x*x and of x over the same
+			    * run: what CHARSIU_NPU_W4_ACLIP weighs the int4
+			    * rounding error by. 2k doubles, sq then sum. */
 	double *acov;      /* k*k, upper triangle, one named tensor only */
 	float *xcal;       /* nxcal * k input vectors, for offline GPTQ */
 	unsigned nxcal;
@@ -243,8 +273,21 @@ struct npu_tensor {
 	double out_clip;   /* how much of the output the frozen scale clipped */
 	uint64_t out_calls;
 	float amax_lo, amax_hi;   /* the spread of |y| across calls: the outliers */
+	/*
+	 * The columns of q that split activations have asked for
+	 * (npu_outlier_prepare), one byte a code, n a column: a strided walk
+	 * down k-byte rows is a cache miss a row, and the same few channels
+	 * come back every token. Grown 8 columns at a time as channels turn
+	 * up, NPU_OCOLS at most; a channel past that is read in place.
+	 */
+	const struct gguf_tensor *src;   /* what it was built from (the
+					  * outlier codes of a released q) */
+	int8_t *ocol;
+	int ochan[64];
+	unsigned nocol, ocap;
 	char name[80];
 };
+#define NPU_OCOLS 64
 
 /*
  * Run fn over [0, n) split across the decode's thread pool, and wait. The
@@ -275,6 +318,103 @@ int charsiu_threads(void);
 
 int  npu_tensor_build(struct npu_tensor *t, const struct gguf_tensor *w);
 void npu_tensor_free(struct npu_tensor *t);
+/* give back t->q (only the memory budget does: src/membudget.c) */
+void npu_tensor_release_q(struct npu_tensor *t);
+/* the width npu_tensor_build gives a tensor of this name, 4 or 8 */
+unsigned npu_weight_bits(const char *name);
+/* bytes of host codes (npu_tensor q) held, live and at the most */
+extern size_t charsiu_hostq_bytes_live, charsiu_hostq_bytes_peak;
+void charsiu_hostq_count(long long delta);
+
+/*
+ * ---- the memory budget at load (src/membudget.c) ----
+ *
+ * A unit is one layer's projections or the output head. Staged, it costs its
+ * device bytes, the host bytes that stay (scales, sums) and, unless released,
+ * the host copy of its codes; left on the CPU it costs the gguf bytes the CPU
+ * reads. units[0] is the head; a plan stages units [0, units).
+ */
+struct charsiu_mem_unit {
+	uint64_t dev, host, keep, gguf;
+};
+
+struct charsiu_mem_in {
+	uint64_t avail, margin;
+	uint64_t fixed;       /* every plan: KV at n_ctx, scratch, embeddings */
+	uint64_t npu_fixed;   /* any NPU plan: per-core buffers, attention mirror */
+	uint64_t transient;   /* the largest host copy, alive during its staging */
+	int can_release;
+	unsigned nunit;
+	const struct charsiu_mem_unit *unit;
+	/* for the context that would fit (charsiu_mem_ctx_fit), 0 for none */
+	unsigned n_ctx;       /* the context `fixed` was priced at */
+	uint64_t per_ctx;     /* bytes of `fixed` one token of context adds */
+};
+
+enum { CHARSIU_MEM_FULL, CHARSIU_MEM_RELEASE, CHARSIU_MEM_LAYERS, CHARSIU_MEM_CPU };
+
+struct charsiu_mem_plan {
+	int mode;
+	unsigned units;       /* staged units, the head first */
+	int release;
+	uint64_t need, need_full, need_cpu, room;
+};
+
+int charsiu_mem_budget_on(void);
+uint64_t charsiu_mem_available(void);
+uint64_t charsiu_mem_margin(uint64_t avail);
+uint64_t charsiu_mem_need(const struct charsiu_mem_in *in, unsigned units, int release);
+void charsiu_mem_plan(const struct charsiu_mem_in *in, struct charsiu_mem_plan *p);
+const char *charsiu_mem_mode_name(int mode);
+void charsiu_mem_say(const struct charsiu_mem_in *in, const struct charsiu_mem_plan *p,
+		     unsigned n_layer, const char *what);
+void charsiu_mem_report(const char *when);
+/* who sees the technical lines, and the plain sentences everyone else sees */
+int charsiu_mem_technical(void);
+void charsiu_mem_tell(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void charsiu_mem_sizes(uint64_t need, uint64_t room, char *out, size_t max);
+unsigned charsiu_mem_ctx_fit(const struct charsiu_mem_in *in, uint64_t extra,
+			     uint64_t extra_per);
+unsigned charsiu_mem_ctx_npu(const struct charsiu_mem_in *in, unsigned floor,
+			     struct charsiu_mem_in *out);
+unsigned charsiu_mem_plain(const struct charsiu_mem_plan *p, unsigned n_layer,
+			   int mirror_off, unsigned ctx_fit, int chat,
+			   char *l1, char *l2, size_t max);
+void charsiu_mem_plain_floor(uint64_t avail, int chat, char *out, size_t max);
+/* tensors CHARSIU_W4_FILE supplied, and (in *missed) the ones it did not */
+unsigned npu_w4file_count(unsigned *missed);
+/* tensors this process read back from the weight cache instead of building */
+unsigned npu_wcache_hits(void);
+/* 1 reading, 2 writing, 0 off; and the identity of its codes */
+int npu_wcache_state(void);
+const void *npu_wcache_ident(size_t *len);
+void npu_wcache_advise_random(void);
+/*
+ * y[r] += W[r][oi[j]] * ov[j] over the j < no outliers charsiu_act_q1 took out
+ * of an activation, for rows row0 .. row0 + nrows of t, with W as t holds it
+ * (its codes times their scales). The float half of a split activation.
+ */
+void npu_outlier_add(const struct npu_tensor *t, unsigned no, const int *oi,
+		     const float *ov, float *y, uint64_t row0, uint64_t nrows);
+/*
+ * Copy out t's columns oi[0..no) for npu_outlier_add, if not yet. Call on the
+ * calling thread, before any fan out over t's rows (it writes t).
+ */
+void npu_outlier_prepare(struct npu_tensor *t, unsigned no, const int *oi);
+/* whether those codes survive npu_tensor_release_q (recomputed from src) */
+int npu_outlier_recomputable(const struct npu_tensor *t);
+/*
+ * Whether an activation multiplied in the NPU's int8 format splits its
+ * outliers out (charsiu_act's osplit). CHARSIU_NPU_ASPLIT=0/1; unset, on
+ * except on an RK3576, whose int8 device does not add the float half back.
+ */
+int npu_osplit_on(void);
+/*
+ * Turn the split off for the rest of the process, saying why once. For a
+ * plan that frees the host codes (npu_tensor_release_q), which the float
+ * half reads. Before the first forward pass.
+ */
+void npu_osplit_off(const char *why);
 void npu_matvec(const struct npu_tensor *t, const struct charsiu_act *a,
 		float *y, uint64_t row0, uint64_t nrows);
 
@@ -731,6 +871,8 @@ int  charsiu_npu_matvec_group(struct charsiu_npu *g, const int *ids, unsigned n,
 			      const struct charsiu_act *a, float **ys);
 unsigned long charsiu_npu_submits(const struct charsiu_npu *g);
 void charsiu_npu_report(const struct charsiu_npu *g);
+/* the staging split inside charsiu_npu_add, one line (see g->st_alloc) */
+void charsiu_npu_stage_report(const struct charsiu_npu *g, FILE *out);
 void npu_report(const struct npu_tensor *t, unsigned count);
 int  npu_out8_mode(void);
 
@@ -809,6 +951,9 @@ void charsiu_softmax_exact_set(int on);
 
 /* Dequantise one whole row into f32. Used for the token embedding lookup. */
 void gguf_row_f32(const struct gguf_tensor *w, uint64_t row, float *dst);
+/* element (row, col) exactly as gguf_row_f32 gives it, dequantising only
+ * its block; NAN for a type gguf_row_f32 does not read */
+float gguf_elem_f32(const struct gguf_tensor *w, uint64_t row, uint64_t col);
 
 /* ---- tokenizer ----------------------------------------------------------- */
 
@@ -1024,6 +1169,13 @@ struct llama_model {
 	const struct gguf_tensor *output;      /* may alias tok_embd (tied) */
 	const struct gguf_tensor *rope_freqs;  /* llama 3.1 style scaling, or NULL */
 	struct llama_layer *layers;
+	/*
+	 * The gguf whose int4 self-calibration is owed (no step table beside
+	 * it), or empty. llama_load records it and llama_state_new runs it
+	 * after the memory budget, so a model the NPU path cannot hold is not
+	 * calibrated for it first.
+	 */
+	char selfcal[1024];
 };
 
 /*
@@ -1068,6 +1220,19 @@ struct charsiu_npu_pool {
 	double hw_ms;
 	unsigned n, cap;
 	struct charsiu_npu *dev;  /* CHARSIU_NPU=1 */
+	/*
+	 * THE MEMORY BUDGET'S LIMITS (src/membudget.c), all off at zero:
+	 * lim_on refuses any blk.N tensor with N >= lim_layers (and the rest,
+	 * the head, when lim_head is 0); release gives back the host codes of
+	 * a tensor once the device holds all of it.
+	 */
+	int lim_on, lim_head, release;
+	unsigned lim_layers;
+	unsigned long released, refused_mem;
+	/* the backstop: no new tensor is staged once MemAvailable is under
+	 * this (0 = off), whatever the plan predicted */
+	uint64_t mem_floor;
+	int mem_stopped;
 };
 
 /*
@@ -1105,8 +1270,14 @@ void charsiu_pool_report_batch(const struct charsiu_npu_pool *p, FILE *out);
 
 /* $XDG_CACHE_HOME/charsiu/<name>.wq, made if it is not there. NULL on failure. */
 const char *charsiu_cache_path(const char *model, char *buf, size_t max);
+/* the cache directory's ceiling and free-space check (npupool.c) */
+long long charsiu_cache_prune(const char *keep, unsigned long long cap);
+int charsiu_cache_room(const char *keep, unsigned long long need,
+		       unsigned long long floor);
+void charsiu_cache_touch(const char *keep);
 
 extern double charsiu_pool_stage_ms;
+extern double charsiu_pool_quant_ms, charsiu_pool_add_ms, charsiu_pool_prewarm_ms;
 
 int charsiu_pool_init(struct charsiu_npu_pool *p, unsigned max_tensors,
 		      unsigned max_k, unsigned max_n, int want_w4);
@@ -1141,6 +1312,7 @@ int charsiu_pool_rows3(struct charsiu_npu_pool *p,
 struct llama_state {
 	const struct llama_model *m;
 	int n_ctx;
+	int ctx_auto;          /* n_ctx was not the caller's: the budget may lower it */
 	int pos;               /* how many tokens are in the cache */
 	/*
 	 * HOW LONG THE PROMPT IS, WHICH NOTHING INSIDE THIS FILE CAN SEE.
@@ -1253,7 +1425,23 @@ struct llama_state {
 	/* CHARSIU_NPU_QUANT: a second copy of each routed tensor, in the
 	 * format the hardware takes. Built on first use. */
 	struct charsiu_npu_pool pool;
+
+	/*
+	 * THE RK3588 BACKEND (src/npu3588.c), open only when the SoC is an
+	 * rk3588 and CHARSIU_NPU=1; pool.dev is then NULL and stays NULL, so
+	 * nothing of the RK3576 path runs. NULL everywhere else.
+	 */
+	struct npu3588 *r88;
+	struct npu356x *r356;   /* RK3566/RK3568 prompt backend (src/npu356x.c) */
+	/* the RK3576 pool has staged every projection (rk3576_stage_all) */
+	int staged_all;
+	/* the next batched chunk's split for the prompt pipeline, 0 for none
+	 * (llama_prefill_pipe_at); read and cleared by that chunk */
+	int pipe_h;
 };
+
+/* whether this state's projections go to the RK3588 backend */
+int llama_npu_is_rk3588(const struct llama_state *s);
 
 int  llama_load(struct llama_model *m, const char *path);
 void llama_free(struct llama_model *m);
@@ -1292,6 +1480,29 @@ int llama_batch_probe(struct llama_state *s, const struct llama_model *m,
  */
 int llama_prefill_chunk_cap(const struct llama_model *m);
 
+/*
+ * The prompt chunk a caller gets when CHARSIU_PREFILL_CHUNK is unset, and
+ * whether the chunks are cut even (CHARSIU_PREFILL_EVEN): on the RK3588
+ * backend the rows of one NPU job (128) and even, since every chunk is
+ * another pass over every weight and a small last chunk is a whole pass for
+ * a few rows; on the RK3576 160 cut even for n_embd >= 1024 (r471), 80
+ * and greedy below that and on the CPU.
+ */
+int llama_prefill_chunk_default(const struct llama_state *s,
+				const struct llama_model *m, int *even);
+
+/*
+ * THE PROMPT PIPELINE (CHARSIU_PREFILL_PIPE=1, RK3588 backend only): a chunk
+ * of two NPU jobs' rows runs as two halves, the device projecting one while
+ * the CPU does the other's attention and elementwise stages. Every row's
+ * arithmetic is the one it has without it. llama_prefill_pipe_on says whether
+ * it is on for this state; llama_prefill_pipe_at(s, h) asks the next batched
+ * chunk to split at row h (a caller pairing two of its even chunks). Without
+ * that, a chunk wider than one job and no wider than two splits even.
+ */
+int llama_prefill_pipe_on(const struct llama_state *s);
+void llama_prefill_pipe_at(struct llama_state *s, int h);
+
 /* `=0` and `=` are OFF, unset is `dflt`; see the note in gguf.c */
 /*
  * The pooling threshold, derived rather than tuned. `units_per_us` is the
@@ -1304,6 +1515,54 @@ uint64_t charsiu_pool_min(double units_per_us, int threads);
 double charsiu_pool_barrier_us(void);
 
 int charsiu_env_flag(const char *name, int dflt);
+
+/*
+ * A step table for a model with none published (src/aclipcal.c): the cache
+ * path of this model's own table, whether a table is sealed to a gguf of this
+ * md5 and size (0 when it is), and the hook llama_load runs on an int4 load
+ * with no table beside the model. charsiu_model_md5 is llama.c's remembered
+ * md5 of a file (0 on success).
+ */
+int charsiu_model_md5(const char *path, char out[33]);
+int charsiu_aclip_cache_path(const char *model, const char *md5, char *out,
+			     size_t max);
+int charsiu_aclip_sealed_for(const char *table, const char *md5,
+			     unsigned long long size);
+int charsiu_aclip_selfcal(const char *model);
+
+/*
+ * RK3588 int4 weights (W4A8) by default, only for a model W4A8 was validated
+ * on and only with its step table beside it (llama.c, model_defaults).
+ * `table` says what <model>.gguf.aclip is, `md5` is the gguf's md5 when the
+ * table validates for it (else NULL). Reads the environment, sets nothing.
+ */
+enum {
+	CHARSIU_ACLIP_TABLE_NONE,       /* no <model>.gguf.aclip */
+	CHARSIU_ACLIP_TABLE_BAD,        /* not a charsiu step table */
+	CHARSIU_ACLIP_TABLE_OTHER,      /* recorded on another gguf (size/md5) */
+	CHARSIU_ACLIP_TABLE_MATCH,      /* recorded on this gguf */
+};
+struct charsiu_r88_w4 {
+	int w4;                 /* 1 int4 (W4A8), 0 int8 (w8a8), -1 not decided */
+	int forced;             /* CHARSIU_NPU3588_W4 set non-zero */
+	int table;              /* use the table beside the model */
+	const char *model;      /* validated model the md5 names, or NULL */
+	const char *int8_layers;/* CHARSIU_NPU_INT8_LAYERS to set, or NULL */
+	int selfcal;            /* int4 on this model's own step table (src/aclipcal.c) */
+	char why[160];
+};
+/* src4: the gguf's projections are 4-bit already (q4_0 / q4_1) */
+void charsiu_r88_w4_pick(int table, const char *md5, int src4,
+			 struct charsiu_r88_w4 *p);
+/*
+ * The RK3576's CHARSIU_NPU_INT8_LAYERS default for the gguf with this md5
+ * (llama.c, model_defaults), NULL when it has none or the caller set the
+ * variable. Applied only when the step table validates for that gguf.
+ */
+const char *charsiu_r76_int8_default(const char *md5);
+/* 1 when the q4_0, q8_0 and q6_K matvecs take the SDOT kernels: the core has
+ * dotprod (HWCAP) and CHARSIU_CPU_SDOT is not 0. Same bits either way. */
+int charsiu_cpu_sdot(void);
 
 /*
  * How many prompt tokens the caller is about to feed in, before the first
@@ -1415,8 +1674,18 @@ struct llama_spec {
 	int sh_n, sh_i;
 	int backoff, backoff_left;
 	double ledger;          /* ms saved by speculating since the last stop */
+	double tolerate;        /* CHARSIU_SPEC_TOLERATE, plain steps of debt */
 	unsigned long n_nodraft, n_gate, n_hold, n_stops, n_probe;
 	double ms_spec, ms_plain;
+	int n_prompt;            /* history length at the first step */
+	/*
+	 * SAMPLING (llama_spec_sampling). 0 is greedy, as it always was;
+	 * 1 and 2 are the two forms of the lossless rule in src/samplerow.h
+	 * (match, residual), drawing from the caller's rng at temp / top_p.
+	 */
+	int sample;
+	float temp, top_p;
+	uint64_t *rng;
 };
 /* k < 0 is the policy with up to -k drafts; k > 0 is forced k */
 int  llama_spec_init(struct llama_spec *sp, const struct llama_model *m, int k,
@@ -1434,6 +1703,13 @@ int  llama_spec_step(struct llama_spec *sp, struct llama_state *s,
 		     const struct llama_model *m, int32_t tok, int32_t *out,
 		     int max_out);
 void llama_spec_report(const struct llama_spec *sp, FILE *out);
+/*
+ * Sample instead of greedy: mode 1 (match) or 2 (residual), at temp / top_p,
+ * from *rng -- the plain loop's own seed, so the two share one stream.
+ * mode 0 or temp <= 0 is greedy.
+ */
+void llama_spec_sampling(struct llama_spec *sp, int mode, float temp,
+			 float top_p, uint64_t *rng);
 
 /* argmax, which is the only sampler an oracle is allowed. */
 /*

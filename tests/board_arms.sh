@@ -68,6 +68,12 @@
 # clock is not read from debugfs: the header prints what the runtime itself
 # says on stderr (it reads the rate from the device tree) and the governors.
 set -u
+# KV16, ATTN_PV_FMA (RK3588) AND NPU3588_LATTN (RK3588, from 1024 tokens) ARE
+# ON BY DEFAULT since wf/w4-default and move the logits; every reference and
+# equality here was taken without them, so the arms name them. Set any of
+# them in the environment to measure it.
+export CHARSIU_KV16="${CHARSIU_KV16-0}" CHARSIU_ATTN_PV_FMA="${CHARSIU_ATTN_PV_FMA-0}" \
+	CHARSIU_NPU3588_LATTN="${CHARSIU_NPU3588_LATTN-0}"
 
 usage() { sed -n '/^# usage:/,/^#   -n \/ -c/p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 
@@ -499,7 +505,7 @@ run_one() { # arm-letter prompt-index model outfile-stem ngen
 		R_WHY="exit $rc: $(grep -v '^ *$' "$F.err" | tail -1 | cut -c1-100)"; return
 	fi
 	# THE RUN DID NOT RUN THE CONFIGURATION, and still printed a summary.
-	if grep -q "no NPU; staying on the CPU" "$F.err"; then
+	if grep -q -e "no NPU; staying on the CPU" -e "the NPU is not opened" "$F.err"; then
 		R_WHY="the runtime found no NPU and ran on the CPU"; return; fi
 	if grep -q "CHARSIU_CPUS=.* did not apply" "$F.err"; then
 		R_WHY="CHARSIU_CPUS did not apply (the scheduling lottery)"; return; fi

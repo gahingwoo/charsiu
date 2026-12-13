@@ -38,7 +38,7 @@
 set -u
 BIN=${CHARSIU_BIN_DIR:-/opt/charsiu}
 OUT=${CHARSIU_BOARD_DIR:-/root/charsiu-board}
-RAW=https://raw.githubusercontent.com/${CHARSIU_REPO:-gahingwoo/linux-rk3576-npu}/main/rfc-send-v12/attach-once
+RAW=https://raw.githubusercontent.com/${CHARSIU_REPO:-gahingwoo/linux-rockchip-npu}/main/rfc-send-v12/attach-once
 FROM=1; PLAN=0
 while [ $# -gt 0 ]; do
 	case "$1" in

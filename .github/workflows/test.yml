@@ -1,0 +1,38 @@
+name: make test
+
+# The desk-side suite on an arm64 runner, so the NEON paths compile and run.
+# Every branch push runs it; a branch is merged to dev only on a green run.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - name: Build tools
+        run: |
+          for i in 1 2 3; do
+            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends \
+              build-essential python3 curl wget busybox && exit 0
+            sleep 20
+          done
+          exit 1
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: make test
+        run: |
+          set -o pipefail
+          make -j"$(nproc)" test 2>&1 | tee test.log
+      - name: Log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: make-test-log
+          path: test.log

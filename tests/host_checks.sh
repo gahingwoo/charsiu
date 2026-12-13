@@ -29,12 +29,18 @@ fail=0
 
 # name:reason. These need something a bare checkout does not have.
 EXCEPT="arch_sanity.sh:needs a directory of models and built binaries
+chat_quality.sh:takes a model file and about 45 minutes
 fake_charsiu_run.sh:a stand-in binary that board_arms.sh runs, not a test
+get_stall.sh:run by .github/workflows/scripts.yml, which installs every wget it needs
 host_awq.sh:takes a model file as argv[1]
+host_rot.sh:takes a model file as argv[1]
+host_selfcal.sh:takes model files and a desk-made table, about 15 minutes a model
+host_w4_default.sh:takes a directory of models and the aclip-1 tables (tests/r88_w4_pick.c is the model-free half)
 neon_control.sh:takes a binary and a board directory
 pad_identity.sh:takes a binary, a model and a text
 prefill_control.sh:needs a board directory of models
 spec_identity.sh:takes a binary and a board directory
+spec_sample.sh:takes a model file (tests/spec_sample.c is the model-free half)
 vattn_sweep.sh:a timing sweep, not a pass or fail
 vendor_quality.sh:needs the vendor .rkllm and an f16 gguf
 whisper_transcribe.sh:takes a tool, a model and a .wav"

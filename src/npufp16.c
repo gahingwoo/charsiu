@@ -51,6 +51,8 @@ struct charsiu_fp16 {
 	 * rather than per call -- the two differ by a factor of the CONTEXT
 	 * LENGTH, because the values matmul contracts over the whole of it */
 	unsigned long long packel, trisk, partial, preskip, prewrote;
+	unsigned long waitfail;      /* group fence waits that failed */
+	unsigned long surfwarn;      /* ops refused for their input surface */
 	/* THE ARITHMETIC, so "the hardware is the wall" is a reading
 	 * and not a division somebody did in a report. sum of m*k*n. */
 	unsigned long long macs;
@@ -963,6 +965,32 @@ int charsiu_fp16_matmul_group_submit(struct charsiu_fp16 *f,
 
 	if (!f)
 		return -1;
+	/*
+	 * THE INPUT SURFACE, IN CBUF ENTRIES, AND THE UNIT REFUSES WHAT THE
+	 * HARDWARE GETS WRONG. npudev measured an input surface of 5120
+	 * entries exact and 6144 and up WRONG, and guards it there as
+	 * (k_bytes / 32) * m. This unit had no guard, and its one caller sized
+	 * row blocks with k in elements, so the values matmul asked for twice
+	 * the surface past the 1024 rung and the answer was garbage (r492).
+	 * An fp16 element is two bytes. A refusal sends the layer to the CPU,
+	 * which is always right; CHARSIU_NPU_ANY_SURFACE=1 lets a probe ask.
+	 */
+	if (!charsiu_env_flag("CHARSIU_NPU_ANY_SURFACE", 0))
+		for (i = 0; i < nops; i++)
+			if ((size_t)((ops[i].k * 2u + 31u) / 32u) * ops[i].m
+			    > 5120u) {
+				if (!f->surfwarn++)
+					fprintf(stderr, "charsiu fp16 %s: an op of "
+						"m %u, k %u asks for a %u entry "
+						"input surface, past the 5120 the "
+						"hardware takes; refused\n",
+						f->name ? f->name : "-",
+						ops[i].m, ops[i].k,
+						((ops[i].k * 2u + 31u) / 32u)
+						* ops[i].m);
+				f->refused += nops;
+				return -1;
+			}
 	tcall = now_ms();
 	tprev = f->t.plan + f->t.wcopy + f->t.pack + f->t.psync + f->t.coefs
 	      + f->t.emit + f->t.poison + f->t.submit + f->t.fence + f->t.read;
@@ -1420,7 +1448,31 @@ int charsiu_fp16_matmul_group_wait(struct charsiu_fp16 *f)
 	tprev = f->intprev;
 
 	t0 = now_ms();
-	charsiu_bo_prep(f->dev, &f->ob, 1000000000);   /* the one fence wait */
+	/*
+	 * THE WAIT'S ANSWER IS READ, AND SO IS A HALF WRITTEN OP.
+	 *
+	 * This ignored the prep's return, so a fence that had not signalled
+	 * inside the second read the buffer anyway, and an op whose rows were
+	 * only partly written was used as it stood -- f->partial counted it
+	 * and only the exit report said so. Either is an answer that depends
+	 * on timing: r484 (TaishanPi 3M, 75 C) saw two greedy runs of one
+	 * 1754-token prompt give two texts while 878 tokens repeated, with the
+	 * fp16 mirror on in both. Now a failed wait refuses the whole group
+	 * and an op with an unwritten row is refused, which sends that layer
+	 * to the CPU the way a job that wrote nothing always has, and says so
+	 * on the first time it happens. A healthy job is unchanged.
+	 */
+	if (charsiu_bo_prep(f->dev, &f->ob, 1000000000)) {
+		f->t.fence += now_ms() - t0;
+		if (!f->waitfail++)
+			fprintf(stderr, "charsiu fp16 %s: a group's fence wait "
+				"failed; its %u ops go to the CPU (counted in "
+				"refused)\n", f->name ? f->name : "-", nops);
+		charsiu_bo_fini(f->dev, &f->ob);
+		f->held = 0;
+		f->refused += nops;
+		return -1;
+	}
 	f->t.fence += now_ms() - t0;
 
 	t0 = now_ms();
@@ -1430,9 +1482,18 @@ int charsiu_fp16_matmul_group_wait(struct charsiu_fp16 *f)
 
 		fp16_run_ops(fp16_read_ops, &rc, nops);
 		for (i = 0; i < nops; i++) {
+			if (rc.unwritten[i] && !rc.bad[i]) {
+				if (!f->partial)
+					fprintf(stderr, "charsiu fp16 %s: an op "
+						"left %u of its %u rows unwritten; "
+						"refused, that layer goes to the "
+						"CPU\n", f->name ? f->name : "-",
+						rc.unwritten[i], ops[i].m);
+				f->partial += rc.unwritten[i];
+				rc.bad[i] = 1;
+			}
 			bad += rc.bad[i];
 			borrowed |= rc.borrowed[i];
-			f->partial += rc.unwritten[i];
 		}
 	}
 	f->last = pl;

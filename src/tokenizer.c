@@ -452,6 +452,14 @@ struct tokenizer *tokenizer_from_gguf(const struct gguf *g)
 	 */
 	if (tk->eot < 0)
 		tk->eot = smap_get(&tk->vocab, "<|eot_id|>", 10);
+	/*
+	 * Phi-3's turn ends on <|end|>, and its files name <|endoftext|> as
+	 * eos and no eot: a chat reply ran on through "<|end|><|assistant|>"
+	 * into a second answer and then a loop, on every path, CPU included
+	 * (r505's Phi-3.5 chat FAIL, "ran to the 128-token limit looping").
+	 */
+	if (tk->eot < 0)
+		tk->eot = smap_get(&tk->vocab, "<|end|>", 7);
 
 	return tk;
 

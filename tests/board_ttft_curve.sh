@@ -49,6 +49,12 @@
 . "$(dirname "$0")/board_clk.sh"
 NPUCLK=$(npu_clk) || exit 1
 set -u
+# KV16, ATTN_PV_FMA (RK3588) AND NPU3588_LATTN (RK3588, from 1024 tokens) ARE
+# ON BY DEFAULT since wf/w4-default and move the logits; every reference and
+# equality here was taken without them, so the arms name them. Set any of
+# them in the environment to measure it.
+export CHARSIU_KV16="${CHARSIU_KV16-0}" CHARSIU_ATTN_PV_FMA="${CHARSIU_ATTN_PV_FMA-0}" \
+	CHARSIU_NPU3588_LATTN="${CHARSIU_NPU3588_LATTN-0}"
 
 REPEAT=${TC_REPEAT:-3}
 RUN=${CHARSIU_RUN:-/root/charsiu_run_maxn}
@@ -151,10 +157,11 @@ for REPS in ${TC_REPS:-1 2 4 8 12 18 24 34}; do
 		continue
 	fi
 
-	# The warm-up doubles as the width read. There is NO env var for
-	# this: charsiu_diag() is a static that is ON unless the binary calls
-	# charsiu_diag_quiet(), so the widths line is already on stderr and the
-	# only thing needed is to stop discarding it. That line is the only
+	# The warm-up doubles as the width read. charsiu_diag() is ON for a
+	# direct one-shot charsiu_run unless CHARSIU_DIAG=0 is set (the front
+	# door sets it; this script calls charsiu_run directly and does not),
+	# so the widths line is already on stderr and the only thing needed is
+	# to stop discarding it. That line is the only
 	# place the leftover token is visible.
 	W=$(env $E "$RUN" "$M" -p "$P" -n 1 --ignore-eos -c 1024 -t 4 2>&1 >/dev/null \
 	    | grep -oE 'batched for [0-9]+ of [0-9]+|widths [0-9]+x[0-9]+' | head -2 | tr '\n' ' ')

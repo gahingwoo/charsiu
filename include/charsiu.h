@@ -540,10 +540,36 @@ int charsiu_m_axis_wide_for(int w4);
  * mode turns them off; a one-shot run, which is what a board log is, keeps them.
  *
  * It does NOT silence errors, the model banner, or the staging progress. Those
- * are things a person waiting is entitled to see.
+ * are things a person waiting is entitled to see. The NPU accounting printed
+ * when a run ends is commentary too, and goes with it.
+ *
+ * CHARSIU_DIAG=0 turns the commentary off and CHARSIU_DIAG=1 on, over either
+ * default; the front door sets 0 for a one-shot question.
  */
 void charsiu_diag_quiet(int on);
 int charsiu_diag(void);
+
+/*
+ * THE TECHNICAL LINES OF A LOAD, ON DEMAND. Where the runtime shows a person a
+ * short sentence instead of a technical line (the memory budget,
+ * src/membudget.c), the technical line is still recorded here, and so are the
+ * other lines that say why a load is the way it is (the weight width, the
+ * int4 steps, how many tensors reached the NPU). `/details` in a conversation
+ * prints them; --details (CHARSIU_DETAILS=1) prints them as they happen.
+ *
+ * charsiu_details_add records a line, charsiu_details_say records it and
+ * prints it to stderr unchanged. A trailing newline is not stored; a line
+ * already recorded is not recorded twice. charsiu_details_chat(1) is a
+ * conversation: the short sentences point at /details, not at --details.
+ */
+void charsiu_details_add(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void charsiu_details_say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+unsigned charsiu_details_count(void);
+const char *charsiu_details_line(unsigned i);
+void charsiu_details_clear(void);
+int charsiu_details_on(void);
+void charsiu_details_chat(int on);
+int charsiu_details_in_chat(void);
 
 
 
@@ -645,8 +671,40 @@ struct charsiu_bo {
 	void *map;              /* the CPU mapping; valid between prep and fini */
 };
 
+/*
+ * WHICH CHIP THE NPU IS. The register stream is per chip (charsiu_rk3588.h
+ * says why), and rocket takes any stream it is handed: the RK3576's on an
+ * RK3588 times out every job. So charsiu_open() runs only on rockchip,rk3576
+ * and charsiu_open_rk3588() only on rockchip,rk3588; anything else says so
+ * once on stderr and returns NULL, which every caller already treats as "no
+ * NPU, use the CPU".
+ *
+ * The answer is the compatible of a core bound to rocket,
+ * <root>/sys/bus/platform/drivers/rocket/<core>/of_node/compatible (the accel
+ * device itself has no of_node: rocket parents it on a bare platform device),
+ * then the board's <root>/proc/device-tree/compatible. charsiu_soc() reads it
+ * with root = CHARSIU_SOC_ROOT (unset: the real one); CHARSIU_SOC=rk3576 or
+ * rk3588 (or rk356x) overrides the reading outright. `what`, if given, says where the
+ * answer came from.
+ */
+enum charsiu_soc {
+	CHARSIU_SOC_UNKNOWN = 0,   /* nothing readable */
+	CHARSIU_SOC_RK3576,
+	CHARSIU_SOC_RK3588,
+	CHARSIU_SOC_OTHER,         /* readable, and neither */
+	CHARSIU_SOC_RK356X,        /* RK3566 / RK3568: the RK3588 backend's rk356x program */
+};
+enum charsiu_soc charsiu_soc_detect(const char *root, char *what, size_t n);
+enum charsiu_soc charsiu_soc(char *what, size_t n);
+const char *charsiu_soc_name(enum charsiu_soc soc);
+
 struct charsiu_device *charsiu_open(const char *path);
+struct charsiu_device *charsiu_open_rk3588(const char *path);
+struct charsiu_device *charsiu_open_rk356x(const char *path);
 void charsiu_close(struct charsiu_device *dev);
+/* one process on the NPU at a time; taken by the first open (device.c) */
+int charsiu_npu_lock(void);
+int charsiu_npu_lock_holder(const char *file);
 
 /*
  * Leave a breadcrumb for the crash handler. `what` MUST outlive the crash: a
@@ -658,6 +716,14 @@ void charsiu_note_install(void);
 
 int charsiu_bo_alloc(struct charsiu_device *dev, size_t size, struct charsiu_bo *bo);
 void charsiu_bo_free(struct charsiu_device *dev, struct charsiu_bo *bo);
+/*
+ * Bytes of device buffer this process holds, live and at the most. A rocket
+ * GEM buffer is mapped with VM_PFNMAP, so neither VmRSS nor the OOM report's
+ * anon-rss shows it: these counters are the only place it is visible. The
+ * desk simulator's buffers count here too (src/npu3588.c, hw_alloc).
+ */
+extern size_t charsiu_bo_bytes_live, charsiu_bo_bytes_peak;
+void charsiu_bo_count(long long delta);
 
 /* Take CPU ownership before touching bo->map, and give it back before submitting.
  * These are the cache maintenance; skipping them returns stale data rather than

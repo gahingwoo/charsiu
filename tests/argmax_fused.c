@@ -21,6 +21,7 @@
  */
 #include <math.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include "../src/argmaxrow.h"
@@ -104,6 +105,103 @@ static void check(const float *y, const float *scale, unsigned n, float cap,
 	free(t);
 }
 
+/*
+ * charsiu_argmax_f32 (llama_argmax) against the loop it replaced, on rows
+ * built to sit where a two-pass vector form could go wrong: the maximum in
+ * the scalar tail, in each lane of each accumulator, tied across lanes and
+ * blocks, -0 against +0, NaN at 0 and elsewhere, a signalling NaN, rows of
+ * nothing but -inf or NaN, and every length either side of the vector
+ * cut-offs.
+ */
+static unsigned f32_cases, f32_fails;
+
+static void check_f32(const float *y, unsigned n, const char *what)
+{
+	int32_t want = ref_argmax(y, n), got = charsiu_argmax_f32(y, n);
+
+	f32_cases++;
+	if (got != want) {
+		if (f32_fails < 10)
+			fprintf(stderr, "argmax_fused: f32 %s n=%u: got %d want %d\n",
+				what, n, got, want);
+		f32_fails++;
+	}
+}
+
+static void f32_suite(float *y, unsigned nmax)
+{
+	union { uint32_t u; float f; } snan = { 0x7fa00000u };
+
+	for (unsigned n = 0; n <= 200; n++) {
+		for (int rep = 0; rep < 8; rep++) {
+			for (unsigned i = 0; i < n; i++)
+				y[i] = rep < 4 ? nrand() : (float)(int)(urand() * 6.0f);
+			check_f32(y, n, rep < 4 ? "random" : "coarse ties");
+			if (!n)
+				continue;
+			/* the maximum planted at every position in turn */
+			if (rep == 0)
+				for (unsigned p = 0; p < n; p++) {
+					float keep = y[p];
+
+					y[p] = 50.0f;
+					check_f32(y, n, "planted");
+					if (p + 5 < n) {
+						y[p + 5] = 50.0f;
+						check_f32(y, n, "tie");
+						y[p + 5] = -1.0f;
+					}
+					y[p] = keep;
+				}
+		}
+		if (!n)
+			continue;
+		/* signed zeros as the maximum, in both orders */
+		for (unsigned i = 0; i < n; i++)
+			y[i] = -1.0f - urand();
+		y[n / 2] = -0.0f;
+		y[n - 1] = 0.0f;
+		check_f32(y, n, "-0 then +0");
+		y[n / 2] = 0.0f;
+		y[n - 1] = -0.0f;
+		check_f32(y, n, "+0 then -0");
+		/* NaN at 0 holds, NaN later never wins, a signalling NaN */
+		y[0] = NAN;
+		check_f32(y, n, "nan0");
+		y[0] = -5.0f;
+		y[n - 1] = NAN;
+		y[(n * 7) / 11] = NAN;
+		check_f32(y, n, "nan later");
+		y[n / 3] = snan.f;
+		check_f32(y, n, "snan");
+		for (unsigned i = 0; i < n; i++)
+			y[i] = -INFINITY;
+		check_f32(y, n, "all -inf");
+		y[n - 1] = NAN;
+		check_f32(y, n, "-inf and nan");
+		for (unsigned i = 0; i < n; i++)
+			y[i] = NAN;
+		check_f32(y, n, "all nan");
+		y[0] = 1.0f;
+		check_f32(y, n, "nan after a number");
+	}
+	/* the vocabulary, with the maximum and its ties all over it */
+	for (int rep = 0; rep < 40; rep++) {
+		unsigned n = nmax - (unsigned)(rep % 5);
+
+		for (unsigned i = 0; i < n; i++)
+			y[i] = nrand() * 8.0f;
+		if (rep % 2) {
+			unsigned a = (unsigned)(urand() * (float)n), b = (unsigned)(urand() * (float)n);
+
+			y[a] = y[b] = 1e3f;
+		}
+		if (rep % 3 == 0)
+			y[n - 1 - (unsigned)rep % 16] = 2e3f;
+		check_f32(y, n, "vocab");
+	}
+}
+
 int main(void)
 {
 	static const unsigned ns[] = { 1, 2, 3, 4, 5, 7, 8, 9, 31, 1000,
@@ -114,6 +212,7 @@ int main(void)
 
 	if (!y || !sc)
 		return 1;
+	f32_suite(y, nmax);
 	for (unsigned ni = 0; ni < sizeof(ns) / sizeof(ns[0]); ni++)
 		for (unsigned ci = 0; ci < 3; ci++)
 			for (int rep = 0; rep < 6; rep++) {
@@ -185,7 +284,8 @@ int main(void)
 			"differed from the uncapped argmax -- it tests nothing\n");
 		return 1;
 	}
-	printf("argmax_fused: %u cases, %u differ (control differed %u of 20)"
-	       "\n", cases, fails, ctrl_differs);
-	return fails ? 1 : 0;
+	printf("argmax_fused: %u cases, %u differ (control differed %u of 20); "
+	       "llama_argmax: %u cases, %u differ\n", cases, fails, ctrl_differs,
+	       f32_cases, f32_fails);
+	return fails || f32_fails ? 1 : 0;
 }

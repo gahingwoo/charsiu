@@ -25,6 +25,21 @@ CONF=$(charsiu_conf)
 BIN=$(find_bin charsiu_serve)
 [ -n "$BIN" ] || { echo "charsiu serve: charsiu_serve is not built" >&2; exit 1; }
 
+# --help answers before anything else: it used to need a model in the config
+# first, and then printed a usage line only after "is not an option".
+for a in "$@"; do
+	case "$a" in
+	-h|--help)
+		echo "usage: charsiu serve [--port N] [--host ADDR] [-c CTX] [--name NAME]"
+		echo "  the model and context come from config.ini; -c here overrides"
+		echo "  the context, CHARSIU_MODEL=FILE serves another file, and"
+		echo "  CHARSIU_THREADS sets the CPU threads (every CPU without it)."
+		echo "  What the engine takes:"
+		echo
+		exec "$BIN" --help ;;
+	esac
+done
+
 MODEL="${CHARSIU_MODEL:-$(ini_get model path)}"
 # THE SAME FALLBACK THE RUNNER HAS. It was added there and not here, so a
 # config naming a model that is gone worked from `charsiu` and died from
@@ -52,11 +67,27 @@ E=""
 INHERITED=""
 # See env_default in charsiu-lib.sh: the config file is the default and an
 # exported CHARSIU_* is the override.
+# the RK3566/RK3568 takes CHARSIU_NPU alone: see charsiu-runner
 case "$NPU" in
+yes|1|true|on) if [ "$(charsiu_soc)" = rk356x ]; then NPU=rk356x; fi ;;
+esac
+case "$NPU" in
+rk356x)
+	env_default CHARSIU_NPU 1 ;;
 yes|1|true|on)
 	env_default CHARSIU_NPU 1
 	env_default CHARSIU_NPU_QUANT 1
-	env_default CHARSIU_NPU_W4V 1
+	if [ "$(charsiu_soc)" = rk3588 ]; then
+		# CHARSIU_NPU_W4V is left unset here: the runtime picks the
+		# weights (llama.c, r88_weights_auto) -- int4 (W4A8) for a model
+		# validated on it with its step table beside it, int8 (w8a8) for
+		# every other, and says which on stderr. CHARSIU_NPU3588_W4=0
+		# forces int8, =1 int4. Three cores were exact on a TaishanPi 4M
+		# and faster than one (docs/rk3588-day-one.md).
+		env_default CHARSIU_NPU3588_CORES 3
+	else
+		env_default CHARSIU_NPU_W4V 1
+	fi
 	env_default CHARSIU_NPU_KMAX "$KSLICE"
 	env_default CHARSIU_NPU_W4_GROUP "$KSLICE"
 	env_default CHARSIU_NPU_MAXN "$MAXN"
@@ -73,13 +104,20 @@ POOLCPUS=$(ini_get run pool_cpus)
 # whatever --port said, which is worse than printing nothing: it hands somebody
 # an address that does not answer and sends them looking for a network fault.
 PORT=11434
+HOST=""
 prev=""
 for a in "$@"; do
-	[ "$prev" = "--port" ] && { PORT="$a"; break; }
+	[ "$prev" = "--port" ] && PORT="$a"
+	[ "$prev" = "--host" ] && HOST="$a"
 	prev="$a"
 done
-ip=$(ip -4 addr show scope global 2>/dev/null \
-     | awk '/inet /{sub("/.*","",$2); print $2; exit}')
+# AND THE ADDRESS HAS TO BE ONE IT LISTENS ON. With --host 127.0.0.1 the
+# first global address was printed, and nothing answers there.
+case "$HOST" in
+""|0.0.0.0) ip=$(ip -4 addr show scope global 2>/dev/null \
+		 | awk '/inet /{sub("/.*","",$2); print $2; exit}') ;;
+*)          ip="$HOST" ;;
+esac
 if [ -n "$ip" ]; then
 	printf '\n  reachable at  http://%s:%s\n' "$ip" "$PORT" >&2
 	printf '    OpenAI     %s/v1/chat/completions\n' "http://$ip:$PORT" >&2

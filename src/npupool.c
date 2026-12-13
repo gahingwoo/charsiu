@@ -20,6 +20,9 @@
 #include <string.h>
 #include <errno.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <dirent.h>
+#include <fcntl.h>
 
 #include <time.h>
 
@@ -35,6 +38,12 @@ static double now_ms(void)
 }
 
 double charsiu_pool_stage_ms;
+/*
+ * THE STAGING CLOCK SPLIT THREE WAYS, for the RK3576's line at load: the
+ * quantiser (npu_tensor_build), the device's pack and upload (charsiu_npu_add)
+ * and the prewarm. charsiu_pool_stage_ms stays the total the run line prints.
+ */
+double charsiu_pool_quant_ms, charsiu_pool_add_ms, charsiu_pool_prewarm_ms;
 unsigned charsiu_pool_prewarm_m;
 
 /*
@@ -147,6 +156,49 @@ const struct npu_tensor *charsiu_pool_get(struct charsiu_npu_pool *p,
 		return NULL;
 	}
 	/*
+	 * THE MEMORY BUDGET'S LAYER LIMIT, before anything is built: a
+	 * refused tensor costs nothing here and the CPU multiplies the gguf.
+	 */
+	if (p->lim_on) {
+		unsigned l;
+		int blk = sscanf(w->name, "blk.%u.", &l) == 1;
+
+		if (blk ? l >= p->lim_layers : !p->lim_head) {
+			p->refused_mem++;
+			return NULL;
+		}
+	}
+	/*
+	 * AND THE BACKSTOP, for when the plan's arithmetic is wrong about a
+	 * model: a device buffer is not reclaimable and VmRSS does not show it,
+	 * so the one honest reading is MemAvailable, here, before each tensor.
+	 * Under the floor, staging stops for good and the rest stays on the CPU.
+	 */
+	if (p->mem_floor && !p->mem_stopped) {
+		uint64_t avail = charsiu_mem_available();
+
+		if (avail && avail < p->mem_floor) {
+			p->mem_stopped = 1;
+			charsiu_mem_tell("charsiu: memory: %llu MB available, under the "
+				"%llu MB floor, at %s: nothing more is staged and the "
+				"rest stays on the CPU (CHARSIU_MEM_BUDGET=0 to stage "
+				"anyway)\n",
+				(unsigned long long)(avail >> 20),
+				(unsigned long long)(p->mem_floor >> 20), w->name);
+			if (!charsiu_mem_technical()) {
+				char l[512];
+
+				charsiu_mem_plain_floor(avail,
+					charsiu_details_in_chat(), l, sizeof(l));
+				fprintf(stderr, "%s\n", l);
+			}
+		}
+	}
+	if (p->mem_stopped) {
+		p->refused_mem++;
+		return NULL;
+	}
+	/*
 	 * w->name IS INSIDE THE MAPPED FILE for a whole tensor and inside
 	 * the layer for one of phi3's slices; both outlive a crash.
 	 */
@@ -154,20 +206,39 @@ const struct npu_tensor *charsiu_pool_get(struct charsiu_npu_pool *p,
 	t_stage = now_ms();
 	/* npu_tensor_build says why on its own way out */
 	if (npu_tensor_build(&p->t[p->n], w) < 0) {
+		charsiu_pool_quant_ms += now_ms() - t_stage;
 		charsiu_pool_stage_ms += now_ms() - t_stage;
 		return NULL;
 	}
+	charsiu_pool_quant_ms += now_ms() - t_stage;
 	p->id[p->n] = -1;
 	if (p->dev) {
 		const char *only = getenv("CHARSIU_NPU_ONLY");
 
 		if ((!only || strstr(w->name, only)) &&
 		    w->ne[1] <= (uint64_t)pool_maxn()) {
+			double t_add = now_ms();
+
 			p->id[p->n] = charsiu_npu_add(p->dev, &p->t[p->n]);
+			charsiu_pool_add_ms += now_ms() - t_add;
+			/*
+			 * THE HOST COPY GOES BACK under the budget: npudev
+			 * packed the codes into its own buffers (and the CPU
+			 * share, if any, into cq) and reads only the scales
+			 * from here on.
+			 */
+			if (p->id[p->n] >= 0 && p->release) {
+				npu_tensor_release_q(&p->t[p->n]);
+				p->released++;
+			}
 			/* inside the staging clock; see charsiu_npu_prewarm */
-			if (p->id[p->n] >= 0 && charsiu_pool_prewarm_m)
+			if (p->id[p->n] >= 0 && charsiu_pool_prewarm_m) {
+				double t_pw = now_ms();
+
 				charsiu_npu_prewarm(p->dev, p->id[p->n],
 						    charsiu_pool_prewarm_m);
+				charsiu_pool_prewarm_ms += now_ms() - t_pw;
+			}
 		} else if (!only && w->ne[1] > (uint64_t)pool_maxn()) {
 			/*
 			 * THE ONE REFUSAL THAT COST THE MOST AND SAID THE
@@ -619,6 +690,126 @@ const char *charsiu_cache_path(const char *model, char *buf, size_t max)
 	base = base ? base + 1 : model;
 	snprintf(buf, max, "%s/%s.wq", dir, base);
 	return buf;
+}
+
+/*
+ * THE CACHE DIRECTORY HAS A CEILING. Every model the runner starts leaves
+ * its codes (.wq) and, on the RK3576, its packed slices (.wq.pk): 0.7 GB
+ * for Qwen3-0.6B, about 1.7 GB for the 1.7B. charsiu_cache_prune keeps the
+ * directory of `keep` under cap bytes by deleting whole models, least
+ * recently used first (mtime: charsiu_cache_touch marks a model used each
+ * time it is read), never `keep` itself. Removing is unlink only, which a
+ * process that has the file mapped survives. Returns the bytes left in the
+ * directory, or -1 if it could not be read.
+ *
+ * charsiu_cache_room says whether a model with no cache yet may write one:
+ * 0 when the filesystem would have less than `floor` bytes free after the
+ * worst case of `need` bytes, which is the case a full SD card makes.
+ */
+static int cache_name(const char *n)
+{
+	size_t l = strlen(n);
+
+	return (l > 3 && !strcmp(n + l - 3, ".wq")) ||
+	       (l > 6 && !strcmp(n + l - 6, ".wq.pk"));
+}
+
+/* the model stem of a cache file: its name without .wq or .wq.pk */
+static size_t cache_stem(const char *n)
+{
+	size_t l = strlen(n);
+
+	return l > 6 && !strcmp(n + l - 6, ".wq.pk") ? l - 3 : l;
+}
+
+long long charsiu_cache_prune(const char *keep, unsigned long long cap)
+{
+	char dir[1024], kname[512], path[1600];
+	const char *slash = strrchr(keep, '/');
+	long long total;
+
+	if (!slash || (size_t)(slash - keep) >= sizeof(dir))
+		return -1;
+	memcpy(dir, keep, (size_t)(slash - keep));
+	dir[slash - keep] = '\0';
+	snprintf(kname, sizeof(kname), "%s", slash + 1);
+	for (;;) {
+		DIR *d = opendir(dir);
+		struct dirent *de;
+		char oldest[512] = "";
+		time_t ot = 0;
+
+		if (!d)
+			return -1;
+		total = 0;
+		while ((de = readdir(d))) {
+			struct stat sb;
+
+			/*
+			 * A WRITER THAT DIED leaves <name>.tmp.<pid> (caches
+			 * are renamed into place, never written there). One
+			 * older than six hours is nobody's any more.
+			 */
+			if ((strstr(de->d_name, ".wq.tmp.") ||
+			     strstr(de->d_name, ".wq.pk.tmp.")) &&
+			    (snprintf(path, sizeof(path), "%s/%s", dir,
+				      de->d_name), !stat(path, &sb)) &&
+			    sb.st_mtime < time(NULL) - 6 * 3600) {
+				remove(path);
+				continue;
+			}
+			if (!cache_name(de->d_name))
+				continue;
+			snprintf(path, sizeof(path), "%s/%s", dir, de->d_name);
+			if (stat(path, &sb))
+				continue;
+			total += (long long)sb.st_size;
+			if (cache_stem(de->d_name) == strlen(kname) &&
+			    !strncmp(de->d_name, kname, strlen(kname)))
+				continue;
+			if (!*oldest || sb.st_mtime < ot) {
+				ot = sb.st_mtime;
+				snprintf(oldest, sizeof(oldest), "%.*s",
+					 (int)cache_stem(de->d_name), de->d_name);
+			}
+		}
+		closedir(d);
+		if ((unsigned long long)total <= cap || !*oldest)
+			return total;
+		snprintf(path, sizeof(path), "%s/%s", dir, oldest);
+		fprintf(stderr, "charsiu: weight cache over %llu MB, removing the "
+			"least recently used: %s\n", cap >> 20, oldest);
+		remove(path);
+		snprintf(path, sizeof(path), "%s/%s.pk", dir, oldest);
+		remove(path);
+	}
+}
+
+int charsiu_cache_room(const char *keep, unsigned long long need,
+		       unsigned long long floor)
+{
+	char dir[1024];
+	const char *slash = strrchr(keep, '/');
+	struct statvfs v;
+	unsigned long long avail;
+
+	if (!slash || (size_t)(slash - keep) >= sizeof(dir))
+		return 0;
+	memcpy(dir, keep, (size_t)(slash - keep));
+	dir[slash - keep] = '\0';
+	if (statvfs(dir, &v))
+		return 0;
+	avail = (unsigned long long)v.f_bavail * v.f_frsize;
+	return avail > need + floor;
+}
+
+void charsiu_cache_touch(const char *keep)
+{
+	char pk[1100];
+
+	utimensat(AT_FDCWD, keep, NULL, 0);
+	snprintf(pk, sizeof(pk), "%s.pk", keep);
+	utimensat(AT_FDCWD, pk, NULL, 0);
 }
 
 int charsiu_pool_stage_all(struct charsiu_npu_pool *p,

@@ -18,6 +18,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <signal.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -26,6 +27,31 @@
 #include "charsiu.h"
 #include "charsiu_llm.h"
 #include "charsiu_vision.h"
+#include "chatcmd.h"
+
+/*
+ * CTRL-C IN A CONVERSATION STOPS THE REPLY, NOT THE PROGRAM. Killing the
+ * process threw away the staged NPU tensors along with an answer nobody
+ * wanted to finish reading, and the next question paid the staging again.
+ * The first ^C asks the generation loop to stop at the next token; a second
+ * one before it has, or one at the prompt, leaves.
+ */
+static volatile sig_atomic_t stop_reply;
+
+static void on_sigint(int sig)
+{
+	(void)sig;
+	if (stop_reply)
+		_exit(130);
+	stop_reply = 1;
+}
+
+static const char *slash_base(const char *p)
+{
+	const char *s = strrchr(p, '/');
+
+	return s ? s + 1 : p;
+}
 
 static double now_ms(void)
 {
@@ -208,11 +234,64 @@ static int prefill_pad_width(int rem, int lim)
  * in *ran and the pad rows it carried added to *pad.
  */
 static int prefill_chunk(struct llama_state *st, const struct llama_model *m,
-			 const int32_t *ids, int rem, int chunk, int *ran,
-			 int *pad)
+			 const int32_t *ids, int rem, int chunk, int even,
+			 int *ran, int *pad)
 {
 	int w = rem <= chunk ? prefill_pad_width(rem, chunk) : 0;
 	int c;
+
+	/*
+	 * EVEN: the same number of chunks, ceil(rem / chunk), cut alike and
+	 * rounded up to a multiple of four, so the last one is not a whole
+	 * pass over the weights for a handful of rows (164 at 128 runs
+	 * 84 + 80, not 128 + 36; 520 runs 5 x 104, not 4 x 128 + 8).
+	 */
+	if (even && rem > chunk) {
+		int k = (rem + chunk - 1) / chunk;
+		int t = (((rem + k - 1) / k) + 3) & ~3;
+
+		if (t < chunk)
+			chunk = t;
+	}
+
+	/*
+	 * TWO EVEN CHUNKS AS ONE CALL, under the prompt pipeline
+	 * (CHARSIU_PREFILL_PIPE=1, RK3588): this chunk and the next, at the
+	 * widths they would have run at alone -- the second padded as the last
+	 * chunk would be -- and the library told where the first ends, so the
+	 * device projects one while the CPU attends the other. A third chunk,
+	 * if there is one, is the next call's first.
+	 */
+	if (even && rem > chunk && llama_prefill_pipe_on(st)) {
+		int c1 = prefill_width(rem, chunk);
+		int r2 = rem - c1 < chunk ? rem - c1 : chunk;
+		int w2 = r2 == rem - c1 ? prefill_pad_width(r2, chunk) : 0;
+		int keep = c1 + r2;
+
+		if (!w2) {
+			w2 = prefill_width(r2, chunk);
+			keep = c1 + w2;
+		}
+		if (c1 >= 2 && w2 >= 2 && st->pos + c1 + w2 <= st->n_ctx) {
+			int32_t *buf = malloc((size_t)(c1 + w2) * sizeof(*buf));
+			int i, rc;
+
+			if (buf) {
+				memcpy(buf, ids, (size_t)keep * sizeof(*buf));
+				for (i = keep; i < c1 + w2; i++)
+					buf[i] = ids[keep - 1];
+				llama_prefill_pipe_at(st, c1);
+				rc = llama_prefill_batch_keep(st, m, buf, c1 + w2,
+							      st->pos, keep);
+				free(buf);
+				if (rc)
+					return 0;
+				*ran = c1 + w2;
+				*pad += c1 + w2 - keep;
+				return keep;
+			}
+		}
+	}
 
 	/* the pad rows are written to the cache, so they must fit in it */
 	if (w && st->pos + w <= st->n_ctx) {
@@ -287,6 +366,26 @@ static void prefill_say_widths(const struct prefill_widths *pw)
  */
 #define SPEC_AUTO (-5)
 
+/*
+ * CHARSIU_NPU3588_SPEC=0 keeps speculation off the rk3588 NPU backend; on by
+ * default since r472 (TaishanPi 4M, 3 reps, text identical in every arm):
+ * Qwen3-0.6B decode with CHARSIU_SPEC=auto against off, 36.1 -> 85-88 tok/s
+ * on an explain prompt, 36.0 -> 59 on a copy list, 36.1 -> 82-84 on a
+ * story, 36.0 -> 56.5 on code; Llama-3.2-1B 21.5-21.9 -> 27-31; Qwen3-1.7B
+ * 15.1-15.2 -> 14.9-15.0 (the policy backs off where drafts are rejected). The verify pass there is the
+ * batched forward that charsiu_ppl --batch scores, and that is the token
+ * loop's logits to the bit at every chunk width from 2 up (the sim and the
+ * board give the same fnv64 as the token loop), so it can change speed and
+ * not text. Whether a pass of 2 to 6 rows costs little enough over a plain
+ * token to gain is what the board has to say: the batched path does not
+ * take the decode-only knobs (STREAM, DECODE_H, KDIAG, FUSE), and the auto
+ * policy measures both and stops when a pass does not pay.
+ */
+static int r88_spec_ok(void)
+{
+	return charsiu_env_flag("CHARSIU_NPU3588_SPEC", 1);
+}
+
 static int spec_parse(const char *v)
 {
 	char *end;
@@ -305,6 +404,25 @@ static int spec_parse(const char *v)
 	return (int)k;
 }
 
+/*
+ * CHARSIU_SPEC_SAMPLE: speculate under --temp too. 0 (the default) leaves a
+ * sampled run plain, as before; 1 is the match rule, 2 the residual rule
+ * (src/samplerow.h, over charsiu_spec_commit, has both and why they are the
+ * same distribution). Anything else is said and means 0.
+ */
+static int spec_sample_mode(void)
+{
+	const char *v = getenv("CHARSIU_SPEC_SAMPLE");
+
+	if (!v || !*v || !strcmp(v, "0"))
+		return 0;
+	if (!strcmp(v, "1") || !strcmp(v, "2"))
+		return v[0] - '0';
+	fprintf(stderr, "charsiu: CHARSIU_SPEC_SAMPLE=\"%s\" is not 0, 1 or 2;"
+		" a sampled run will not speculate\n", v);
+	return 0;
+}
+
 static void usage(void)
 {
 	fprintf(stderr,
@@ -313,9 +431,12 @@ static void usage(void)
 "  -f FILE       read the prompt from a file\n"
 "  --chat        wrap the prompt in the chat template the file asks for\n"
 "  --sys TEXT    the system message, with --chat\n"
-"  -n N          how many tokens to generate (default 64)\n"
+"  -n N          how many tokens to generate (default 64; in a\n"
+"                 conversation, until the reply ends or the context does)\n"
 "  -c N          context, in tokens (default: the model's training context)\n"
-"  -t N          threads (default: one per online cpu)\n"
+"  -t N          threads (default: one per CPU of the fast cluster on a\n"
+"                 big.LITTLE board, one per CPU elsewhere; more than the\n"
+"                 fast CPUs only with CHARSIU_POOL_LITTLE=1)\n"
 "  --temp T      sample at temperature T instead of greedy\n"
 "  --top-p P     nucleus cutoff, with --temp\n"
 "  --seed S      the sampler seed\n"
@@ -328,7 +449,8 @@ static void usage(void)
 "  --ignore-eos  keep going past end-of-generation, for a longer diff\n"
 "  --spec K      speculate: auto by default, which decides a pass at a\n"
 "                 time from measured costs; 0 is off; 1..5 is that many\n"
-"                 drafts every pass. Greedy only; a sampler runs plain.\n"
+"                 drafts every pass. With --temp it runs plain unless\n"
+"                 CHARSIU_SPEC_SAMPLE=1, which samples losslessly.\n"
 "                 The text is the plain loop's: a verify row computes the\n"
 "                 same bits as a single step.\n"
 "  --repeat N     run the same prompt N times in ONE process, so a rate\n"
@@ -336,11 +458,18 @@ static void usage(void)
 "                 reset between them and each is separated by a marker\n"
 "                 line on stdout.\n"
 "  -i, --interactive  a conversation: the model and the NPU tensors stay\n"
-"                 staged, so every turn after the first costs a token and\n"
-"                 not the twenty seconds staging takes\n"
+"                 staged, so a turn after the first does not stage again.\n"
+"                 / opens the commands (/help lists them), Ctrl-C stops a\n"
+"                 reply; CHARSIU_PLAIN=1 reads plain lines on a terminal.\n"
+"                 It also turns the running commentary off (CHARSIU_DIAG=1\n"
+"                 keeps it; CHARSIU_DIAG=0 turns it off in a one-shot run)\n"
 "  --hold-secs N  after generating, stay alive N seconds with the model\n"
 "                 still mapped and the NPU still open, so an idle session\n"
 "                 can be measured from outside\n"
+"  --details     print the technical lines behind a short sentence (the\n"
+"                 memory plan when the model does not fit, the weight\n"
+"                 width, the int4 steps) as they happen; CHARSIU_DETAILS=1\n"
+"                 is the same. In a conversation /details shows them later\n"
 "  -q            do not echo the prompt\n");
 }
 
@@ -410,6 +539,7 @@ int main(int argc, char **argv)
 	 */
 	const char *sys = NULL;
 	int n_gen = 64, n_ctx = 0, nthreads = 0, chat = 0, quiet = 0;
+	int n_gen_set = 0;
 	const char *image = NULL, *mmproj = NULL;
 	struct charsiu_vision vis;
 	float *img_embd = NULL;
@@ -488,7 +618,8 @@ int main(int argc, char **argv)
 	 */
 	int repeat = 1;
 	char cachepath[1024];
-	double t_load, t0, t_prompt;
+	int wcache_cap = 0;
+	double t_load, t0, t_prompt, stage0 = 0.0;
 	double temp_start = 0.0, t_half = 0.0;
 	int i;
 
@@ -501,7 +632,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(a, "-f")) promptfile = NEXT();
 		else if (!strcmp(a, "--sys")) sys = NEXT();
 		else if (!strcmp(a, "--chat")) chat = 1;
-		else if (!strcmp(a, "-n")) n_gen = atoi(NEXT());
+		else if (!strcmp(a, "-n")) { n_gen = atoi(NEXT()); n_gen_set = 1; }
 		else if (!strcmp(a, "-c")) n_ctx = atoi(NEXT());
 		else if (!strcmp(a, "-t")) nthreads = atoi(NEXT());
 		else if (!strcmp(a, "--temp")) temp = (float)atof(NEXT());
@@ -530,6 +661,8 @@ int main(int argc, char **argv)
 		else if (!strcmp(a, "--cache")) cache = "";
 		else if (!strcmp(a, "--cache-at")) cache = NEXT();
 		else if (!strcmp(a, "-q")) quiet = 1;
+		/* the technical lines the short sentences stand for */
+		else if (!strcmp(a, "--details")) setenv("CHARSIU_DETAILS", "1", 1);
 		else if (!strcmp(a, "--image")) image = NEXT();
 		else if (!strcmp(a, "--mmproj")) mmproj = NEXT();
 		/*
@@ -553,6 +686,8 @@ int main(int argc, char **argv)
 		usage();
 		return 2;
 	}
+	/* --mmproj as given: the tower /image opens later, if one was named */
+	const char *mmproj_given = mmproj;
 	if (nthreads > 0) {
 		char buf[32];
 
@@ -572,10 +707,52 @@ int main(int argc, char **argv)
 	 * BEFORE THE LOAD, because the thread pool pins and reports on its
 	 * way up and that happens inside it.
 	 */
-	if (interactive)
+	if (interactive) {
 		charsiu_diag_quiet(1);
+		/* a short sentence points at /details, not at --details */
+		charsiu_details_chat(1);
+	}
 
 	t0 = now_ms();
+	/*
+	 * CHARSIU_WCACHE=1: the same cache with no flag, under XDG_CACHE_HOME
+	 * (charsiu_cache_path) rather than beside the model, so a runner can
+	 * turn it on from the environment. Opt in for the same reason as
+	 * --cache: it writes 0.36 GB (Qwen3-0.6B) to 0.9 GB (1.7B) unasked.
+	 */
+	if (!cache && path && charsiu_env_flag("CHARSIU_WCACHE", 0)) {
+		const char *cp = charsiu_cache_path(path, cachepath,
+						    sizeof(cachepath));
+		struct stat cs, ms;
+
+		if (cp && !stat(cp, &cs)) {
+			charsiu_cache_touch(cp);
+			cache = cp;
+		} else if (cp && !stat(path, &ms)) {
+			/*
+			 * A FIRST START WRITES IT, AND SAYS SO ONCE. The codes
+			 * and the packed slices together come to about 1.1 to
+			 * 1.2 times the gguf; a filesystem that would keep less
+			 * than 1 GB free after that does not get one.
+			 */
+			unsigned long long need =
+				(unsigned long long)ms.st_size / 5 * 6;
+
+			if (charsiu_cache_room(cp, need, 1ull << 30)) {
+				fprintf(stderr, "charsiu: keeping this model's "
+					"prepared weights in %s (about %llu MB, "
+					"once; later starts skip the preparation; "
+					"CHARSIU_WCACHE=0 turns this off)\n", cp,
+					need >> 20);
+				cache = cp;
+			} else {
+				fprintf(stderr, "charsiu: not caching the "
+					"prepared weights: under 1 GB would be "
+					"left free\n");
+			}
+		}
+		wcache_cap = 1;
+	}
 	if (cache) {
 		struct stat sb;
 		char stamp[64];
@@ -606,6 +783,14 @@ int main(int argc, char **argv)
 	if (llama_load(&m, path) < 0)
 		return 1;
 	t_load = now_ms() - t0;
+	/* CHARSIU_WCACHE_MAX_MB (default 4096): the directory's ceiling */
+	if (wcache_cap && cache) {
+		const char *mx = getenv("CHARSIU_WCACHE_MAX_MB");
+		unsigned long long cap = (mx && *mx ? strtoull(mx, NULL, 10)
+					  : 4096ull) << 20;
+
+		charsiu_cache_prune(cache, cap);
+	}
 	fmt = chat_format_of(m.tk);
 
 	/*
@@ -624,6 +809,19 @@ int main(int argc, char **argv)
 			snprintf(guess, sizeof(guess), "%.*smmproj-%s", dirlen,
 				 path, slash ? slash + 1 : path);
 			mmproj = guess;
+		}
+		/*
+		 * A TEXT MODEL IS THE COMMON CASE, NOT A BROKEN FILE. Asked
+		 * about a picture, Qwen3 answered "mmproj-Qwen3...gguf will
+		 * not open as a gguf" and a vision-tower table of zeros.
+		 */
+		if (mmproj == guess && access(guess, R_OK)) {
+			fprintf(stderr, "charsiu: %s does not see pictures: "
+				"there is no %s beside it.\n"
+				"  charsiu pull marks the models that do as SEES "
+				"PICTURES; --mmproj FILE names a tower by hand\n",
+				slash_base(path), slash_base(guess));
+			return 1;
 		}
 		if (charsiu_vision_open(&vis, mmproj)) {
 			fprintf(stderr, "charsiu_run: %s\n",
@@ -771,27 +969,115 @@ int main(int argc, char **argv)
 
 	char *turnbuf = NULL;
 	size_t turnbuf_n = 0;
+	/*
+	 * TURNS IN THIS CONVERSATION, which is not the loop counter: an empty
+	 * line, /new and a context that filled up all go round the loop
+	 * without adding a turn, and the template decides between opening with
+	 * the system message and closing the last reply on this.
+	 */
+	int conv = 0, rebuild = 0, n_gen_turn = n_gen;
+	/*
+	 * THE PIPE READS 4096 A LINE, AS IT ALWAYS HAS: a longer line arrives
+	 * as several turns there, and the board harness's text depends on
+	 * nothing else changing. The editor takes a longer paste whole.
+	 */
+	enum { LINE_PLAIN = 4096 };
+	static char line[32768];
+	/*
+	 * THE SLASH COMMANDS AND THE LINE EDITOR. The editor only when both
+	 * ends are a terminal that takes escapes (lineedit.c); anything else
+	 * reads with fgets exactly as before. The commands work either way.
+	 */
+	struct chat cc;
+	int fancy = interactive && le_usable();
+	/*
+	 * A PIPE IS DEV'S CONVERSATION, BYTE FOR BYTE. Board harnesses feed
+	 * -i through a pipe and diff its stdout, so with stdin not a terminal
+	 * every turn runs exactly as before the editor came: 64 tokens unless
+	 * -n says otherwise, the template and BOS keyed on the loop counter,
+	 * /quit and /exit the only words it reads, and a full context ends
+	 * the run. Slash commands, replies until done and starting over are
+	 * for a person at a terminal.
+	 */
+	int piped = interactive && !isatty(0);
+
+	memset(&cc, 0, sizeof(cc));
+	if (interactive) {
+		cc.st = st;
+		cc.m = &m;
+		cc.conv = &conv;
+		cc.sys = &sys;
+		cc.temp = &temp;
+		cc.top_p = &top_p;
+		cc.path = path;
+		cc.argc = argc;
+		cc.argv = argv;
+		cc.vis = &vis;
+		cc.have_vision = &have_vision;
+		cc.img_embd = &img_embd;
+		cc.img_tok = &img_tok;
+		cc.img_pending = img_embd != NULL;
+		chat_setup(&cc, mmproj_given);
+	}
+
+	if (interactive) {
+		struct sigaction sa;
+
+		memset(&sa, 0, sizeof(sa));
+		sa.sa_handler = on_sigint;
+		sigemptyset(&sa.sa_mask);
+		sigaction(SIGINT, &sa, NULL);   /* no SA_RESTART: ^C ends fgets */
+		/* stdout, the stream the prompt is on: stderr goes through
+		 * the runner's progress filter and landed after the "> " */
+		if (isatty(0))
+			fputs(fancy ?
+			      "Type a message, or / for the commands. Ctrl-C "
+			      "stops a reply, Ctrl-D leaves.\n" :
+			      "Type a message; /help lists the commands. Ctrl-C "
+			      "stops a reply, Ctrl-D leaves.\n", stdout);
+	}
 
 	for (turn = 0; ; turn++) {
 	const char *feed = prompt;
 
 	if (interactive) {
-		char line[4096];
-
-		if (turn > 0 || !prompt_given) {
-			fputs("\n> ", stdout);
-			fflush(stdout);
-			if (!fgets(line, sizeof(line), stdin)) {
+		if (rebuild) {
+			rebuild = 0;
+		} else if (turn > 0 || !prompt_given) {
+			stop_reply = 0;
+			if (fancy) {
 				fputs("\n", stdout);
-				break;
+				/* Ctrl-C or Ctrl-D on an empty line: leave */
+				if (le_readline("> ", line, sizeof(line),
+						chat_complete, &cc) < 0)
+					break;
+				le_history_add(line);
+			} else {
+				fputs("\n> ", stdout);
+				fflush(stdout);
+				if (!fgets(line, LINE_PLAIN, stdin)) {
+					fputs("\n", stdout);
+					break;
+				}
+				line[strcspn(line, "\n")] = 0;
 			}
-			line[strcspn(line, "\n")] = 0;
 			if (!*line)
 				continue;
-			if (!strcmp(line, "/quit") || !strcmp(line, "/exit"))
-				break;
+			if (piped) {
+				if (!strcmp(line, "/quit") ||
+				    !strcmp(line, "/exit"))
+					break;
+			} else if (line[0] == '/') {
+				int r = chat_command(&cc, line, sizeof(line));
+
+				fflush(stdout);
+				if (r == CHAT_QUIT)
+					break;
+				if (r == CHAT_DONE)
+					continue;
+			}
 		} else {
-			snprintf(line, sizeof(line), "%s", prompt);
+			snprintf(line, LINE_PLAIN, "%s", prompt);
 		}
 
 		/*
@@ -801,7 +1087,8 @@ int main(int argc, char **argv)
 		 * feeding it, so <|eot_id|> is not in the cache yet and the
 		 * next turn has to supply it.
 		 */
-		size_t need = strlen(line) + strlen(sys) + 512;
+		size_t need = strlen(line) + strlen(sys) + 512 +
+			      (cc.replay ? chat_history_need(&cc) : 0);
 		if (need > turnbuf_n) {
 			free(turnbuf);
 			turnbuf = malloc(need);
@@ -813,13 +1100,39 @@ int main(int argc, char **argv)
 
 		/* turn two onwards has to close the reply the model just gave:
 		 * generation stops AT the end marker without emitting it. */
-		if (turn > 0)
+		if ((piped ? turn : conv) > 0) {
 			k = chat_close(turnbuf, turnbuf_n, fmt);
-		else
+		} else {
 			k = chat_turn(turnbuf, turnbuf_n, fmt, "system", sys);
-		k += chat_turn(turnbuf + k, turnbuf_n - k, fmt, "user", line);
+			/* /load: the saved turns go in ahead of this one */
+			if (cc.replay)
+				k += chat_history_render(&cc, turnbuf + k,
+							 turnbuf_n - k, fmt);
+		}
+		/*
+		 * A PICTURE FROM /image GOES IN THE USER'S OWN TURN, where the
+		 * templates that take one put it. --image on the first turn
+		 * keeps its rule below: the marker if the prompt has one, the
+		 * front of the prompt if not.
+		 */
+		if (!piped && cc.img_pending && (conv > 0 || cc.img_slash)) {
+			size_t un = strlen(line) + 16;
+			char *u = malloc(un);
+
+			if (!u)
+				break;
+			snprintf(u, un, "<image>\n%s", line);
+			k += chat_turn(turnbuf + k, turnbuf_n - k, fmt, "user", u);
+			free(u);
+		} else {
+			k += chat_turn(turnbuf + k, turnbuf_n - k, fmt, "user",
+				       line);
+		}
 		chat_open(turnbuf + k, turnbuf_n - k, fmt, "assistant");
 		feed = turnbuf;
+		/* where this turn starts, for /retry once it runs */
+		cc.next_pos0 = st->pos;
+		cc.next_conv0 = conv;
 	}
 
 	/* add_bos only once: a second one mid-conversation is a new document */
@@ -833,7 +1146,10 @@ int main(int argc, char **argv)
 	 * seen puts it -- and it says so rather than doing it quietly.
 	 */
 	n_img_at = -1;
-	if (img_embd && turn == 0) {
+	if (img_embd && (interactive && !piped ? cc.img_pending : turn == 0)) {
+		/* a BOS only at the start of a conversation */
+		int bos = interactive && !piped && conv > 0 ? 0 : add_bos;
+
 		const char *mk = strstr(feed, "<image>");
 
 		if (mk) {
@@ -843,7 +1159,7 @@ int main(int argc, char **argv)
 				return 1;
 			memcpy(head, feed, (size_t)(mk - feed));
 			head[mk - feed] = 0;
-			n_img_at = tokenizer_encode(m.tk, head, add_bos, ids,
+			n_img_at = tokenizer_encode(m.tk, head, bos, ids,
 						    max_ids);
 			free(head);
 			if (n_img_at < 0)
@@ -855,16 +1171,26 @@ int main(int argc, char **argv)
 							 max_ids - n_img_at);
 		}
 		if (n_img_at < 0) {
-			n_ids = tokenizer_encode(m.tk, feed, add_bos, ids,
+			n_ids = tokenizer_encode(m.tk, feed, bos, ids,
 						 max_ids);
-			n_img_at = add_bos && n_ids > 0 ? 1 : 0;
+			n_img_at = bos && n_ids > 0 ? 1 : 0;
 			if (charsiu_diag())
 				fprintf(stderr, "charsiu: no <image> in the "
 					"prompt, so the picture goes first\n");
 		}
 	} else {
 		n_ids = tokenizer_encode(m.tk, feed,
-					 turn == 0 ? add_bos : 0, ids, max_ids);
+					 (interactive && !piped ? conv : turn) == 0
+					 ? add_bos : 0, ids, max_ids);
+	}
+	/* a loaded conversation too long to tokenize: drop it, keep going */
+	if (n_ids < 0 && interactive && cc.replay) {
+		printf("[the loaded conversation is too long; this message "
+		       "starts a new one]\n");
+		chat_log_clear(&cc);
+		rebuild = 1;
+		turn--;
+		continue;
 	}
 	if (n_ids < 0) {
 		fprintf(stderr, "charsiu_run: the prompt did not tokenize\n");
@@ -890,16 +1216,83 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	/* what is LEFT, not what the context is: turn five starts at st->pos */
-	if (st->pos + n_ids + (int)(n_img_at >= 0 ? img_tok : 0) + n_gen >=
-	    st->n_ctx) {
-		if (interactive) {
-			printf("\n[the %d token context is full -- /quit and start again]\n",
-			       st->n_ctx);
-			break;
+	/*
+	 * WHAT IS LEFT, not what the context is: turn five starts at st->pos.
+	 *
+	 * A CONVERSATION REPLIES UNTIL IT IS DONE. With the one-shot default
+	 * of 64 every answer stopped mid-word, so without -n a turn may use
+	 * whatever context is left, and it needs room for at least a short
+	 * reply to be worth starting.
+	 *
+	 * AND A FULL CONTEXT STARTS OVER RATHER THAN ENDING THE PROGRAM. It
+	 * used to print "/quit and start again" and quit, which threw away the
+	 * staged tensors as well as the history. The history has to go -- there
+	 * is no room for it -- but the model stays.
+	 */
+	{
+		int used = st->pos + n_ids +
+			   (int)(n_img_at >= 0 ? img_tok : 0);
+		int want = interactive && !piped && !n_gen_set ? 16 : n_gen;
+
+		n_gen_turn = interactive && !piped && !n_gen_set
+			   ? st->n_ctx - used - 1 : n_gen;
+		if (used + want >= st->n_ctx) {
+			if (piped) {
+				printf("\n[the %d token context is full -- /quit and start again]\n",
+				       st->n_ctx);
+				break;
+			}
+			if (interactive && conv > 0) {
+				printf("[the %d token context is full; starting "
+				       "a new conversation, the model stays "
+				       "loaded]\n", st->n_ctx);
+				llama_cache_truncate(st, 0);
+				conv = 0;
+				chat_log_clear(&cc);
+				rebuild = 1;
+				turn--;
+				continue;
+			}
+			if (interactive && cc.replay) {
+				printf("[the loaded conversation does not fit "
+				       "in the %d token context; this message "
+				       "starts a new one]\n", st->n_ctx);
+				chat_log_clear(&cc);
+				rebuild = 1;
+				turn--;
+				continue;
+			}
+			if (interactive) {
+				printf("[that is longer than the %d token "
+				       "context; charsiu -c N or [run] context "
+				       "in config.ini makes room]\n", st->n_ctx);
+				continue;
+			}
+			fprintf(stderr, "charsiu_run: the prompt is longer than the context\n");
+			return 1;
 		}
-		fprintf(stderr, "charsiu_run: the prompt is longer than the context\n");
-		return 1;
+	}
+
+	/*
+	 * THE TURN RUNS FROM HERE, so this is where it enters the record:
+	 * the user's words as typed (no template, no picture marker), where it
+	 * started for /retry, and whether a picture went with it.
+	 */
+	if (interactive) {
+		cc.pos0 = cc.next_pos0;
+		cc.conv0 = cc.next_conv0;
+		cc.last_img = n_img_at >= 0;
+		cc.last_img_slash = cc.img_slash;
+		cc.img_pending = 0;
+		cc.img_slash = 0;
+		cc.replay = 0;
+		cc.last_ok = 0;
+		chat_log_push(&cc, "user", line);
+		free(cc.last_user);
+		cc.last_user = strdup(line);
+		cc.nreply = 0;
+		if (cc.reply)
+			cc.reply[0] = 0;
 	}
 
 	/*
@@ -918,6 +1311,8 @@ int main(int argc, char **argv)
 	}
 
 	t0 = now_ms();
+	/* the staging the prompt itself pays; the RK3588 backend stages at load */
+	stage0 = llama_stage_ms();
 	const float *logits = NULL;
 
 	/*
@@ -1016,6 +1411,11 @@ int main(int argc, char **argv)
 		 * not been found, and a rule that helps one model and cripples
 		 * another is not a rule.
 		 *
+		 * SUPERSEDED for n_embd >= 1024 on the NPU backends: see
+		 * llama_prefill_chunk_default (r456 on the RK3588, r471 on the
+		 * RK3576, cut even, text identical). What follows is the
+		 * history, and still the rule below 1024.
+		 *
 		 * 80 stays the default. CHARSIU_PREFILL_CHUNK=160 is worth
 		 * about 9% on Qwen3 at every length measured and is a
 		 * deployment's call until the SmolLM2 case is explained.
@@ -1033,7 +1433,9 @@ int main(int argc, char **argv)
 		 * against the clock and nobody diffed the text.
 		 */
 		const char *ec = getenv("CHARSIU_PREFILL_CHUNK");
-		int chunk = ec ? atoi(ec) : 80;
+		int even = 0;
+		int cdef = llama_prefill_chunk_default(st, &m, &even);
+		int chunk = ec ? atoi(ec) : cdef;
 		int cap = llama_prefill_chunk_cap(&m);
 
 		/* the cliff, not a preference: above this the projection is
@@ -1237,7 +1639,7 @@ int main(int argc, char **argv)
 			{
 				int ran = 0;
 				int c = prefill_chunk(st, &m, ids, n_ids, chunk,
-						      &ran, &npad);
+						      even, &ran, &npad);
 
 				if (c > 0) {
 					done = c;
@@ -1246,7 +1648,7 @@ int main(int argc, char **argv)
 						c = prefill_chunk(st, &m,
 							ids + done,
 							n_ids - done, chunk,
-							&ran, &npad);
+							even, &ran, &npad);
 						if (c <= 0)
 							break;
 						done += c;
@@ -1417,18 +1819,37 @@ int main(int argc, char **argv)
 	 */
 	spec_on = 0;
 	/*
+	 * A SAMPLED RUN SPECULATES ONLY WHEN ASKED (CHARSIU_SPEC_SAMPLE), and
+	 * then by the lossless rule, so "greedy only" below is the answer
+	 * only when it was not asked.
+	 */
+	int samp = temp > 0.0f ? spec_sample_mode() : 0;
+	/*
 	 * AUTO SAYS LESS THAN FORCED. Nobody asked auto to speculate, so a
 	 * sampled run stays quiet -- sampling is plain, as it always was --
 	 * and a refused model is said once, because "speculation gained
 	 * nothing" and "speculation never ran" still read the same in a log.
 	 */
+	/*
+	 * AND ONCE A PROCESS, UNDER charsiu_diag(). This runs every turn, so a
+	 * conversation with a model the batched forward refuses printed the
+	 * same refusal under every question; auto not speculating is not
+	 * something the person asking has to act on.
+	 */
 	if (spec_k == SPEC_AUTO) {
 		const char *why = llama_batch_why_not(&m);
+		static int said;
+		int say = !quiet && charsiu_diag() && !said;
 
-		if (temp > 0.0f)
+		if (temp > 0.0f && !samp)
 			;
-		else if (why) {
-			if (!quiet)
+		else if (llama_npu_is_rk3588(st) && !r88_spec_ok()) {
+			if (say && ++said)
+				fprintf(stderr, "charsiu: speculation (auto) "
+					"off on the rk3588 NPU backend "
+					"(CHARSIU_NPU3588_SPEC=0)\n");
+		} else if (why) {
+			if (say && ++said)
 				fprintf(stderr, "charsiu: speculation (auto) "
 					"off, the batched forward refuses "
 					"this model (%s)\n", why);
@@ -1443,9 +1864,13 @@ int main(int argc, char **argv)
 	} else if (spec_k > 0) {
 		const char *why = llama_batch_why_not(&m);
 
-		if (temp > 0.0f)
-			fprintf(stderr, "charsiu: --spec is greedy only and "
-				"--temp was given; not speculating\n");
+		if (temp > 0.0f && !samp)
+			fprintf(stderr, "charsiu: --spec under --temp needs "
+				"CHARSIU_SPEC_SAMPLE=1; not speculating\n");
+		else if (llama_npu_is_rk3588(st) && !r88_spec_ok())
+			fprintf(stderr, "charsiu: --spec off on the "
+				"rk3588 NPU backend "
+				"(CHARSIU_NPU3588_SPEC=0 turned it off)\n");
 		else if (why)
 			fprintf(stderr, "charsiu: --spec off, the batched "
 				"forward refuses this model (%s)\n", why);
@@ -1457,6 +1882,9 @@ int main(int argc, char **argv)
 			spec_on = 1;
 		}
 	}
+	/* the plain loop's own seed: one stream, drawn in token order */
+	if (spec_on && samp)
+		llama_spec_sampling(&spec, samp, temp, top_p, &seed);
 	temp_start = board_temp_c();
 	t0 = now_ms();
 	int produced = 0;
@@ -1510,7 +1938,9 @@ int main(int argc, char **argv)
 	int gen_pos0 = st->pos;
 	int32_t last_tok = -1;
 
-	for (i = 0; i < n_gen; i++) {
+	for (i = 0; i < n_gen_turn; i++) {
+		if (stop_reply)
+			break;
 		int32_t tok = ipend < npend ? pend[ipend++]
 			    : temp > 0.0f
 			    ? llama_sample(logits, m.n_vocab, temp, top_p, &seed)
@@ -1558,6 +1988,8 @@ int main(int argc, char **argv)
 			/* it never closed -- print what was held and carry on */
 			in_header = 0;
 			fwrite(held, 1, (size_t)heldn, stdout);
+			if (interactive)
+				chat_reply_add(&cc, held, heldn);
 			nheld = heldn = 0;
 		}
 		/*
@@ -1572,11 +2004,14 @@ int main(int argc, char **argv)
 		if (show_special || !tokenizer_is_control(m.tk, tok)) {
 			fwrite(s, 1, (size_t)len, stdout);
 			fflush(stdout);
+			/* the reply as text, for /save and /retry */
+			if (interactive)
+				chat_reply_add(&cc, s, len);
 		}
 		produced++;
 		/* counted in PRODUCED tokens, not iterations: a control
 		 * token that is not printed still costs a forward pass. */
-		if (!t_half && produced * 2 >= n_gen) {
+		if (!t_half && produced * 2 >= n_gen_turn) {
 			t_half = now_ms();
 			/*
 			 * AND THE STAGE TABLE FOR THIS HALF, while it still
@@ -1614,7 +2049,7 @@ int main(int argc, char **argv)
 				llama_stages_reset();
 				fprintf(stderr, "--- and the last %d, whose"
 					" table is at the end ---\n",
-					n_gen - produced);
+					n_gen_turn - produced);
 			}
 		}
 next:
@@ -1675,10 +2110,29 @@ next:
 			fclose(pf);
 		}
 
-		if (interactive)
+		if (interactive) {
+			if (stop_reply)
+				printf("\n[stopped]");
+			else if (!piped && !n_gen_set &&
+				 produced >= n_gen_turn)
+				printf("\n[the context is full; the next message "
+				       "starts a new conversation]");
 			printf("\n[%d tok, %.1f tok/s, %d/%d context]\n",
 			       produced, produced * 1000.0 / (t_gen ? t_gen : 1),
 			       st->pos, st->n_ctx);
+			/* /stats, and the reply into the record */
+			cc.s_ok = 1;
+			cc.s_gen_tok = produced;
+			cc.s_gen_ms = t_gen;
+			cc.s_prompt_tok = n_ids +
+				(int)(n_img_at >= 0 ? img_tok : 0);
+			cc.s_prompt_ms = t_prompt;
+			cc.s_stopped = stop_reply != 0;
+			chat_log_push(&cc, "assistant",
+				      cc.reply ? cc.reply : "");
+			cc.last_ok = 1;
+			stop_reply = 0;
+		}
 		else {
 		/*
 		 * STAGING IS NOT PREFILL, AND IT LANDS INSIDE IT. The NPU
@@ -1689,8 +2143,15 @@ next:
 		 * project has left to move and it cannot be read off a line
 		 * that has twenty seconds of quantising in it.
 		 */
+		/*
+		 * ONLY THE STAGING INSIDE THE PROMPT comes off it. The RK3588
+		 * backend stages at load, before t0, and subtracting that from
+		 * a prompt that never paid it under-reports the prompt. The
+		 * column still prints the whole of it.
+		 */
 		double t_stage = llama_stage_ms();
-		double t_pre = t_prompt > t_stage ? t_prompt - t_stage : t_prompt;
+		double t_in = t_stage - stage0;
+		double t_pre = t_prompt > t_in ? t_prompt - t_in : t_prompt;
 
 		printf("\n\n[load %.0f ms | ", t_load);
 		if (t_stage > 1.0)
@@ -1721,7 +2182,8 @@ next:
 		 * slower on its own; what a throttle looks like is a gap wider
 		 * than that alongside a temperature that climbed.
 		 */
-		if (!interactive && produced >= 8 && t_half > 0.0) {
+		if (!interactive && produced >= 8 && t_half > 0.0 &&
+		    charsiu_diag()) {
 			int h = produced / 2;
 			double first = t_half - t0;
 			double second = t_gen - first;
@@ -1742,7 +2204,10 @@ next:
 			printf("]\n");
 		}
 		if (spec_on) {
-			llama_spec_report(&spec, stdout);
+			/* the pass accounting is a board log's; a turn in a
+			 * conversation ended on its tok/s line above */
+			if (charsiu_diag() || piped)
+				llama_spec_report(&spec, stdout);
 			llama_spec_free(&spec);
 			spec_on = 0;
 		}
@@ -1772,6 +2237,7 @@ next:
 		fflush(stdout);
 		continue;
 	}
+	conv++;
 	}   /* the turn loop */
 	free(turnbuf);
 

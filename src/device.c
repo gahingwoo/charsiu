@@ -20,13 +20,16 @@
  * returns stale data, which is the worst kind of bug to chase on an accelerator.
  */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
@@ -126,7 +129,8 @@ static int open_any_accel(void)
 {
 	const char *e = getenv("CHARSIU_ACCEL");
 	char path[64];
-	int fd;
+	int fd, first = 0;
+	static int said;
 
 	if (e && *e)
 		return open(e, O_RDWR | O_CLOEXEC);
@@ -135,16 +139,255 @@ static int open_any_accel(void)
 		fd = open(path, O_RDWR | O_CLOEXEC);
 		if (fd >= 0)
 			return fd;
+		if (!i)
+			first = errno;
+	}
+	/*
+	 * SAY WHY, ONCE, IN THE WORDS OF THE FIX. The caller only says "no
+	 * NPU", and the two causes a user hits have different fixes: a
+	 * device that is there and is not theirs, and a device that is not
+	 * there at all. accel0's errno is the one that tells them apart; the
+	 * other fifteen are ENOENT on every board.
+	 */
+	if (!said++) {
+		if (first == EACCES || first == EPERM)
+			fprintf(stderr, "charsiu: this user cannot open "
+				"/dev/accel/accel0 (%s); add it to that file's "
+				"group (usually render: sudo usermod -aG render "
+				"$USER) and log in again\n", strerror(first));
+		else if (first == ENOENT)
+			/* not "the driver is not loaded": a board booted
+			 * on Rockchip's rknpu has a driver and no node */
+			fprintf(stderr, "charsiu: no /dev/accel node (rocket "
+				"driver not bound), so the NPU is not used; "
+				"charsiu doctor says what is missing\n");
+		else if (first)
+			fprintf(stderr, "charsiu: /dev/accel/accel0: %s\n",
+				strerror(first));
 	}
 	return -1;
 }
 
+/* a DT string list: is `want` one of its entries, exactly? */
+static int dt_has(const char *list, size_t len, const char *want)
+{
+	for (size_t i = 0; i < len; i += strlen(list + i) + 1)
+		if (!strcmp(list + i, want))
+			return 1;
+	return 0;
+}
+
+/* NUL separated, so the buffer is read whole and terminated; 0 if empty */
+static size_t dt_read(const char *path, char *buf, size_t max)
+{
+	FILE *f = fopen(path, "rb");
+	size_t n;
+
+	if (!f)
+		return 0;
+	n = fread(buf, 1, max - 1, f);
+	fclose(f);
+	buf[n] = '\0';
+	return n;
+}
+
+enum charsiu_soc charsiu_soc_detect(const char *root, char *what, size_t n)
+{
+	char path[512], dir[400], buf[512];
+	struct dirent *d;
+	size_t len;
+	DIR *dp;
+
+	if (!root)
+		root = "";
+	snprintf(dir, sizeof(dir), "%s/sys/bus/platform/drivers/rocket", root);
+	dp = opendir(dir);
+	while (dp && (d = readdir(dp))) {
+		if (d->d_name[0] == '.')
+			continue;
+		snprintf(path, sizeof(path), "%s/%.64s/of_node/compatible", dir, d->d_name);
+		len = dt_read(path, buf, sizeof(buf));
+		if (!len)
+			continue;   /* bind, unbind, module, uevent: not a core */
+		closedir(dp);
+		if (what)
+			snprintf(what, n, "%s, from %s", buf, path);
+		if (dt_has(buf, len, "rockchip,rk3576-rknn-core"))
+			return CHARSIU_SOC_RK3576;
+		if (dt_has(buf, len, "rockchip,rk3588-rknn-core"))
+			return CHARSIU_SOC_RK3588;
+		if (dt_has(buf, len, "rockchip,rk3568-rknn-core"))
+			return CHARSIU_SOC_RK356X;
+		return CHARSIU_SOC_OTHER;
+	}
+	if (dp)
+		closedir(dp);
+	/* rocket not bound or not loaded: the board says which SoC it is */
+	snprintf(path, sizeof(path), "%s/proc/device-tree/compatible", root);
+	len = dt_read(path, buf, sizeof(buf));
+	if (!len) {
+		if (what)
+			snprintf(what, n, "no rocket core and no %s", path);
+		return CHARSIU_SOC_UNKNOWN;
+	}
+	if (what)
+		snprintf(what, n, "from %s", path);
+	if (dt_has(buf, len, "rockchip,rk3576"))
+		return CHARSIU_SOC_RK3576;
+	if (dt_has(buf, len, "rockchip,rk3588") || dt_has(buf, len, "rockchip,rk3588s"))
+		return CHARSIU_SOC_RK3588;
+	if (dt_has(buf, len, "rockchip,rk3566") || dt_has(buf, len, "rockchip,rk3568"))
+		return CHARSIU_SOC_RK356X;
+	return CHARSIU_SOC_OTHER;
+}
+
+enum charsiu_soc charsiu_soc(char *what, size_t n)
+{
+	const char *e = getenv("CHARSIU_SOC");
+
+	if (e && *e) {
+		if (what)
+			snprintf(what, n, "CHARSIU_SOC=%s", e);
+		return !strcmp(e, "rk3576") ? CHARSIU_SOC_RK3576
+		     : !strcmp(e, "rk3588") ? CHARSIU_SOC_RK3588
+		     : !strcmp(e, "rk356x") ? CHARSIU_SOC_RK356X : CHARSIU_SOC_OTHER;
+	}
+	return charsiu_soc_detect(getenv("CHARSIU_SOC_ROOT"), what, n);
+}
+
+const char *charsiu_soc_name(enum charsiu_soc soc)
+{
+	switch (soc) {
+	case CHARSIU_SOC_RK3576: return "rk3576";
+	case CHARSIU_SOC_RK3588: return "rk3588";
+	case CHARSIU_SOC_RK356X: return "rk356x";
+	case CHARSIU_SOC_OTHER:  return "not an rk3576, rk3588 or rk356x";
+	default:                 return "unknown";
+	}
+}
+
+/*
+ * The guard both opens share. ONE LINE, once per process: a runtime opens the
+ * device from several places (the pool, its second core, the attention
+ * mirror), and each would otherwise repeat it.
+ */
+static struct charsiu_device *open_on(const char *path, enum charsiu_soc want);
+
 struct charsiu_device *charsiu_open(const char *path)
+{
+	return open_on(path, CHARSIU_SOC_RK3576);
+}
+
+struct charsiu_device *charsiu_open_rk3588(const char *path)
+{
+	return open_on(path, CHARSIU_SOC_RK3588);
+}
+
+struct charsiu_device *charsiu_open_rk356x(const char *path)
+{
+	return open_on(path, CHARSIU_SOC_RK356X);
+}
+
+/*
+ * ONE PROCESS ON THE NPU AT A TIME.
+ *
+ * Two charsiu processes driving the NPU together give wrong numbers, not an
+ * error: a chat opened on a TaishanPi 3M while a test was running printed
+ * gibberish and "the NPU is SLOW", and an earlier board session saw a
+ * correctness check report three models inconsistent for the same reason.
+ * rocket accepts both clients; the result is what breaks. So the first
+ * device open of a process takes an exclusive flock on a lock file and holds
+ * it until the process exits. A second process says who holds it and waits.
+ *
+ * The lock is per process, not per fd: one process opens the device two or
+ * three times (one per core, the fp16 mirror), and an flock on each fd would
+ * wait on itself. The file, not the device node, carries it for the same
+ * reason. /run/lock is shared by every user on Debian and Armbian; the file
+ * is made world-writable so a second user can wait on it too. If no lock file
+ * can be opened charsiu says so once and runs unlocked, as before.
+ *
+ *   CHARSIU_NPU_LOCK=0      no lock (two processes on purpose)
+ *   CHARSIU_NPU_LOCK_FILE   another lock file (tests)
+ */
+int charsiu_npu_lock_holder(const char *file)
+{
+	char buf[32] = { 0 };
+	int fd = open(file, O_RDONLY | O_CLOEXEC);
+	ssize_t n;
+
+	if (fd < 0)
+		return 0;
+	n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	return n > 0 ? atoi(buf) : 0;
+}
+
+int charsiu_npu_lock(void)
+{
+	static int lockfd = -2;
+	const char *e = getenv("CHARSIU_NPU_LOCK");
+	const char *file = getenv("CHARSIU_NPU_LOCK_FILE");
+	char pid[32];
+	int n;
+
+	if (lockfd != -2)
+		return lockfd >= 0 ? 0 : -1;
+	lockfd = -1;
+	if (e && !strcmp(e, "0"))
+		return 0;
+	if (!file || !*file)
+		file = "/run/lock/charsiu-npu.lock";
+	lockfd = open(file, O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+	if (lockfd < 0) {
+		fprintf(stderr, "charsiu: cannot open %s (%s), so nothing stops a "
+			"second charsiu sharing the NPU and garbling both\n",
+			file, strerror(errno));
+		return -1;
+	}
+	(void)fchmod(lockfd, 0666);	/* only its owner can; others need not */
+	if (flock(lockfd, LOCK_EX | LOCK_NB)) {
+		int h = charsiu_npu_lock_holder(file);
+
+		if (h > 0)
+			fprintf(stderr, "charsiu: the NPU is in use by another "
+				"charsiu (pid %d); waiting for it to finish "
+				"(Ctrl-C to give up)\n", h);
+		else
+			fprintf(stderr, "charsiu: the NPU is in use by another "
+				"charsiu; waiting for it to finish (Ctrl-C to "
+				"give up)\n");
+		while (flock(lockfd, LOCK_EX) && errno == EINTR)
+			;
+		fprintf(stderr, "charsiu: the NPU is free; going on\n");
+	}
+	n = snprintf(pid, sizeof(pid), "%d\n", (int)getpid());
+	if (ftruncate(lockfd, 0) == 0)
+		if (pwrite(lockfd, pid, (size_t)n, 0) < 0) {
+			/* the pid is a courtesy for the next waiter */
+		}
+	return 0;
+}
+
+static struct charsiu_device *open_on(const char *path, enum charsiu_soc want)
 {
 	charsiu_note_install();
 	struct charsiu_device *dev;
+	char what[600];
+	enum charsiu_soc soc = charsiu_soc(what, sizeof(what));
+	static int said;
 	int fd;
 
+	if (soc != want) {
+		if (!said++)
+			fprintf(stderr, "charsiu: this NPU is %s (%s), and "
+				"this register stream is the %s's, so the NPU is "
+				"not opened and charsiu runs on the CPU "
+				"(CHARSIU_SOC=%s overrides)\n",
+				charsiu_soc_name(soc), what,
+				charsiu_soc_name(want), charsiu_soc_name(want));
+		return NULL;
+	}
+	charsiu_npu_lock();
 	fd = path ? open(path, O_RDWR | O_CLOEXEC) : open_any_accel();
 	if (fd < 0)
 		return NULL;
@@ -184,6 +427,17 @@ void charsiu_close(struct charsiu_device *dev)
 	free(dev);
 }
 
+size_t charsiu_bo_bytes_live, charsiu_bo_bytes_peak;
+
+void charsiu_bo_count(long long delta)
+{
+	size_t now = __atomic_add_fetch(&charsiu_bo_bytes_live, (size_t)delta,
+					__ATOMIC_RELAXED);
+
+	if (delta > 0 && now > __atomic_load_n(&charsiu_bo_bytes_peak, __ATOMIC_RELAXED))
+		__atomic_store_n(&charsiu_bo_bytes_peak, now, __ATOMIC_RELAXED);
+}
+
 int charsiu_bo_alloc(struct charsiu_device *dev, size_t size, struct charsiu_bo *bo)
 {
 	struct drm_rocket_create_bo req = { 0 };
@@ -205,6 +459,7 @@ int charsiu_bo_alloc(struct charsiu_device *dev, size_t size, struct charsiu_bo 
 	bo->dma_address = req.dma_address;
 	bo->size = size;
 	bo->map = map;
+	charsiu_bo_count((long long)size);
 	return 0;
 }
 
@@ -216,6 +471,7 @@ void charsiu_bo_free(struct charsiu_device *dev, struct charsiu_bo *bo)
 		return;
 	munmap(bo->map, bo->size);
 	bo->map = NULL;
+	charsiu_bo_count(-(long long)bo->size);
 	/*
 	 * And give the HANDLE back, which this did not do. rocket has no
 	 * DESTROY_BO of its own, so the generic GEM close is it, and without it

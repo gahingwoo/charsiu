@@ -48,10 +48,10 @@ Two routes, one number.
 import sys
 import os
 import numpy as np
-sys.path.insert(0, "/home/parallels/Desktop/llama.cpp-ref/gguf-py")
+sys.path.insert(0, os.path.expanduser("~/Desktop/llama.cpp-ref/gguf-py"))
 from gguf import GGUFReader     # noqa: E402
 
-RK = "/home/parallels/Documents/kiln/model/Llama-3.2-1B-Instruct-rk3576-w4a16.rkllm"
+RK = os.path.expanduser("~/Documents/kiln/model/Llama-3.2-1B-Instruct-rk3576-w4a16.rkllm")
 #
 # THE REFERENCE IS ALSO THE THING CHARSIU QUANTISES, AND THE VENDOR DID NOT
 # QUANTISE IT. Their codes came from the original weights; ours come from
@@ -64,7 +64,7 @@ RK = "/home/parallels/Documents/kiln/model/Llama-3.2-1B-Instruct-rk3576-w4a16.rk
 #
 REF = os.environ.get(
         "CHARSIU_RKLLM_REF",
-        "/home/parallels/Desktop/charsiu/models/Llama-3.2-1B-Instruct-Q8_0.gguf")
+        os.path.expanduser("~/Desktop/charsiu/models/Llama-3.2-1B-Instruct-Q8_0.gguf"))
 
 
 def ref_tag(path=None):
