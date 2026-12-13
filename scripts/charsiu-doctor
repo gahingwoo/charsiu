@@ -18,7 +18,7 @@
 #
 # CHARSIU_SOC_ROOT prefixes every /sys, /proc and /dev path it reads (the same
 # hook charsiu_soc takes), so tests/doctor_fake_root.sh can hand it a made-up
-# RK3576 or RK3588.
+# RK3576, RK3588, RK3566 or RK3568.
 set -u
 
 CHARSIU_HERE=$(dirname "$0")
@@ -183,6 +183,14 @@ fi
 
 # ---------------------------------------------------------------------------
 hdr "the hardware"
+SOC=$(charsiu_soc)
+SOCNAME=$(charsiu_soc_label "${SOC:-}" 2>/dev/null || true)
+# THE RK3566/RK3568 NPU IS IN NO KERNEL BUT ONE BRANCH. Mainline rocket has no
+# RK356x support and the chip needs fixes in it that are not posted (the scale
+# of PC_DATA_AMOUNT, the CMAC enable, a cap on tasks a job); the NPU node and
+# the 200-700 MHz OPP overlay are on the same branch. Said wherever the fix
+# for a missing NPU would otherwise be "a kernel with rocket".
+RK356X_KERNEL="a kernel with rocket's RK356x fixes, so far only on the rk356x-npu-1m branch of github.com/gahingwoo/build (not posted, not in Armbian); charsiu runs on the CPU until then"
 # The mainline rocket driver is an accel device, not a render node.
 # CHARSIU_ACCEL_DEV names it, as it does for charsiu-install.sh. A board with
 # more than one accel device should not need the two tools to disagree.
@@ -202,19 +210,26 @@ if [ -e "$ACCEL" ]; then
 	fi
 else
 	bad "$ACCEL is missing, so the rocket driver did not bind"
-	fix "a kernel with rocket for this SoC (charsiu-install.sh offers one); then lsmod | grep rocket"
+	if [ "${SOC:-}" = rk356x ]; then
+		fix "$RK356X_KERNEL"
+	else
+		fix "a kernel with rocket for this SoC (charsiu-install.sh offers one); then lsmod | grep rocket"
+	fi
 fi
 
 # WHICH CHIP. The runtime reads the same two places (charsiu_soc_detect in
 # src/device.c): the RK3576 runs int4 on two cores, the RK3588 its own
 # backend on three (int4 W4A8 for the models validated on it, with their step
-# table, w8a8 for the rest), anything else stays on the CPU.
-SOC=$(charsiu_soc)
+# table, w8a8 for the rest), the RK3566/RK3568 a prompt-only fp16 backend on
+# its one core (src/npu356x.c), anything else stays on the CPU.
 case "${SOC:-}" in
 rk3576) ok "the SoC is an RK3576: int4 on two NPU cores (Qwen3-0.6B Q8_0 with its step table keeps eight bits in ffn_down 0-6 and attention 14-27)" ;;
 rk3588) ok "the SoC is an RK3588: three NPU cores; int4 weights (W4A8) for Qwen3-0.6B and Qwen3-1.7B Q8_0 with their step table, w8a8 for every other model; speculation on" ;;
+# decode on the NPU would read twice the Q8_0 bytes as fp16 through a narrow
+# memory path, and the four A55s beat it, so the NPU takes the prompt only
+rk356x) ok "the SoC is an $SOCNAME: one NPU core runs the prompt in fp16, decode stays on the CPU, which is faster per token on this chip (r536, Qwen3-0.6B Q8_0, NPU at 700 MHz: prompt 12.6 tok/s against the CPU's 10.3, decode 7.1 on the CPU)" ;;
 "")     warn "could not tell which SoC this is (no rocket core and no /proc/device-tree); charsiu will not use the NPU" ;;
-*)      bad "the SoC is ${SOC}, not an RK3576 or RK3588: charsiu runs on the CPU here whatever [npu] enable says" ;;
+*)      bad "the SoC is ${SOC}, not an RK3576, RK3588, RK3566 or RK3568: charsiu runs on the CPU here whatever [npu] enable says" ;;
 esac
 # WHAT IS ON BY DEFAULT that moves numerics, so a hash compared against an old
 # reference is not a surprise (README, "Defaults").
@@ -236,6 +251,7 @@ esac
 case "${SOC:-}" in
 rk3576) CORES="27700000.npu 27708000.npu"; WANT=2 ;;
 rk3588) CORES="fdab0000.npu fdac0000.npu fdad0000.npu"; WANT=3 ;;
+rk356x) CORES="fde40000.npu"; WANT=1 ;;
 *)      CORES=; WANT=0 ;;
 esac
 ncore=0
@@ -246,7 +262,9 @@ for c in $CORES; do
 	else warn "$c exists but has no driver bound"; fi
 done
 if [ "$WANT" -gt 0 ]; then
-	if [ "$ncore" = "$WANT" ]; then
+	if [ "$ncore" = "$WANT" ] && [ "$WANT" = 1 ]; then
+		ok "the NPU core is bound ($CORES)"
+	elif [ "$ncore" = "$WANT" ]; then
 		ok "all $WANT NPU cores are bound ($(echo $CORES | sed 's/ /, /g'))"
 	elif [ "$ncore" = 0 ]; then
 		bad "no NPU core is bound to rocket"
@@ -287,6 +305,13 @@ elif [ "${SOC:-}" = rk3576 ] && _kr=$(uname -r) && \
 	# load a driver that takes nothing. modules.alias says which chips it knows.
 	bad "this kernel's rocket driver ($_kr) has no RK3576 support, so it is not loaded and would not take the NPU if it were"
 	fix "a kernel with the RK3576 rocket series: charsiu-install.sh --kernel"
+elif [ "${SOC:-}" = rk356x ] && _kr=$(uname -r) && \
+     grep -qs '/rocket\.ko' "$R/lib/modules/$_kr/modules.dep" && \
+     [ -r "$R/lib/modules/$_kr/modules.alias" ] && \
+     ! grep -qs 'rk3568-rknn-core' "$R/lib/modules/$_kr/modules.alias"; then
+	# the same rule for the RK3566/RK3568: no mainline rocket knows it
+	bad "this kernel's rocket driver ($_kr) has no RK3566/RK3568 support (mainline has none), so it is not loaded and would not take the NPU if it were"
+	fix "$RK356X_KERNEL"
 elif [ -n "${SOC:-}" ] && [ "$SOC" != other ]; then
 	warn "the rocket driver is not loaded"
 	fix "sudo modprobe rocket; if that fails, this kernel does not have it"
@@ -322,6 +347,26 @@ if [ "${SOC:-}" = rk3588 ]; then
 	fi
 	# Not visible from here, so said once rather than checked.
 	info "the README's RK3588 decode also has a rocket patch that keeps the IOMMU attached between jobs, in no kernel yet; without it decode is slower (r447: Qwen3-0.6B 8%, Llama-3.2-1B 2.4%, Qwen3-1.7B 3.4%)"
+fi
+# THE RK3566/RK3568 NPU CLOCK. The OPP overlay on the rk356x-npu-1m branch
+# gives rocket a 200-700 MHz devfreq device. charsiu does NOT raise its
+# min_freq on this chip (src/npu356x.c leaves the clock alone, so the udev
+# rule does not cover it), and the measured prompt rates (r536) are with
+# min_freq pinned at 700 MHz by hand. Only said when there is an NPU to clock.
+DEVF356="$R/sys/class/devfreq/fde40000.npu"
+if [ "${SOC:-}" = rk356x ] && [ -e "$ACCEL" ]; then
+	if [ ! -d "$DEVF356" ]; then
+		info "the NPU has no devfreq here, so it runs at whatever clock the kernel left it (the OPP overlay on the rk356x-npu-1m branch adds 200-700 MHz)"
+	else
+		_gov=$(cat "$DEVF356/governor" 2>/dev/null)
+		_max=$(cat "$DEVF356/max_freq" 2>/dev/null); _min=$(cat "$DEVF356/min_freq" 2>/dev/null)
+		if [ -n "$_max" ] && [ "$_min" = "$_max" ]; then
+			ok "NPU DVFS is present and held at its maximum, $(( ${_max:-0} / 1000000 )) MHz"
+		else
+			info "NPU DVFS is present (governor ${_gov:-?}, max $(( ${_max:-0} / 1000000 )) MHz); charsiu leaves this clock to the governor on an $SOCNAME, and the measured prompt rates (r536) are with it held at 700 MHz"
+			fix "echo ${_max:-700000000} | sudo tee $DEVF356/min_freq (until reboot)"
+		fi
+	fi
 fi
 
 if command -v dmesg >/dev/null 2>&1; then
@@ -634,6 +679,11 @@ else
 	     esac; then
 		info "the Q8_0 file of this model runs int4 weights (W4A8) on this NPU with its step table: decode 44.8 against 34.7 tok/s on 0.6B, 21.3 against 14.6 on 1.7B (r486); this Q4_0 file runs w8a8"
 		fix "charsiu pull $_q8"
+	elif [ "${SOC:-}:$_q8" = rk356x:qwen3-0.6b-q8 ]; then
+		# decode is the CPU's here, so the q4 file is faster; the q8 file
+		# is the one measured end to end on this chip
+		info "on an $SOCNAME this Q4_0 file decodes about 1.33x faster than the Q8_0 one, at about 27% more ppl; the Q8_0 file is the validated one (chat 29/30, r536), the Q4_0 file was checked on 5 prompts only"
+		fix "charsiu pull $_q8   (for the validated file)"
 	fi
 	# Staging builds a second, requantised copy of every routed tensor, so
 	# peak RSS runs well above the file size. Measured: a 1321 MB q8_0 file

@@ -209,8 +209,19 @@ yes|1|true|on)
 		NPU=no
 	fi ;;
 esac
+# THE RK3566/RK3568 TAKES CHARSIU_NPU AND NOTHING ELSE. Its backend
+# (src/npu356x.c) runs a prompt's batched projections in fp16 on its one core
+# and leaves decode on the CPU; every knob below is the RK3576's or the
+# RK3588's, and CHARSIU_NPU_QUANT and CHARSIU_NPU_W4V there would turn on
+# activation quantising and int4 self-calibration that the board never ran
+# (r536 measured CHARSIU_NPU=1 alone).
+case "$NPU" in
+yes|1|true|on) if [ "$(charsiu_soc)" = rk356x ]; then NPU=rk356x; fi ;;
+esac
 
 case "$NPU" in
+rk356x)
+	env_default CHARSIU_NPU 1 ;;
 yes|1|true|on)
 	env_default CHARSIU_NPU 1
 	env_default CHARSIU_NPU_QUANT 1
@@ -378,6 +389,7 @@ if [ "$BENCH" = 1 ]; then
 	printf '\n  charsiu bench: %s\n' "$(basename "$MODEL")"
 	printf '  %s, %s threads, context %s\n\n' \
 	       "$(case "$NPU" in
+		  rk356x) echo "NPU fp16 for the prompt, CPU for decode" ;;
 		  yes|1|true|on) [ "$(charsiu_soc)" = rk3588 ] \
 				 && echo "NPU (the weights line below says int4 or int8)" \
 				 || echo "NPU int4" ;;

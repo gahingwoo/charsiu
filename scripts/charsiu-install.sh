@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Jiaxing Hu <gahing@gahingwoo.com>
 # SPDX-License-Identifier: GPL-2.0
 #
-# charsiu-install.sh: set up charsiu on a Rockchip RK3576 or RK3588 board.
+# charsiu-install.sh: set up charsiu on a Rockchip RK3576/RK3588/RK356x board.
 #
 #   sh charsiu-install.sh              the wizard
 #   sh charsiu-install.sh --kernel     only offer the kernel step
@@ -25,8 +25,8 @@
 # it, and tracks the branch the work happens on. A fresh install with no
 # channel named takes release when there is a release that knows the release
 # channel (after v0.2.0), and stable otherwise. `charsiu update NAME` switches
-# later; nothing here needs reinstalling to change channel. On an RK3588, when
-# the source has no RK3588 NPU path, a fresh install offers dev instead.
+# later; nothing here needs reinstalling to change channel. On an RK3588 or an
+# RK356x, when the source has no NPU path for it, a fresh install offers dev.
 #
 # RK3576 NPU SUPPORT IS NOT UPSTREAM, SO NO STOCK KERNEL CAN RUN THIS.
 #
@@ -105,6 +105,7 @@ if [ -z "$_BOOT_SOC" ] && [ -r "${CHARSIU_SOC_ROOT:-}/proc/device-tree/compatibl
 	case "$(tr '\0' ' ' < "${CHARSIU_SOC_ROOT:-}/proc/device-tree/compatible")" in
 	*rockchip,rk3588*) _BOOT_SOC=rk3588 ;;
 	*rockchip,rk3576*) _BOOT_SOC=rk3576 ;;
+	*rockchip,rk3566*|*rockchip,rk3568*) _BOOT_SOC=rk356x ;;
 	esac
 fi
 
@@ -344,8 +345,11 @@ Continue?" || { echo "  stopped."; exit 1; }
 	}
 	_boot_fetch
 
-	if [ "$_BOOT_SOC" = rk3588 ] && [ "$_BOOT_CHOSEN" = 0 ] && \
-	   [ "$_BOOT_CH" != dev ] && [ ! -f "$DIR/src/npu3588.c" ]; then
+	# THE RK3566/RK3568 THE SAME WAY: its prompt backend is src/npu356x.c,
+	# on dev first. It also needs a kernel no distribution ships (see
+	# KERNEL_NOTE below), and the question says so rather than promise.
+	_q=
+	if [ "$_BOOT_SOC" = rk3588 ] && [ ! -f "$DIR/src/npu3588.c" ]; then
 		_q="This board is an RK3588. The $_BOOT_CH channel has no RK3588 NPU
 path yet, so charsiu from it would run on the CPU only.
 
@@ -353,6 +357,18 @@ The dev channel has it (int8 on all three NPU cores). dev also
 installs the hardware probes; 'charsiu update stable' switches back.
 
 Install from dev?"
+	elif [ "$_BOOT_SOC" = rk356x ] && [ ! -f "$DIR/src/npu356x.c" ]; then
+		_q="This board is an RK3566 or RK3568. The $_BOOT_CH channel has no NPU
+path for it yet, so charsiu from it would run on the CPU only.
+
+The dev channel has it (the prompt in fp16 on the NPU, decode on the
+CPU), though the NPU also needs a kernel with rocket fixes that no
+distribution ships yet; without one dev runs on the CPU too. dev also
+installs the hardware probes; 'charsiu update stable' switches back.
+
+Install from dev?"
+	fi
+	if [ -n "$_q" ] && [ "$_BOOT_CHOSEN" = 0 ] && [ "$_BOOT_CH" != dev ]; then
 		if [ "$_BOOT_NOTTY" = 1 ]; then
 			printf '\n%s\n\n  [Y/n] yes (no terminal)\n' "$_q"
 			_ok=0
@@ -492,7 +508,14 @@ for t in ${CHARSIU_LIB:+"$CHARSIU_LIB/charsiu-lib.sh"} \
 	[ -r "$t" ] && { . "$t"; break; }
 done
 SOC=$(charsiu_soc 2>/dev/null || true)
-case "$SOC" in rk3576) SOCNAME=RK3576 ;; rk3588) SOCNAME=RK3588 ;; *) SOCNAME="" ;; esac
+# rk356x is one name for two chips (one NPU); SOCNAME says which by the
+# machine's compatible. An older charsiu-lib.sh has no charsiu_soc_label.
+case "$SOC" in
+rk3576) SOCNAME=RK3576 ;;
+rk3588) SOCNAME=RK3588 ;;
+rk356x) SOCNAME=$(charsiu_soc_label rk356x 2>/dev/null || true); : "${SOCNAME:=RK3566/RK3568}" ;;
+*)      SOCNAME="" ;;
+esac
 
 # --prefix / gives //opt/charsiu without this. Harmless to the kernel and
 # ugly in a dry run's summary, which is the one place people read these paths.
@@ -693,12 +716,12 @@ what the installer SEES on this machine."
 fi
 
 if [ "$DOKERNEL" != only ]; then
-	ui_msg "charsiu, an open LLM runtime for the RK3576 and RK3588 NPUs
+	ui_msg "charsiu, an open LLM runtime for the RK3576, RK3588 and RK3566/RK3568 NPUs
 ${SOCNAME:+
 This board: $SOCNAME
 }
 This will:
-  * check whether this kernel can drive the NPU, and offer one if not
+  * check whether this kernel can drive the NPU$([ "$SOC" = rk356x ] || printf ', and offer one if not')
   * build and install charsiu
   * fetch a model you can actually run
   * check the result
@@ -710,6 +733,19 @@ fi
 # THE KERNEL
 # ---------------------------------------------------------------------------
 install_kernel() {
+	# NO KERNEL TO OFFER AN RK3566/RK3568. Armbian's has rocket and no RK356x
+	# support; the one kernel that drives this NPU is a test build on a
+	# fork branch (KERNEL_NOTE). Installing Armbian's would change the
+	# board and still give no NPU. CHARSIU_KERNEL_TAG, our own release by
+	# name, is the one way through, for a kernel under test.
+	if [ "${SOC:-}" = rk356x ] && [ -z "${CHARSIU_KERNEL_TAG:-}" ]; then
+		ui_msg "No kernel to install on this board.
+
+$KERNEL_NOTE
+
+Nothing was changed."
+		return 1
+	fi
 	# THE ONE THING NOT TO GUESS. If this board does not boot through
 	# extlinux, writing an extlinux.conf achieves nothing at best and
 	# confuses the next person at worst. Say so and leave the board alone.
@@ -1219,10 +1255,18 @@ npu_why() {
 	NPU_KIND=kernel; NPU_FIX="sh $SELF --kernel"
 	# a rehearsal's tree is deleted on the way out; name one that stays
 	[ -n "${CHARSIU_DRY_SRC:-}" ] && NPU_FIX="curl -fsSL $CHARSIU_SELF_URL | sh -s -- --kernel"
+	# on an RK3566/RK3568 there is no kernel to fetch: the fix is a pointer
+	[ "${SOC:-}" = rk356x ] && NPU_FIX="a kernel with rocket's RK356x fixes ($RK356X_BRANCH)"
 	if [ -d "$_r/sys/module/rknpu" ]; then
-		NPU_WHY="this kernel runs Rockchip's vendor NPU driver (rknpu).
+		if [ "${SOC:-}" = rk356x ]; then
+			NPU_WHY="this kernel runs Rockchip's vendor NPU driver (rknpu).
+charsiu needs the mainline rocket driver instead, with the RK356x
+fixes described below."
+		else
+			NPU_WHY="this kernel runs Rockchip's vendor NPU driver (rknpu).
 charsiu needs the mainline rocket driver instead, which Armbian's
 edge kernel has."
+		fi
 		return 0
 	fi
 	_on=0; _off=0
@@ -1232,6 +1276,13 @@ edge kernel has."
 		[ -r "${_c%/compatible}/status" ] && _st=$(tr -d '\0' < "${_c%/compatible}/status")
 		case "$_st" in okay|ok) _on=$((_on + 1)) ;; *) _off=$((_off + 1)) ;; esac
 	done
+	if [ $((_on + _off)) = 0 ] && [ "${SOC:-}" = rk356x ]; then
+		# mainline's rk356x dtsi has no NPU node at all yet
+		NPU_WHY="the device tree this board booted has no NPU node, so no
+driver can find the NPU. Mainline has none for the RK3566/RK3568 yet;
+the branch named below adds it (npu@fde40000, one core)."
+		return 0
+	fi
 	if [ $((_on + _off)) = 0 ]; then
 		NPU_WHY="the device tree this board booted has no NPU node, so no
 driver can find the NPU. A newer kernel's dtb for this board has one."
@@ -1254,6 +1305,15 @@ disabled. A dtb that switches it on for this board is needed."
 		   ! grep -qs 'rk3576-rknn-core' "$_r/lib/modules/$_kr/modules.alias"; then
 			NPU_WHY="this kernel's rocket driver ($_kr) has no RK3576 support,
 so it is not loaded and would not take the NPU if it were."
+			return 0
+		fi
+		# the same for the RK3566/RK3568, which no mainline rocket knows
+		if [ "${SOC:-}" = rk356x ] && grep -qs '/rocket\.ko' "$_r/lib/modules/$_kr/modules.dep" && \
+		   [ -r "$_r/lib/modules/$_kr/modules.alias" ] && \
+		   ! grep -qs 'rk3568-rknn-core' "$_r/lib/modules/$_kr/modules.alias"; then
+			NPU_WHY="this kernel's rocket driver ($_kr) has no RK3566/RK3568
+support (mainline has none), so it is not loaded and would not take
+the NPU if it were."
 			return 0
 		fi
 		if grep -qs '/rocket\.ko' "$_r/lib/modules/$_kr/modules.dep"; then
@@ -1286,6 +1346,12 @@ the driver did not take it. On an RK3576 that means this kernel's
 rocket has no RK3576 support."
 		return 0
 	fi
+	if [ "${SOC:-}" = rk356x ]; then
+		NPU_WHY="rocket is loaded and the NPU is in the device tree, but
+the driver did not take it. On an RK3566/RK3568 that means this
+kernel's rocket has no RK356x support (mainline has none)."
+		return 0
+	fi
 	NPU_KIND=bind
 	NPU_WHY="rocket is loaded and the NPU is in the device tree, but the
 driver did not take it. The kernel log says why."
@@ -1293,12 +1359,33 @@ driver did not take it. The kernel log says why."
 }
 
 # where a kernel with NPU support comes from, per chip
+#
+# THE RK3566/RK3568 IS IN NO KERNEL ANYONE SHIPS. Mainline rocket has no
+# RK356x compatible, and the chip needs three fixes in it besides (the
+# PC_DATA_AMOUNT scale of 1, the CMAC enable, a cap on the tasks in one job),
+# found on a TaishanPi 1M and not posted. They live, with the NPU node, the
+# dt binding and an OPP overlay, on one branch of the gahingwoo/build fork,
+# whose CI builds test kernels. Said plainly, with no offer to install
+# anything: nothing this installer can fetch drives that NPU. charsiu still
+# runs on the CPU there, with the A55 row-wise dot product fix, which is in
+# the runtime and needs no kernel.
+RK356X_BRANCH="https://github.com/gahingwoo/build/tree/rk356x-npu-1m"
 case "$SOC" in
 rk3576) KERNEL_NOTE="RK3576 NPU support is not upstream yet. Armbian's edge kernel carries
 it for the boards whose support is merged there (armbian/build#11162
 ArmSoM CM5, #11163 Radxa ROCK 4D)." ;;
 rk3588) KERNEL_NOTE="The RK3588 NPU driver (rocket) is mainline, and Armbian's edge kernel
 has it." ;;
+rk356x) KERNEL_NOTE="The RK3566/RK3568 NPU needs rocket with fixes that are not upstream,
+not posted and not in Armbian's kernel (the PC_DATA_AMOUNT scale, the
+CMAC enable, a cap on tasks per job), plus the NPU node. So far they
+are only on one branch, with test kernels built in CI there:
+
+  $RK356X_BRANCH
+
+Without them charsiu runs on the CPU only. Decode is the CPU's on this
+chip anyway, and the A55 fix for it is in charsiu itself; only the
+prompt is slower (Qwen3-0.6B Q8_0: 10.3 against 12.6 tok/s)." ;;
 *)      KERNEL_NOTE="Armbian's edge kernel has the rocket NPU driver (RK3588) and carries
 the RK3576 series for the boards whose support is merged there." ;;
 esac
@@ -1347,6 +1434,15 @@ Load it now?
 	elif [ "$NPU_KIND" != kernel ]; then
 		[ "$NPU_KIND" = load ] || ui_warn "$ACCEL is missing: $(printf '%s' "$NPU_WHY" | tr '\n' ' ')"
 		ui_info "to fix it:  $NPU_FIX"
+		ui_info "charsiu runs on the CPU until then"
+		[ "$DOKERNEL" = only ] && exit 1
+	elif [ "${SOC:-}" = rk356x ] && [ -z "${CHARSIU_KERNEL_TAG:-}" ]; then
+		# NOTHING TO OFFER (install_kernel): say why and where, and go on
+		ui_warn "$ACCEL is missing: $(printf '%s' "$NPU_WHY" | tr '\n' ' ')"
+		# the whole note once; charsiu update passes --no-kernel every
+		# time, and there the pointer alone is enough
+		if [ "$DOKERNEL" = no ]; then ui_info "to fix it:  $NPU_FIX"
+		else ui_info "$KERNEL_NOTE"; fi
 		ui_info "charsiu runs on the CPU until then"
 		[ "$DOKERNEL" = only ] && exit 1
 	elif [ "$DOKERNEL" = no ]; then
@@ -1404,6 +1500,22 @@ if [ "$SOC" = rk3588 ] && [ "$NPU_OK" = 1 ]; then
 		ui_info "the fix is a kernel with Igor Paunovic's rocket DVFS series (not merged yet;
   proposed for Armbian in armbian/build#11800, not merged). No command fixes it
   on this kernel."
+	fi
+fi
+
+# THE RK3566/RK3568 HALF. A tree from before its backend runs it on the CPU;
+# with one, the NPU takes the prompt and decode stays on the CPU, and a person
+# reading "ready" should know that is the whole of it.
+if [ "$SOC" = rk356x ] && [ ! -f "$SRC/src/npu356x.c" ]; then
+	ui_warn "this source ($CHANNEL) has no RK3566/RK3568 NPU path, so charsiu will run on the CPU here"
+	ui_info "to fix it, after this install:  charsiu update dev"
+elif [ "$SOC" = rk356x ] && [ "$NPU_OK" = 1 ]; then
+	ui_ok "the $SOCNAME NPU runs the prompt in fp16; decode stays on the CPU, which is faster per token on this chip"
+	# NOT HELD BY charsiu ON THIS CHIP (src/npu356x.c leaves devfreq alone,
+	# so 61-charsiu-npu-devfreq.rules does not cover it); the measured
+	# prompt rates had min_freq pinned at 700 MHz by hand
+	if [ -d "${CHARSIU_SOC_ROOT:-}/sys/class/devfreq/fde40000.npu" ]; then
+		ui_info "the NPU clock is left to its governor; the measured prompt rates are at 700 MHz (charsiu doctor shows how to hold it there)"
 	fi
 fi
 
@@ -1720,7 +1832,8 @@ as_root mkdir -p "$UDEV"
 as_root cp "$SRC/etc/udev/60-charsiu-cpu-dma-latency.rules" "$UDEV/"
 # THE RK3588 NPU CLOCK, SAME STORY: charsiu raises the NPU's devfreq min_freq
 # while it holds the NPU (a prompt about a third faster on Qwen3-0.6B, r447)
-# and min_freq is root's. The rule matches nothing on an RK3576.
+# and min_freq is root's. The rule matches nothing on an RK3576, nor on an
+# RK3566/RK3568, whose clock charsiu does not touch.
 as_root cp "$SRC/etc/udev/61-charsiu-npu-devfreq.rules" "$UDEV/"
 # THE CPU CLOCK, THE SAME AGAIN: charsiu raises every cpufreq policy's
 # scaling_min_freq to its maximum while it holds the NPU (CHARSIU_CPU_HOLD, on
@@ -1918,12 +2031,16 @@ fi
 if [ "$SOC" = rk3588 ] && [ ! -f "$SRC/src/npu3588.c" ]; then
 	NPULINE="CPU only: this channel has no RK3588 NPU path
           fix: charsiu update dev"
+elif [ "$SOC" = rk356x ] && [ ! -f "$SRC/src/npu356x.c" ]; then
+	NPULINE="CPU only: this channel has no RK3566/RK3568 NPU path
+          fix: charsiu update dev"
 elif [ "$NPU_OK" = 1 ] && [ "$RELOGIN" = 1 ]; then
 	NPULINE="ready after you log out and back in (render group)"
 elif [ "$NPU_OK" = 1 ] && [ -r "$ACCEL" ] && [ -w "$ACCEL" ]; then
 	NPULINE="ready${SOCNAME:+ ($SOCNAME)}"
 	[ "$SOC" = rk3588 ] && [ ! -d "${CHARSIU_SOC_ROOT:-}/sys/class/devfreq/fdab0000.npu" ] && \
 		NPULINE="ready (RK3588), at 200 MHz: this kernel has no NPU DVFS"
+	[ "$SOC" = rk356x ] && NPULINE="ready ($SOCNAME): the prompt on the NPU, decode on the CPU"
 elif [ "$NPU_OK" = 1 ]; then
 	NPULINE="CPU only: $(id -un) cannot open $ACCEL
           fix: sudo usermod -aG render $(id -un), then log in again"

@@ -198,6 +198,21 @@ case "$w" in *qwen3-1.7b-q8*) ;; *) fail "rk3576 wizard top row: $w" ;; esac
 w=$(printf 'q\n' | CHARSIU_PLAIN=1 CHARSIU_SOC=rk3576 CHARSIU_RAM_MB=2800 \
 	CHARSIU_MODELS="$T/nomodels" timeout 10 sh "$G" --wizard 2>&1 | grep '^   1) ')
 case "$w" in *qwen3-1.7b-q4*) ;; *) fail "rk3576 3 GB wizard top row: $w" ;; esac
-echo "ok  recommendations: q8 on rk3588, q8 on rk3576 too (with its step table), q4 when RAM is short, never the 0.6B q4 on rk3576"
+# THE RK3566/RK3568: Qwen3-0.6B q8 is the validated one and the top row; the
+# 1.7B q8 joins it on 4 GB and is never offered as its q4; a 1 GB board gets
+# the 0.6B q4, the one thing that fits, and nothing is marked "not here"
+r=$(rec rk356x 3800); [ "$r" = "qwen3-0.6b-q8 qwen3-1.7b-q8 " ] || fail "rk356x 4 GB: $r"
+r=$(rec rk356x 1900); [ "$r" = "qwen3-0.6b-q8 " ] || fail "rk356x 2 GB: $r"
+r=$(rec rk356x 970);  [ "$r" = "qwen3-0.6b-q4 " ] || fail "rk356x 1 GB: $r"
+CHARSIU_SOC=rk356x CHARSIU_RAM_MB=1900 sh "$G" | grep -q '\[not here\]' \
+	&& fail "a row was marked not here on an rk356x"
+CHARSIU_SOC=rk356x CHARSIU_RAM_MB=1900 sh "$G" | grep -q '^  qwen3-1.7b-q8 .*\[may not fit: ~2.1G RAM\]' \
+	|| fail "an rk356x row was not sized at 1.25x"
+w=$(printf 'q\n' | CHARSIU_PLAIN=1 CHARSIU_SOC=rk356x CHARSIU_RAM_MB=3800 \
+	CHARSIU_MODELS="$T/nomodels" timeout 10 sh "$G" --wizard 2>&1)
+case "$(printf '%s\n' "$w" | grep '^   1) ')" in *qwen3-0.6b-q8*) ;; *) fail "rk356x wizard top row: $w" ;; esac
+case "$w" in *"RK3566/RK3568, "*"the NPU runs the prompt and the CPU the decode"*) ;;
+	*) fail "rk356x wizard header: $w" ;; esac
+echo "ok  recommendations: q8 on rk3588, q8 on rk3576 too (with its step table), q4 when RAM is short, never the 0.6B q4 on rk3576; the 0.6B q8 first on rk356x"
 
 echo "GET_MODELS PASS"

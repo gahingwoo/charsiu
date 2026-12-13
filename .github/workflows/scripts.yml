@@ -44,3 +44,5 @@ jobs:
         run: sh tests/update_check.sh
       - name: the release, stable and dev channels
         run: sh tests/update_channels.sh
+      - name: the RK3566/RK3568 in the installer, runner and SoC reading
+        run: sh tests/rk356x_user.sh

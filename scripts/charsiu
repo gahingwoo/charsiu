@@ -85,7 +85,7 @@ update_notice() {
 
 usage() {
 cat <<USAGE
-charsiu $VERSION, an open LLM runtime for the RK3576 and RK3588 NPUs
+charsiu $VERSION, an open LLM runtime for the RK3576, RK3588 and RK3566/RK3568 NPUs
 
   $SELF                       the home screen: chat, models, settings, doctor
                               (the guided setup on a new board)
