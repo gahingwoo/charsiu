@@ -71,6 +71,7 @@
 #ifndef CHARSIU_RK3588_SIM
 #include "cpuhold.h"
 #endif
+#include "sched.h"
 
 /*
  * CHARSIU_NPU3588_NEON=0: the scalar slice sums and dequant, for an A/B. The
@@ -120,6 +121,8 @@ struct r88_ent {
 	 * and a batched call always runs all of cn.
 	 */
 	unsigned dn[NPU3588_CORES_MAX];
+	/* CHARSIU_SCHED: the call shape this entry led last, + 1; 0 none yet */
+	unsigned scls;
 	double pwait;            /* CHARSIU_NPU3588_PROF: ms waited, this tensor */
 	unsigned long pcalls, ptasks;
 	/*
@@ -270,6 +273,17 @@ struct r88_sets {
 	int set;
 	int ci[NPU3588_CORES_MAX], co[NPU3588_CORES_MAX];
 };
+
+/*
+ * CHARSIU_SCHED (src/sched.h): one decode call shape -- its members' widths
+ * and K -- and the controller that sizes the CPU's share of it per core.
+ */
+struct r88_scls {
+	struct sched_split s;
+	unsigned ne, w4, k, n[NPU3588_GROUP_MAX];
+	char name[64];
+};
+#define SCLS_MAX 32u
 
 struct npu3588 {
 	int sim, dead;
@@ -567,12 +581,43 @@ struct npu3588 {
 	unsigned long rc_hits, rc_miss;
 	/* CHARSIU_NPU3588_FUSE: slabs given to the device by npu3588_flush and at a submit */
 	unsigned long slab_fini_flush, slab_fini_submit;
+	/*
+	 * CHARSIU_SCHED=1 CHARSIU_SCHED_SPLIT=1 (opt in, see sched_open; an explicit
+	 * CHARSIU_NPU3588_CPU_FRAC wins): the CPU's share of a decode call is
+	 * no longer cpu_frac of every core's channels but what the call
+	 * shape's controller says, core by core; see src/sched.h and
+	 * sched_apply. The packed dn is cn, the share is written into dn at
+	 * every call. sched_polls counts the flag polls the search spent.
+	 */
+	int sched;
+	struct r88_scls scls[SCLS_MAX];
+	unsigned nscls;
+	unsigned long sched_polls, sched_frozen;
+	/*
+	 * CHARSIU_SCHED_SIM_NPU="fixed_us,ns_a_byte,ddr[,cpu_us,cpu_ns_a_byte]
+	 * [,core:slow...]": in the simulator, each core's job takes fixed_us +
+	 * ns_a_byte times its weight bytes (times slow for that core), times
+	 * 1 + ddr * the CPU's share of the call's bytes -- so the desk can put
+	 * a DDR wall or a slow core in front of the controller. cpu_us and
+	 * cpu_ns_a_byte time the CPU's rows the same way instead of by the
+	 * clock, so a test does not depend on how busy the desk is. Without
+	 * the variable the simulator's jobs are done the moment they are
+	 * submitted.
+	 */
+	int sim_timed;
+	double sim_fixed_us, sim_ns_byte, sim_ddr, sim_slow[NPU3588_CORES_MAX];
+	double sim_cpu_fixed_us, sim_cpu_ns_byte;       /* 0: the CPU rows' real time */
+	double sim_dur_us[NPU3588_CORES_MAX], sim_t0;
 #ifdef CHARSIU_RK3588_SIM
 	/* CHARSIU_NPU3588_SIM_FAIL=core,job: that core's job-th job fails at its wait */
 	int fail_core;
 	unsigned long fail_job;
 #endif
 };
+
+struct r88_scls;
+static void sched_open(struct npu3588 *r);
+static int sched_fmt(const struct npu3588 *r, const struct r88_scls *x, char *buf, size_t len);
 
 /*
  * The NPU clock while charsiu holds it. With Igor Paunovic's rocket DVFS
@@ -1200,6 +1245,7 @@ struct npu3588 *npu3588_open(void)
 	 */
 	if (r->w4 && !getenv("CHARSIU_NPU3588_CPU_FRAC"))
 		r->cpu_frac = 0.15;
+	sched_open(r);
 	if (r->w4)
 		r->mmax = r->mmax / 2 / 2 * 2;
 #ifdef CHARSIU_RK3588_SIM
@@ -1455,6 +1501,18 @@ void npu3588_report(const struct npu3588 *r)
 			r->cpu_frac, r->cpu_frac_head, r->hyb_dot ? "SDOT" : "no SDOT",
 			r->cpu_calls, r->cpu_rows_done, r->cpu_ms,
 			r->cpu_calls ? r->cpu_ms * 1e3 / r->cpu_calls : 0.0);
+	if (r->sched && r->nscls) {
+		char buf[2048];
+		size_t o = 0;
+
+		for (unsigned i = 0; i < r->nscls && o + 200 < sizeof(buf); i++) {
+			o += (size_t)snprintf(buf + o, sizeof(buf) - o, "%s", i ? "; " : "");
+			o += (size_t)sched_fmt(r, &r->scls[i], buf + o, sizeof(buf) - o);
+		}
+		fprintf(stderr, "charsiu: sched: rk3588 CPU share in sixteenths of each core's "
+			"channels: %s; %lu of %u shapes frozen, %lu polls\n", buf,
+			r->sched_frozen, r->nscls, r->sched_polls);
+	}
 	if (r->prof)
 		for (unsigned b = 0; b < 3; b++)
 			if (r->nosync[b])
@@ -1624,6 +1682,204 @@ static size_t slice_wbytes(const struct r88_ent *e, unsigned n, unsigned s)
 }
 
 /* the channel group the shares, the tiles and the CPU share are cut in */
+/* ---- CHARSIU_SCHED: the CPU share of decode calls, measured -------------- */
+
+/* a tensor this wide takes CHARSIU_NPU3588_CPU_FRAC_HEAD: the output head */
+#define CPU_HEAD_N 32768u
+
+static unsigned ent_cgroup(const struct r88_ent *e);
+
+static void sched_open(struct npu3588 *r)
+{
+	const char *sim = getenv("CHARSIU_SCHED_SIM_NPU");
+
+	/*
+	 * OPT IN, AND MEASURED TO STAY THAT WAY. r516 (TaishanPi 4M, three
+	 * reps): Qwen3-1.7B decode 128 tokens 6857-6924 ms against 6570-6602
+	 * with the fixed share (-4.5%), 0.6B neutral, prompts unchanged. The
+	 * check chose shares whose median call was 4-6% below no share's
+	 * (attn_q+k+v 112 vs 119 us) and the token was slower anyway: the
+	 * call's own wall time does not carry what the share costs the rest
+	 * of the token. CHARSIU_SCHED_SPLIT=1 runs it.
+	 */
+	r->sched = charsiu_env_flag("CHARSIU_SCHED", 0) &&
+		   charsiu_env_flag("CHARSIU_SCHED_SPLIT", 0) &&
+		   !getenv("CHARSIU_NPU3588_CPU_FRAC");
+	/* the search asks a core whether it is done; the flag page is how */
+	if (r->sched && !r->flagwait) {
+		fprintf(stderr, "charsiu: sched: the CPU share stays at CHARSIU_NPU3588_CPU_FRAC "
+			"%g: CHARSIU_NPU3588_FLAG_WAIT=0 leaves nothing to poll\n", r->cpu_frac);
+		r->sched = 0;
+	}
+	if (r->sched && r->ncores > SCHED_CORES)
+		r->sched = 0;
+	if (sim && *sim) {
+		/* comma separated: three numbers, then CPU numbers and "core:slow" pairs */
+		const char *p = sim;
+		unsigned nnum = 0;
+
+		for (unsigned c = 0; c < NPU3588_CORES_MAX; c++)
+			r->sim_slow[c] = 1.0;
+		while (*p) {
+			char *end;
+			double v = strtod(p, &end);
+
+			if (end == p)
+				break;
+			if (*end == ':') {
+				double f = strtod(end + 1, &end);
+
+				if (v >= 0 && v < NPU3588_CORES_MAX && f > 0)
+					r->sim_slow[(unsigned)v] = f;
+			} else {
+				double *slot[5] = { &r->sim_fixed_us, &r->sim_ns_byte, &r->sim_ddr,
+						    &r->sim_cpu_fixed_us, &r->sim_cpu_ns_byte };
+
+				if (nnum < 5)
+					*slot[nnum++] = v;
+			}
+			p = *end == ',' ? end + 1 : end;
+		}
+#ifdef CHARSIU_RK3588_SIM
+		r->sim_timed = 1;
+#endif
+	}
+	if (r->sched)
+		fprintf(stderr, "charsiu: sched: the CPU share of decode calls is searched per "
+			"call shape and core over the first tokens, then frozen "
+			"(CHARSIU_SCHED_SPLIT=1; r516 measured it 4.5%% slower on 1.7B)%s\n",
+			r->sim_timed ? "; the simulator's cores are timed "
+			"(CHARSIU_SCHED_SIM_NPU)" : "");
+}
+
+/* "attn_q+attn_k+attn_v": a shape's members, the layer number taken out */
+static void sched_name(char *buf, size_t len, struct r88_ent *const *es, unsigned ne)
+{
+	size_t o = 0;
+
+	buf[0] = 0;
+	for (unsigned i = 0; i < ne && o + 2 < len; i++) {
+		const char *nm = es[i]->t->name, *d;
+
+		if (!strncmp(nm, "blk.", 4) && (d = strchr(nm + 4, '.')))
+			nm = d + 1;
+		d = strstr(nm, ".weight");
+		o += (size_t)snprintf(buf + o, len - o, "%s%.*s", i ? "+" : "",
+				      d ? (int)(d - nm) : (int)strlen(nm), nm);
+	}
+}
+
+/* the shape of this call, made on first sight; NULL when the table is full */
+static struct r88_scls *sched_class(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
+				    unsigned *idx)
+{
+	unsigned i, j;
+
+	for (i = 0; i < r->nscls; i++) {
+		struct r88_scls *x = &r->scls[i];
+
+		if (x->ne != ne || x->k != es[0]->k || x->w4 != es[0]->w4)
+			continue;
+		for (j = 0; j < ne && x->n[j] == es[j]->n; j++)
+			;
+		if (j == ne) {
+			*idx = i;
+			return x;
+		}
+	}
+	if (r->nscls == SCLS_MAX)
+		return NULL;
+	{
+		struct r88_scls *x = &r->scls[r->nscls];
+
+		memset(x, 0, sizeof(*x));
+		x->ne = ne;
+		x->k = es[0]->k;
+		x->w4 = es[0]->w4;
+		for (j = 0; j < ne; j++)
+			x->n[j] = es[j]->n;
+		sched_name(x->name, sizeof(x->name), es, ne);
+		sched_split_init(&x->s, es[0]->t, r->ncores);
+		*idx = r->nscls++;
+		return x;
+	}
+}
+
+/*
+ * The CPU's share of this decode call, into every member's dn: core c keeps
+ * all but round(groups * step[c] / SCHED_STEPS) of its share's groups, the
+ * rounding ent_split_cpu uses for cpu_frac. Returns the shape (+ 1) and sets
+ * the check arm; 0 when the call is not the controller's.
+ */
+static unsigned sched_apply(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
+			    int *arm)
+{
+	unsigned step[SCHED_CORES], idx;
+	struct r88_scls *x;
+
+	*arm = -1;
+	/*
+	 * NOT THE HEAD. Its share stays CHARSIU_NPU3588_CPU_FRAC_HEAD's
+	 * (default 0), because a share needs the host's copy of the codes
+	 * (npu3588_host_reads), and the head's is the biggest tensor of the
+	 * model -- 155 MB at Qwen3-0.6B, 389 MB at 4B -- which the memory
+	 * budget frees today. The layers keep theirs under the fixed 0.35
+	 * already, so searching them costs no memory.
+	 */
+	for (unsigned i = 0; i < ne; i++)
+		if (es[i]->n > CPU_HEAD_N)
+			return 0;
+	x = sched_class(r, es, ne, &idx);
+	if (!x)
+		return 0;
+	*arm = sched_split_steps(&x->s, step);
+	for (unsigned i = 0; i < ne; i++) {
+		struct r88_ent *e = es[i];
+		unsigned cg = ent_cgroup(e);
+
+		for (unsigned c = 0; c < r->ncores; c++) {
+			unsigned g = e->cn[c] / cg;
+			unsigned gc = (unsigned)(g * sched_step_frac(step[c]) + 0.5);
+
+			if (gc > g)
+				gc = g;
+			e->dn[c] = (g - gc) * cg;
+		}
+	}
+	return idx + 1;
+}
+
+/* the call's weight bytes on the cores and on the CPU */
+static void sched_bytes(const struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
+			double *core_bytes, double *nbytes, double *cbytes)
+{
+	*nbytes = *cbytes = 0;
+	for (unsigned c = 0; c < r->ncores; c++) {
+		double b = 0, cb = 0;
+
+		for (unsigned i = 0; i < ne; i++) {
+			double row = es[i]->w4 ? (es[i]->k + 1) / 2 : es[i]->k;
+
+			b += row * es[i]->dn[c];
+			cb += row * (es[i]->cn[c] - es[i]->dn[c]);
+		}
+		if (core_bytes)
+			core_bytes[c] = b;
+		*nbytes += b;
+		*cbytes += cb;
+	}
+}
+
+/* whether any member gives the CPU a channel this call */
+static int sched_has_share(const struct npu3588 *r, struct r88_ent *const *es, unsigned ne)
+{
+	for (unsigned i = 0; i < ne; i++)
+		for (unsigned c = 0; c < r->ncores; c++)
+			if (es[i]->dn[c] < es[i]->cn[c] && es[i]->c0[c] + es[i]->dn[c] < es[i]->n)
+				return 1;
+	return 0;
+}
+
 static unsigned ent_cgroup(const struct r88_ent *e)
 {
 	return e->w4 ? RK3588_W4_NALIGN : 32;
@@ -1639,8 +1895,6 @@ static size_t slice_woff(const struct r88_ent *e, unsigned c, unsigned s)
 	return off;
 }
 
-/* a tensor this wide takes CHARSIU_NPU3588_CPU_FRAC_HEAD: the output head */
-#define CPU_HEAD_N 32768u
 
 /*
  * Each core's decode share against the CPU's (CHARSIU_NPU3588_CPU_FRAC): the
@@ -1651,7 +1905,8 @@ static size_t slice_woff(const struct r88_ent *e, unsigned c, unsigned s)
  */
 static void ent_split_cpu(const struct npu3588 *r, struct r88_ent *e)
 {
-	double f = e->n > CPU_HEAD_N ? r->cpu_frac_head : r->cpu_frac;
+	/* CHARSIU_SCHED: the layers' share is the controller's, written a call at a time */
+	double f = e->n > CPU_HEAD_N ? r->cpu_frac_head : r->sched ? 0.0 : r->cpu_frac;
 	unsigned cg = ent_cgroup(e);
 
 	for (unsigned c = 0; c < r->ncores; c++) {
@@ -3282,7 +3537,58 @@ struct r88_pend {
 	size_t stride;
 	const char *why;
 	double t0, tq;
+	/* CHARSIU_SCHED: the call's shape (+ 1, 0 none), its check arm, its bytes */
+	unsigned scl;
+	int sarm;
+	double nbytes, cbytes;
 };
+
+/* CHARSIU_SCHED: whether core c's job is still running tcpu_us after the submits */
+static int sched_core_busy(struct npu3588 *r, unsigned c, double tcpu_us)
+{
+	r->sched_polls++;
+	if (r->sim_timed)
+		return tcpu_us < r->sim_dur_us[c];
+	if (r->sim || !r->core[c].flag.handle)
+		return 0;
+#ifndef CHARSIU_RK3588_SIM
+	return charsiu_bo_poll(r->core[c].dev, &r->core[c].flag) == -EBUSY;
+#else
+	return 0;
+#endif
+}
+
+/* "attn_q+attn_k+attn_v 5/5/5" and why, for a shape that froze */
+static int sched_fmt(const struct npu3588 *r, const struct r88_scls *x, char *buf, size_t len)
+{
+	size_t o = (size_t)snprintf(buf, len, "%s ", x->name);
+
+	for (unsigned c = 0; c < r->ncores && o < len; c++)
+		o += (size_t)snprintf(buf + o, len - o, "%s%u", c ? "/" : "", x->s.fin[c]);
+	if (o < len && x->s.phase != SCHED_FROZEN)
+		o += (size_t)snprintf(buf + o, len - o, " (not settled, %lu calls)", x->s.calls);
+	else if (o < len && x->s.chose == 2 && x->s.med[2] > 0)
+		o += (size_t)snprintf(buf + o, len - o, " (a share lost: %.0f us vs %.0f none)",
+				      x->s.med[0] < x->s.med[1] ? x->s.med[0] : x->s.med[1],
+				      x->s.med[2]);
+	else if (o < len && x->s.chose >= 0 && x->s.chose < 2)
+		o += (size_t)snprintf(buf + o, len - o, " (%.0f us vs %.0f none)",
+				      x->s.med[x->s.chose], x->s.med[2]);
+	return (int)o;
+}
+
+static void sched_say(const struct npu3588 *r, const struct r88_scls *x)
+{
+	char buf[256];
+	const struct sched_split *s = &x->s;
+	double n0 = s->npu_n[0] ? (double)s->npu_n[0] : 1, n1 = s->npu_n[1] ? (double)s->npu_n[1] : 1;
+
+	sched_fmt(r, x, buf, sizeof(buf));
+	fprintf(stderr, "charsiu: sched: froze %s after %u rounds; the cores, when last: "
+		"%.0f us for %.0f KB alone, %.0f us for %.0f KB beside the CPU's rows\n", buf,
+		s->rounds, s->npu_us[0] / n0, s->npu_bytes[0] / n0 / 1024, s->npu_us[1] / n1,
+		s->npu_bytes[1] / n1 / 1024);
+}
 
 static int run_job_start(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 			 const int8_t *q1, size_t stride, unsigned m, int batched,
@@ -3296,8 +3602,20 @@ static int run_job_start(struct npu3588 *r, struct r88_ent *const *es, unsigned 
 	int diag = diag_ok(r, es, ne, batched) && (m == 1 || !es[0]->w4);
 	int fused = fuse_ok(r, es, ne, batched);
 	/* CHARSIU_NPU3588_CPU_FRAC: a decode call shares its channels with the CPU */
-	int hyb = !batched && m == 1 && !diag && !fused
-		&& (r->cpu_frac > 0.0 || r->cpu_frac_head > 0.0);
+	int elig = !batched && m == 1 && !diag && !fused;
+	int sarm = -1;
+	/* CHARSIU_SCHED: the share is the call shape's controller's (sched_apply) */
+	unsigned scl = r->sched && elig ? sched_apply(r, es, ne, &sarm) : 0;
+	int hyb = elig && (r->sched ? sched_has_share(r, es, ne)
+			   : (r->cpu_frac > 0.0 || r->cpu_frac_head > 0.0));
+	/*
+	 * Not from the register cache while the shape's share still moves: a
+	 * cached round carries the channels of the share it was emitted at and
+	 * its key does not say which. Nothing is cached for the shape until it
+	 * freezes, so nothing has to be thrown out when it does.
+	 */
+	int rcache = r->regcache && !batched &&
+		     !(scl && r->scls[scl - 1].s.phase != SCHED_FROZEN);
 	/* the register cache tells a diagonal or fused round from a sliced one */
 	unsigned rkey = stream | (unsigned)diag << 2 | (unsigned)fused << 3;
 	size_t in_need = 0, inoff[64];
@@ -3405,7 +3723,7 @@ static int run_job_start(struct npu3588 *r, struct r88_ent *const *es, unsigned 
 		if (r->flagwait && !k->flag.handle && hw_alloc(r, k, 4096, &k->flag))
 			return -1;
 		/* the key reads in and out's addresses, so only after they are grown */
-		if (r->regcache && !batched)
+		if (rcache)
 			hit[c] = rc_find(k, es, ne, w, h, rkey);
 		if (hit[c]) {
 			jt[c] = hit[c]->tasks;
@@ -3415,7 +3733,7 @@ static int run_job_start(struct npu3588 *r, struct r88_ent *const *es, unsigned 
 			r->rc_hits++;
 			continue;
 		}
-		if (r->regcache && !batched)
+		if (rcache)
 			r->rc_miss++;
 		if (nk > k->taskcap) {
 			struct charsiu_task *nt = realloc(k->tasks, nk * sizeof(*nt));
@@ -3500,7 +3818,7 @@ static int run_job_start(struct npu3588 *r, struct r88_ent *const *es, unsigned 
 
 		if (!(busy & (1u << c)) || hit[c])
 			continue;
-		if (r->regcache && !batched) {
+		if (rcache) {
 			uint64_t adma = 0;
 			uint8_t *a = rc_room(r, k, nkc[c], &adma);
 
@@ -3683,6 +4001,26 @@ static int run_job_start(struct npu3588 *r, struct r88_ent *const *es, unsigned 
 	p->why = why;
 	p->t0 = t0;
 	p->tq = tq;
+	p->scl = scl;
+	p->sarm = sarm;
+	p->nbytes = p->cbytes = 0;
+	if (scl || r->sim_timed) {
+		double cb[NPU3588_CORES_MAX];
+
+		sched_bytes(r, es, ne, cb, &p->nbytes, &p->cbytes);
+		/* CHARSIU_SCHED_SIM_NPU: when each simulated core would be done */
+		if (r->sim_timed) {
+			double share = p->nbytes + p->cbytes > 0
+				? p->cbytes / (p->nbytes + p->cbytes) : 0;
+
+			r->sim_t0 = t0;
+			for (unsigned c = 0; c < r->ncores; c++)
+				r->sim_dur_us[c] = busy & (1u << c)
+					? (r->sim_fixed_us + r->sim_ns_byte * 1e-3 * cb[c] *
+					   r->sim_slow[c]) * (1.0 + r->sim_ddr * share)
+					: 0;
+		}
+	}
 	return 0;
 }
 
@@ -3715,6 +4053,21 @@ static int run_job_finish(struct npu3588 *r, struct r88_pend *p)
 		if (r->prof)
 			tq = now_ms();
 	}
+	/*
+	 * CHARSIU_SCHED's question, while the shape is searched: with the
+	 * CPU's rows done, which cores are still running? One poll of each
+	 * busy core's flag page, which is what the wait below polls anyway.
+	 */
+	unsigned char sbusy[SCHED_CORES] = { 0 };
+	double tcpu_us = hyb ? (now_ms() - t0) * 1e3 : 0;
+	struct r88_scls *sx = p->scl ? &r->scls[p->scl - 1] : NULL;
+
+	if (hyb && r->sim_timed && r->sim_cpu_ns_byte > 0)
+		tcpu_us = r->sim_cpu_fixed_us + r->sim_cpu_ns_byte * 1e-3 * p->cbytes;
+	if (sx && sx->s.phase == SCHED_SEARCH && !failed)
+		for (unsigned c = 0; c < nsub && c < SCHED_CORES; c++)
+			if (busy & (1u << c))
+				sbusy[c] = sched_core_busy(r, c, tcpu_us);
 	/*
 	 * Every core that took a job is waited on, even after another failed,
 	 * so no buffer of a running job is handed back. nsub is one past the
@@ -3758,6 +4111,33 @@ static int run_job_finish(struct npu3588 *r, struct r88_pend *p)
 		return -1;
 	}
 	r->dev_ms += now_ms() - t0;
+	if (sx) {
+		/*
+		 * The call from its submits to the end of its waits. In the
+		 * timed simulator it is what the emulated cores and the real
+		 * CPU rows would have made it: the simulator's own work at the
+		 * wait is not the NPU's time.
+		 */
+		double wall_us = (now_ms() - t0) * 1e3, npu_us = 0;
+		int shared = p->cbytes > 0, last = !shared;
+
+		if (r->sim_timed) {
+			wall_us = tcpu_us;
+			for (unsigned c = 0; c < r->ncores; c++)
+				if (r->sim_dur_us[c] > wall_us)
+					wall_us = r->sim_dur_us[c];
+		}
+		for (unsigned c = 0; c < r->ncores && c < SCHED_CORES; c++)
+			last |= sbusy[c];
+		if (last)
+			npu_us = wall_us;
+		if (sched_split_record(&sx->s, e0->t, p->sarm, sbusy, wall_us, npu_us,
+				       p->nbytes, shared)) {
+			r->sched_frozen++;
+			if (charsiu_diag())
+				sched_say(r, sx);
+		}
+	}
 	if (r->prof) {
 		double t = now_ms(), wt = t - tq;
 		unsigned all = 0;
@@ -4505,6 +4885,22 @@ int npu3588_prepare(struct npu3588 *r, const struct npu_tensor *t)
  * tensor's uncertified channels (w4_cpu_channel) do. 1 too when t is not
  * packed at all, so the caller keeps the copy its own fallback reads.
  */
+int npu3588_sched_shape(const struct npu3588 *r, unsigned i, unsigned *fin, const char **name,
+			int *frozen)
+{
+	if (!r)
+		return 0;
+	if (i < r->nscls) {
+		for (unsigned c = 0; c < r->ncores && fin; c++)
+			fin[c] = r->scls[i].s.fin[c];
+		if (name)
+			*name = r->scls[i].name;
+		if (frozen)
+			*frozen = r->scls[i].s.phase == SCHED_FROZEN;
+	}
+	return (int)r->nscls;
+}
+
 int npu3588_host_reads(const struct npu3588 *r, const struct npu_tensor *t)
 {
 	const struct r88_ent *e = NULL;
@@ -4517,6 +4913,9 @@ int npu3588_host_reads(const struct npu3588 *r, const struct npu_tensor *t)
 			break;
 		}
 	if (!e || e->state <= 0 || e->nbad)
+		return 1;
+	/* CHARSIU_SCHED may give any layer a share at its next call (sched_apply) */
+	if (r->sched && e->n <= CPU_HEAD_N)
 		return 1;
 	for (unsigned c = 0; c < r->ncores; c++)
 		if (e->dn[c] < e->cn[c])

@@ -77,6 +77,14 @@ void npu3588_idle(struct npu3588 *r, int idle);
  * the jobs and tasks each core ran.
  */
 void npu3588_report(const struct npu3588 *r);
+/*
+ * CHARSIU_SCHED's decode call shape i (src/sched.h): its members' names, the
+ * CPU share settled for each core in sixteenths of that core's channels, and
+ * whether it is frozen. Returns how many shapes there are; fin and the rest
+ * are written only when i is below that.
+ */
+int npu3588_sched_shape(const struct npu3588 *r, unsigned i, unsigned *fin, const char **name,
+			int *frozen);
 /* core's job and task counts so far; -1 for a core the backend did not open */
 int npu3588_core_stats(const struct npu3588 *r, unsigned core,
 		       unsigned long *jobs, unsigned long *tasks);
