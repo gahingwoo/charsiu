@@ -21,17 +21,16 @@
 #      two shapes. r448 saw int8 above 128 rows come out as garbage in the
 #      width layout; the simulator cannot see it. A height is "ok" when both
 #      shapes PASS at 128 tokens.
-#   C  prompt timing, REPS interleaved, -n 16: base | t128hH (128 tokens a
-#      job, height H, for each ok H, at most three) | lmin512 | lmin256 (the
-#      long-prompt NPU attention from 512 / 256 positions of context, not
-#      exact) | best (the first ok H with lmin256) | asplit (the outlier
-#      split at its default). base and every t128 arm must print the same
-#      text hash: the bits do not depend on the height.
+#   C  prompt timing, REPS interleaved, -n 16: base | nojoin
+#      (CHARSIU_NPU3588_JOIN=0: silu * up as its own pass again; exact) |
+#      t128hH (128 tokens a job, height H, for each ok H, at most three) |
+#      best (the first ok H with 1024-position key blocks). base, nojoin and
+#      every t128 arm must print the same text hash. (r526 already timed
+#      LATTN_MIN 512/256: no gain; and the outlier split: -13..-40%.)
 #   D  the prompt's batched stage table (CHARSIU_STAGES=1): base and the
 #      first ok t128 arm.
-#   E  (PPL=1, the default) WikiText-2, 32 x 512 windows, --batch: base
-#      against lmin256 (whose attention runs on the NPU in every window's
-#      last chunks) and lmin512.
+#   E  (PPL=1, the default) WikiText-2, 32 x 512 windows, --batch: base and
+#      best (128-token jobs are exact: the same fnv64 as base, or a bug).
 #
 # A wait that times out turns the NPU off for that process ("failed on core"
 # or "timed out"); this script then STOPS. A reboot is the user's call.
@@ -56,11 +55,12 @@ CHARSIU_NPU_INT8_LAYERS=1:ffn_down"
 arm_env() { # ARM
 	case $1 in
 	base)    echo "$W4 CHARSIU_NPU_ASPLIT=0" ;;
+	nojoin)  echo "$W4 CHARSIU_NPU_ASPLIT=0 CHARSIU_NPU3588_JOIN=0" ;;
 	asplit)  echo "$W4" ;;
 	lmin512) echo "$W4 CHARSIU_NPU_ASPLIT=0 CHARSIU_NPU3588_LATTN_MIN=512" ;;
 	lmin256) echo "$W4 CHARSIU_NPU_ASPLIT=0 CHARSIU_NPU3588_LATTN_MIN=256" ;;
 	t128h*)  echo "$W4 CHARSIU_NPU_ASPLIT=0 CHARSIU_NPU3588_W4_TOKENS=128 CHARSIU_NPU3588_W4_HH=${1#t128h}" ;;
-	best)    echo "$W4 CHARSIU_NPU_ASPLIT=0 CHARSIU_NPU3588_W4_TOKENS=128 CHARSIU_NPU3588_W4_HH=$BEST_H CHARSIU_NPU3588_LATTN_MIN=256" ;;
+	best)    echo "$W4 CHARSIU_NPU_ASPLIT=0 CHARSIU_NPU3588_W4_TOKENS=128 CHARSIU_NPU3588_W4_HH=$BEST_H CHARSIU_NPU3588_LATTN_KB=1024" ;;
 	esac
 }
 
@@ -136,9 +136,8 @@ done
 temps
 
 echo "## C: prompt timing, $REPS reps interleaved (-n 16)"
-ARMS="base$T128 lmin512 lmin256"
+ARMS="base nojoin$T128"
 [ -n "$BEST_H" ] && ARMS="$ARMS best"
-ARMS="$ARMS asplit"
 echo "# arms: $ARMS"
 for rep in $(seq "$REPS"); do
 	for a in $ARMS; do
@@ -148,7 +147,7 @@ for rep in $(seq "$REPS"); do
 done
 
 echo "## D: the prompt's batched stage table (CHARSIU_STAGES=1)"
-for a in base ${T128%% *}; do
+for a in base nojoin ${T128%% *}; do
 	[ -n "$a" ] || continue
 	run "$a" "D-$a" CHARSIU_STAGES=1 CHARSIU_NPU3588_PROF=1
 	echo "### D-$a"
@@ -158,7 +157,8 @@ temps
 
 if [ "$PPL" = 1 ]; then
 	echo "## E: WikiText-2, 32 x 512 windows, --batch"
-	for a in base lmin256 lmin512; do
+	for a in base best; do
+		[ "$a" = best ] && [ -z "$BEST_H" ] && continue
 		# shellcheck disable=SC2046
 		env $(arm_env "$a") "$PPLB" "$MF" "$QK/wiki.test.raw" -c 512 --prefix 257 \
 			--windows 32 --batch > "p-$a.txt" 2>&1
