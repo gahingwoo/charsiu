@@ -12,6 +12,8 @@
 #   charsiu-get --check FILE          just gate a local file
 #   charsiu-get --wizard              pick one; this board's best come first
 #   charsiu-get --verify              HEAD every zoo file, download nothing
+#   charsiu-get mobilenet-v1          a picture classifier for `charsiu vision`,
+#                                     with the runtime it needs
 #
 # WHY THIS IS NOT "curl the file and be done".
 #
@@ -811,11 +813,165 @@ say_how() {
 }
 
 # ---------------------------------------------------------------------------
+# PICTURES: the classifiers `charsiu vision` runs, and the runtime they need.
+#
+# These are not gguf files and charsiu_check has nothing to say about them;
+# what stands in for the gate is a sha256 pinned here for every file, so a
+# file is kept only if it is byte for byte the one that was tested.
+#
+#   name | archive URL | member | sha256 of the member | sha256 of the archive | MiB | note
+#
+# THE ARCHIVE IS TENSORFLOW'S OWN, not a copy: the model inside it is the
+# file Mesa's Teflon was brought up with on all three SoCs, and nobody has to
+# trust a mirror. The cost is the download: the archive also holds the
+# training checkpoint, so 34 MiB comes down for a 4 MiB model, and only the
+# model is kept.
+# ---------------------------------------------------------------------------
+vision_zoo() {
+cat <<'VZOO'
+mobilenet-v1|https://storage.googleapis.com/download.tensorflow.org/models/mobilenet_v1_2018_08_02/mobilenet_v1_1.0_224_quant.tgz|./mobilenet_v1_1.0_224_quant.tflite|ecc3a67c47c5a609ec35f6a58a7d97532834e43df4cb7d3f1204a8164b7d20dd|d32432d28673a936b2d6281ab0600c71cf7226dfe4cdcef3012555f691744166|34|MobileNet V1 int8, 1000 ImageNet classes; on the NPU on all three SoCs
+mobilenet-v2|https://storage.googleapis.com/download.tensorflow.org/models/tflite_11_05_08/mobilenet_v2_1.0_224_quant.tgz|mobilenet_v2_1.0_224_quant.tflite|f08d447cde49b4e0446428aa921aff0a14ea589fa9c5817b31f83128e9a43c1d|d6a04d780f76f656c902413be432eb349ec4a458240e3739119eb44977f77a79|42|MobileNet V2 int8 (residual adds); what the NPU takes of it varies by SoC
+VZOO
+}
+
+# THE RUNTIME: TensorFlow Lite's C library, libdrm and Mesa's Teflon delegate
+# built for each SoC (tools/vision_runtime_build.sh says from which commits;
+# LICENSES travels with them). Fetched once, into the vision directory beside
+# the models directory, and only the delegate for this board's SoC.
+#
+#   file | sha256 | MiB | which SoC needs it (all, or one)
+VISION_URL="${CHARSIU_VISION_URL:-https://github.com/gahingwoo/charsiu/releases/download/vision-1}"
+vision_runtime() {
+cat <<'VRT'
+libtensorflowlite_c.so|7f7140e62209240c224a68ed5efca32a25a15b6b406faaa6513abac528bfffd7|5|all
+libdrm.so.2|efa8992c21c657acb37e3fa63653161b53a9d73a0828851c9b725fa5e35cadf3|1|all
+LICENSES|4f87a7c273e0fa16bc6e24cbdda91a47623de827213266eab0d91d57d75147cd|1|all
+libteflon-rk3588.so|8a0e6814af1a7de538b77df2fb382799ef8e429f9cafbc8ddf436b4039b6d66d|2|rk3588
+libteflon-rk3576.so|a2ca81ff00c726c60cecb83ee556f1ab4528465b8d6a25822eb068b0e311bb1d|4|rk3576
+libteflon-rk356x.so|818afe569f47353179b9456080e1506f3a975d5834da94c4c76d826360a9fc31|2|rk356x
+VRT
+}
+VISION_DIR="${CHARSIU_VISION_DIR:-$(dirname "$MODELS_DIR")/vision}"
+
+# vision_soc: rk3588, rk3576 or rk356x (one delegate serves the RK3566 and
+# the RK3568), or empty for a board with none of them.
+vision_soc() {
+	case "$SOC" in
+	rk3588|rk3576) echo "$SOC"; return ;;
+	rk3566|rk3568) echo rk356x; return ;;
+	esac
+	_vr="${CHARSIU_SOC_ROOT:-}/proc/device-tree/compatible"
+	[ -r "$_vr" ] && tr '\0' '\n' < "$_vr" | grep -qx 'rockchip,rk356[68]' && echo rk356x
+	return 0
+}
+
+sha_of() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
+
+# vision_fetch URL OUT SHA MiB: OUT, from URL, kept only if its sha256 is SHA.
+vision_fetch() {
+	if [ -f "$2" ] && [ "$(sha_of "$2")" = "$3" ]; then return 0; fi
+	part="$2.part"; want_mb=$4
+	take_lock "$2.lock" "$(basename "$2")"
+	trap interrupted INT TERM HUP
+	get_url "$1" "$part" || { trap - INT TERM HUP; warn "the download of $1 did not finish; the same command resumes it"; return 1; }
+	trap - INT TERM HUP
+	_vs=$(sha_of "$part")
+	if [ "$_vs" != "$3" ]; then
+		rm -f "$part"
+		warn "$(basename "$2") is not the file charsiu was tested with (sha256 $_vs, expected $3); deleted"
+		return 1
+	fi
+	mv "$part" "$2"
+	return 0
+}
+
+# pull_vision ROW: the model out of its archive, then whatever of the runtime
+# this board does not have yet.
+pull_vision() {
+	IFS='|' read -r _vn _vurl _vmem _vsha _vasha _vmb _vnote <<VROW
+$1
+VROW
+	_vfile=$(basename "$_vmem")
+	_vsoc=$(vision_soc)
+	mkdir -p "$MODELS_DIR" "$VISION_DIR" || die "cannot create $MODELS_DIR or $VISION_DIR"
+	_rt_mb=0; _rt_list=""
+	while IFS='|' read -r _rf _rs _rm _rw; do
+		[ -n "$_rf" ] || continue
+		[ "$_rw" = all ] || [ "$_rw" = "$_vsoc" ] || continue
+		[ -f "$VISION_DIR/$_rf" ] && [ "$(sha_of "$VISION_DIR/$_rf")" = "$_rs" ] && continue
+		_rt_mb=$((_rt_mb + _rm)); _rt_list="$_rt_list $_rf"
+	done <<VRTEOF
+$(vision_runtime)
+VRTEOF
+	if [ -f "$MODELS_DIR/$_vfile" ] && [ "$(sha_of "$MODELS_DIR/$_vfile")" = "$_vsha" ]; then
+		say "already here: $MODELS_DIR/$_vfile"
+	else
+		say "$_vn: $_vmb MB from TensorFlow (the model with its training files; only the model is kept)"
+	fi
+	if [ -n "$_rt_list" ]; then
+		case "$_vsoc" in
+		rk356x) _vw="for the NPU of this RK3566/RK3568" ;;
+		rk3*)   _vw="for the NPU of this $(echo "$_vsoc" | tr a-z A-Z)" ;;
+		*)      _vw="for the CPU (no NPU here that it knows)" ;;
+		esac
+		say "and the vision runtime $_vw: $_rt_mb MB from $VISION_URL"
+	fi
+	if ! [ -f "$MODELS_DIR/$_vfile" ] || [ "$(sha_of "$MODELS_DIR/$_vfile")" != "$_vsha" ]; then
+		_va="$MODELS_DIR/.$_vn.tgz"
+		vision_fetch "$_vurl" "$_va" "$_vasha" "$_vmb" || return 1
+		tar -xzf "$_va" -O "$_vmem" > "$MODELS_DIR/$_vfile.part" 2>/dev/null \
+			|| { rm -f "$MODELS_DIR/$_vfile.part"; die "$_vmem is not in $_va"; }
+		if [ "$(sha_of "$MODELS_DIR/$_vfile.part")" != "$_vsha" ]; then
+			rm -f "$MODELS_DIR/$_vfile.part" "$_va"
+			die "$_vfile from the archive is not the tested file; deleted"
+		fi
+		mv "$MODELS_DIR/$_vfile.part" "$MODELS_DIR/$_vfile"
+		rm -f "$_va"
+		say "the model: $MODELS_DIR/$_vfile"
+	fi
+	for _rf in $_rt_list; do
+		_row=$(vision_runtime | grep "^$_rf|")
+		_rs=$(echo "$_row" | cut -d'|' -f2); _rm=$(echo "$_row" | cut -d'|' -f3)
+		vision_fetch "$VISION_URL/$_rf" "$VISION_DIR/$_rf" "$_rs" "$_rm" || return 1
+	done
+	[ -n "$_rt_list" ] && say "the runtime: $VISION_DIR (licences in $VISION_DIR/LICENSES)"
+	echo
+	echo "  To ask what is in a picture:"
+	echo "    charsiu vision photo.jpg${_vn:+ --model $_vn}" | sed 's/ --model mobilenet-v1$//'
+	return 0
+}
+
+list_vision() {
+	printf '\n%sPictures, for charsiu vision%s   (model into %s, runtime into %s)\n' \
+		"$C_G" "$C_0" "$MODELS_DIR" "$VISION_DIR"
+	vision_zoo | while IFS='|' read -r n url mem sha asha mb note; do
+		tag=""
+		[ -f "$MODELS_DIR/$(basename "$mem")" ] && tag=" ${C_G}[have]${C_0}"
+		printf '  %-22s %7s  %s%s\n' "$n" "$(mb_human "$mb")" "$note" "$tag"
+	done
+}
+
+verify_vision() {
+	_vb=0
+	for _u in $(vision_zoo | cut -d'|' -f2) \
+		  $(vision_runtime | cut -d'|' -f1 | sed "s|^|$VISION_URL/|"); do
+		_h=$(remote_head "$_u"); _st=${_h%% *}
+		if [ "$_st" = 200 ]; then printf '  ok   %s\n' "$_u"
+		else printf '  %sFAIL%s %s  HTTP %s\n' "$C_R" "$C_0" "$_u" "${_st:-no answer}"; _vb=1; fi
+	done
+	return $_vb
+}
+
+# ---------------------------------------------------------------------------
 case "${1:-}" in
-""|--list|list) list_zoo; exit 0 ;;
+""|--list|list) list_zoo; list_vision; echo; exit 0 ;;
 --wizard)       wizard; exit $? ;;
---verify)       verify_zoo; exit $? ;;
--h|--help)      sed -n '4,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+--verify)       _vz=0; verify_zoo || _vz=1; verify_vision || _vz=1; exit $_vz ;;
+-h|--help)      sed -n '4,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+--vision-file)  # NAME -> the .tflite file it stands for (charsiu-vision asks)
+	_vf=$(vision_zoo | grep "^${2:-}|" | cut -d'|' -f3)
+	[ -n "$_vf" ] || exit 1
+	basename "$_vf"; exit 0 ;;
 --check)
 	[ $# -ge 2 ] || die "--check needs a file"
 	CK=$(find_check); [ -z "$CK" ] && die "charsiu_check not found"
@@ -823,6 +979,13 @@ case "${1:-}" in
 esac
 
 ARG="$1"
+
+# a picture model?
+vrow=$(vision_zoo | grep "^$ARG|" || true)
+if [ -n "$vrow" ]; then
+	pull_vision "$vrow"
+	exit $?
+fi
 
 # a zoo name?
 row=$(zoo | grep "^$ARG|" || true)

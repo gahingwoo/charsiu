@@ -59,6 +59,7 @@ then. An install from the installer switches with `charsiu update release`,
 | `charsiu serve [--port N]` | an OpenAI and Anthropic compatible endpoint |
 | `charsiu_whisper MODEL --transcribe --audio clip.wav` | speech to text |
 | `charsiu_clip MODEL --image FILE --text "a cat" "a dog"` | match a picture to captions |
+| `charsiu vision FILE [--cpu] [--top N]` | name what is in a picture (MobileNet, 1000 classes) |
 
 | Switch | Effect |
 |---|---|
@@ -96,6 +97,21 @@ chat turn it gives 0-7% (r477, below).
 It loads llama, qwen2, qwen3, gemma3, gemma4 and phi3 gguf files (smollm3 loads
 but has never been run), llama.cpp `mmproj` files for vision and whisper.cpp
 files for speech.
+
+## Image classification (`charsiu vision`)
+
+`charsiu pull mobilenet-v1` fetches MobileNet V1 (TensorFlow's int8 model, from
+its own archive) and the runtime: TensorFlow Lite's C library and Mesa's Teflon
+delegate built for this SoC (RK3588: upstream Mesa; RK3576 and RK3566/RK3568:
+branches of it), each file checked against a sha256 in `scripts/charsiu-get`.
+`charsiu vision photo.jpg` prints the top five classes and one line saying
+whether it ran on the NPU, how long a picture took, and, when it was the CPU,
+why; `--details` adds the libraries, how many operations the NPU took and what
+the libraries printed. With no NPU (or `--cpu`) TensorFlow Lite runs it on the
+CPU with XNNPACK. `tools/vision_board.sh` puts the NPU against the CPU on one
+picture; `tools/vision_runtime_build.sh` rebuilds the runtime from the commits
+it names. Mesa and libdrm are MIT, TensorFlow Lite is Apache-2.0; the runtime
+carries their licences in `LICENSES`.
 
 ## RK3576 against the vendor
 

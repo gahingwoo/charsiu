@@ -1,0 +1,118 @@
+#!/bin/sh
+# Copyright (c) 2026 Jiaxing Hu <gahing@gahingwoo.com>
+# SPDX-License-Identifier: GPL-2.0
+#
+# charsiu vision: what is in a picture, from an image classifier.
+#
+#   charsiu vision IMAGE [--model NAME|FILE] [--top N] [--cpu] [--details]
+#
+# The classifier is a MobileNet run by TensorFlow Lite, with Mesa's Teflon
+# delegate putting it on the NPU (RK3588, RK3576, RK3566/RK3568) and the CPU
+# taking it when there is no NPU to be had; charsiu_classify does the work and
+# says which it was. This finds the model, the labels and the program, and
+# never downloads anything: `charsiu pull mobilenet-v1` does that, and the
+# message below says so.
+#
+# NOT A CONVERSATION. `charsiu --image FILE "..."` asks a language model that
+# sees about a picture, in words; this names the picture's class out of 1000,
+# in milliseconds, on boards that cannot hold a model that sees.
+set -eu
+CHARSIU_HERE=$(dirname "$0")
+for _l in ${CHARSIU_LIB:+"$CHARSIU_LIB/charsiu-lib.sh"} \
+	  "$CHARSIU_HERE/charsiu-lib.sh" \
+	  "$CHARSIU_HERE/../scripts/charsiu-lib.sh" \
+	  "$CHARSIU_HERE/../../opt/charsiu/charsiu-lib.sh" \
+	  /opt/charsiu/charsiu-lib.sh; do
+	[ -r "$_l" ] && { . "$_l"; break; }
+done
+command -v ini_get >/dev/null 2>&1 \
+	|| { echo "$(basename "$0"): charsiu-lib.sh not found" >&2; exit 1; }
+
+usage() {
+cat <<USAGE
+charsiu vision IMAGE [options]     what is in a picture (JPEG, PNG, BMP, GIF)
+
+  --model NAME|FILE   mobilenet-v1 (the default) or mobilenet-v2, or a .tflite
+  --top N             how many answers (default 5)
+  --cpu               the CPU even when the NPU is there
+  --details           the technical lines: libraries, operations on the NPU,
+                      first-run time, what the libraries printed
+
+  The model and the runtime come with:  charsiu pull mobilenet-v1
+  A picture to try:  charsiu vision $(sample_picture || echo photo.jpg)
+USAGE
+}
+
+# vision_dirs: where the labels and a sample picture are, user first; the
+# last two are a staged install and a source tree.
+vision_dirs() {
+	for _d in "${CHARSIU_VISION_RUNTIME:-}" "$CHARSIU_HOME/vision" /opt/charsiu/vision \
+		  "$CHARSIU_HERE/../../opt/charsiu/vision" "$CHARSIU_HERE/../third_party/vision"; do
+		[ -n "$_d" ] && [ -d "$_d" ] && echo "$_d"
+	done
+	return 0
+}
+vision_file() {
+	vision_dirs | while IFS= read -r _d; do
+		[ -f "$_d/$1" ] && { echo "$_d/$1"; break; }
+	done
+	return 0
+}
+sample_picture() {
+	_s=$(vision_file grace_hopper.jpg)
+	[ -n "$_s" ] && echo "$_s"
+}
+
+# model_file NAME: the file a zoo name stands for, from the one table, in
+# charsiu-get; anything else is taken as a file name.
+model_file() {
+	_g=$(find_bin charsiu-get)
+	_f=""
+	[ -n "$_g" ] && _f=$("$_g" --vision-file "$1" 2>/dev/null || true)
+	echo "${_f:-$1}"
+}
+
+# IMAGE and --model are this script's; everything else goes through
+IMAGE=""; MODEL=""
+n=$#; i=0
+while [ $i -lt $n ]; do
+	a=$1; shift; i=$((i + 1))
+	case "$a" in
+	-h|--help) usage; exit 0 ;;
+	--model|--top|--runs|--threads|--runtime|--dump-input)
+		[ $i -lt $n ] || { echo "charsiu vision: $a needs a value" >&2; exit 2; }
+		v=$1; shift; i=$((i + 1))
+		if [ "$a" = --model ]; then MODEL=$v; else set -- "$@" "$a" "$v"; fi ;;
+	-*) set -- "$@" "$a" ;;
+	*)  if [ -z "$IMAGE" ]; then IMAGE=$a; else set -- "$@" "$a"; fi ;;
+	esac
+done
+[ -n "$IMAGE" ] || { usage >&2; exit 2; }
+[ -f "$IMAGE" ] || { echo "charsiu: no such picture: $IMAGE" >&2; exit 2; }
+
+CLS=$(need_bin charsiu_classify) || exit
+
+: "${MODEL:=mobilenet-v1}"
+want=$(model_file "$MODEL")
+case "$want" in
+*/*) path=$want; [ -f "$path" ] || path="" ;;
+*)   path=$(resolve_model "$want") ;;
+esac
+if [ -z "$path" ]; then
+	case "$MODEL" in
+	mobilenet-v1|mobilenet-v2)
+		echo "charsiu: $MODEL is not here yet. To fetch it and the runtime it needs:" >&2
+		echo "  charsiu pull $MODEL" >&2 ;;
+	*)	echo "charsiu: no model called $MODEL (try mobilenet-v1, or a .tflite file)" >&2 ;;
+	esac
+	exit 1
+fi
+
+# the labels: beside the model (its own), else the ImageNet ones
+labels=""
+for _c in "${path%.tflite}.labels" "${path%.tflite}.txt"; do
+	[ -f "$_c" ] && { labels=$_c; break; }
+done
+[ -n "$labels" ] || labels=$(vision_file imagenet_1001.labels)
+
+exec "$CLS" "$path" "$IMAGE" ${labels:+--labels "$labels"} "$@"
