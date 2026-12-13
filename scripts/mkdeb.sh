@@ -87,6 +87,12 @@ else
 	CHIPS="RK3576 NPU"
 	KNEED="a kernel with RK3576 NPU support (Armbian's edge kernel carries\n the series)"
 fi
+# the RK3566/RK3568 the same way, and its kernel need said with it: the rocket
+# fixes it needs are on one fork branch, in no distribution's kernel
+if [ -f src/npu356x.c ] && [ -f src/npu3588.c ]; then
+	CHIPS="RK3576, RK3588 and RK3566/RK3568 NPUs"
+	KNEED="$KNEED;\n the RK3566/RK3568 NPU needs rocket fixes that are not upstream\n (github.com/gahingwoo/build, branch rk356x-npu-1m), and runs on the\n CPU without them"
+fi
 cat > "$PKG/DEBIAN/control" <<EOF
 Package: charsiu
 Version: $VER

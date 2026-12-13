@@ -184,6 +184,11 @@ if [ "$(charsiu_soc)" = rk3588 ] && [ ! -f "$SRC/src/npu3588.c" ]; then
 	echo "  note: this $CHANNEL tree has no RK3588 NPU path, so charsiu will run on" >&2
 	echo "  the CPU on this board; charsiu update dev has it" >&2
 fi
+# the same for the RK3566/RK3568, whose prompt backend is src/npu356x.c
+if [ "$(charsiu_soc)" = rk356x ] && [ ! -f "$SRC/src/npu356x.c" ]; then
+	echo "  note: this $CHANNEL tree has no RK3566/RK3568 NPU path, so charsiu will" >&2
+	echo "  run on the CPU on this board; charsiu update dev has it" >&2
+fi
 if [ -n "$was" ] && [ "$was" = "$now" ]; then
 	echo "  already up to date ($now)"
 else

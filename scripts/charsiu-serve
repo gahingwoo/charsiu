@@ -67,7 +67,13 @@ E=""
 INHERITED=""
 # See env_default in charsiu-lib.sh: the config file is the default and an
 # exported CHARSIU_* is the override.
+# the RK3566/RK3568 takes CHARSIU_NPU alone: see charsiu-runner
 case "$NPU" in
+yes|1|true|on) if [ "$(charsiu_soc)" = rk356x ]; then NPU=rk356x; fi ;;
+esac
+case "$NPU" in
+rk356x)
+	env_default CHARSIU_NPU 1 ;;
 yes|1|true|on)
 	env_default CHARSIU_NPU 1
 	env_default CHARSIU_NPU_QUANT 1

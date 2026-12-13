@@ -2,14 +2,17 @@
 # Copyright (c) 2026 Jiaxing Hu <gahing@gahingwoo.com>
 # SPDX-License-Identifier: GPL-2.0
 #
-# charsiu-doctor against a made-up RK3576 and RK3588 (CHARSIU_SOC_ROOT), so
+# charsiu-doctor against a made-up RK3576, RK3588, RK3566 and RK3568
+# (CHARSIU_SOC_ROOT), so
 # every check that reads /sys, /proc or /dev is exercised on the desk, and a
 # check that stops looking fails here instead of reporting a board healthy.
 #
 # Asserts the line each state should produce, both ways where it can: the
 # DVFS min_freq the render group cannot write, then can; the NPU IRQ on the
 # wrong cluster for each SoC; ondemand at the kernel's defaults; a CPU capped
-# below its maximum; a zone near its passive trip.
+# below its maximum; a zone near its passive trip. The RK356x: one core, the
+# prompt-only NPU, its devfreq left to the governor, a mainline rocket that
+# does not know the chip.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 DOC="$HERE/../scripts/charsiu-doctor"
@@ -31,8 +34,16 @@ mk() {
 	case "$soc" in
 	rk3576) cores="27700000.npu 27708000.npu"; lo=2016000; hi=2208000 ;;
 	rk3588) cores="fdab0000.npu fdac0000.npu fdad0000.npu"; lo=1800000; hi=2256000 ;;
+	# one cluster of four A55s: lo = hi, and only cpu0-3 are written below
+	rk3566) cores="fde40000.npu"; lo=1800000; hi=1800000 ;;
+	rk3568) cores="fde40000.npu"; lo=1992000; hi=1992000 ;;
 	esac
-	printf 'rockchip,%s-rknn-core\0' "$soc" > "$T/compat"
+	case "$soc" in
+	rk356*) printf 'rockchip,rk3568-rknn-core\0' > "$T/compat"
+		mkdir -p "$r/proc/device-tree"
+		printf 'lckfb,tspi\0rockchip,%s\0' "$soc" > "$r/proc/device-tree/compatible" ;;
+	*)	printf 'rockchip,%s-rknn-core\0' "$soc" > "$T/compat" ;;
+	esac
 	irq=100
 	: > "$T/int"
 	for c in $cores; do
@@ -46,16 +57,19 @@ mk() {
 	mkdir -p "$r/proc"; cp "$T/int" "$r/proc/interrupts"
 	mkdir -p "$r/dev/accel"; : > "$r/dev/accel/accel0"
 	: > "$r/dev/cpu_dma_latency"; chmod 000 "$r/dev/cpu_dma_latency"
-	for i in 0 1 2 3 4 5 6 7; do
+	ncpu="0 1 2 3 4 5 6 7"; case "$soc" in rk356*) ncpu="0 1 2 3" ;; esac
+	for i in $ncpu; do
 		f=$lo; [ $i -ge 4 ] && f=$hi
 		w "$r/sys/devices/system/cpu/cpu$i/cpufreq/cpuinfo_max_freq" $f
 	done
 	P="$r/sys/devices/system/cpu/cpufreq"
 	w "$P/policy0/scaling_governor" performance
 	w "$P/policy0/cpuinfo_max_freq" $lo; w "$P/policy0/scaling_max_freq" $lo
+	case "$soc" in rk356*) ;; *)
 	w "$P/policy4/scaling_governor" ondemand
 	w "$P/policy4/ondemand/up_threshold" 95
-	w "$P/policy4/cpuinfo_max_freq" $hi; w "$P/policy4/scaling_max_freq" 1416000
+	w "$P/policy4/cpuinfo_max_freq" $hi; w "$P/policy4/scaling_max_freq" 1416000 ;;
+	esac
 	Z="$r/sys/class/thermal/thermal_zone0"
 	w "$Z/type" bigcore0-thermal; w "$Z/temp" 83000
 	w "$Z/trip_point_0_type" passive; w "$Z/trip_point_0_temp" 85000
@@ -67,6 +81,13 @@ mk() {
 		w "$D/available_frequencies" "300000000 600000000 1000000000"
 		chmod 444 "$D/min_freq"
 	fi
+	# the OPP overlay's 200-700 MHz, at the governor's choice
+	case "$soc" in rk356*)
+		D="$r/sys/class/devfreq/fde40000.npu"
+		w "$D/governor" simple_ondemand
+		w "$D/max_freq" 700000000; w "$D/min_freq" 200000000
+		w "$D/available_frequencies" "200000000 300000000 400000000 600000000 700000000" ;;
+	esac
 }
 
 run() { CHARSIU_SOC_ROOT=$1 CHARSIU_CONFIG="$T/none.ini" CHARSIU_ACCEL_DEV= \
@@ -177,10 +198,68 @@ o=$(run "$r")
 has "$o" "sudo modprobe rocket" rk3576-rocket-unloaded
 hasnt "$o" "has no RK3576 support" rk3576-rocket-unloaded
 
+# --- RK3566 and RK3568 ------------------------------------------------------
+for soc in rk3566 rk3568; do
+	SN=$(echo "$soc" | tr a-z A-Z)
+	mk "$T/$soc" "$soc"
+	o=$(run "$T/$soc")
+	has "$o" "the SoC is an $SN: one NPU core runs the prompt in fp16, decode stays on the CPU" "$soc"
+	has "$o" "the NPU core is bound (fde40000.npu)" "$soc"
+	has "$o" "charsiu leaves this clock to the governor on an $SN" "$soc"
+	has "$o" "echo 700000000 | sudo tee $T/$soc/sys/class/devfreq/fde40000.npu/min_freq" "$soc"
+	has "$o" "one CPU cluster" "$soc"
+	# no RK3588/RK3576 advice: the clock hold, cpu_dma_latency, the IRQs
+	# and the min_freq rule are not this backend's
+	hasnt "$o" "cannot write the NPU's min_freq" "$soc"
+	hasnt "$o" "cpu_dma_latency" "$soc"
+	hasnt "$o" "NPU interrupts" "$soc"
+	hasnt "$o" "not an RK3576" "$soc"
+	# the int32 output this chip lacks is the backend's business, not a user's
+	hasnt "$o" "int32" "$soc"
+	# held at max by hand: said as that, with no command
+	w "$T/$soc/sys/class/devfreq/fde40000.npu/min_freq" 700000000
+	o=$(run "$T/$soc")
+	has "$o" "NPU DVFS is present and held at its maximum, 700 MHz" "$soc-held"
+	hasnt "$o" "sudo tee $T/$soc/sys/class/devfreq" "$soc-held"
+	# no OPP overlay
+	rm -rf "$T/$soc/sys/class/devfreq"
+	o=$(run "$T/$soc")
+	has "$o" "the NPU has no devfreq here" "$soc-noopp"
+	# no rocket core bound: the chip is still told by the machine's compatible
+	rm -rf "$T/$soc/sys/bus/platform/drivers/rocket"
+	rm -rf "$T/$soc/sys/bus/platform/devices/fde40000.npu/driver"
+	o=$(run "$T/$soc")
+	has "$o" "the SoC is an $SN" "$soc-unbound"
+	has "$o" "fde40000.npu exists but has no driver bound" "$soc-unbound"
+	has "$o" "no NPU core is bound to rocket" "$soc-unbound"
+done
+
+# --- RK3566, a stock kernel -------------------------------------------------
+# mainline rocket has no rk3568-rknn-core, so no /dev/accel, and the fix is
+# the fork branch, not a modprobe and not charsiu-install.sh --kernel
+r="$T/66k"; kr=$(uname -r)
+mkdir -p "$r/proc/device-tree"
+printf 'lckfb,tspi\0rockchip,rk3566\0' > "$r/proc/device-tree/compatible"
+w "$r/lib/modules/$kr/modules.dep" "kernel/drivers/accel/rocket/rocket.ko:"
+w "$r/lib/modules/$kr/modules.alias" "alias of:N*T*Crockchip,rk3588-rknn-coreC* rocket"
+o=$(run "$r")
+has "$o" "the SoC is an RK3566" rk3566-stock
+has "$o" "has no RK3566/RK3568 support (mainline has none)" rk3566-stock
+has "$o" "rk356x-npu-1m branch of github.com/gahingwoo/build" rk3566-stock
+hasnt "$o" "sudo modprobe rocket" rk3566-stock
+hasnt "$o" "charsiu-install.sh --kernel" rk3566-stock
+hasnt "$o" "charsiu-install.sh offers one" rk3566-stock
+hasnt "$o" "NPU DVFS" rk3566-stock
+# a rocket that knows the chip (the fork's), not loaded: one modprobe
+printf 'alias of:N*T*Crockchip,rk3568-rknn-coreC* rocket\n' >> "$r/lib/modules/$kr/modules.alias"
+o=$(run "$r")
+has "$o" "sudo modprobe rocket" rk3566-rocket-unloaded
+hasnt "$o" "has no RK3566/RK3568 support" rk3566-rocket-unloaded
+
 # --- -q hides a fix whose line it hid --------------------------------------
 o=$(CHARSIU_SOC_ROOT="$T/76" CHARSIU_CONFIG="$T/none.ini" ${DOCSH:-sh} "$DOC" -q 2>&1 || true)
 hasnt "$o" "[INFO]" quiet
 hasnt "$o" "echo 0 | sudo tee" quiet
 
-[ "$FAIL" = 0 ] && echo "doctor_fake_root: ok (RK3576 and RK3588 fake roots)"
+[ "$FAIL" = 0 ] && echo "doctor_fake_root: ok (RK3576, RK3588, RK3566 and RK3568 fake roots)"
 exit "$FAIL"

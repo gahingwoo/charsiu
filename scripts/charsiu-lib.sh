@@ -296,23 +296,48 @@ mb_human() {
 # Appends to the caller's $E, and names what it skipped in $INHERITED.
 # The SoC, as src/device.c's charsiu_soc_detect reads it: the compatible of a
 # core bound to rocket, else the machine's; CHARSIU_SOC overrides and
-# CHARSIU_SOC_ROOT is the test hook. Prints rk3576, rk3588, other or nothing.
+# CHARSIU_SOC_ROOT is the test hook. Prints rk3576, rk3588, rk356x, other or
+# nothing. The RK3566 and the RK3568 are one NPU (one core, the compatible
+# rockchip,rk3568-rknn-core on both) and one backend, so one name.
 charsiu_soc() {
 	if [ -n "${CHARSIU_SOC:-}" ]; then echo "$CHARSIU_SOC"; return; fi
 	_r="${CHARSIU_SOC_ROOT:-}"
 	for _c in "$_r"/sys/bus/platform/drivers/rocket/*/of_node/compatible; do
 		[ -r "$_c" ] || continue
 		_s=$(tr '\0' '\n' < "$_c" | sed -n 's/^rockchip,\(rk35[0-9]*\)-rknn-core$/\1/p' | head -1)
-		echo "${_s:-other}"; return
+		case "$_s" in rk3576|rk3588) ;; rk3566|rk3568) _s=rk356x ;; *) _s=other ;; esac
+		echo "$_s"; return
 	done
 	[ -r "$_r/proc/device-tree/compatible" ] || return 0
 	for _e in $(tr '\0' ' ' < "$_r/proc/device-tree/compatible"); do
 		case "$_e" in
 		rockchip,rk3576) echo rk3576; return ;;
 		rockchip,rk3588|rockchip,rk3588s) echo rk3588; return ;;
+		rockchip,rk3566|rockchip,rk3568) echo rk356x; return ;;
 		esac
 	done
 	echo other
+}
+
+# charsiu_soc_label [SOC]: the chip as a person names it. rk356x is told apart
+# by the machine's compatible (RK3566 or RK3568); with no device tree to read
+# (CHARSIU_SOC=rk356x on the desk) it is both names. Empty for anything else.
+charsiu_soc_label() {
+	case "${1-$(charsiu_soc)}" in
+	rk3576) echo RK3576 ;;
+	rk3588) echo RK3588 ;;
+	rk356x)
+		_l=
+		if [ -r "${CHARSIU_SOC_ROOT:-}/proc/device-tree/compatible" ]; then
+			for _e in $(tr '\0' ' ' < "${CHARSIU_SOC_ROOT:-}/proc/device-tree/compatible"); do
+				case "$_e" in
+				rockchip,rk3566) _l=RK3566; break ;;
+				rockchip,rk3568) _l=RK3568; break ;;
+				esac
+			done
+		fi
+		echo "${_l:-RK3566/RK3568}" ;;
+	esac
 }
 
 # small_q4_rk3576 MODEL [SOC]: true when MODEL is a Q4_0 file of a model under

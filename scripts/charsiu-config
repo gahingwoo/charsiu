@@ -203,7 +203,8 @@ npu_state() {
 soc_label() {
 	case "$(charsiu_soc)" in
 	rk3576) echo RK3576 ;; rk3588) echo RK3588 ;;
-	*) echo "not an RK3576 or RK3588" ;;
+	rk356x) charsiu_soc_label rk356x ;;
+	*) echo "not an RK3576, RK3588, RK3566 or RK3568" ;;
 	esac
 }
 board_line() {
@@ -213,7 +214,8 @@ board_line() {
 }
 runs_on() {
 	case "$(npu_state)" in
-	ready)   echo "the NPU" ;;
+	ready)   if [ "$(charsiu_soc)" = rk356x ]; then echo "the NPU for the prompt, the CPU for decode"
+		 else echo "the NPU"; fi ;;
 	noperm)  echo "the CPU: this user cannot open the NPU (see Doctor)" ;;
 	missing) echo "the CPU: no NPU driver on this system (see Doctor)" ;;
 	off)     echo "the CPU: the NPU is switched off in Settings" ;;
