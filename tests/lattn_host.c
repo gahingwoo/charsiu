@@ -31,7 +31,13 @@
  *   - QK 3 against QK 1 at large scores (q . k / sqrt(hd) spanning ~30): the
  *     split's worst error must be at most half the plain one's, or it is not
  *     doing anything;
- *   - gqa 4 (32 query heads over 8), two slabs a group.
+ *   - gqa 4 (32 query heads over 8), two slabs a group;
+ *   - the DECODE path (npu3588_dattn_begin/_mid/_end): one row at positions
+ *     walking through three key blocks after a prompt chunk, kv heads
+ *     [g0, g1) only, gqa 2 (rows padded to four) and 4 (four rows, none
+ *     padded), QK 1 and 3, 1 to 3 cores. The heads outside [g0, g1) must not
+ *     be written, and the answer must miss the reference of the window one
+ *     position shorter.
  */
 #define _POSIX_C_SOURCE 200809L
 #include <math.h>
@@ -219,6 +225,115 @@ static void walk(const char *cores, const char *qk, double tol, unsigned nh,
 	free(c.v);
 }
 
+
+/* one decode row at pos0 through kv heads [g0, g1) */
+static void dec(struct npu3588 *r, struct cache *c, unsigned l, int pos0, unsigned g0,
+		unsigned g1, double tol, const char *what)
+{
+	unsigned nh = c->nh, gqa = nh / NKV;
+	size_t cells = (size_t)nh * HD;
+	float *q = malloc(cells * sizeof(float)), *out = malloc(cells * sizeof(float));
+	double *ref = malloc(cells * sizeof(double)), *off = malloc(cells * sizeof(double));
+	struct npu3588_attn_job a = {
+		.m = 1, .n_head = nh, .nkv = NKV, .hd = HD, .pos0 = pos0,
+		.scale = 1.0f / sqrtf((float)HD), .qstride = (size_t)nh * HD,
+		.k = c->k + (size_t)l * CTX * NKV * HD, .v = c->v + (size_t)l * CTX * NKV * HD,
+		.kvt = NKV * HD, .kvh = HD, .ostride = (size_t)nh * HD,
+	};
+	double worst = 0, big = 0, woff = 0;
+	size_t distinct = 0, n = 0, touched = 0;
+	int ok;
+
+	for (size_t i = 0; i < cells; i++) {
+		q[i] = urand();
+		out[i] = 12345.0f;
+	}
+	a.q = q;
+	a.out = out;
+	if (npu3588_dattn_begin(r, &a, l, NL, CTX, g0, g1) || npu3588_dattn_mid(r) ||
+	    npu3588_dattn_end(r)) {
+		printf("  %-34s l%u pos0=%4d kv %u..%u: REFUSED or FAILED  FAIL\n", what, l, pos0, g0, g1);
+		fails++;
+		free(q); free(out); free(ref); free(off);
+		return;
+	}
+	reference(c, l, q, 1, pos0, 0, ref);
+	reference(c, l, q, 1, pos0 - 1, 0, off);
+	for (size_t i = 0; i < cells; i++) {
+		unsigned g = (unsigned)(i / HD) / gqa;
+
+		if (g < g0 || g >= g1) {
+			touched += out[i] != 12345.0f;
+			continue;
+		}
+		double d = fabs((double)out[i] - ref[i]), e = fabs((double)out[i] - off[i]);
+
+		if (d > worst)
+			worst = d;
+		if (e > woff)
+			woff = e;
+		if (fabs(ref[i]) > big)
+			big = fabs(ref[i]);
+		if (n++ && out[i] != out[i - 1])
+			distinct++;
+	}
+	ok = big > 0 && worst / big <= tol && woff / big > tol && distinct > n / 2 && !touched;
+	printf("  %-34s l%u pos0=%4d kv %u..%u: worst %.2e (%.2e), one shorter %.2e, %zu foreign "
+	       "written  %s\n", what, l, pos0, g0, g1, worst, big > 0 ? worst / big : 0,
+	       big > 0 ? woff / big : 0, touched, ok ? "PASS" : "FAIL");
+	if (!ok)
+		fails++;
+	free(q); free(out); free(ref); free(off);
+}
+
+static void dec_walk(const char *cores, const char *qk, double tol, unsigned nh)
+{
+	struct cache c = { nh, calloc((size_t)NL * CTX * NKV * HD, sizeof(float)),
+			   calloc((size_t)NL * CTX * NKV * HD, sizeof(float)) };
+	struct npu3588 *r = fresh(cores, qk, "0");
+	struct npu3588_attn_job a = { .m = 128, .n_head = nh, .nkv = NKV, .hd = HD,
+				       .scale = 1.0f / sqrtf((float)HD), .qstride = (size_t)nh * HD,
+				       .kvt = NKV * HD, .kvh = HD, .ostride = (size_t)nh * HD };
+	const int pos[] = { 128, 129, 300, 511, 512, 513, 700, 1023, 1030, 1200 };
+	const unsigned split[][2] = { { 0, 4 }, { 0, 8 }, { 3, 8 }, { 0, 1 }, { 5, 6 } };
+	char what[64];
+	float *qq = calloc((size_t)128 * nh * HD, sizeof(float));
+	float *oo = calloc((size_t)128 * nh * HD, sizeof(float));
+
+	snprintf(what, sizeof(what), "decode cores %s QK %s heads %u", cores, qk, nh);
+	if (!r || !qq || !oo) {
+		printf("  %s: no backend or memory  FAIL\n", what);
+		fails++;
+		return;
+	}
+	/* a prompt chunk first, so decode continues a mirror the prompt arm left */
+	fill_rows(&c, 0, 0, 128, 1.0f);
+	a.k = c.k;
+	a.v = c.v;
+	a.q = qq;
+	a.out = oo;
+	if (npu3588_lattn(r, &a, 0, NL, CTX)) {
+		printf("  %s: the prompt chunk was refused  FAIL\n", what);
+		fails++;
+	}
+	for (unsigned i = 0; i < sizeof(pos) / sizeof(pos[0]); i++) {
+		/* the positions decode would have written since the last row */
+		int from = i ? pos[i - 1] + 1 : 128;
+
+		fill_rows(&c, 0, (unsigned)from, (unsigned)pos[i], 1.0f);
+		/* the new position's key three times larger: its weight is what
+		 * the window one shorter misses, by more than the tolerance */
+		fill_rows(&c, 0, (unsigned)pos[i], (unsigned)pos[i] + 1, 3.0f);
+		/* rows skipped here are mirrored on the next call from the mark */
+		dec(r, &c, 0, pos[i], split[i % 5][0], split[i % 5][1], tol, what);
+	}
+	npu3588_close(r);
+	free(qq);
+	free(oo);
+	free(c.k);
+	free(c.v);
+}
+
 int main(void)
 {
 	struct npu3588 *r;
@@ -234,6 +349,11 @@ int main(void)
 	walk("1", "3", 4e-3, 16, 5, 1);
 	walk("3", "1", 6e-3, 16, 9, 1);
 	walk("3", "3", 4e-3, 32, 5, 1);
+	dec_walk("3", "1", 2e-3, 32);
+	dec_walk("3", "3", 2e-3, 32);
+	dec_walk("2", "1", 2e-3, 16);
+	dec_walk("1", "3", 2e-3, 16);
+	dec_walk("3", "1", 2e-3, 16);
 
 	/* the mark caught up from below, then a truncate into a block */
 	{

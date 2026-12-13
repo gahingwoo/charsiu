@@ -102,6 +102,7 @@ static int attn_perhead(void)
 }
 
 static int kv_v_chan(void);
+static int dattn_fma_on(void);
 
 /*
  * CHARSIU_KV16: AN fp16 COPY OF THE KV CACHE FOR THE CPU ATTENTION OF DECODE
@@ -6810,6 +6811,7 @@ attn_axpy8_hg(float *const *os, const float *const *ps, unsigned G,
 	if (!cpu_plain() && hd % 8 == 0) {
 		uint32_t i;
 		unsigned q, g;
+		int fused = dattn_fma_on();
 
 		for (i = 0; i < hd; i += 8) {
 			float32x4_t xl[2], xh[2];
@@ -6823,9 +6825,15 @@ attn_axpy8_hg(float *const *os, const float *const *ps, unsigned G,
 
 				h8(v + q * vs + i, &vl, &vh);
 				for (g = 0; g < G; g++) {
-					float32x4_t t0 = vmulq_n_f32(vl, ps[g][q]);
-					float32x4_t t1 = vmulq_n_f32(vh, ps[g][q]);
+					float32x4_t t0, t1;
 
+					if (fused) {
+						xl[g] = vfmaq_n_f32(xl[g], vl, ps[g][q]);
+						xh[g] = vfmaq_n_f32(xh[g], vh, ps[g][q]);
+						continue;
+					}
+					t0 = vmulq_n_f32(vl, ps[g][q]);
+					t1 = vmulq_n_f32(vh, ps[g][q]);
 					__asm__("" : "+w"(t0), "+w"(t1));
 					xl[g] = vaddq_f32(xl[g], t0);
 					xh[g] = vaddq_f32(xh[g], t1);
@@ -6849,6 +6857,162 @@ attn_axpy8_hg(float *const *os, const float *const *ps, unsigned G,
 			attn_axpy8(os[g], ps[g], buf, hd, hd);
 	}
 }
+
+/*
+ * FOUR QUERIES OF ONE KV HEAD, THE HALVES WIDENED ONCE FOR ALL FOUR.
+ *
+ * A group of four (Qwen3-4B: 32 query heads on 8 kv heads) used to take the
+ * "more than one pair" road in attn_gqa_group: every block of halves widened
+ * into an L1 scratch, then two pairs running the float kernels on it. On the
+ * desk (tools/dattn_bench -L 36 -G 4) that made the half cache SLOWER than the
+ * float cache it halves at 3864 positions, and on the TaishanPi 4M the 4B's
+ * decode attention costs about 2.2x the 0.6B's per position and layer (r483
+ * against r503) for the same kv bytes: the work went up with the queries, so
+ * the scratch round trip, not the memory, was what it waited on.
+ *
+ * Here each eight halves are loaded and widened once into two registers that
+ * all four queries read. The scores go two positions at a time, because four
+ * queries by four positions by two lane accumulators is 32 registers, every
+ * one the machine has; two positions is 16 plus the K and q registers.
+ * Per (query, position) the arithmetic is attn_dot's exactly -- the same two
+ * accumulators split at i % 8 < 4, the same fused multiply-adds in ascending
+ * i, the same horizontal add -- so tests/dattn_exact.c holds it to the bit.
+ * The values keep eight outputs a query in registers over the block's eight
+ * positions, each product rounded and then added (the barrier is the asm: an
+ * asm result cannot be contracted into an fmla), in ascending t: attn_axpy8's
+ * arithmetic, attn_axpy's order. hd % 8 == 0 only; the caller checks.
+ *
+ * THE UNROLL PRAGMAS ARE LOAD BEARING. Without them GCC -O2 kept the
+ * accumulator arrays on the stack and the first version ran at half the speed
+ * of the road it replaces (desk, the same bench); with them every one is a
+ * register and it runs 1.4-1.7x faster than that road.
+ *
+ * CHARSIU_ATTN_QUAD=0 is the old road (pairs over the scratch), for an A/B.
+ */
+static int attn_quad_v = -1;    /* file scope: tools/dattn_bench flips it */
+
+static int attn_quad_on(void)
+{
+	if (attn_quad_v < 0)
+		attn_quad_v = charsiu_env_flag("CHARSIU_ATTN_QUAD", 1);
+	return attn_quad_v;
+}
+
+/*
+ * CHARSIU_DATTN_FMA=1 (NOT EXACT, default off): the grouped decode kernel's
+ * values over the half cache as one fused multiply-add a product, the decode
+ * twin of CHARSIU_ATTN_PV_FMA (which only the batched prompt's tiles take);
+ * both attn_axpy8_hq and the pair kernel attn_axpy8_hg (a group of one or two)
+ * take it, the scalar fallbacks do not. The outputs move by about an ulp of
+ * fp32; what it buys is one FP operation a product instead of two on the half
+ * of the kernel that is all FP issue.
+ */
+static int dattn_fma_v = -1;
+
+static int dattn_fma_on(void)
+{
+	if (dattn_fma_v < 0)
+		dattn_fma_v = charsiu_env_flag("CHARSIU_DATTN_FMA", 0);
+	return dattn_fma_v;
+}
+
+#if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
+static inline __attribute__((always_inline)) void
+attn_dot2_hq(const float *const *qs, const uint16_t *k0, size_t ks,
+	     uint32_t hd, float *const *os, unsigned r0)
+{
+	float32x4_t lo[4][2], hi[4][2];
+	uint32_t i;
+	unsigned g, r;
+
+	_Pragma("GCC unroll 4")
+	for (g = 0; g < 4; g++)
+		_Pragma("GCC unroll 2")
+		for (r = 0; r < 2; r++)
+			lo[g][r] = hi[g][r] = vdupq_n_f32(0.0f);
+	for (i = 0; i < hd; i += 8) {
+		float32x4_t ka, kah, kb, kbh;
+
+		h8(k0 + i, &ka, &kah);
+		h8(k0 + ks + i, &kb, &kbh);
+		_Pragma("GCC unroll 4")
+		for (g = 0; g < 4; g++) {
+			float32x4_t xl = vld1q_f32(qs[g] + i);
+			float32x4_t xh = vld1q_f32(qs[g] + i + 4);
+
+			lo[g][0] = vfmaq_f32(lo[g][0], xl, ka);
+			hi[g][0] = vfmaq_f32(hi[g][0], xh, kah);
+			lo[g][1] = vfmaq_f32(lo[g][1], xl, kb);
+			hi[g][1] = vfmaq_f32(hi[g][1], xh, kbh);
+		}
+	}
+	_Pragma("GCC unroll 4")
+	for (g = 0; g < 4; g++)
+		_Pragma("GCC unroll 2")
+		for (r = 0; r < 2; r++)
+			os[g][r0 + r] = vaddvq_f32(vaddq_f32(lo[g][r], hi[g][r]));
+}
+
+#define QPV_MUL(P, X, W, L)						\
+	__asm__("fmul %0.4s, %1.4s, %2.s[" #L "]" : "=w"(P) : "w"(X), "w"(W))
+#define QPV_FMA(O, X, W, L)						\
+	__asm__("fmla %0.4s, %1.4s, %2.s[" #L "]" : "+w"(O) : "w"(X), "w"(W))
+
+static inline __attribute__((always_inline)) void
+attn_axpy8_hq(float *const *os, const float *const *ps, const uint16_t *v,
+	      size_t vs, uint32_t hd, int fused)
+{
+	uint32_t i;
+	unsigned g, q;
+
+	for (i = 0; i < hd; i += 8) {
+		float32x4_t xl[4], xh[4];
+
+		_Pragma("GCC unroll 4")
+		for (g = 0; g < 4; g++) {
+			xl[g] = vld1q_f32(os[g] + i);
+			xh[g] = vld1q_f32(os[g] + i + 4);
+		}
+		_Pragma("GCC unroll 2")
+		for (q = 0; q < 8; q += 4) {
+			float32x4_t w[4];
+
+			_Pragma("GCC unroll 4")
+			for (g = 0; g < 4; g++)
+				w[g] = vld1q_f32(ps[g] + q);
+#define QPV(L)								\
+			{						\
+				float32x4_t vl, vh;			\
+									\
+				h8(v + (q + L) * vs + i, &vl, &vh);	\
+				_Pragma("GCC unroll 4")		\
+				for (g = 0; g < 4; g++) {		\
+					float32x4_t t0, t1;		\
+									\
+					if (fused) {			\
+						QPV_FMA(xl[g], vl, w[g], L); \
+						QPV_FMA(xh[g], vh, w[g], L); \
+						continue;		\
+					}				\
+					QPV_MUL(t0, vl, w[g], L);	\
+					QPV_MUL(t1, vh, w[g], L);	\
+					xl[g] = vaddq_f32(xl[g], t0);	\
+					xh[g] = vaddq_f32(xh[g], t1);	\
+				}					\
+			}
+			QPV(0) QPV(1) QPV(2) QPV(3)
+#undef QPV
+		}
+		_Pragma("GCC unroll 4")
+		for (g = 0; g < 4; g++) {
+			vst1q_f32(os[g] + i, xl[g]);
+			vst1q_f32(os[g] + i + 4, xh[g]);
+		}
+	}
+}
+#undef QPV_MUL
+#undef QPV_FMA
+#endif
 
 /* one query of a group: where it reads, where it writes, what it may see */
 struct gqa_q {
@@ -6930,6 +7094,13 @@ static void attn_gqa_group(const struct gqa_q *Q, unsigned nq,
 	 */
 	int inreg = nq <= 2;
 	int pf = kf ? attn_pf_rows() : 0;
+	/*
+	 * FOUR QUERIES ON ONE WINDOW over the half cache (a decode row of a
+	 * group of four): attn_dot2_hq and attn_axpy8_hq take every full
+	 * block, in registers; a partial block goes the in-register road's
+	 * per-query way below.
+	 */
+	int quad = 0;
 
 	for (i = 1; i < nq; i++) {
 		if (Q[i].tlo < tmin)
@@ -6937,6 +7108,14 @@ static void attn_gqa_group(const struct gqa_q *Q, unsigned nq,
 		if (Q[i].pos > tmax)
 			tmax = Q[i].pos;
 	}
+#if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
+	if (kh && nq == 4 && hd % 8 == 0 && fast_attn() && !cpu_plain()
+	    && attn_quad_on() && gqa_paired(Q, 0, 4) && gqa_paired(Q, 1, 4)
+	    && gqa_paired(Q, 2, 4)) {
+		quad = 1;
+		inreg = 1;
+	}
+#endif
 
 	if (pf)
 		attn_pf(kf, ks, tmin, pf, tmax, hd);
@@ -6960,6 +7139,20 @@ static void attn_gqa_group(const struct gqa_q *Q, unsigned nq,
 		for (r = 0; r < 4; r++)
 			k[r] = kf ? kf + (size_t)(t + (r < nt ? r : 0)) * ks
 				  : buf + (size_t)(r < nt ? r : 0) * hd;
+#if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
+		if (quad && nt == 4 && t >= Q[0].tlo && t + 3 <= Q[0].pos) {
+			const float *qs[4] = { Q[0].q, Q[1].q, Q[2].q, Q[3].q };
+			float o[4][4];
+			float *os[4] = { o[0], o[1], o[2], o[3] };
+
+			attn_dot2_hq(qs, kb, ks, hd, os, 0);
+			attn_dot2_hq(qs, kb + 2 * ks, ks, hd, os, 2);
+			for (i = 0; i < 4; i++)
+				for (r = 0; r < 4; r++)
+					Q[i].sc[t + r] = o[i][r] * scale;
+			continue;
+		}
+#endif
 		for (i = 0; i < nq; i++) {
 			const struct gqa_q *a = &Q[i];
 
@@ -7030,6 +7223,20 @@ static void attn_gqa_group(const struct gqa_q *Q, unsigned nq,
 			vb = NULL;
 			conv = 1;
 		}
+#if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
+		if (quad && nt == 8 && t >= Q[0].tlo && t + 7 <= Q[0].pos) {
+			float *os[4] = { Q[0].out, Q[1].out, Q[2].out,
+					 Q[3].out };
+			const float *ps[4] = { Q[0].sc + t, Q[1].sc + t,
+					       Q[2].sc + t, Q[3].sc + t };
+
+			if (dattn_fma_on())
+				attn_axpy8_hq(os, ps, vb, ks, hd, 1);
+			else
+				attn_axpy8_hq(os, ps, vb, ks, hd, 0);
+			continue;
+		}
+#endif
 
 		for (i = 0; i < nq; i++) {
 			const struct gqa_q *a = &Q[i];
@@ -11000,6 +11207,133 @@ static int attn_lattn3588(struct attn_block_job *j)
 	return npu3588_lattn(s->r88, &a, j->l, s->m->n_layer, (unsigned)s->n_ctx);
 }
 
+/*
+ * CHARSIU_NPU3588_DATTN=1 (NOT EXACT, default off): a DECODE row's attention
+ * split between the NPU and the CPU, both at once. Kv heads [0, g) go to
+ * npu3588_dattn_begin/_mid/_end (decode's own path over the long-prompt arm's
+ * fp16 mirror; npu3588.c says what it rounds), the rest to the CPU's kernel,
+ * which runs in two halves around the NPU's softmax step. From
+ * CHARSIU_NPU3588_DATTN_MIN positions on (default 1024) and on full layers.
+ * g is CHARSIU_NPU3588_DATTN_KV (default half the kv heads, rounded down; 0
+ * is every head on the CPU, which is the exact arm).
+ *
+ * WHY BOTH. r508 put Qwen3-4B's decode attention at 3800 tokens on the CPU's
+ * four-query kernel at 47 ms a token, compute bound (one A76 3.2 GB/s of the
+ * half cache, four 12 GB/s, against 26 GB/s the four can read), and on the
+ * NPU through the prompt arm at about 4.5 ms a layer (a loss). rocket raises
+ * an interrupt a task, so the NPU's side carries a fixed cost a key block
+ * whatever the bytes; the two engines are limited by different things, so
+ * heads split between them add their rates rather than share one.
+ */
+static int dattn_npu_on(void)
+{
+	static int v = -1;
+
+	if (v < 0)
+		v = charsiu_env_flag("CHARSIU_NPU3588_DATTN", 0);
+	return v;
+}
+
+static unsigned dattn_min(void)
+{
+	static int v = -1;
+
+	if (v < 0) {
+		const char *e = getenv("CHARSIU_NPU3588_DATTN_MIN");
+
+		v = e && *e ? atoi(e) : 1024;
+		if (v < 1)
+			v = 1;
+	}
+	return (unsigned)v;
+}
+
+static unsigned dattn_kv(unsigned nkv)
+{
+	static int v = -2;
+
+	if (v == -2) {
+		const char *e = getenv("CHARSIU_NPU3588_DATTN_KV");
+
+		v = e && *e ? atoi(e) : -1;
+	}
+	if (v < 0)
+		return nkv / 2;
+	return (unsigned)v < nkv ? (unsigned)v : nkv;
+}
+
+static void attn_range(void (*fn)(void *, uint64_t, uint64_t), void *aj,
+		       uint64_t h0, uint64_t h1, int pos, unsigned grain);
+
+static void attn_decode_job(const struct attn_job *aj, uint32_t n_head,
+			    struct npu3588_attn_job *a)
+{
+	struct llama_state *s = aj->s;
+
+	memset(a, 0, sizeof(*a));
+	a->m = 1;
+	a->n_head = n_head;
+	a->nkv = aj->nkv;
+	a->hd = aj->hd;
+	a->pos0 = aj->pos;
+	a->scale = aj->scale;
+	a->q = aj->q;
+	a->qstride = (size_t)n_head * aj->hd;
+	a->out = s->xb;
+	a->ostride = (size_t)n_head * aj->hd;
+	if (kv_posmajor()) {
+		size_t b = (size_t)aj->l * s->n_ctx * aj->kvdim;
+
+		a->k = s->kcache + b;
+		a->v = s->vcache + b;
+		a->kvt = aj->kvdim;
+		a->kvh = aj->hd;
+	} else {
+		size_t b = (size_t)aj->l * aj->nkv * s->n_ctx * aj->hdmax;
+
+		a->k = s->kcache + b;
+		a->v = s->vcache + b;
+		a->kvt = aj->hdmax;
+		a->kvh = (size_t)s->n_ctx * aj->hdmax;
+	}
+}
+
+/*
+ * The split decode attention; 0 when every head was computed (NPU and CPU),
+ * -1 when the NPU took nothing (the caller runs the CPU over every head).
+ */
+static int attn_decode3588(void (*fn)(void *, uint64_t, uint64_t),
+			   struct attn_job *aj, uint32_t n_head, unsigned grain)
+{
+	struct llama_state *s = aj->s;
+	struct npu3588_attn_job a;
+	unsigned g, gqa = aj->gqa;
+	uint64_t h0, mid;
+
+	if (!dattn_npu_on() || !s->r88 || aj->t0 != 0 || !gqa ||
+	    (unsigned)aj->pos + 1 < dattn_min())
+		return -1;
+	g = dattn_kv(aj->nkv);
+	if (!g)
+		return -1;
+	attn_decode_job(aj, n_head, &a);
+	if (npu3588_dattn_begin(s->r88, &a, aj->l, s->m->n_layer,
+				(unsigned)s->n_ctx, 0, g))
+		return -1;
+	h0 = (uint64_t)g * gqa;
+	mid = h0 + (n_head - h0) / gqa / 2 * gqa;
+	attn_range(fn, aj, h0, mid, aj->pos, grain);
+	if (npu3588_dattn_mid(s->r88)) {
+		attn_range(fn, aj, mid, n_head, aj->pos, grain);
+		attn_range(fn, aj, 0, h0, aj->pos, grain);
+		return 0;
+	}
+	attn_range(fn, aj, mid, n_head, aj->pos, grain);
+	if (npu3588_dattn_end(s->r88))
+		attn_range(fn, aj, 0, h0, aj->pos, grain);
+	return 0;
+}
+
 static int attn_npu_any(struct attn_block_job *j)
 {
 	if (!attn_lattn3588(j))
@@ -14067,9 +14401,12 @@ const float *llama_forward(struct llama_state *s, int32_t token, int pos)
 			unsigned grain = fn == attn_heads ? 1 : gqa;
 
 			act_set_timed(&s->act, s->xb, (int)L->wo->ne[0]);
-			wo_id = wo_parts_id(s, L, m->n_head, hd, gqa,
-					    &wo_split);
-			if (wo_id >= 0) {
+			wo_id = -1;
+			if (!attn_decode3588(fn, &aj, m->n_head, grain)) {
+				charsiu_note("attention: on the NPU",
+					     cur_layer, (unsigned long)pos);
+			} else if ((wo_id = wo_parts_id(s, L, m->n_head, hd,
+						       gqa, &wo_split)) >= 0) {
 				charsiu_note("attention: the heads o proj's first"
 					     " part reads", cur_layer,
 					     (unsigned long)wo_split);

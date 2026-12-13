@@ -7,7 +7,10 @@
  *   old    attn_heads for one row (the token loop), attn_block_heads for a
  *          verify pass of several rows -- what runs today
  *   gqa    attn_gqa_group over the float cache (CHARSIU_ATTN_GQA=1)
- *   kv16   attn_gqa_group over the half cache (CHARSIU_KV16=1)
+ *   kv16   attn_gqa_group over the half cache (CHARSIU_KV16=1), with
+ *          CHARSIU_ATTN_QUAD=0 (a group of four through the L1 scratch)
+ *   quad   the same with the four-query kernels (the default)
+ *   qfma   quad plus CHARSIU_DATTN_FMA=1 (not exact)
  *
  * each serial and on the pool, a "token" being every layer once, at a list of
  * live positions. GB/s is the KV bytes one token has to read -- K and V of
@@ -29,6 +32,7 @@
  * cache on both (the long positions).
  *
  *   dattn_bench [-p 128,512,1024,2048] [-m 1,6] [-T threads] [-r reps]
+ *               [-L layers] [-G query heads a kv head]
  */
 #include "../src/llama.c"
 
@@ -36,9 +40,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define NL 28
+/* the geometry: Qwen3-0.6B by default; -L and -G change it (Qwen3-4B: -L 36 -G 4) */
+static int NL = 28, GQA = 2;
 #define NKV 8
-#define GQA 2
 #define HD 128
 #define NH (NKV * GQA)
 
@@ -61,7 +65,7 @@ static int cmpd(const void *a, const void *b)
 	return x < y ? -1 : x > y;
 }
 
-enum { A_OLD, A_GQA, A_KV16, A_N };
+enum { A_OLD, A_GQA, A_KV16, A_QUAD, A_QFMA, A_N };
 
 static struct llama_state S;
 static float *kc32, *vc32;
@@ -72,8 +76,10 @@ static void arm_cache(int arm)
 {
 	S.kcache = kc32;
 	S.vcache = vc32;
-	S.kc16 = arm == A_KV16 ? kc16b : NULL;
-	S.vc16 = arm == A_KV16 ? vc16b : NULL;
+	S.kc16 = arm >= A_KV16 ? kc16b : NULL;
+	S.vc16 = arm >= A_KV16 ? vc16b : NULL;
+	attn_quad_v = arm >= A_QUAD;
+	dattn_fma_v = arm == A_QFMA;
 }
 
 /* one token: every layer once, `rows` rows ending at position P - 1 */
@@ -84,7 +90,7 @@ static double token(int arm, int rows, int P, int pooled)
 	uint32_t l;
 
 	arm_cache(arm);
-	for (l = 0; l < NL; l++) {
+	for (l = 0; l < (uint32_t)NL; l++) {
 		if (rows == 1) {
 			struct attn_job aj = { &S, l, P - 1, 0, HD, HD,
 					       NKV * HD, GQA, NKV, Q, scale };
@@ -152,14 +158,22 @@ int main(int argc, char **argv)
 			threads = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "-r") && i + 1 < argc)
 			reps = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "-L") && i + 1 < argc)
+			NL = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "-G") && i + 1 < argc)
+			GQA = atoi(argv[++i]);
 		else {
 			fprintf(stderr, "usage: dattn_bench [-p list] [-m list] "
-				"[-T threads] [-r reps]\n");
+				"[-T threads] [-r reps] [-L layers] [-G gqa]\n");
 			return 2;
 		}
 	}
 	if (reps < 1)
 		reps = 1;
+	if (NL < 1 || GQA < 1 || GQA > GQA_QMAX) {
+		fprintf(stderr, "dattn_bench: -L 1.., -G 1..%d\n", GQA_QMAX);
+		return 2;
+	}
 	n_ctx = 0;
 	for (i = 0; i < np; i++)
 		if (pl[i] > n_ctx)
@@ -198,9 +212,9 @@ int main(int argc, char **argv)
 	printf("dattn_bench: %d layers, %d kv heads, %d q heads, head_dim %d, "
 	       "n_ctx %d, %d threads on the pool, median of %d\n",
 	       NL, NKV, NH, HD, n_ctx, charsiu_threads(), reps);
-	printf("%5s %5s %6s | %-24s | %-24s | %-24s\n", "rows", "pos",
-	       "pool", "old fp32  ms   GB/s", "gqa fp32  ms   GB/s",
-	       "kv16 fp16 ms   GB/s");
+	printf("%5s %5s %6s | %-15s | %-15s | %-15s | %-15s | %-15s\n",
+	       "rows", "pos", "pool", "old fp32 ms GB/s", "gqa fp32",
+	       "kv16 (no quad)", "quad", "quad+fma");
 	for (mi = 0; mi < nm; mi++)
 		for (pi = 0; pi < np; pi++)
 			for (pooled = 0; pooled < 2; pooled++) {
@@ -218,16 +232,16 @@ int main(int argc, char **argv)
 				for (a = 0; a < A_N; a++) {
 					double bytes = (double)NL * NKV * pl[pi]
 						* HD * 2
-						* (a == A_KV16 ? 2 : 4);
+						* (a >= A_KV16 ? 2 : 4);
 
 					qsort(t[a], R, sizeof(double), cmpd);
 					med[a] = t[a][R / 2];
-					printf(" %-9s %6.2f %6.2f  |", "",
+					printf(" %7.2f %6.2f |",
 					       med[a], bytes / (med[a] * 1e6));
 				}
-				printf("  gqa %.2fx  kv16 %.2fx\n",
-				       med[A_OLD] / med[A_GQA],
-				       med[A_OLD] / med[A_KV16]);
+				printf("  quad/kv16 %.2fx  qfma/kv16 %.2fx\n",
+				       med[A_KV16] / med[A_QUAD],
+				       med[A_KV16] / med[A_QFMA]);
 			}
 	return 0;
 }

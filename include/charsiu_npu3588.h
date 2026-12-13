@@ -204,6 +204,22 @@ int npu3588_lattn(struct npu3588 *r, const struct npu3588_attn_job *a,
 /* the cache ends at pos: no mirrored position at or above it is valid */
 void npu3588_lattn_truncate(struct npu3588 *r, int pos);
 
+/*
+ * ONE DECODE ROW'S ATTENTION FOR KV HEADS [g0, g1) ON THE NPU (NOT EXACT),
+ * over the long-prompt arm's fp16 mirror, in three steps so the caller can run
+ * the CPU's attention over the other heads in between: begin (mirror the new
+ * position, pack q, submit the scores), mid (softmax, submit the values), end
+ * (out written for those heads). a->m must be 1. begin returns -1 to leave
+ * every head to the CPU with nothing in flight; once begin returned 0, a -1
+ * from mid or end means the NPU failed and is off, and the CPU must compute
+ * heads [g0, g1) as well. No other NPU call may run between begin and end.
+ */
+int npu3588_dattn_begin(struct npu3588 *r, const struct npu3588_attn_job *a,
+			unsigned layer, unsigned n_layer, unsigned n_ctx,
+			unsigned g0, unsigned g1);
+int npu3588_dattn_mid(struct npu3588 *r);
+int npu3588_dattn_end(struct npu3588 *r);
+
 /* ---- the simulator's side, present only under CHARSIU_RK3588_SIM ---- */
 
 /*
