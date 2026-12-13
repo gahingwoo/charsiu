@@ -511,6 +511,16 @@ struct npu3588 {
 	 */
 	unsigned sum_pool;
 	/*
+	 * npu3588_join_next: hb = join(hb, hb2) on a two-member batched group
+	 * (gate, up) once its Ys are written, join_now for the round being
+	 * summed when it is done in the sum items (join_ok), join_took for
+	 * the caller: every round of the last call joined.
+	 */
+	void (*join)(float *, const float *, uint32_t);
+	int join_now, join_took, pend_join;
+	unsigned long join_in, join_after;   /* rounds joined in the sum items, after */
+	int join_inline;                     /* CHARSIU_NPU3588_JOIN_INLINE (1): 0 joins after */
+	/*
 	 * CHARSIU_NPU3588_FUSE_DEQ=1 (default): a batched call's slice sums and
 	 * its dequant are one pass. The sum goes straight from the four lanes
 	 * into deq_span's expression and into Y, instead of to acc and back in
@@ -1177,6 +1187,7 @@ struct npu3588 *npu3588_open(void)
 	r->kdiag = charsiu_env_flag("CHARSIU_NPU3588_KDIAG", 0);
 	r->w4diag = charsiu_env_flag("CHARSIU_NPU3588_W4DIAG", 0);
 	r->ld_dcc = charsiu_env_flag("CHARSIU_NPU3588_DATTN_DCC", 0);
+	r->join_inline = charsiu_env_flag("CHARSIU_NPU3588_JOIN_INLINE", 1);
 	{
 		const char *e = getenv("CHARSIU_NPU3588_SUM_POOL");
 
@@ -1488,6 +1499,9 @@ void npu3588_report(const struct npu3588 *r)
 			"of packed ones on the CPU (int16 not certified), %lu extra rounds for "
 			"groups of two widths\n", r->w4_tensors, r->w4_uncert, r->w4_badch,
 			r->w4_split_rounds);
+	if (r->join_in || r->join_after)
+		fprintf(stderr, "charsiu: rk3588 NPU gate and up joined in the backend: %lu rounds in "
+			"the sum items, %lu after the outlier fix\n", r->join_in, r->join_after);
 	if (r->kdiag || r->w4diag)
 		fprintf(stderr, "charsiu: rk3588 NPU K diagonal (KDIAG %d, W4DIAG %d): %lu of %lu "
 			"rounds\n", r->kdiag, r->w4diag, r->diag_rounds, r->rounds);
@@ -2743,12 +2757,16 @@ struct sum_seg {
 	unsigned c0;             /* the core's first channel */
 	uint64_t first;          /* the first item of this segment */
 	float *y;                /* fused: the member's Y at row 0, else NULL */
+	/* the join (npu3588_join_next): member 1's segment on the same core */
+	const struct sum_seg *partner;
 };
 
 struct sum_ctx {
 	struct sum_seg seg[NPU3588_CORES_MAX * NPU3588_GROUP_MAX];
+	struct sum_seg pseg[NPU3588_CORES_MAX];
 	unsigned nseg, m, mp;
 	const float *d1;         /* fused: each row's activation scale */
+	void (*join)(float *, const float *, uint32_t);
 };
 
 #if defined(__aarch64__)
@@ -2870,6 +2888,25 @@ static void sum_items(void *v, uint64_t i0, uint64_t n)
 		grp = (unsigned)(it - g->first);
 		if (e->w4) {
 			w4_item(x, g, grp);
+			if (g->partner) {
+				/*
+				 * THE JOIN IN THE SAME ITEM: member 1's same eight
+				 * channels, then hb = join(hb, hb2) on them in every
+				 * row while they are in cache. join is the caller's own
+				 * elementwise function (llama's silu_mul), on a range
+				 * starting at a multiple of eight, so its vector and
+				 * scalar split is the one the whole row gets: the bits
+				 * of the separate pass.
+				 */
+				const struct sum_seg *p = g->partner;
+				unsigned j0 = g->c0 + grp * 8;
+				unsigned ln = e->n - j0 < 8 ? e->n - j0 : 8;
+
+				w4_item(x, p, grp);
+				for (unsigned y = 0; y < x->m; y++)
+					x->join(g->y + (size_t)y * e->n + j0,
+						p->y + (size_t)y * e->n + j0, ln);
+			}
 			continue;
 		}
 		o0 = g->c0 + grp * 4;
@@ -4228,6 +4265,7 @@ static int run_job_finish(struct npu3588 *r, struct r88_pend *p)
 		sc.nseg = 0;
 		sc.m = m;
 		sc.d1 = batched ? r->d1 : &r->dec_d1;
+		sc.join = r->join_now ? r->join : NULL;
 		/* the diagonal's pixel s of kernel s * cn + j: see diag_ok */
 		sc.mp = diag ? (e0->w4 ? diag_w4_px(e0) : e0->ks) : mp;
 		for (unsigned c = 0; c < r->ncores; c++) {
@@ -4241,6 +4279,7 @@ static int run_job_finish(struct npu3588 *r, struct r88_pend *p)
 				if (!CN(e, c) || end <= e->c0[c])
 					continue;
 				g->e = e;
+				g->partner = NULL;
 				g->raw = (const int32_t *)((const uint8_t *)r->core[c].out.map +
 							   ooff[c][i]);
 				/*
@@ -4256,6 +4295,12 @@ static int run_job_finish(struct npu3588 *r, struct r88_pend *p)
 				g->first = items;
 				/* int4 always writes Y (w4_item); its slice_words are int16 */
 				g->y = r->fuse_now || e->w4 ? r->fys[i] : NULL;
+				if (sc.join && i == 1) {
+					/* member 1 rides with member 0's items (join_ok) */
+					sc.pseg[c] = *g;
+					sc.seg[sc.nseg - 1].partner = &sc.pseg[c];
+					continue;
+				}
 				items += e->w4 ? (end - e->c0[c] + 7) / 8 : (end - e->c0[c] + 3) / 4;
 				work += (uint64_t)(e->w4 ? (end - e->c0[c] + 7) / 8 :
 						   (end - e->c0[c] + 3) / 4) * (diag && !e->w4 ? 1 : e->ks);
@@ -4735,6 +4780,69 @@ int npu3588_matmul(struct npu3588 *r, const struct npu_tensor *t,
 	return 0;
 }
 
+/*
+ * THE JOIN IN THE SUM ITEMS is legal when member 0's and member 1's channels
+ * lie on the same cores in the same places (the same n, the same split, int4
+ * both: w4_item writes Y in every case) and no row of the round has an
+ * outlier half to add afterwards (ofix_rows would add it to Y after the
+ * join, a different number). Otherwise the round is joined after ofix_rows,
+ * row by row on the pool: the separate pass, moved, the same bits.
+ */
+static int join_ok(const struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
+		   unsigned mc)
+{
+	if (!r->join || !r->join_inline || ne != 2 || !es[0]->w4 || !es[1]->w4 ||
+	    es[0]->n != es[1]->n)
+		return 0;
+	for (unsigned c = 0; c < r->ncores; c++)
+		if (es[0]->c0[c] != es[1]->c0[c] || es[0]->cn[c] != es[1]->cn[c])
+			return 0;
+	for (unsigned y = 0; y < mc; y++)
+		if (r->ono[y])
+			return 0;
+	return 1;
+}
+
+struct join_ctx {
+	void (*join)(float *, const float *, uint32_t);
+	float *a;
+	const float *b;
+	unsigned n;
+};
+
+static void join_rows_items(void *v, uint64_t i0, uint64_t n)
+{
+	const struct join_ctx *c = v;
+
+	for (uint64_t y = i0; y < i0 + n; y++)
+		c->join(c->a + (size_t)y * c->n, c->b + (size_t)y * c->n, c->n);
+}
+
+static void join_rows(const struct npu3588 *r, float *a, const float *b, unsigned n,
+		      unsigned mc)
+{
+	struct join_ctx c = { r->join, a, b, n };
+
+	charsiu_parallel_for(join_rows_items, &c, mc);
+}
+
+void npu3588_join_next(struct npu3588 *r, void (*join)(float *, const float *, uint32_t))
+{
+	if (r) {
+		r->join = join;
+		r->join_took = 0;
+	}
+}
+
+int npu3588_join_took(struct npu3588 *r)
+{
+	int v = r ? r->join_took : 0;
+
+	if (r)
+		r->join_took = 0;
+	return v;
+}
+
 unsigned npu3588_matmul_group(struct npu3588 *r, const struct npu_tensor *const *ts,
 			      unsigned n, const float *X, unsigned m, float *const *Ys)
 {
@@ -4742,6 +4850,11 @@ unsigned npu3588_matmul_group(struct npu3588 *r, const struct npu_tensor *const 
 	unsigned idx[NPU3588_GROUP_MAX], ne, done = 0;
 	size_t stride;
 
+	void (*join)(float *, const float *, uint32_t) = r ? r->join : NULL;
+	int joined = 1;
+
+	if (r)
+		r->join = NULL;
 	if (!r || r->dead || !m || !n || n > NPU3588_GROUP_MAX || !ts[0] ||
 	    pend_busy(r))
 		return 0;
@@ -4749,6 +4862,9 @@ unsigned npu3588_matmul_group(struct npu3588 *r, const struct npu_tensor *const 
 	ne = group_take(r, ts, n, (int)ts[0]->k, es, idx);
 	if (!ne)
 		return 0;
+	/* the join is for the pair the caller named, in its order, whole */
+	if (join && (ne != 2 || n != 2 || idx[0] != 0 || idx[1] != 1))
+		join = NULL;
 	stride = ALIGN_UP((size_t)es[0]->k, 32);
 	if (q1_room(r, stride))
 		return 0;
@@ -4776,21 +4892,34 @@ unsigned npu3588_matmul_group(struct npu3588 *r, const struct npu_tensor *const 
 				continue;
 			r->w4_split_rounds += pass;
 			r->fuse_now = r->fuse_deq && npu_out8_mode() <= 0;
+			r->join = join;
+			r->join_now = join && np == 2 && join_ok(r, ps, np, mc);
 			if (run_job(r, ps, np, r->q1, stride, mc, 1)) {
-				r->fuse_now = 0;
+				r->fuse_now = r->join_now = 0;
+				r->join = NULL;
 				r->refused += ne;
 				return 0;
 			}
 			if (!r->fuse_now)
 				deq_rows(r, ps, np, yr, mc);
 			ofix_rows(r, ps, np, yr, mc);
-			r->fuse_now = 0;
+			if (join && np == 2 && !r->join_now) {
+				join_rows(r, yr[0], yr[1], ps[0]->n, mc);
+				r->join_after++;
+			} else if (np != 2) {
+				joined = 0;
+			} else if (join) {
+				r->join_in++;
+			}
+			r->fuse_now = r->join_now = 0;
+			r->join = NULL;
 		}
 		r->rows += (unsigned long)mc * ne;
 	}
 	for (unsigned j = 0; j < ne; j++)
 		done |= 1u << idx[j];
 	r->calls += ne;
+	r->join_took = join && joined;
 	return done;
 }
 
@@ -4817,6 +4946,10 @@ unsigned npu3588_group_begin(struct npu3588 *r, const struct npu_tensor *const *
 	size_t stride;
 	double t0 = now_ms();
 
+	void (*join)(float *, const float *, uint32_t) = r ? r->join : NULL;
+
+	if (r)
+		r->join = NULL;
 	if (!r || r->dead || r->pend_on || !m || m > r->mmax || !n ||
 	    n > NPU3588_GROUP_MAX || !ts[0])
 		return 0;
@@ -4847,8 +4980,15 @@ unsigned npu3588_group_begin(struct npu3588 *r, const struct npu_tensor *const *
 	for (unsigned j = 0; j < ne; j++)
 		r->pend_ys[j] = r->fys[j] = Ys[idx[j]];
 	r->fuse_now = r->fuse_deq && npu_out8_mode() <= 0;
+	/* the join only for the whole pair the caller named, in its order */
+	if (join && (ne != 2 || n != 2 || idx[0] != 0 || idx[1] != 1))
+		join = NULL;
+	r->pend_join = join != NULL;
+	r->join = join;
 	sets_enter(r, es, ne, m, 1, &r->pend_sets);
 	if (run_job_start(r, es, ne, r->q1, stride, m, 1, r->pend)) {
+		r->pend_join = 0;
+		r->join = NULL;
 		sets_leave(r, &r->pend_sets);
 		r->fuse_now = 0;
 		r->refused += ne;
@@ -4875,17 +5015,27 @@ int npu3588_group_end(struct npu3588 *r)
 	r->pend_on = 0;
 	ne = r->pend->ne;
 	mc = r->pend_mc;
+	r->join_now = r->pend_join && join_ok(r, r->pend->es, ne, mc);
 	rc = run_job_finish(r, r->pend);
 	sets_leave(r, &r->pend_sets);
 	if (rc) {
-		r->fuse_now = 0;
+		r->fuse_now = r->join_now = r->pend_join = 0;
+		r->join = NULL;
 		r->refused += ne;
 		return -1;
 	}
 	if (!r->pend_fuse)
 		deq_rows(r, r->pend->es, ne, r->pend_ys, mc);
 	ofix_rows(r, r->pend->es, ne, r->pend_ys, mc);
-	r->fuse_now = 0;
+	if (r->pend_join && !r->join_now) {
+		join_rows(r, r->pend_ys[0], r->pend_ys[1], r->pend->es[0]->n, mc);
+		r->join_after++;
+	} else if (r->pend_join) {
+		r->join_in++;
+	}
+	r->join_took = r->pend_join;
+	r->fuse_now = r->join_now = r->pend_join = 0;
+	r->join = NULL;
 	r->rows += (unsigned long)mc * ne;
 	r->calls += ne;
 	r->async_jobs++;

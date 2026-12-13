@@ -199,9 +199,28 @@ out:
  * A group of ng tensors sharing k, m rows: via 0 matmul_group, 1
  * matvec_group, 2 the async pair. want is the mask that must be taken.
  */
+/*
+ * npu3588_join_next: grp joins its two members with this when set, and the
+ * reference is joined with the same function row by row: the backend must
+ * give exactly that, in the sum items or after the outlier fix.
+ */
+static void (*g_join)(float *, const float *, uint32_t);
+
+static void join_silu(float *a, const float *b, uint32_t n)
+{
+	for (uint32_t i = 0; i < n; i++) {
+		float g = a[i];
+
+		g *= 1.0f / (1.0f + expf(-g));
+		a[i] = g * b[i];
+	}
+}
+
 static void grp(struct npu3588 *r, const struct npu_tensor *const *g, unsigned ng,
 		unsigned m, int via, unsigned want, const char *what)
 {
+	int took = 1;
+
 	unsigned k = (unsigned)g[0]->k, nb = (k + 31) / 32, got = 0;
 	float *X = malloc((size_t)m * k * sizeof(*X));
 	int8_t *q1 = malloc((size_t)nb * 32);
@@ -230,8 +249,12 @@ static void grp(struct npu3588 *r, const struct npu_tensor *const *g, unsigned n
 			got = y ? got & d : d;
 		}
 	}
-	if (via == 0)
+	if (via == 0) {
+		if (g_join)
+			npu3588_join_next(r, g_join);
 		got = npu3588_matmul_group(r, g, ng, X, m, Y);
+		took = npu3588_join_took(r);
+	}
 	if (via == 2) {
 		unsigned mj = npu3588_rows_a_job(r);
 
@@ -241,9 +264,12 @@ static void grp(struct npu3588 *r, const struct npu_tensor *const *g, unsigned n
 
 			for (unsigned i = 0; i < ng; i++)
 				ys[i] = Y[i] + (size_t)r0 * g[i]->n;
+			if (g_join)
+				npu3588_join_next(r, g_join);
 			d = npu3588_group_begin(r, g, ng, X + (size_t)r0 * k, mc, ys);
 			if (d && npu3588_group_end(r))
 				d = 0;
+			took &= npu3588_join_took(r);
 			got = r0 ? got & d : d;
 		}
 	}
@@ -252,6 +278,15 @@ static void grp(struct npu3588 *r, const struct npu_tensor *const *g, unsigned n
 	       got == want ? "ok" : "FAIL");
 	if (got != want)
 		fails++;
+	if (g_join && ng == 2 && via != 1) {
+		for (unsigned y = 0; y < m; y++)
+			g_join(R[0] + (size_t)y * g[0]->n, R[1] + (size_t)y * g[1]->n,
+			       (uint32_t)g[0]->n);
+		printf("  joined by the backend: %s  %s\n", took ? "yes" : "no",
+		       took ? "ok" : "FAIL");
+		if (!took)
+			fails++;
+	}
 	for (unsigned i = 0; i < ng; i++) {
 		if (!((want >> i) & 1))
 			continue;
@@ -466,6 +501,43 @@ int main(void)
 		}
 		unsetenv("CHARSIU_NPU3588_W4_TOKENS");
 		unsetenv("CHARSIU_NPU3588_W4_HH");
+	}
+
+	/*
+	 * npu3588_join_next: gate and up joined in the backend, synchronous
+	 * and through the prompt pipeline's begin/end, one round and two, at 1
+	 * and 3 cores; and the ragged-N pair (1000 channels, the last group of
+	 * eight part padding). The reference is the same join of npu_matvec's
+	 * rows, compared bit for bit.
+	 */
+	{
+		static const char *const jc[] = { "1", "3", "3" };
+
+		for (unsigned ci = 0; ci < 3; ci++) {
+			const struct npu_tensor *g2[2] = { &gu[0], &gu[1] };
+			const struct npu_tensor *gr2[2] = { &ts[5], &ts[5] };
+
+			setenv("CHARSIU_NPU3588_CORES", jc[ci], 1);
+			/* the third pass joins after the sums (the outlier road) */
+			setenv("CHARSIU_NPU3588_JOIN_INLINE", ci == 2 ? "0" : "1", 1);
+			printf("join, cores %s, %s\n", jc[ci], ci == 2 ? "after the sums" : "in the sum items");
+			r = npu3588_open();
+			if (!r) {
+				printf("  the backend would not open  FAIL\n");
+				return 1;
+			}
+			g_join = join_silu;
+			grp(r, g2, 2, 9, 0, 3, "gate,up join");
+			grp(r, g2, 2, 130, 0, 3, "gate,up join");
+			grp(r, g2, 2, 70, 2, 3, "gate,up join");
+			grp(r, gr2, 2, 9, 0, 3, "ragged join");
+			g_join = NULL;
+			/* no join asked: a plain group after a joined one */
+			grp(r, g2, 2, 9, 0, 3, "gate,up");
+			npu3588_report(r);
+			npu3588_close(r);
+		}
+		unsetenv("CHARSIU_NPU3588_JOIN_INLINE");
 	}
 
 	/* the layout knobs are int8's: an int4 round keeps the probe's cube */
