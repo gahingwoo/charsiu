@@ -691,7 +691,8 @@ const char *charsiu_cache_path(const char *model, char *buf, size_t max)
  * for Qwen3-0.6B, about 1.7 GB for the 1.7B. charsiu_cache_prune keeps the
  * directory of `keep` under cap bytes by deleting whole models, least
  * recently used first (mtime: charsiu_cache_touch marks a model used each
- * time it is read), never `keep` itself. Returns the bytes left in the
+ * time it is read), never `keep` itself. Removing is unlink only, which a
+ * process that has the file mapped survives. Returns the bytes left in the
  * directory, or -1 if it could not be read.
  *
  * charsiu_cache_room says whether a model with no cache yet may write one:
@@ -737,6 +738,19 @@ long long charsiu_cache_prune(const char *keep, unsigned long long cap)
 		while ((de = readdir(d))) {
 			struct stat sb;
 
+			/*
+			 * A WRITER THAT DIED leaves <name>.tmp.<pid> (caches
+			 * are renamed into place, never written there). One
+			 * older than six hours is nobody's any more.
+			 */
+			if ((strstr(de->d_name, ".wq.tmp.") ||
+			     strstr(de->d_name, ".wq.pk.tmp.")) &&
+			    (snprintf(path, sizeof(path), "%s/%s", dir,
+				      de->d_name), !stat(path, &sb)) &&
+			    sb.st_mtime < time(NULL) - 6 * 3600) {
+				remove(path);
+				continue;
+			}
 			if (!cache_name(de->d_name))
 				continue;
 			snprintf(path, sizeof(path), "%s/%s", dir, de->d_name);

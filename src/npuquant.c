@@ -422,6 +422,7 @@ static struct {
 	unsigned char *map;
 	size_t size, off;
 	struct wcache_head head;   /* what this run matched or wrote */
+	char tmp[600], final[512]; /* writing: the temporary name, the real one */
 	int writing;
 	int checked;
 	char path[512];
@@ -440,12 +441,53 @@ static struct {
  * So a caller can claim the cache for its own stretch of staging. It closes
  * whatever was open, which is what makes the previous owner's file complete.
  */
+/*
+ * A CACHE FILE IS NEVER REWRITTEN IN PLACE. Another process may have it
+ * mapped (the reader hands out pointers into the mapping), and truncating or
+ * overwriting a mapped file kills that process with SIGBUS the next time it
+ * touches a page past the new end. So a cache is written under a temporary
+ * name in the same directory and renamed over the real one when it is done:
+ * a reader keeps the old inode, which stays valid until it unmaps it. The
+ * only other operation on a cache file anywhere is unlink, which is just as
+ * safe. tests/wcache_remap.c holds a mapping across a rewrite by another
+ * process and reads every page.
+ *
+ * Done means: the owner hands the cache back (charsiu_wcache_use), or the
+ * process exits. The file is a run of whole records either way; a later
+ * reader that runs off its end unlinks it so the next start writes it whole.
+ */
+static void wcache_commit(void)
+{
+	if (!wc.f)
+		return;
+	if (fclose(wc.f) == 0 && wc.writing) {
+		if (rename(wc.tmp, wc.final))
+			remove(wc.tmp);
+	} else if (wc.writing) {
+		remove(wc.tmp);
+	}
+	wc.f = NULL;
+	wc.writing = 0;
+}
+
+static void wcache_atexit(void)
+{
+	wcache_commit();
+}
+
+/* the file a reader found wanting: unlinked, never truncated */
+static void wcache_unlink_current(void)
+{
+	const char *cp = wc.overridden ? wc.path : getenv("CHARSIU_NPU_CACHE");
+
+	if (cp && *cp)
+		remove(cp);
+}
+
 void charsiu_wcache_use(const char *path, const char *stamp)
 {
-	if (wc.f) {
-		fclose(wc.f);
-		wc.f = NULL;
-	}
+	wcache_commit();
+	wc.map = NULL;
 	wc.writing = 0;
 	wc.checked = 0;
 	wc.overridden = path != NULL;
@@ -761,16 +803,25 @@ static void wcache_setup(unsigned bits, uint64_t grp)
 		fprintf(stderr, "charsiu: weight cache %s does not match this "
 			"model or this quantiser, rebuilding\n", path);
 	}
-	wc.f = fopen(path, "wb");
+	snprintf(wc.final, sizeof(wc.final), "%s", path);
+	snprintf(wc.tmp, sizeof(wc.tmp), "%s.tmp.%ld", path, (long)getpid());
+	wc.f = fopen(wc.tmp, "wb");
 	if (!wc.f) {
 		fprintf(stderr, "charsiu: cannot write the weight cache %s\n",
-			path);
+			wc.tmp);
 		return;
 	}
 	if (fwrite(&want, sizeof(want), 1, wc.f) != 1) {
 		fclose(wc.f);
 		wc.f = NULL;
+		remove(wc.tmp);
 		return;
+	}
+	{
+		static int registered;
+
+		if (!registered++)
+			atexit(wcache_atexit);
 	}
 	wc.writing = 1;
 	wc.head = want;
@@ -808,8 +859,13 @@ static int wcache_read(struct npu_tensor *t, const char *name)
 
 		if (!wc_take(nm, sizeof(nm)) || !wc_take(&n, sizeof(n)) ||
 		    !wc_take(&k, sizeof(k)) || !wc_take(&ngrp, sizeof(ngrp)) ||
-		    !wc_take(&rqb, sizeof(rqb)))
+		    !wc_take(&rqb, sizeof(rqb))) {
+			wc.map = NULL;
+			fclose(wc.f);
+			wc.f = NULL;
+			wcache_unlink_current();
 			return 0;
+		}
 		nm[sizeof(nm) - 1] = '\0';
 		if (strcmp(nm, name) || n != t->n || k != t->k ||
 		    ngrp != (t->kgroup ? (t->k + t->kgroup - 1) / t->kgroup : 1) ||
@@ -819,8 +875,13 @@ static int wcache_read(struct npu_tensor *t, const char *name)
 		at = wc.off;
 		if (!wc_take(NULL, qb) ||
 		    !wc_take(t->scale, sizeof(float) * (size_t)(n * ngrp)) ||
-		    !wc_take(t->wsum, sizeof(int32_t) * (size_t)n))
+		    !wc_take(t->wsum, sizeof(int32_t) * (size_t)n)) {
+			wc.map = NULL;
+			fclose(wc.f);
+			wc.f = NULL;
+			wcache_unlink_current();
 			return 0;
+		}
 		/* the codes stay where they are; the malloc was never touched */
 		charsiu_hostq_count(-(long long)qb);
 		free(t->q);
@@ -832,8 +893,12 @@ static int wcache_read(struct npu_tensor *t, const char *name)
 	    fread(&n, sizeof(n), 1, wc.f) != 1 ||
 	    fread(&k, sizeof(k), 1, wc.f) != 1 ||
 	    fread(&ngrp, sizeof(ngrp), 1, wc.f) != 1 ||
-	    fread(&rqb, sizeof(rqb), 1, wc.f) != 1)
+	    fread(&rqb, sizeof(rqb), 1, wc.f) != 1) {
+		fclose(wc.f);
+		wc.f = NULL;
+		wcache_unlink_current();
 		return 0;
+	}
 	/*
 	 * The records are written in the order the tensors are built and are
 	 * read back in the same order, so a mismatch means the two runs did not
@@ -909,8 +974,7 @@ bad:
 	fclose(wc.f);
 	wc.f = NULL;
 	wc.writing = 0;
-	if (getenv("CHARSIU_NPU_CACHE"))
-		remove(getenv("CHARSIU_NPU_CACHE"));
+	remove(wc.tmp);
 }
 
 /*

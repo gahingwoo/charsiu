@@ -3821,7 +3821,7 @@ static struct {
 	FILE *f;
 	unsigned char *map;
 	size_t size, off;
-	char path[1100];
+	char path[1100], tmp[1200];
 	unsigned long hits, written, missed;
 } pk;
 
@@ -3866,18 +3866,36 @@ static uint64_t pk_env_hash(void)
 	return h;
 }
 
+/*
+ * NEVER IN PLACE, the code cache's rule (wcache_commit in npuquant.c): the
+ * file is written as <path>.tmp.<pid> and renamed over <path> at exit, and
+ * the only other thing done to <path> is unlink. Another process may be
+ * copying out of its mapping.
+ */
 static void pk_drop(const char *why)
 {
 	if (pk.f)
 		fclose(pk.f);
 	pk.f = NULL;
-	if (pk.mode && why) {
+	if (pk.mode == 2)
+		remove(pk.tmp);
+	else if (pk.mode == 1 && why)
+		remove(pk.path);
+	if (pk.mode && why)
 		fprintf(stderr, "charsiu: packed cache %s: %s; removed, the "
 			"next start writes it again\n", pk.path, why);
-		remove(pk.path);
-	}
 	pk.mode = 0;
 	pk.map = NULL;       /* not unmapped: nothing points into it, cheap */
+}
+
+static void pk_atexit(void)
+{
+	if (pk.mode != 2 || !pk.f)
+		return;
+	if (fclose(pk.f) || rename(pk.tmp, pk.path))
+		remove(pk.tmp);
+	pk.f = NULL;
+	pk.mode = 0;
 }
 
 static void pk_init(void)
@@ -3931,14 +3949,16 @@ static void pk_init(void)
 		if (f)
 			fclose(f);
 	}
-	pk.f = fopen(pk.path, "wb");
+	snprintf(pk.tmp, sizeof(pk.tmp), "%s.tmp.%ld", pk.path, (long)getpid());
+	pk.f = fopen(pk.tmp, "wb");
 	if (!pk.f || fwrite(&want, sizeof(want), 1, pk.f) != 1) {
 		if (pk.f)
 			fclose(pk.f);
 		pk.f = NULL;
-		remove(pk.path);
+		remove(pk.tmp);
 		return;
 	}
+	atexit(pk_atexit);   /* pk_init runs once a process */
 	pk.mode = 2;
 	if (charsiu_diag())
 		fprintf(stderr, "charsiu: packed cache %s, writing\n", pk.path);

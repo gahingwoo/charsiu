@@ -200,6 +200,20 @@ buffer is synced once at staging with a whole-BO prep/fini, so a slab has to
 be written whole and finished once. Both are a next round once the parts
 show the buffer objects are what is left.
 
+### Never rewritten in place
+
+A process reading the code cache holds pointers into its mapping, and a
+file truncated or overwritten under a mapping kills the reader with SIGBUS.
+So every cache file (.wq and .wq.pk) is written as `<name>.tmp.<pid>` in the
+same directory and renamed over the real name when the writer hands it back
+or exits; a reader keeps the old inode. Everything else done to a cache file
+is unlink: a record that does not fit, a file a reader ran off the end of
+(so the next start writes it whole), the LRU ceiling, and temporaries older
+than six hours left by a writer that died. tests/wcache_remap.c: process A
+maps a 1.06 MB cache, process B rewrites the path to 0.26 MB, A then reads
+every page with the same checksums; with the old in-place write the same
+test dies with SIGBUS (exit 135).
+
 ### Placement, size, default
 
 - Where: `$XDG_CACHE_HOME/charsiu` or `~/.cache/charsiu`, `<model>.wq` and
