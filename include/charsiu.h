@@ -684,7 +684,7 @@ struct charsiu_bo {
  * device itself has no of_node: rocket parents it on a bare platform device),
  * then the board's <root>/proc/device-tree/compatible. charsiu_soc() reads it
  * with root = CHARSIU_SOC_ROOT (unset: the real one); CHARSIU_SOC=rk3576 or
- * rk3588 overrides the reading outright. `what`, if given, says where the
+ * rk3588 (or rk356x) overrides the reading outright. `what`, if given, says where the
  * answer came from.
  */
 enum charsiu_soc {
@@ -692,6 +692,7 @@ enum charsiu_soc {
 	CHARSIU_SOC_RK3576,
 	CHARSIU_SOC_RK3588,
 	CHARSIU_SOC_OTHER,         /* readable, and neither */
+	CHARSIU_SOC_RK356X,        /* RK3566 / RK3568: the RK3588 backend's rk356x program */
 };
 enum charsiu_soc charsiu_soc_detect(const char *root, char *what, size_t n);
 enum charsiu_soc charsiu_soc(char *what, size_t n);
@@ -699,6 +700,7 @@ const char *charsiu_soc_name(enum charsiu_soc soc);
 
 struct charsiu_device *charsiu_open(const char *path);
 struct charsiu_device *charsiu_open_rk3588(const char *path);
+struct charsiu_device *charsiu_open_rk356x(const char *path);
 void charsiu_close(struct charsiu_device *dev);
 /* one process on the NPU at a time; taken by the first open (device.c) */
 int charsiu_npu_lock(void);

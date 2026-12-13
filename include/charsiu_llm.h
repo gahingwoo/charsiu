@@ -1432,6 +1432,7 @@ struct llama_state {
 	 * nothing of the RK3576 path runs. NULL everywhere else.
 	 */
 	struct npu3588 *r88;
+	struct npu356x *r356;   /* RK3566/RK3568 prompt backend (src/npu356x.c) */
 	/* the RK3576 pool has staged every projection (rk3576_stage_all) */
 	int staged_all;
 	/* the next batched chunk's split for the prompt pipeline, 0 for none

@@ -157,7 +157,25 @@ struct rk3588_mm {
 	 * lifts that.
 	 */
 	unsigned w4, w4_out32, w4_nib_lo;
+
+	/*
+	 * rk356x: the RK3566/RK3568 NPU (one core, 8 CBUF banks), the int8
+	 * and out_i32 arms only. Its register program is Mesa's RK356x one
+	 * (the rk356x-teflon branch, run on a TaishanPi 1M through Teflon:
+	 * MobileNetV1 top-5 equal to the CPU), and its memory layouts differ
+	 * from the RK3588's: feature maps have 8 channels a surface, surfaces
+	 * padded to 4 pixels; weight atoms hold 16 kernels by 32 channels;
+	 * output channels are padded to 16. job_rk3588.c says where each
+	 * difference was found.
+	 */
+	unsigned rk356x;
 };
+
+#define RK356X_CBUF_BANKS   8
+#define RK356X_FEATURE_C2   8   /* channels a surface */
+#define RK356X_WEIGHT_KG    16  /* kernels a weight atom */
+/* the int32 cube: RK356X_I32_C2 int32 a surface (job_rk3588.c, THE RK356x int32 CUBE) */
+#define RK356X_I32_C2       4
 
 /* K a multiple of this, N of 64, for the w4 arm */
 #define RK3588_W4_KALIGN 128
@@ -198,6 +216,8 @@ size_t rk3588_f16_output_bytes(const struct rk3588_mm *mm);
 int rk3588_f16_fits(const struct rk3588_mm *mm);
 void rk3588_pack_input_f16(const struct rk3588_mm *mm, const uint16_t *A, uint16_t *out);
 void rk3588_pack_weights_f16(const struct rk3588_mm *mm, const uint16_t *B, uint16_t *out);
+/* rk356x f16: the fp16 output cube into M x N halves */
+void rk356x_unpack_output_f16(const struct rk3588_mm *mm, const uint16_t *raw, uint16_t *C);
 
 /* rows x k into rows x kp (kp >= k), the new columns `fill`: 0x80 is zero */
 void rk3588_pad_k(const uint8_t *src, unsigned rows, unsigned k, unsigned kp,

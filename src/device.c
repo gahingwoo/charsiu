@@ -216,6 +216,8 @@ enum charsiu_soc charsiu_soc_detect(const char *root, char *what, size_t n)
 			return CHARSIU_SOC_RK3576;
 		if (dt_has(buf, len, "rockchip,rk3588-rknn-core"))
 			return CHARSIU_SOC_RK3588;
+		if (dt_has(buf, len, "rockchip,rk3568-rknn-core"))
+			return CHARSIU_SOC_RK356X;
 		return CHARSIU_SOC_OTHER;
 	}
 	if (dp)
@@ -234,6 +236,8 @@ enum charsiu_soc charsiu_soc_detect(const char *root, char *what, size_t n)
 		return CHARSIU_SOC_RK3576;
 	if (dt_has(buf, len, "rockchip,rk3588") || dt_has(buf, len, "rockchip,rk3588s"))
 		return CHARSIU_SOC_RK3588;
+	if (dt_has(buf, len, "rockchip,rk3566") || dt_has(buf, len, "rockchip,rk3568"))
+		return CHARSIU_SOC_RK356X;
 	return CHARSIU_SOC_OTHER;
 }
 
@@ -245,7 +249,8 @@ enum charsiu_soc charsiu_soc(char *what, size_t n)
 		if (what)
 			snprintf(what, n, "CHARSIU_SOC=%s", e);
 		return !strcmp(e, "rk3576") ? CHARSIU_SOC_RK3576
-		     : !strcmp(e, "rk3588") ? CHARSIU_SOC_RK3588 : CHARSIU_SOC_OTHER;
+		     : !strcmp(e, "rk3588") ? CHARSIU_SOC_RK3588
+		     : !strcmp(e, "rk356x") ? CHARSIU_SOC_RK356X : CHARSIU_SOC_OTHER;
 	}
 	return charsiu_soc_detect(getenv("CHARSIU_SOC_ROOT"), what, n);
 }
@@ -255,7 +260,8 @@ const char *charsiu_soc_name(enum charsiu_soc soc)
 	switch (soc) {
 	case CHARSIU_SOC_RK3576: return "rk3576";
 	case CHARSIU_SOC_RK3588: return "rk3588";
-	case CHARSIU_SOC_OTHER:  return "not an rk3576 or rk3588";
+	case CHARSIU_SOC_RK356X: return "rk356x";
+	case CHARSIU_SOC_OTHER:  return "not an rk3576, rk3588 or rk356x";
 	default:                 return "unknown";
 	}
 }
@@ -275,6 +281,11 @@ struct charsiu_device *charsiu_open(const char *path)
 struct charsiu_device *charsiu_open_rk3588(const char *path)
 {
 	return open_on(path, CHARSIU_SOC_RK3588);
+}
+
+struct charsiu_device *charsiu_open_rk356x(const char *path)
+{
+	return open_on(path, CHARSIU_SOC_RK356X);
 }
 
 /*
