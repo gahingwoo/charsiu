@@ -337,6 +337,17 @@ struct npu3588 {
 	int prof;
 	double pt[6];
 	/*
+	 * PROF, batched rounds only (a prompt's), ms summed: [0] prep, [1]
+	 * input packing and streams, [2] fini, [3] submits, [4] the wait from
+	 * the moment the finish starts (the device time nothing covered), [5]
+	 * slice sums and dequant, [6] quantising X (q1_rows), [7] deq_rows,
+	 * the outlier fix and the join, [8] between a pipelined round's begin
+	 * and end (the CPU stage it ran under). brounds, brows: rounds and
+	 * their rows (a group's round counted once).
+	 */
+	double bpt[9];
+	unsigned long brounds, brows;
+	/*
 	 * CHARSIU_NPU3588_CPU_FRAC=f (default 0.35, 0.15 under W4; 0 is off; 0 .. 1): a decode call's
 	 * tensors give about f of every core's channels, in groups of 32, to
 	 * the CPU, which computes them on the pool between the submits and the
@@ -1536,6 +1547,13 @@ void npu3588_report(const struct npu3588 *r)
 			r->pt[0] * 1e3 / r->calls, r->pt[1] * 1e3 / r->calls,
 			r->pt[2] * 1e3 / r->calls, r->pt[3] * 1e3 / r->calls,
 			r->pt[4] * 1e3 / r->calls, r->pt[5] * 1e3 / r->calls, r->calls);
+	if (r->prof && r->brounds)
+		fprintf(stderr, "charsiu: rk3588 NPU batched rounds (a prompt's), ms in all over %lu "
+			"rounds of %lu rows: quantise X %.1f, prep %.1f, pack+streams %.1f, fini %.1f, "
+			"submit %.1f, exposed wait %.1f, sums+dequant %.1f, deq+outliers+join %.1f; "
+			"%.1f ms of CPU stages ran under pipelined rounds\n", r->brounds, r->brows,
+			r->bpt[6], r->bpt[0], r->bpt[1], r->bpt[2], r->bpt[3], r->bpt[4], r->bpt[5],
+			r->bpt[7], r->bpt[8]);
 	if (r->cpu_frac > 0.0 || r->cpu_frac_head > 0.0)
 		fprintf(stderr, "charsiu: rk3588 CPU share of decode calls (CHARSIU_NPU3588_CPU_FRAC "
 			"%g, head %g, %s): %lu calls, %lu rows, %.1f ms, %.1f us a call\n",
@@ -3846,6 +3864,8 @@ static int run_job_start(struct npu3588 *r, struct r88_ent *const *es, unsigned 
 	if (r->prof) {
 		double t = now_ms();
 		r->pt[0] += t - tq;
+		if (batched)
+			r->bpt[0] += t - tq;
 		tq = t;
 	}
 	/* the input, every slice, into every busy core's in at that core's IOVA */
@@ -3992,6 +4012,8 @@ static int run_job_start(struct npu3588 *r, struct r88_ent *const *es, unsigned 
 	if (r->prof) {
 		double t = now_ms();
 		r->pt[1] += t - tq;
+		if (batched)
+			r->bpt[1] += t - tq;
 		tq = t;
 	}
 	fini_inputs(r, busy, r->ncores);
@@ -4002,6 +4024,8 @@ static int run_job_start(struct npu3588 *r, struct r88_ent *const *es, unsigned 
 	t0 = now_ms();
 	if (r->prof) {
 		r->pt[2] += t0 - tq;
+		if (batched)
+			r->bpt[2] += t0 - tq;
 		tq = t0;
 	}
 	for (unsigned c = 0; c < r->ncores && !failed; c++) {
@@ -4047,6 +4071,8 @@ static int run_job_start(struct npu3588 *r, struct r88_ent *const *es, unsigned 
 	if (r->prof) {
 		double t = now_ms();
 		r->pt[3] += t - tq;
+		if (batched)
+			r->bpt[3] += t - tq;
 		tq = t;
 	}
 	for (unsigned i = 0; i < ne; i++) {
@@ -4216,6 +4242,12 @@ static int run_job_finish(struct npu3588 *r, struct r88_pend *p)
 		for (unsigned i = 0; i < ne; i++)
 			all += mtask[i];
 		r->pt[4] += wt;
+		if (batched) {
+			r->bpt[4] += t - tw;
+			r->bpt[8] += tw - tq > 0 ? tw - tq : 0;
+			r->brounds++;
+			r->brows += m;
+		}
 		for (unsigned i = 0; i < ne; i++) {
 			es[i]->pwait += all ? wt * mtask[i] / all : wt / ne;
 			es[i]->pcalls++;
@@ -4341,8 +4373,11 @@ static int run_job_finish(struct npu3588 *r, struct r88_pend *p)
 			if (busy & (1u << c))
 				hw_fini(r, &r->core[c], &r->core[c].out);
 	}
-	if (r->prof)
+	if (r->prof) {
 		r->pt[5] += now_ms() - tq;
+		if (batched)
+			r->bpt[5] += now_ms() - tq;
+	}
 	return 0;
 }
 
@@ -4636,12 +4671,23 @@ static void q1_items(void *v, uint64_t i0, uint64_t n)
 	}
 }
 
-static void q1_rows(struct npu3588 *r, const float *X, unsigned k, size_t stride,
+static void q1_rows_do(struct npu3588 *r, const float *X, unsigned k, size_t stride,
 		    unsigned r0, unsigned mc)
 {
 	struct q1_ctx c = { r, X, k, r0, stride };
 
 	charsiu_parallel_for(q1_items, &c, mc);
+}
+
+/* q1_rows, timed into the batched PROF split (bpt[6]) */
+static void q1_rows(struct npu3588 *r, const float *X, unsigned k, size_t stride,
+		    unsigned r0, unsigned mc)
+{
+	double t = r->prof ? now_ms() : 0.0;
+
+	q1_rows_do(r, X, k, stride, r0, mc);
+	if (r->prof)
+		r->bpt[6] += now_ms() - t;
 }
 
 /*
@@ -4673,7 +4719,7 @@ static void ofix_items(void *v, uint64_t i0, uint64_t n)
 	}
 }
 
-static void ofix_rows(const struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
+static void ofix_rows_do(const struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 		      float *const *ys, unsigned mc)
 {
 	struct ofix_ctx c = { r, es, ys, mc };
@@ -4688,6 +4734,17 @@ static void ofix_rows(const struct npu3588 *r, struct r88_ent *const *es, unsign
 	}
 	if (any)
 		charsiu_parallel_for(ofix_items, &c, (uint64_t)ne * mc);
+}
+
+/* ofix_rows, timed into the batched PROF split (bpt[7]) */
+static void ofix_rows(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
+		      float *const *ys, unsigned mc)
+{
+	double t = r->prof ? now_ms() : 0.0;
+
+	ofix_rows_do(r, es, ne, ys, mc);
+	if (r->prof)
+		r->bpt[7] += now_ms() - t;
 }
 
 /*
@@ -4722,7 +4779,7 @@ static void deq_items(void *v, uint64_t i0, uint64_t n)
 	}
 }
 
-static void deq_rows(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
+static void deq_rows_do(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 		     float *const *ys, unsigned mc)
 {
 	int mode = npu_out8_mode();
@@ -4732,6 +4789,17 @@ static void deq_rows(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 		deq_items(&c, 0, (uint64_t)ne * mc);
 	else
 		charsiu_parallel_for(deq_items, &c, (uint64_t)ne * mc);
+}
+
+/* deq_rows, timed into the batched PROF split (bpt[7]) */
+static void deq_rows(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
+		     float *const *ys, unsigned mc)
+{
+	double t = r->prof ? now_ms() : 0.0;
+
+	deq_rows_do(r, es, ne, ys, mc);
+	if (r->prof)
+		r->bpt[7] += now_ms() - t;
 }
 
 int npu3588_matmul(struct npu3588 *r, const struct npu_tensor *t,
@@ -4818,12 +4886,23 @@ static void join_rows_items(void *v, uint64_t i0, uint64_t n)
 		c->join(c->a + (size_t)y * c->n, c->b + (size_t)y * c->n, c->n);
 }
 
-static void join_rows(const struct npu3588 *r, float *a, const float *b, unsigned n,
+static void join_rows_do(const struct npu3588 *r, float *a, const float *b, unsigned n,
 		      unsigned mc)
 {
 	struct join_ctx c = { r->join, a, b, n };
 
 	charsiu_parallel_for(join_rows_items, &c, mc);
+}
+
+/* join_rows, timed into the batched PROF split (bpt[7]) */
+static void join_rows(struct npu3588 *r, float *a, const float *b, unsigned n,
+		      unsigned mc)
+{
+	double t = r->prof ? now_ms() : 0.0;
+
+	join_rows_do(r, a, b, n, mc);
+	if (r->prof)
+		r->bpt[7] += now_ms() - t;
 }
 
 void npu3588_join_next(struct npu3588 *r, void (*join)(float *, const float *, uint32_t))

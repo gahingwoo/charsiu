@@ -475,6 +475,15 @@ rk3588-decode4b-kit: $(BUILD)/charsiu_run.aarch64 $(BUILD)/dattn_bench.aarch64 $
 
 # the second probe (tools/rk3588_decode4b_probe2.sh): the split decode
 # attention and the pooled decode sums; only charsiu_run and the script
+# where a prompt's projection time goes (tools/rk3588_prompt_split.sh)
+SPLITKIT ?= $(HOME)/Desktop/charsiu-rk3588-kit-promptsplit
+rk3588-promptsplit-kit: $(BUILD)/charsiu_run.aarch64
+	rm -rf $(SPLITKIT) && mkdir -p $(SPLITKIT)
+	cp $(BUILD)/charsiu_run.aarch64 $(SPLITKIT)/charsiu_run
+	cp tools/rk3588_prompt_split.sh $(SPLITKIT)/run-prompt-split.sh
+	chmod 755 $(SPLITKIT)/run-prompt-split.sh
+	cd $(SPLITKIT) && sha256sum charsiu_run run-prompt-split.sh > SHA256SUMS
+
 # the gate for all-NPU decode attention (tools/rk3588_dattn_gate.sh): decode
 # against context, ppl past a prompt and chat quality on three Qwen3 sizes
 GATEKIT ?= $(HOME)/Desktop/charsiu-rk3588-kit-dattngate
@@ -987,7 +996,7 @@ clean:
 
 .PHONY: all board test clean rk3588-kit rk3588-w4-kit rk3588-w4ab-kit zoo-kit rk3588-q4b-kit \
 	rk3588-decode4b-kit rk3588-decode4b2-kit rk3588-prompt4b-kit \
-	rk3588-dattnkb-kit rk3588-dattngate-kit
+	rk3588-dattnkb-kit rk3588-dattngate-kit rk3588-promptsplit-kit
 
 # THE POOL'S OWN PRICE, a dispatch with nothing in it. Named charsiu_run_pool*
 # on the board so the shared board's lock check sees it.
