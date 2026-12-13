@@ -682,6 +682,8 @@ static void run_free(struct run *r)
  * Build, fill, run `runs` times after one warm-up, and leave the output in
  * the interpreter. 0, or -1 with a reason.
  */
+static int synthetic;   /* --synthetic: no picture, fixed pseudo-random input */
+
 static int run_once(struct run *r, void *model, void *delegate, int threads,
 		    const float *chw, int runs, const char *dump, char *why,
 		    size_t n)
@@ -710,13 +712,38 @@ static int run_once(struct run *r, void *model, void *delegate, int threads,
 	}
 	in = T.GetInputTensor(r->it, 0);
 	type = T.TensorType(in);
-	if (T.TensorNumDims(in) != 4 || T.TensorDim(in, 3) != 3 ||
+	if (synthetic && (type == TFL_UINT8 || type == TFL_INT8)) {
+		/*
+		 * --synthetic: the same pseudo-random bytes on every call (a
+		 * fixed-seed LCG), so the NPU and the CPU see one input; for
+		 * single-operator models whose input is not a picture. Values
+		 * within 24 steps of the input zero point, where activations
+		 * sit: over the whole range most outputs of a ReLU6 layer are
+		 * 0 or saturated, and those agree whatever the arithmetic.
+		 */
+		unsigned char *b = T.TensorData(in);
+		int zp = T.TensorQuant(in).zero_point, v;
+		uint32_t x = 12345;
+		size_t k, nb = T.TensorByteSize(in);
+
+		if (type == TFL_INT8)
+			zp += 128;
+		for (k = 0; k < nb; k++) {
+			x = x * 1103515245u + 12345u;
+			v = zp - 24 + (int)((x >> 16) % 49);
+			v = v < 0 ? 0 : (v > 255 ? 255 : v);
+			b[k] = (unsigned char)(type == TFL_INT8 ? v - 128 : v);
+		}
+	} else if (synthetic) {
+		snprintf(why, n, "--synthetic fills uint8 or int8 inputs only");
+		return -1;
+	} else if (T.TensorNumDims(in) != 4 || T.TensorDim(in, 3) != 3 ||
 	    T.TensorDim(in, 1) != T.TensorDim(in, 2)) {
 		snprintf(why, n, "this model does not take one square RGB picture");
 		return -1;
 	}
 	side = T.TensorDim(in, 1);
-	if (fill_input(T.TensorData(in), type, chw, side)) {
+	if (!synthetic && fill_input(T.TensorData(in), type, chw, side)) {
 		snprintf(why, n, "this model's input type (%d) is not uint8, int8 "
 			 "or float32", type);
 		return -1;
@@ -793,6 +820,7 @@ static void usage(FILE *f)
 {
 	fprintf(f,
 "usage: charsiu_classify MODEL.tflite IMAGE [options]\n"
+"       charsiu_classify MODEL.tflite --synthetic [options]\n"
 "  --labels FILE   one label per line (index 0 = output 0)\n"
 "  --top N         how many answers (default 5)\n"
 "  --cpu           run on the CPU even when the NPU is there\n"
@@ -800,6 +828,9 @@ static void usage(FILE *f)
 "                  CHARSIU_VISION_NPU_ANYWAY=1)\n"
 "  --compare       after an NPU run, run the CPU too and print how far apart\n"
 "                  the two outputs are\n"
+"  --synthetic     no IMAGE: fill a uint8/int8 input of any shape with fixed\n"
+"                  pseudo-random values near its zero point (single-operator\n"
+"                  models)\n"
 "  --runs N        timed runs after the first (default 3); the median is shown\n"
 "  --threads N     CPU threads (default: the CPU count, at most 4)\n"
 "  --runtime DIR   where libtensorflowlite_c.so and libteflon-<soc>.so are\n"
@@ -816,7 +847,7 @@ int main(int argc, char **argv)
 	char rtdir[512], lib[600] = "", tflib[600], why[512], node[512] = "", what[600] = "";
 	char npu_why[640] = "";
 	int top = 5, runs = 3, threads = 0, cpu_only = 0, details = 0, raw = 0;
-	int i, nlab = 0, on_npu = 0, tried_npu = 0, side, rc = 1;
+	int i, nlab = 0, on_npu = 0, tried_npu = 0, side = 0, rc = 1;
 	int anyway = 0, compare = 0;
 	char msha[65] = "";
 	const char *evidence = NULL;
@@ -844,6 +875,8 @@ int main(int argc, char **argv)
 			anyway = 1;
 		} else if (!strcmp(a, "--compare")) {
 			compare = 1;
+		} else if (!strcmp(a, "--synthetic")) {
+			synthetic = 1;
 		} else if (!strcmp(a, "--details")) {
 			details = 1;
 		} else if (!strcmp(a, "--raw")) {
@@ -873,7 +906,7 @@ int main(int argc, char **argv)
 			return 2;
 		}
 	}
-	if (!model_path || !image || top < 1 || runs < 0) {
+	if (!model_path || (!image && !synthetic) || top < 1 || runs < 0) {
 		usage(stderr);
 		return 2;
 	}
@@ -917,7 +950,7 @@ int main(int argc, char **argv)
 	}
 
 	/* the input side, from a CPU interpreter that is thrown away */
-	{
+	if (!synthetic) {
 		void *o = T.OptionsCreate(), *it;
 		void *in;
 
@@ -940,7 +973,7 @@ int main(int argc, char **argv)
 			goto out;
 		}
 	}
-	{
+	if (!synthetic) {
 		char err[512];
 
 		chw = charsiu_image_load(image, (unsigned)side, err, sizeof(err));

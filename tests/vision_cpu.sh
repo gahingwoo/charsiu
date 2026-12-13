@@ -92,6 +92,12 @@ grep -q '^charsiu: ran on the CPU, .* because you asked for the CPU (--cpu)\.$' 
 ih=$(sha256sum "$TMP/in.bin" | cut -c1-16)
 [ "$ih" = "$REF_INPUT" ] && ok "input bytes $ih as pinned" || fail "input bytes $ih, pinned $REF_INPUT"
 
+# --synthetic: no picture, the same input on every run (two runs, one output)
+"$CLS" "$M" --synthetic --cpu --raw --runtime "$RT" --runs 0 >"$TMP/s1" 2>/dev/null
+"$CLS" "$M" --synthetic --cpu --raw --runtime "$RT" --runs 0 >"$TMP/s2" 2>/dev/null
+if [ -s "$TMP/s1" ] && cmp -s "$TMP/s1" "$TMP/s2"; then ok "--synthetic runs without a picture, the same output twice"
+else fail "--synthetic: outputs missing or different"; fi
+
 # each way of not reaching the NPU, with its own reason
 reason() {   # reason LABEL PATTERN ENV...   (RUNTIME= picks the runtime dir)
 	_l=$1; _p=$2; shift 2
