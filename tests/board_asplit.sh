@@ -16,7 +16,9 @@
 # CQ=1 also runs chat_quality.sh on each model at the default.
 #
 #   CHARSIU_RUN   the binary (default /opt/charsiu/charsiu_run, ./build)
-#   REPEATS=2  CQ=0  ASPLIT_T=  (sets CHARSIU_NPU_ASPLIT_T for every arm)
+#   REPEATS=2  CQ=0  ASPLIT_T=  ASPLIT_G=  (set CHARSIU_NPU_ASPLIT_T / _G for
+#   every arm). Anything else exported reaches every arm too: a model with
+#   no model_defaults entry runs int4 only with CHARSIU_NPU3588_W4=1.
 set -u
 D=$(cd "$(dirname "$0")" && pwd)
 RUN=${CHARSIU_RUN:-}
@@ -37,6 +39,7 @@ trap 'rm -f "$P"; [ -n "$OLD" ] && for g in /sys/devices/system/cpu/cpu*/cpufreq
 
 ENVB="CHARSIU_NPU=1 CHARSIU_NPU_QUANT=1 CHARSIU_NPU3588_CORES=3 CHARSIU_NPU_ASPLIT_STATS=1"
 [ -n "${ASPLIT_T:-}" ] && ENVB="$ENVB CHARSIU_NPU_ASPLIT_T=$ASPLIT_T"
+[ -n "${ASPLIT_G:-}" ] && ENVB="$ENVB CHARSIU_NPU_ASPLIT_G=$ASPLIT_G"
 echo "# $(date -u +%FT%TZ) $(uname -n) $RUN $($RUN --version 2>/dev/null | head -1)"
 for M in "$@"; do
 	echo "## $(basename "$M")"

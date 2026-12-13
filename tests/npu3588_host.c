@@ -93,6 +93,13 @@ static float act_value(void)
 
 	if ((xs & 255) == 7)
 		v *= 12.0f;
+	/*
+	 * and, rarer, one that dwarfs everything else in its row -- an
+	 * attention sink's channel -- so the outlier split (T 32 and its gain
+	 * gate G 4, charsiu_act_q1) fires and its float half is under test
+	 */
+	else if ((xs & 4095) == 11)
+		v *= 400.0f;
 	return v;
 }
 

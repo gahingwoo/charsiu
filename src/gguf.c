@@ -1583,6 +1583,43 @@ void charsiu_act_split_stats(unsigned long *acts, unsigned long *asked,
 	*chans = as_chans;
 }
 
+/*
+ * G, THE GAIN A SPLIT HAS TO BUY. r526 (TaishanPi 4M, Qwen3-4B Q8_0 W4A8,
+ * 512-token prompt) priced the split at T 32 alone at 13-40% of the prompt
+ * on a model that does not need it: ordinary activations cross 32 RMS now
+ * and then (Qwen3-1.7B: 7.4% of them), and every new channel is a column
+ * copied, a cache miss a row. What SmolLM2's sink has and they do not is a
+ * channel that dwarfs the NEXT one -- blk.22.ffn_gate's 30 against 0.44 --
+ * so the bulk's step shrinks by that factor. A split now also needs
+ * mag[0] >= G * mag[j] (the largest outlier against the largest channel
+ * kept). Desk, long.txt -n 300, CPU reference at T 32 (activations split,
+ * columns copied, ppl):
+ *
+ *                  G=1              2               4               8
+ *   SmolLM2-1.7B  2343 1053 13.51  1790 918 13.77   679 435 13.81   95 163 14.02
+ *   Qwen3-0.6B     532  324 35.91   428 275 35.14   149 112 34.89   21  14 36.00
+ *   Qwen3-1.7B    2492 1249 22.31  1584 1002 22.08  354 395 21.84   53 167 21.51
+ *
+ * (no split: SmolLM2 1.3e11, Qwen3-0.6B 37.16, 1.7B 21.67.) And the chat
+ * check that decides it, SmolLM2 on the same reference: G 1 30/30, G 4
+ * 29/30 (one sampled "56" missed, 0 broken), G 8 27/30 (three missed, the
+ * check FAILs). G = 4: a third of G 1's columns on the Qwen3 pair and
+ * SmolLM2 still passes; 8 cuts deeper than SmolLM2 tolerates.
+ */
+float charsiu_act_split_g(void)
+{
+	static float g = -1.0f;
+
+	if (g < 0.0f) {
+		const char *e = getenv("CHARSIU_NPU_ASPLIT_G");
+
+		g = e && *e ? (float)atof(e) : 4.0f;
+		if (!(g >= 1.0f))
+			g = 4.0f;
+	}
+	return g;
+}
+
 float charsiu_act_split_t(void)
 {
 	static float t = -1.0f;
@@ -1670,6 +1707,15 @@ static float act_split(struct charsiu_act *a, const float *x, int n, float amax)
 		if (ss < 0.0)
 			ss = 0.0;
 	}
+	/*
+	 * AND ONLY WHEN IT BUYS THE REST REAL RESOLUTION: the step the bulk
+	 * gets is mag[j] / 127 against mag[0] / 127 without the split, so a
+	 * split whose largest outlier is not G times the largest channel kept
+	 * (CHARSIU_NPU_ASPLIT_G) is not worth its float half. See
+	 * charsiu_act_split_g for what G is and why.
+	 */
+	if (j && (double)mag[0] < (double)charsiu_act_split_g() * mag[j])
+		j = 0;
 	a->no = j;
 	if (j) {
 		__atomic_add_fetch(&as_split, 1, __ATOMIC_RELAXED);

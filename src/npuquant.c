@@ -2916,10 +2916,10 @@ static void os_print(void)
 	unsigned long acts, asked, split, chans;
 
 	charsiu_act_split_stats(&acts, &asked, &split, &chans);
-	fprintf(stderr, "charsiu: int8 activation outlier split (T %.0f): %lu of %lu "
+	fprintf(stderr, "charsiu: int8 activation outlier split (T %.0f, G %.0f): %lu of %lu "
 		"activations split (%lu past the quick test), %lu channels; float "
 		"half %lu calls %lu rows %.1f ms, %lu columns copied in %.1f ms, "
-		"%lu channel reads in place\n", charsiu_act_split_t(), split, acts,
+		"%lu channel reads in place\n", charsiu_act_split_t(), charsiu_act_split_g(), split, acts,
 		asked, chans, os_calls, os_rows, os_add_ms, os_cols, os_prep_ms,
 		os_inplace);
 }
@@ -2963,6 +2963,9 @@ void npu_osplit_off(const char *why)
 	osplit_v = 0;
 }
 
+/* rows a column copy or an uncached read prefetches ahead (each row a miss) */
+#define OPREF 24
+
 /*
  * Whether a tensor's outlier codes can be had without t->q: plain int8 (one
  * rounding of the gguf's value by the stored scale, exactly what quant_rows
@@ -3005,6 +3008,7 @@ static int ocode(const struct npu_tensor *t, uint64_t r, uint64_t c)
 	return v;
 }
 
+
 /* the new columns' rows r0 .. r0 + nr: each row of q read once for all */
 struct ocopy_ctx {
 	struct npu_tensor *t;
@@ -3016,10 +3020,23 @@ static void ocopy_items(void *v, uint64_t r0, uint64_t nr)
 	const struct ocopy_ctx *c = v;
 	struct npu_tensor *t = c->t;
 
-	for (uint64_t r = r0; r < r0 + nr; r++)
+	const size_t stride = npu_q_stride_t(t);
+
+	for (uint64_t r = r0; r < r0 + nr; r++) {
+		/*
+		 * EVERY ROW IS A CACHE MISS (a column walks down k-byte rows),
+		 * so ask for the row OPREF ahead while this one is read: the
+		 * misses overlap instead of queueing.
+		 */
+		if (t->q && r + OPREF < r0 + nr)
+			for (unsigned j = c->first; j < c->first + c->nnew; j++)
+				__builtin_prefetch(t->q + (r + OPREF) * stride +
+						   (t->packed ? (size_t)t->ochan[j] / 2
+							      : (size_t)t->ochan[j]));
 		for (unsigned j = c->first; j < c->first + c->nnew; j++)
 			t->ocol[(size_t)j * t->n + r] =
 				(int8_t)ocode(t, r, (uint64_t)t->ochan[j]);
+	}
 }
 
 void npu_outlier_prepare(struct npu_tensor *t, unsigned no, const int *oi)
@@ -3135,6 +3152,14 @@ void npu_outlier_add(const struct npu_tensor *t, unsigned no, const int *oi,
 #endif
 		for (; r < row0 + nrows; r++) {
 			float acc = 0.0f;
+
+			/* an uncached channel is a miss a row: overlap them */
+			if (!cached && t->q && r + OPREF < row0 + nrows)
+				for (unsigned j = 0; j < no; j++)
+					if (!col[j])
+						__builtin_prefetch(t->q + (r + OPREF) * stride +
+								   (pk ? (size_t)oi[j] / 2
+								       : (size_t)oi[j]));
 
 			for (unsigned j = 0; j < no; j++) {
 				uint64_t c = (uint64_t)oi[j];

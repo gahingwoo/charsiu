@@ -211,6 +211,7 @@ void charsiu_act_blocks(struct charsiu_act *a);
 void charsiu_act_q1(struct charsiu_act *a);
 /* the outlier split's threshold, and how often it fired (process totals) */
 float charsiu_act_split_t(void);
+float charsiu_act_split_g(void);
 void charsiu_act_split_stats(unsigned long *acts, unsigned long *asked,
 			     unsigned long *split, unsigned long *chans);
 
