@@ -147,6 +147,17 @@ the vendor at 950 MHz; the vendor rows (board log r431) are from another boot
 of the same board, which drifts about 3% between boots. Speculative decoding is on by default on
 the RK3576 and gives the same text as with it off.
 
+Against llama.cpp on the same board's four Cortex-A72 (TaishanPi 3M, one boot,
+governor `performance`, r573; llama.cpp b13171's own arm64 build, llama-bench
+pp128/tg128 pinned to cpu4-7; charsiu Qwen3-0.6B Q8_0 with its step table,
+`--spec 0`, 127-token prompt):
+
+| | Decode tok/s | Prompt |
+|---|---:|---:|
+| charsiu, NPU | **26.0 - 26.5** | **127 tokens in 557-573 ms** |
+| llama.cpp Q4_0, 4 x A72 | 19.5 | 128 tokens in 1.53 s |
+| llama.cpp Q8_0, 4 x A72 | 10.4 | 128 tokens in 1.95 s |
+
 ## RK3588 against the vendor
 
 Rockchip's runtime (rknn-llm) has not been run on the RK3588 here; its
