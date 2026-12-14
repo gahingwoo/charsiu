@@ -857,8 +857,8 @@ say_how() {
 # ---------------------------------------------------------------------------
 vision_zoo() {
 cat <<'VZOO'
-mobilenet-v1|https://storage.googleapis.com/download.tensorflow.org/models/mobilenet_v1_2018_08_02/mobilenet_v1_1.0_224_quant.tgz|./mobilenet_v1_1.0_224_quant.tflite|ecc3a67c47c5a609ec35f6a58a7d97532834e43df4cb7d3f1204a8164b7d20dd|d32432d28673a936b2d6281ab0600c71cf7226dfe4cdcef3012555f691744166|34|MobileNet V1 int8, 1000 ImageNet classes; NPU on the RK3576, CPU elsewhere until checked
-mobilenet-v2|https://storage.googleapis.com/download.tensorflow.org/models/tflite_11_05_08/mobilenet_v2_1.0_224_quant.tgz|mobilenet_v2_1.0_224_quant.tflite|f08d447cde49b4e0446428aa921aff0a14ea589fa9c5817b31f83128e9a43c1d|d6a04d780f76f656c902413be432eb349ec4a458240e3739119eb44977f77a79|42|MobileNet V2 int8; NPU on the RK3576, CPU elsewhere until checked
+mobilenet-v1|https://storage.googleapis.com/download.tensorflow.org/models/mobilenet_v1_2018_08_02/mobilenet_v1_1.0_224_quant.tgz|./mobilenet_v1_1.0_224_quant.tflite|ecc3a67c47c5a609ec35f6a58a7d97532834e43df4cb7d3f1204a8164b7d20dd|d32432d28673a936b2d6281ab0600c71cf7226dfe4cdcef3012555f691744166|34|MobileNet V1 int8, 1000 ImageNet classes; NPU on the RK3588, RK3576 and RK3566/RK3568
+mobilenet-v2|https://storage.googleapis.com/download.tensorflow.org/models/tflite_11_05_08/mobilenet_v2_1.0_224_quant.tgz|mobilenet_v2_1.0_224_quant.tflite|f08d447cde49b4e0446428aa921aff0a14ea589fa9c5817b31f83128e9a43c1d|d6a04d780f76f656c902413be432eb349ec4a458240e3739119eb44977f77a79|42|MobileNet V2 int8; NPU on the RK3588 and RK3576, CPU on the RK3566/RK3568
 VZOO
 }
 

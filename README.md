@@ -118,8 +118,12 @@ against the CPU on a board (a table in `tools/charsiu_classify.c`, by sha256):
 MobileNet V1 on the RK3576 (r534: top-5 identical, 5.0 ms against 18.0 ms on
 the CPU) and MobileNet V2 on the RK3576 (r571: top-1 identical, largest output
 difference 3 of 255, 6.4 ms against 14.8 ms on the CPU, 63 of 65 operations on
-the NPU including its ten residual adds). `--npu-anyway` skips the table, for
-testing. `tools/vision_board.sh` puts the NPU against the CPU on one
+the NPU including its ten residual adds); on the RK3588 both (r580: top-1
+identical, V1 3.9 ms against 9.6 ms on the CPU, V2 4.9 against 7.1); on the
+RK3566/RK3568 V1 only (r580, on a kernel with the RK356x rocket support, such as
+Armbian edge with armbian/build#11860: 999 of 1001 outputs equal, 6.1 ms against
+18.1 ms on the four A55; V2's adds come out wrong there). `--npu-anyway` skips
+the table, for testing. `tools/vision_board.sh` puts the NPU against the CPU on one
 picture; `tools/vision_runtime_build.sh` rebuilds the runtime from the commits
 it names. Mesa and libdrm are MIT, TensorFlow Lite is Apache-2.0; the runtime
 carries their licences in `LICENSES`.
