@@ -104,14 +104,14 @@ case "$o" in *"This board: RK3566"*) ;; *) printf '%s\n' "$o" | head -40 | sed '
 has "$o" "This board: RK3566" install-nonode
 has "$o" "Mainline has none for the RK3566/RK3568 yet" install-nonode
 has "$o" "needs rocket with fixes that are not upstream" install-nonode
-has "$o" "https://github.com/gahingwoo/build/tree/rk356x-npu-1m" install-nonode
+has "$o" "https://github.com/gahingwoo/charsiu/releases/tag/kernel-preview-1" install-nonode
 has "$o" "charsiu runs on the CPU until then" install-nonode
 hasnt "$o" "Fetch Armbian's edge kernel" install-nonode
 hasnt "$o" "and offer one if not" install-nonode
 hasnt "$o" "rknpu" install-nonode
 # --kernel asks for the kernel step alone: still nothing to offer
 o=$(inst "$r" --kernel)
-has "$o" "rk356x-npu-1m" install-kernel
+has "$o" "kernel-preview-1" install-kernel
 hasnt "$o" "Fetch Armbian's edge kernel" install-kernel
 hasnt "$o" "No extlinux.conf" install-kernel
 
@@ -123,7 +123,7 @@ echo "alias of:N*T*Crockchip,rk3588-rknn-coreC* rocket" > "$r/lib/modules/$kr/mo
 o=$(inst "$r" --no-build --no-model --no-demo)
 has "$o" "This board: RK3568" install-mainline
 has "$o" "has no RK3566/RK3568" install-mainline
-has "$o" "rk356x-npu-1m" install-mainline
+has "$o" "kernel-preview-1" install-mainline
 hasnt "$o" "modprobe rocket" install-mainline
 hasnt "$o" "Fetch Armbian's edge kernel" install-mainline
 
@@ -147,7 +147,7 @@ o=$(inst "$r" --no-build --no-model --no-demo)
 has "$o" "so this kernel already drives the NPU" install-ok
 has "$o" "the RK3566 NPU runs the prompt in fp16; decode stays on the CPU" install-ok
 has "$o" "the NPU clock is left to its governor" install-ok
-hasnt "$o" "rk356x-npu-1m" install-ok
+hasnt "$o" "kernel-preview-1" install-ok
 echo "ok  charsiu-install.sh: the RK356x kernel note, no kernel offered, the four ways the NPU is missing, and a working one"
 
 [ "$FAIL" = 0 ] && echo "rk356x_user: ok"

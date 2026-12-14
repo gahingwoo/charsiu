@@ -191,7 +191,7 @@ SOCNAME=$(charsiu_soc_label "${SOC:-}" 2>/dev/null || true)
 # completion paths); the NPU node and
 # the 200-700 MHz OPP overlay are on the same branch. Said wherever the fix
 # for a missing NPU would otherwise be "a kernel with rocket".
-RK356X_KERNEL="a kernel with rocket's RK356x fixes, so far only on the rk356x-npu-1m branch of github.com/gahingwoo/build (not posted, not in Armbian); charsiu runs on the CPU until then"
+RK356X_KERNEL="a kernel with rocket's RK356x fixes: armbian/build#11860 once it is in Armbian edge, until then the preview kernel at https://github.com/gahingwoo/charsiu/releases/tag/kernel-preview-1 (TaishanPi 1M); charsiu runs on the CPU until then"
 # The mainline rocket driver is an accel device, not a render node.
 # CHARSIU_ACCEL_DEV names it, as it does for charsiu-install.sh. A board with
 # more than one accel device should not need the two tools to disagree.
@@ -349,7 +349,7 @@ if [ "${SOC:-}" = rk3588 ]; then
 	# Not visible from here, so said once rather than checked.
 	info "the README's RK3588 decode also has a rocket patch that keeps the IOMMU attached between jobs, in no kernel yet; without it decode is slower (r447: Qwen3-0.6B 8%, Llama-3.2-1B 2.4%, Qwen3-1.7B 3.4%)"
 fi
-# THE RK3566/RK3568 NPU CLOCK. The OPP overlay on the rk356x-npu-1m branch
+# THE RK3566/RK3568 NPU CLOCK. The lckfb-tspi-1m-npu overlay (#11860, preview kernel)
 # gives rocket a 200-700 MHz devfreq device. charsiu does NOT raise its
 # min_freq on this chip (src/npu356x.c leaves the clock alone, so the udev
 # rule does not cover it), and the measured prompt rates (r536) are with
@@ -357,7 +357,7 @@ fi
 DEVF356="$R/sys/class/devfreq/fde40000.npu"
 if [ "${SOC:-}" = rk356x ] && [ -e "$ACCEL" ]; then
 	if [ ! -d "$DEVF356" ]; then
-		info "the NPU has no devfreq here, so it runs at whatever clock the kernel left it (the OPP overlay on the rk356x-npu-1m branch adds 200-700 MHz)"
+		info "the NPU has no devfreq here, so it runs at whatever clock the kernel left it (the lckfb-tspi-1m-npu overlay of armbian/build#11860 adds 200-700 MHz)"
 	else
 		_gov=$(cat "$DEVF356/governor" 2>/dev/null)
 		_max=$(cat "$DEVF356/max_freq" 2>/dev/null); _min=$(cat "$DEVF356/min_freq" 2>/dev/null)

@@ -8,7 +8,7 @@ no vendor library is in the execution path.
 |---|---|---|---|---|
 | RK3576 | `stable` | int4, one scale per 1024 inputs | `rocket` with RK3576 support ([PATCH v18](https://lore.kernel.org/all/cover.1795478392.git.gahing@gahingwoo.com/), carried by Armbian edge) | ArmSoM CM5-IO, Radxa ROCK 4D, LCKFB TaishanPi 3M |
 | RK3588 | `stable` | int4 (W4A8) for Qwen3-0.6B and Qwen3-1.7B Q8_0 with their step table and for any 4-bit (Q4_0/Q4_1) gguf on its own step table; int8 (w8a8) for every other model | mainline `rocket`; full speed needs NPU DVFS (below) | LCKFB TaishanPi 4M |
-| RK3566 / RK3568 | `stable` | fp16 for the prompt; decode on the CPU | `rocket` with the RK356x fixes (not posted yet, below); without them charsiu runs on the CPU | LCKFB TaishanPi 1M (RK3566) |
+| RK3566 / RK3568 | `stable` | fp16 for the prompt; decode on the CPU | `rocket` with Midgy BALON's RK3568 series and the RK356x fixes (sent to the series, [armbian/build#11860](https://github.com/armbian/build/pull/11860), and the preview kernel below); without them charsiu runs on the CPU | LCKFB TaishanPi 1M (RK3566) |
 
 The kernel and Mesa work is in
 [linux-rockchip-npu](https://github.com/gahingwoo/linux-rockchip-npu). charsiu also
@@ -21,12 +21,38 @@ runs under Windows on Arm through
 |---|---|---|
 | RK3576 on Armbian (ArmSoM CM5-IO, Radxa ROCK 4D) | Armbian edge | `sudo apt install charsiu && charsiu pull` |
 | Other RK3576 boards | one with the RK3576 `rocket` series; the installer says how to get Armbian's edge kernel | the installer |
-| RK3588 (TaishanPi 4M) | mainline `rocket`; full speed needs Igor Paunovic's NPU DVFS series and the IOMMU-attach patch (see "RK3588") | the installer |
-| RK3566 / RK3568 (TaishanPi 1M) | `rocket` with the RK356x fixes, built from the `rk356x-npu-1m` branch of [gahingwoo/build](https://github.com/gahingwoo/build/tree/rk356x-npu-1m); any kernel for the CPU path | the installer |
+| RK3588 (TaishanPi 4M) | Armbian edge, which carries Igor Paunovic's NPU DVFS series and the TaishanPi 4M since 14 December; or the preview kernel below | the installer |
+| RK3566 / RK3568 (TaishanPi 1M) | the preview kernel below until armbian/build#11860 is in Armbian edge; any kernel for the CPU path | the installer |
 
 ```
 curl -fsSL https://raw.githubusercontent.com/gahingwoo/charsiu/stable/scripts/charsiu-install.sh | sh
 ```
+
+### Preview kernel (TaishanPi 1M and 4M)
+
+The [kernel-preview-1](https://github.com/gahingwoo/charsiu/releases/tag/kernel-preview-1)
+release holds Armbian's edge kernel (7.3.8) with
+[armbian/build#11860](https://github.com/armbian/build/pull/11860) added: the RK356x
+NPU on the TaishanPi 1M, next to what Armbian edge already has for the RK3588
+(NPU DVFS, the TaishanPi 4M) and the RK3576. It is the build that passed the
+regression in r579/r583 on a TaishanPi 1M, 4M and 3M. It is not an Armbian
+release and it goes away once #11860 is in Armbian edge; charsiu's installer
+never installs a kernel by itself. On an Armbian edge image for the board:
+
+```
+sha256sum -c SHA256SUMS
+sudo dpkg -i linux-image-edge-rockchip64_*.deb linux-dtb-edge-rockchip64_*.deb
+sudo apt-mark hold linux-image-edge-rockchip64 linux-dtb-edge-rockchip64
+# TaishanPi 1M only: turn the NPU on
+grep -q '^overlays=' /boot/armbianEnv.txt \
+  && sudo sed -i '/^overlays=/ s/$/ npu/' /boot/armbianEnv.txt \
+  || echo overlays=npu | sudo tee -a /boot/armbianEnv.txt
+sudo reboot
+```
+
+`ls /dev/accel` then shows `accel0`. To go back, `sudo apt-mark unhold` both
+packages and `sudo apt install --reinstall linux-image-edge-rockchip64
+linux-dtb-edge-rockchip64` (and drop `npu` from `overlays=` on the 1M).
 
 The installer builds charsiu, installs the udev rules, checks the kernel can
 drive the NPU, fetches a model and asks it something (`--dry-run` changes
@@ -203,9 +229,12 @@ perplexity over 32 windows of 512):
 
 charsiu decodes 1.7x (512) and 3.3x (3800) as fast as rknn-llm and reads its
 prompt at about the same rate, with lower perplexity. It is behind
-open_rknpu2_lm_infer by 5% and 10% in decode and by about 40% in the prompt.
-Most of that prompt gap is host time: summing and scaling the NPU's int4
-slices takes about 1.5 s of a 4.5 s prompt (r547). charsiu's 4B rows use a
+open_rknpu2_lm_infer by 5-10% and 10-15% in decode, depending on the boot
+(r547 above; 9.71 and 7.28 on r575's), and by about 40% in the prompt. The
+prompt gap is DRAM traffic: each K slice of 1024 writes 4 bytes an output, so
+a 512-token prompt moves ~8.3 GB of partial sums from the NPU to the CPU, as
+much as the weights themselves; overlapping the sums with the NPU hides the
+wait but slows both by the same amount (r576). charsiu's 4B rows use a
 step table, `CHARSIU_NPU3588_W4=1` and `CHARSIU_NPU_ASPLIT=0` (r519, r547). The table is
 not in a release yet, so a plain `charsiu` on this file runs w8a8.
 
@@ -351,12 +380,15 @@ tok/s, r540) at +27% perplexity, so Q8_0 stays the recommended file. On the
 A55 the CPU kernels take one row at a time; that alone took decode from 2.2 to
 5.5 tok/s and gives the same bits.
 
-The kernel needs fixes to rocket that are not posted yet (a register field
-the RK356x scales differently from the RK3588, the CMAC enable, and the job
-chaining and error paths) and an OPP overlay for 200-700 MHz. They are on the
-`rk356x-npu-1m` branch of
-[gahingwoo/build](https://github.com/gahingwoo/build/tree/rk356x-npu-1m),
-which builds the kernel in CI. Notes: [docs/rk356x-notes.md](docs/rk356x-notes.md).
+The kernel needs Midgy BALON's RK3568 `rocket` series and fixes to it: the
+command stream length counted in single entries (the RK356x counts what the
+RK3588 counts in pairs), no 1 GHz kick at probe, the submit error, the rate
+changed only between jobs, and the v2 IOMMU compatible, plus an overlay with
+the 200-700 MHz table. The first two were
+[sent to the series](https://lore.kernel.org/all/20261214064506.reply-rk356x-amount@gahingwoo.com/);
+all of them are in [armbian/build#11860](https://github.com/armbian/build/pull/11860)
+and in the preview kernel above. The CMAC enable is userspace's: charsiu's
+register stream and the vision runtime's libteflon-rk356x. Notes: [docs/rk356x-notes.md](docs/rk356x-notes.md).
 
 ## Quality (RK3576)
 
