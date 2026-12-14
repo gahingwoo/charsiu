@@ -114,7 +114,7 @@ charsiu-config: the home screen, the setup, and the settings behind them.
   charsiu-config                  the home screen (what `charsiu` opens)
   charsiu-config --setup          the first-run steps
   charsiu-config --setup-once     the same, only if never finished
-  charsiu-config --page NAME      open one page: chat models settings
+  charsiu-config --page NAME      open one page: chat models vision settings
                                   advanced doctor api update about
   charsiu-config get [KEY]        print one setting, or all of them
   charsiu-config set KEY VALUE    change one, e.g. set npu.enable no
@@ -971,6 +971,22 @@ $("step_${next}_why")" "Continue" "Later" || return 1
 	done
 }
 
+# PICTURES: charsiu vision, from the home screen. A file name in, the labels
+# and the one line about where it ran out, in a pane.
+page_vision() {
+	V=$(find_bin charsiu-vision)
+	[ -n "$V" ] || { ui_say "charsiu-vision is not installed. Reinstall charsiu."; return 0; }
+	_vs=$(for _d in "$CHARSIU_HOME/vision" /opt/charsiu/vision; do
+		[ -f "$_d/grace_hopper.jpg" ] && { echo "$_d/grace_hopper.jpg"; break; }; done)
+	img=$(ui_input "Which picture? (a JPEG, PNG, BMP or GIF file)" "${v_last:-$_vs}") || return 0
+	[ -n "$img" ] || return 0
+	v_last=$img
+	rep=$(mktemp 2>/dev/null || echo "/tmp/charsiu-vision.$$")
+	"$V" "$img" > "$rep" 2>&1 || true
+	ui_view "What is in $(basename "$img")" "$rep"
+	rm -f "$rep"
+}
+
 # ---------------------------------------------------------------------------
 # HOME
 # ---------------------------------------------------------------------------
@@ -1008,11 +1024,13 @@ New: $news}" \
 			Doctor   "check this board and fix problems" \
 			API      "let other programs use the model" \
 			Update   "$( [ -n "$news" ] && echo "a newer charsiu is out: get it" || echo "get the newest charsiu")" \
-			About    "what this is, where files are, commands") || return 0
+			About    "what this is, where files are, commands" \
+			Pictures "what is in a photo (charsiu vision)") || return 0
 		h_last=$sel
 		case "$sel" in
 		Chat)     page_chat ;;
 		Models)   page_models ;;
+		Pictures) page_vision ;;
 		Settings) page_settings ;;
 		Doctor)   page_doctor ;;
 		API)      page_api ;;
@@ -1030,6 +1048,7 @@ case "${1:-}" in
 	case "${2:-}" in
 	chat)     page_chat ;;
 	models)   page_models ;;
+	vision)   page_vision ;;
 	settings) page_settings ;;
 	advanced) page_advanced ;;
 	doctor)   page_doctor ;;

@@ -2816,6 +2816,16 @@ static inline void deq4(int32x4_t d, const float *scale, float ad, float *y)
  * dot is 16 hi + lo + 8 wsum4, the int32 npu_matvec's qdot gives that group,
  * and y is npu_matvec's expression over the slices in slice order.
  */
+/* CHARSIU_NPU3588_W4_SLICE_OUTER (default 1): w4_item's slice-outer loop; 0 the row loop */
+static int w4_slice_outer(void)
+{
+	static int v = -1;
+
+	if (v < 0)
+		v = charsiu_env_flag("CHARSIU_NPU3588_W4_SLICE_OUTER", 1);
+	return v;
+}
+
 static void w4_item(const struct sum_ctx *x, const struct sum_seg *g, unsigned grp)
 {
 	const struct r88_ent *e = g->e;
@@ -2823,6 +2833,72 @@ static void w4_item(const struct sum_ctx *x, const struct sum_seg *g, unsigned g
 	const float *sc = e->t->scale;
 	unsigned o0 = g->c0 + grp * 8, lanes = e->n - o0 < 8 ? e->n - o0 : 8;
 
+#if defined(__aarch64__)
+	/*
+	 * SLICE OUTER, ROWS INNER, ONE ROUNDING A SLICE. r515's prompt split
+	 * (Qwen3-4B, 512 tokens): the slice sums and dequant were 1.5 s of a
+	 * 4.5 s prompt, on its critical path. The loop below reads each
+	 * (slice, group) block of the int16 cube once, front to back -- its rows
+	 * are 32 contiguous bytes each, m of them -- with the slice's partner
+	 * sums and steps loaded once for all m rows, and keeps every row's
+	 * eight double accumulators on the stack across the slices. Per (row,
+	 * channel) it is the same arithmetic in the same slice order as the row
+	 * loop under it, with three exact shortcuts:
+	 *   - the dot d = 16 hi + lo + 8 wsum is under 2^20 in magnitude (hi
+	 *     and lo are int16, certified; wsum at most 8 a code of a 1024
+	 *     slice), so int32 -> fp32 is exact and fp32 -> fp64 is exact:
+	 *     SCVTF to single then FCVTL, where it was two SXTLs and an SCVTF;
+	 *   - d times the step (a float: 24 bits) needs at most 44 of double's
+	 *     53, so the product is exact and a fused multiply-add rounds once,
+	 *     exactly where the multiply and the add rounded once (the add);
+	 *   - the sum starts from the first product, as 0.0 + p is p for every
+	 *     p but -0.0, and fma(d, s, +0.0) gives what 0.0 + d * s gave there.
+	 * The last multiply by the row's activation scale and the FCVTN are
+	 * the row loop's. tests/npu3588_w4_host holds the two to the bit.
+	 */
+	if (lanes == 8 && r88_neon && x->m <= NPU3588_MMAX && w4_slice_outer()) {
+		float64x2_t acc[NPU3588_MMAX][4];
+		const int16_t *base = raw + (size_t)grp * x->mp * 8;
+
+		for (unsigned y = 0; y < x->m; y++)
+			acc[y][0] = acc[y][1] = acc[y][2] = acc[y][3] = vdupq_n_f64(0.0);
+		for (unsigned s = 0; s < e->ks; s++) {
+			const int16_t *at = base + g->slice_words * s;
+			const int32_t *ws = e->wsum4 + (size_t)s * e->np + o0;
+			const float *sv = e->sc4 + (size_t)s * e->np + o0;
+			int32x4_t w0 = vshlq_n_s32(vld1q_s32(ws), 3);
+			int32x4_t w1 = vshlq_n_s32(vld1q_s32(ws + 4), 3);
+			float32x4_t s0 = vld1q_f32(sv), s1 = vld1q_f32(sv + 4);
+			float64x2_t q0 = vcvt_f64_f32(vget_low_f32(s0)), q1 = vcvt_high_f64_f32(s0);
+			float64x2_t q2 = vcvt_f64_f32(vget_low_f32(s1)), q3 = vcvt_high_f64_f32(s1);
+
+			for (unsigned y = 0; y < x->m; y++, at += 16) {
+				int16x8_t h = vld1q_s16(at), l = vld1q_s16(at + 8);
+				float32x4_t f0 = vcvtq_f32_s32(vaddq_s32(vaddq_s32(
+					vshlq_n_s32(vmovl_s16(vget_low_s16(h)), 4),
+					vmovl_s16(vget_low_s16(l))), w0));
+				float32x4_t f1 = vcvtq_f32_s32(vaddq_s32(vaddq_s32(
+					vshlq_n_s32(vmovl_high_s16(h), 4),
+					vmovl_high_s16(l)), w1));
+
+				acc[y][0] = vfmaq_f64(acc[y][0], vcvt_f64_f32(vget_low_f32(f0)), q0);
+				acc[y][1] = vfmaq_f64(acc[y][1], vcvt_high_f64_f32(f0), q1);
+				acc[y][2] = vfmaq_f64(acc[y][2], vcvt_f64_f32(vget_low_f32(f1)), q2);
+				acc[y][3] = vfmaq_f64(acc[y][3], vcvt_high_f64_f32(f1), q3);
+			}
+		}
+		for (unsigned y = 0; y < x->m; y++) {
+			float *yr = g->y + (size_t)y * e->n;
+			float64x2_t ad = vdupq_n_f64((double)x->d1[y]);
+
+			vst1q_f32(yr + o0, vcvt_high_f32_f64(vcvt_f32_f64(vmulq_f64(acc[y][0], ad)),
+							   vmulq_f64(acc[y][1], ad)));
+			vst1q_f32(yr + o0 + 4, vcvt_high_f32_f64(vcvt_f32_f64(vmulq_f64(acc[y][2], ad)),
+							       vmulq_f64(acc[y][3], ad)));
+		}
+		return;
+	}
+#endif
 	for (unsigned y = 0; y < x->m; y++) {
 		float *yr = g->y + (size_t)y * e->n;
 

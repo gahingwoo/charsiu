@@ -682,6 +682,11 @@ entry in the boot menu instead, then remove it by hand." defaultno || exit 0
 	for f in "$BIN"/*; do
 		[ -f "$f" ] && as_root rm -f "$f"
 	done
+	# the two vision files this installed, not the runtime charsiu pull put
+	# beside them, which is a download like the models
+	for f in imagenet_1001.labels grace_hopper.jpg; do
+		[ -f "$BIN/vision/$f" ] && as_root rm -f "$BIN/vision/$f"
+	done
 	# the udev rules too, which outlived every uninstall before this
 	for f in 60-charsiu-cpu-dma-latency.rules 61-charsiu-npu-devfreq.rules 62-charsiu-cpufreq.rules; do
 		[ -f "$PREFIX/usr/lib/udev/rules.d/$f" ] && as_root rm -f "$PREFIX/usr/lib/udev/rules.d/$f"
@@ -1693,8 +1698,11 @@ ui_info "commit ${_commit:-unknown (the source is not a git checkout)}"
 # done all three.
 # charsiu_calibrate IS RUNTIME TOO: llama_load runs it, from beside
 # charsiu_run, the first time an int4 run meets a model with no step table.
+# charsiu_classify IS RUNTIME: `charsiu vision` execs it. It opens
+# TensorFlow Lite and Mesa's Teflon from what `charsiu pull mobilenet-v1`
+# fetched and links neither.
 RUNTIME_BINS="charsiu_run charsiu_check charsiu_serve \
-	      charsiu_vision charsiu_clip charsiu_whisper charsiu_calibrate"
+	      charsiu_vision charsiu_clip charsiu_whisper charsiu_calibrate charsiu_classify"
 # A SCRIPT WITHOUT ITS BINARY IS A ROUND THAT DOES NOT HAPPEN, and this has
 # now happened twice. vattn_sweep.sh went to the board without vattn_bench and
 # without itself, and came back "cannot open /opt/charsiu/vattn_sweep.sh" -- so
@@ -1779,6 +1787,15 @@ dev)	for f in $PROBE_SCRIPTS; do
 		as_root cp "$SRC/tests/corpus/$f" "$BIN/corpus/$f"
 	done ;;
 esac
+# WHAT `charsiu vision` READS THAT IS NOT CODE: the ImageNet labels and a
+# photograph to try it on (third_party/README.md says where both are from).
+# The model and the runtime libraries are not shipped; charsiu pull fetches
+# them, into ~/.charsiu or beside the system models directory.
+as_root mkdir -p "$BIN/vision"
+for f in imagenet_1001.labels grace_hopper.jpg; do
+	[ "$DRY" = 1 ] || [ -r "$SRC/third_party/vision/$f" ] || continue
+	as_root cp "$SRC/third_party/vision/$f" "$BIN/vision/$f"
+done
 # BOTH LIBRARIES, OR EVERY COMMAND EXITS ON THE FIRST LINE. charsiu-lib.sh
 # is where ini_get and find_bin live now; a script that cannot source it
 # says so and stops rather than guessing.

@@ -95,6 +95,8 @@ charsiu $VERSION, an open LLM runtime for the RK3576, RK3588 and RK3566/RK3568 N
   $SELF -p "..."              print mode; reads a pipe:  cat f | $SELF -p "sum up"
   $SELF --image FILE "..."    ask about a picture; needs a model that sees,
                               which "$SELF pull" marks as SEES PICTURES
+  $SELF vision IMAGE          what is in a picture, by an image classifier
+                              (MobileNet) on the NPU; --cpu, --top N, --details
   $SELF --details "..."       also print the technical lines behind a short
                               note (memory, weights); /details in a chat
 
@@ -148,6 +150,7 @@ show)            shift; _b=$(need_bin charsiu-show) || exit; exec "$_b" "$@" ;;
 ps)              shift; _b=$(need_bin charsiu-ps) || exit; exec "$_b" "$@" ;;
 bench)           shift; _b=$(need_bin charsiu-runner) || exit; exec "$_b" bench "$@" ;;
 serve)           shift; _b=$(need_bin charsiu-serve) || exit; exec "$_b" "$@" ;;
+vision)          shift; _b=$(need_bin charsiu-vision) || exit; exec "$_b" "$@" ;;
 run)             shift
                  [ $# -ge 1 ] || { echo "$SELF run: which model?" >&2; exit 2; }
                  M="$1"; shift

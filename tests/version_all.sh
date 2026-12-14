@@ -19,7 +19,7 @@ DIR="${1:-$(cd "$(dirname "$0")/.." && pwd)/build}"
 [ -d "$DIR" ] || { echo "version_all.sh: $DIR is not a directory" >&2; exit 2; }
 
 BINS="charsiu_run charsiu_ppl charsiu_check charsiu_probe charsiu_serve
-charsiu_bench charsiu_vision charsiu_clip charsiu_whisper charsiu_wide
+charsiu_bench charsiu_vision charsiu_clip charsiu_whisper charsiu_wide charsiu_classify
 charsiu_int4 bench_batch npu_gemm_test npu_slice_test npu_fp16_test
 npu_fence_scan charsiu_matmul vattn_bench acc_index_check fp16_plan
 charsiu_membw npu_qpack_test npu_prep_cost npu_job_cost charsiu_shapes
