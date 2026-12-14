@@ -35,7 +35,7 @@ release holds Armbian's edge kernel (7.3.8) with
 [armbian/build#11860](https://github.com/armbian/build/pull/11860) added: the RK356x
 NPU on the TaishanPi 1M, next to what Armbian edge already has for the RK3588
 (NPU DVFS, the TaishanPi 4M) and the RK3576. These two debs, installed as
-below, passed the NPU regression on a TaishanPi 1M and 4M (r586). It is not an Armbian
+below, passed the NPU regression on a TaishanPi 1M, 4M and 3M (r586). It is not an Armbian
 release and it goes away once #11860 is in Armbian edge; charsiu's installer
 never installs a kernel by itself. On an Armbian edge image for the board:
 
