@@ -26,8 +26,10 @@
 # Sources, each a git URL and a commit (override any of them):
 #   TF_VERSION     2.18.1 (TensorFlow's tensorflow/lite/c CMake build)
 #   MESA_RK3588    upstream Mesa main, 99abc485 (2026-12-12)
-#   MESA_RK3576    gahingwoo/mesa-rk3576 branch rk3576-vision, 10613903
-#                  (rk3576 1f0de937 with its per-operation debug print gated)
+#   MESA_RK3576    gahingwoo/mesa-rk3576 branch rk3576-dwtail, 244e40f6
+#                  (rk3576-vision plus the MobileNet V2 fixes and the RK3576
+#                  element-wise add; that repository's CI builds the same
+#                  library with these options, teflon-arm64.yml)
 #   MESA_RK356X    gahingwoo/mesa-rk3576 branch rk356x-teflon, 85b2fa4d
 #   <NAME>_SRC     a local git checkout to take that commit from instead of
 #                  cloning (git archive, so the checkout is not touched)
@@ -45,7 +47,7 @@ JOBS=${JOBS:-4}
 MESON=${MESON:-meson}
 TF_VERSION=${TF_VERSION:-2.18.1}
 MESA_RK3588=${MESA_RK3588:-"https://gitlab.freedesktop.org/mesa/mesa.git 99abc485322f68b1d94ce46b6fb950154f083d66"}
-MESA_RK3576=${MESA_RK3576:-"https://github.com/gahingwoo/mesa-rk3576.git 10613903e2891240d933710c11fbcec1afeda93a"}
+MESA_RK3576=${MESA_RK3576:-"https://github.com/gahingwoo/mesa-rk3576.git 244e40f64c6f608e5f170ec50e595f604fd48cc0"}
 MESA_RK356X=${MESA_RK356X:-"https://github.com/gahingwoo/mesa-rk3576.git 85b2fa4d317ad0dff7a8d0fc41760f8b2eff1892"}
 STEPS=${STEPS:-"tflite rk3588 rk3576 rk356x pack"}
 step() { case " $STEPS " in *" $1 "*) return 0 ;; esac; return 1; }

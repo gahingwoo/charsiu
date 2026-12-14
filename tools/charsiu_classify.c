@@ -489,9 +489,11 @@ static void *teflon_open(const char *rtdir, const char *soc, char *why,
 /*
  * A MODEL RUNS ON AN NPU ONLY WHERE IT HAS BEEN CHECKED THERE. Teflon takes
  * every operation it believes it can do, and believing is not computing:
- * on the RK3576, MobileNet V2 goes 63 of 65 operations to the NPU and comes
+ * on the RK3576, MobileNet V2 went 63 of 65 operations to the NPU and came
  * back "stole" for a military uniform (r534: 26 of 1001 outputs equal),
- * where V1 on the same board is top-5 identical to the CPU. So the NPU is
+ * where V1 on the same board was top-5 identical to the CPU; it took four
+ * Mesa fixes and the RK3576 element-wise add (r548-r571) to make V2 right
+ * there, and the table is why nobody got the stole meanwhile. So the NPU is
  * used for a model only when its sha256 and this SoC are in this table,
  * each row a tools/vision_board.sh PASS on that board; anything else runs
  * on the CPU and says why. --npu-anyway (CHARSIU_VISION_NPU_ANYWAY=1) skips
@@ -503,6 +505,10 @@ static const struct {
 	/* mobilenet_v1_1.0_224_quant.tflite */
 	{ "ecc3a67c47c5a609ec35f6a58a7d97532834e43df4cb7d3f1204a8164b7d20dd",
 	  "rk3576", "r534: top-5 = CPU, 997 of 1001 outputs equal, 5.0 ms" },
+	/* mobilenet_v2_1.0_224_quant.tflite, with libteflon-rk3576 at Mesa
+	 * gahingwoo/mesa-rk3576 244e40f6 or later */
+	{ "f08d447cde49b4e0446428aa921aff0a14ea589fa9c5817b31f83128e9a43c1d",
+	  "rk3576", "r571: top-1 = CPU, largest difference 3, 6.4 ms against 14.8" },
 };
 
 static const uint32_t sha_k[64] = {

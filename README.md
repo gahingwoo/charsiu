@@ -110,9 +110,11 @@ why; `--details` adds the libraries, how many operations the NPU took and what
 the libraries printed. With no NPU (or `--cpu`) TensorFlow Lite runs it on the
 CPU with XNNPACK. A model uses the NPU only on a SoC where it has been checked
 against the CPU on a board (a table in `tools/charsiu_classify.c`, by sha256):
-MobileNet V1 on the RK3576 so far (r534: top-5 identical, 5.0 ms against 18.0
-ms on the CPU). MobileNet V2 computes wrong on the RK3576 NPU (r534), so it
-runs on the CPU there; `--npu-anyway` skips the table, for testing. `tools/vision_board.sh` puts the NPU against the CPU on one
+MobileNet V1 on the RK3576 (r534: top-5 identical, 5.0 ms against 18.0 ms on
+the CPU) and MobileNet V2 on the RK3576 (r571: top-1 identical, largest output
+difference 3 of 255, 6.4 ms against 14.8 ms on the CPU, 63 of 65 operations on
+the NPU including its ten residual adds). `--npu-anyway` skips the table, for
+testing. `tools/vision_board.sh` puts the NPU against the CPU on one
 picture; `tools/vision_runtime_build.sh` rebuilds the runtime from the commits
 it names. Mesa and libdrm are MIT, TensorFlow Lite is Apache-2.0; the runtime
 carries their licences in `LICENSES`.
