@@ -54,6 +54,8 @@
 #include <arm_neon.h>
 #endif
 #include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <math.h>
 #if defined(__aarch64__) && defined(__linux__)
 #include <asm/hwcap.h>
@@ -599,6 +601,8 @@ struct npu3588 {
 #ifndef CHARSIU_RK3588_SIM
 	/* CHARSIU_CPU_HOLD (default on): the CPU clocks, see src/cpuhold.h */
 	struct cpuhold cpuhold;
+	/* the PM QoS hold on /dev/cpu_dma_latency, see qos_take; -1 if none */
+	int qos_fd;
 #endif
 	long spin_us;
 	unsigned long rc_hits, rc_miss;
@@ -730,6 +734,59 @@ static void clock_hold(struct npu3588 *r)
 				maxf, minf);
 		return;
 	}
+}
+
+/*
+ * THE CPUS OUT OF DEEP IDLE WHILE THE NPU IS OPEN, AS ON THE RK3576
+ * (src/npudev.c, qos_hold). This path never took it: r574, TaishanPi 4M,
+ * Qwen3-0.6B W4A8, the same binary with /dev/cpu_dma_latency held at 0 by
+ * another process: 34.5 -> 36.0 tok/s with the NPU interrupts left to roam
+ * and 41.0 -> 41.7 with them on an A76. A decode call sleeps the waiting
+ * cores between rounds, and the A76's cpu-sleep state costs 220 us to leave.
+ * 100 us allows WFI and forbids it. CHARSIU_NPU_IDLE=1 leaves the CPUs alone
+ * (the control); CHARSIU_NPU_DMA_LATENCY_US moves the bound. The node is
+ * group render's under 60-charsiu-cpu-dma-latency.rules; without it this
+ * says so once and carries on.
+ */
+static void qos_take(struct npu3588 *r, int say)
+{
+	const char *e;
+	int32_t us;
+	int fd;
+
+	if (r->qos_fd >= 0 || getenv("CHARSIU_NPU_IDLE"))
+		return;
+	e = getenv("CHARSIU_NPU_DMA_LATENCY_US");
+	us = e ? (int32_t)atoi(e) : 100;
+	fd = open("/dev/cpu_dma_latency", O_RDWR | O_CLOEXEC);
+	if (fd >= 0 && write(fd, &us, sizeof(us)) == (ssize_t)sizeof(us)) {
+		r->qos_fd = fd;
+		if (say && charsiu_diag())
+			fprintf(stderr, "charsiu NPU: holding the CPUs out of idle "
+				"states deeper than %d us while the NPU is open "
+				"(CHARSIU_NPU_IDLE=1 to allow them)\n", (int)us);
+	} else {
+		int err = errno;
+
+		if (fd >= 0)
+			close(fd);
+		if (say)
+			fprintf(stderr, "charsiu: could not hold "
+				"/dev/cpu_dma_latency (%s), so deep idle stays "
+				"allowed, which cost 2-5%% of decode on a TaishanPi "
+				"4M (r574). The 60-charsiu-cpu-dma-latency udev rule "
+				"from charsiu-install.sh gives it to group render; "
+				"check this user is in render and run: sudo "
+				"udevadm trigger --sysname-match=cpu_dma_latency\n",
+				strerror(err));
+	}
+}
+
+static void qos_give(struct npu3588 *r)
+{
+	if (r->qos_fd >= 0)
+		close(r->qos_fd);
+	r->qos_fd = -1;
 }
 
 static void clock_release(struct npu3588 *r)
@@ -1167,6 +1224,9 @@ struct npu3588 *npu3588_open(void)
 	r = calloc(1, sizeof(*r));
 	if (!r)
 		return NULL;
+#ifndef CHARSIU_RK3588_SIM
+	r->qos_fd = -1;
+#endif
 	r->ncores = cores_from_env();
 	r->prof = charsiu_env_flag("CHARSIU_NPU3588_PROF", 0);
 	r->lean = charsiu_env_flag("CHARSIU_NPU3588_LEAN_SYNC", 1);
@@ -1346,6 +1406,7 @@ struct npu3588 *npu3588_open(void)
 	clock_hold(r);
 	if (charsiu_env_flag("CHARSIU_CPU_HOLD", 1))
 		cpuhold_take(&r->cpuhold, 1 + charsiu_diag());
+	qos_take(r, 1);
 #endif
 	if (!charsiu_diag())
 		return r;
@@ -1386,10 +1447,12 @@ void npu3588_idle(struct npu3588 *r, int idle)
 	if (idle) {
 		clock_release(r);
 		cpuhold_give(&r->cpuhold);
+		qos_give(r);
 	} else {
 		clock_hold(r);
 		if (charsiu_env_flag("CHARSIU_CPU_HOLD", 1))
 			cpuhold_take(&r->cpuhold, 0);
+		qos_take(r, 0);
 	}
 #endif
 }
@@ -1406,6 +1469,7 @@ void npu3588_close(struct npu3588 *r)
 #ifndef CHARSIU_RK3588_SIM
 	clock_release(r);
 	cpuhold_give(&r->cpuhold);
+	qos_give(r);
 #endif
 	for (unsigned i = 0; i < r->ne; i++) {
 		for (unsigned c = 0; c < r->ncores; c++)

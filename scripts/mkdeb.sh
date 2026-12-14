@@ -129,6 +129,7 @@ if [ "$1" = configure ] && command -v udevadm >/dev/null 2>&1; then
 	udevadm trigger --sysname-match=cpu_dma_latency || true
 	udevadm trigger --subsystem-match=devfreq || true
 	udevadm trigger --subsystem-match=cpu || true
+	udevadm trigger --action=bind --sysname-match='fda?0000.npu' || true
 fi
 if [ "$1" = configure ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
 	case " $(id -nG "$SUDO_USER" 2>/dev/null) " in

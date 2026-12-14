@@ -181,7 +181,8 @@ prompt about twice as fast and leaves the big cores free. Every row but the
 cited one is r572, one boot, governor `performance`, the NPU at 1 GHz,
 speculation off, and the NPU's three interrupts pinned to one A76 (`echo 80 >
 /proc/irq/N/smp_affinity`): left to roam they cost charsiu a sixth of its
-decode (W4A8 34.1-34.4, w8a8 27.5-27.8), and charsiu does not set them. On
+decode (W4A8 34.1-34.4, w8a8 27.5-27.8); `63-charsiu-npu-irq.rules`, which
+the installer and the .deb now ship, sets them when rocket binds. On
 an earlier boot (r486, r491) the same code decoded 44.8-46.9 (W4A8) and 34.7
 (w8a8); r486's own binary reads 38 on the r572 boot, so the gap is the boot,
 not the code, and it is not explained yet.
@@ -379,7 +380,8 @@ Q8_0 file moves it by under 6%, either way.
 
 ## Measuring
 
-- Give the `render` group `/dev/cpu_dma_latency` (`etc/udev/60-charsiu-cpu-dma-latency.rules`, installed by the installer and the .deb). Without it the CPUs may sleep deeply between NPU calls; that cost 6% of decode on a TaishanPi 3M and 19% on a CM5 (r458). charsiu says so at start.
+- Give the `render` group `/dev/cpu_dma_latency` (`etc/udev/60-charsiu-cpu-dma-latency.rules`, installed by the installer and the .deb). Without it the CPUs may sleep deeply between NPU calls; that cost 6% of decode on a TaishanPi 3M, 19% on a CM5 (r458) and 2-5% on a TaishanPi 4M (r574). charsiu says so at start.
+- On an RK3588, the NPU's three interrupts belong on one A76: `etc/udev/63-charsiu-npu-irq.rules` (installed by the installer and the .deb) puts them on cpu7 when rocket binds. Left to roam they cost a sixth of decode (r572). `charsiu doctor` checks where they are.
 - Switching the CPU governor resets Armbian's boot tuning of `ondemand` (`io_is_busy`, `up_threshold`, `sampling_down_factor`, `sampling_rate`) to the kernel's defaults, which are slower. Compare arms within one boot, interleaved.
 - Check the temperature before and during a run. A board without its fan reached 86-88 C and throttled its big cores in most of a run; thirty back-to-back runs on it slowed from about 26 to 18-22 tok/s (r458).
 
