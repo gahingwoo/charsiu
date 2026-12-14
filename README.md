@@ -212,10 +212,13 @@ cited one is r572, one boot, governor `performance`, the NPU at 1 GHz,
 speculation off, and the NPU's three interrupts pinned to one A76 (`echo 80 >
 /proc/irq/N/smp_affinity`): left to roam they cost charsiu a sixth of its
 decode (W4A8 34.1-34.4, w8a8 27.5-27.8); `63-charsiu-npu-irq.rules`, which
-the installer and the .deb now ship, sets them when rocket binds. On
-an earlier boot (r486, r491) the same code decoded 44.8-46.9 (W4A8) and 34.7
-(w8a8); r486's own binary reads 38 on the r572 boot, so the gap is the boot,
-not the code, and it is not explained yet.
+the installer and the .deb now ship, sets them when rocket binds. The
+rocket here is the DVFS-only build. r486 and r491 (44.8-46.9 W4A8, 34.7 w8a8)
+ran on one that also keeps the IOMMU domain attached between jobs: on one
+boot, with r572's binary and protocol, that module takes W4A8 from 40.5-40.8
+to 46.2-46.5 tok/s (r585), and three boots of the same module differ by 1-2%
+(r584). The patch is in Midgy BALON's RK3568 series, so armbian/build#11860
+and the preview kernel above carry it; Armbian edge does not yet.
 
 Qwen3-4B (the numbers from open_rknpu2_lm_infer's README, its protocol: decode
 of 128 tokens after a history of 512 or 3800, a 512-token prompt, WikiText-2
@@ -255,8 +258,8 @@ logits of charsiu's own CPU w8a8 path on one, two and three cores
 
 CPU governor `performance`, llama.cpp on 4 threads on the four A76
 (`taskset -c 4-7`). NPU: three cores, Igor Paunovic's rocket DVFS plus a
-rocket patch that keeps the IOMMU domain attached between jobs (not in any
-kernel yet; without it Qwen3-0.6B decodes about 8% slower, Llama-3.2-1B
+rocket patch that keeps the IOMMU domain attached between jobs (in
+armbian/build#11860 and the preview kernel, not yet in Armbian edge; without it Qwen3-0.6B decodes about 8% slower, Llama-3.2-1B
 2.4% and Qwen3-1.7B 3.4%, r447), the NPU interrupts moved
 to an A76 (`/proc/irq/N/smp_affinity`; they sit on cpu0, an A55, by default,
 which costs about 3% of decode, r446), charsiu holding the NPU clock at 1 GHz

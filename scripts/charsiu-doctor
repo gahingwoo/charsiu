@@ -347,7 +347,7 @@ if [ "${SOC:-}" = rk3588 ]; then
 		fi
 	fi
 	# Not visible from here, so said once rather than checked.
-	info "the README's RK3588 decode also has a rocket patch that keeps the IOMMU attached between jobs, in no kernel yet; without it decode is slower (r447: Qwen3-0.6B 8%, Llama-3.2-1B 2.4%, Qwen3-1.7B 3.4%)"
+	info "the README's fastest RK3588 decode also needs rocket to keep the IOMMU attached between jobs (in armbian/build#11860 and the kernel-preview-1 release, not yet in Armbian edge); without it decode is slower (r585: Qwen3-0.6B W4A8 40.6 against 46.4 tok/s, Qwen3-4B 2%)"
 fi
 # THE RK3566/RK3568 NPU CLOCK. The lckfb-tspi-1m-npu overlay (#11860, preview kernel)
 # gives rocket a 200-700 MHz devfreq device. charsiu does NOT raise its
