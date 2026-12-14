@@ -163,6 +163,12 @@ ACLIP table from release aclip-1, plus mixA on 0.6B):
 | Qwen3-1.7B Q8_0 | w8a8 | 14.5-14.7 tok/s | 413-469 ms | 3493 |
 | Qwen3-1.7B Q8_0 | W4A8 | 21.3-21.4 tok/s | 387-392 ms | 2693 |
 
+These absolute rates belong to r486's boot. r572 (2026-12-14, another boot,
+same model file and table) reads 0.6B W4A8 41.0 and w8a8 31.2 with the NPU's
+interrupts pinned to cpu7, 34.2 and 27.6 with them roaming, and r486's own
+binary 38 there: the boot moved, not the code. llama.cpp Q4_0 on the four A76
+decodes 53.9 on that boot.
+
 Every board ppl fnv64 (long.txt -n 300, token loop and --batch) equals the
 desk: 0.6B w8 37.1589 / W4 39.9557 (9e8fca7176bf8426, +7.5%), 1.7B w8
 21.6704 / W4 22.2311 (9d799f392c0b7a8a, +2.6%). chat_quality on W4: 0.6B
