@@ -147,6 +147,17 @@ the vendor at 950 MHz; the vendor rows (board log r431) are from another boot
 of the same board, which drifts about 3% between boots. Speculative decoding is on by default on
 the RK3576 and gives the same text as with it off.
 
+Against llama.cpp on the same board's four Cortex-A72 (TaishanPi 3M, one boot,
+governor `performance`, r573; llama.cpp b13171's own arm64 build, llama-bench
+pp128/tg128 pinned to cpu4-7; charsiu Qwen3-0.6B Q8_0 with its step table,
+`--spec 0`, 127-token prompt):
+
+| | Decode tok/s | Prompt |
+|---|---:|---:|
+| charsiu, NPU | **26.0 - 26.5** | **127 tokens in 557-573 ms** |
+| llama.cpp Q4_0, 4 x A72 | 19.5 | 128 tokens in 1.53 s |
+| llama.cpp Q8_0, 4 x A72 | 10.4 | 128 tokens in 1.95 s |
+
 ## RK3588 against the vendor
 
 Rockchip's runtime (rknn-llm) has not been run on the RK3588 here; its
@@ -155,15 +166,25 @@ on the vendor rknpu driver. Both ran with the CPU pinned at 2.4 GHz, the NPU
 at 1 GHz and the DDR at 2112 MHz. charsiu ran on a TaishanPi 4M on mainline
 `rocket` with Igor Paunovic's NPU DVFS, governor `performance`.
 
-Qwen3-0.6B:
+Qwen3-0.6B, with llama.cpp on the same board's four Cortex-A76 beside it:
 
 | | Decode tok/s | Prompt |
 |---|---:|---:|
+| llama.cpp Q4_0, 4 x A76 (llama-bench, measured) | **53.9** | 128 tokens in 418 ms |
+| llama.cpp Q8_0, 4 x A76 (llama-bench, measured) | 31.4 | 128 tokens in 507 ms |
 | rknn-llm, w8a8 (its benchmark.md, cited) | 32.9 | 128 tokens in 199 ms |
-| charsiu, w8a8 | 34.7 | 127 tokens in 201-204 ms |
-| charsiu, W4A8 (the default with its step table) | **44.8 - 46.9** | **127 tokens in 198 ms** |
+| charsiu, w8a8 | 31.2 | 127 tokens in 225-228 ms |
+| charsiu, W4A8 (the default with its step table) | 41.0 | **127 tokens in 212-218 ms** |
 
-charsiu rows: r468, r476, r486 and r491, speculation off.
+**llama.cpp's Q4_0 decodes 1.31x faster than charsiu**; charsiu reads the
+prompt about twice as fast and leaves the big cores free. Every row but the
+cited one is r572, one boot, governor `performance`, the NPU at 1 GHz,
+speculation off, and the NPU's three interrupts pinned to one A76 (`echo 80 >
+/proc/irq/N/smp_affinity`): left to roam they cost charsiu a sixth of its
+decode (W4A8 34.1-34.4, w8a8 27.5-27.8), and charsiu does not set them. On
+an earlier boot (r486, r491) the same code decoded 44.8-46.9 (W4A8) and 34.7
+(w8a8); r486's own binary reads 38 on the r572 boot, so the gap is the boot,
+not the code, and it is not explained yet.
 
 Qwen3-4B (the numbers from open_rknpu2_lm_infer's README, its protocol: decode
 of 128 tokens after a history of 512 or 3800, a 512-token prompt, WikiText-2
@@ -251,10 +272,11 @@ files it was validated on: Qwen3-0.6B Q8_0 (with eight bits kept for
 | Qwen3-1.7B | w8a8 | 14.6 | 420 ms | 3493 | 21.67 |
 | | **W4A8** | **21.3** | **390 ms** | **2693** | 22.23 (+2.6%) |
 
-Under W4 the CPU's share of a decode call defaults to 0.25 instead of
-w8a8's 0.35 (`CHARSIU_NPU3588_CPU_FRAC`): 0.6B then decodes 46.8-46.9 tok/s
-against 44.7-45.0, same text and ppl hash (r491; 1.7B at 0.25 not yet
-measured). Decode is 1.29x and 1.46x in the table, and the price is perplexity: +7.5% on 0.6B and
+Under W4 the CPU's share of a decode call defaults to 0.15 instead of
+w8a8's 0.35 (`CHARSIU_NPU3588_CPU_FRAC`; r491 measured 0.25 on 0.6B, r508
+0.15 on 4B), same text and ppl hash. The absolute rates in this table are
+r486's boot (see the vendor section above for r572's). Decode is 1.29x and
+1.46x in the table (1.31x on 0.6B in r572), and the price is perplexity: +7.5% on 0.6B and
 +2.6% on 1.7B against w8a8. Every board perplexity hash equals the desk's
 W4A8 reference. `tests/chat_quality.sh` passes on both (0.6B 29/30, 1.7B
 30/30). Plain int4 without a table is 1.68x the w8a8 perplexity on 0.6B

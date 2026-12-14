@@ -678,7 +678,7 @@ else
 	     rk3588:qwen3-0.6b-q8|rk3588:qwen3-1.7b-q8) true ;;
 	     *) false ;;
 	     esac; then
-		info "the Q8_0 file of this model runs int4 weights (W4A8) on this NPU with its step table: decode 44.8 against 34.7 tok/s on 0.6B, 21.3 against 14.6 on 1.7B (r486); this Q4_0 file runs w8a8"
+		info "the Q8_0 file of this model runs int4 weights (W4A8) on this NPU with its step table: decode 1.29x w8a8 on 0.6B and 1.46x on 1.7B (r486); this Q4_0 file runs w8a8"
 		fix "charsiu pull $_q8"
 	elif [ "${SOC:-}:$_q8" = rk356x:qwen3-0.6b-q8 ]; then
 		# decode is the CPU's here, so the q4 file is faster; the q8 file
