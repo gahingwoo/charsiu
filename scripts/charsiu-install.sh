@@ -688,7 +688,7 @@ entry in the boot menu instead, then remove it by hand." defaultno || exit 0
 		[ -f "$BIN/vision/$f" ] && as_root rm -f "$BIN/vision/$f"
 	done
 	# the udev rules too, which outlived every uninstall before this
-	for f in 60-charsiu-cpu-dma-latency.rules 61-charsiu-npu-devfreq.rules 62-charsiu-cpufreq.rules; do
+	for f in 60-charsiu-cpu-dma-latency.rules 61-charsiu-npu-devfreq.rules 62-charsiu-cpufreq.rules 63-charsiu-npu-irq.rules; do
 		[ -f "$PREFIX/usr/lib/udev/rules.d/$f" ] && as_root rm -f "$PREFIX/usr/lib/udev/rules.d/$f"
 	done
 	# and udev forgets them now, not at the next boot; the nodes keep
@@ -1857,11 +1857,16 @@ as_root cp "$SRC/etc/udev/61-charsiu-npu-devfreq.rules" "$UDEV/"
 # is root's. A tree from before the rule existed has no file to copy.
 [ -f "$SRC/etc/udev/62-charsiu-cpufreq.rules" ] && \
 	as_root cp "$SRC/etc/udev/62-charsiu-cpufreq.rules" "$UDEV/"
+# THE RK3588 NPU INTERRUPTS: on one A76 when rocket binds a core. Left to
+# roam they cost a sixth of decode (r572). Matches nothing on other SoCs.
+[ -f "$SRC/etc/udev/63-charsiu-npu-irq.rules" ] && \
+	as_root cp "$SRC/etc/udev/63-charsiu-npu-irq.rules" "$UDEV/"
 if [ -z "$PREFIX" ] && command -v udevadm >/dev/null 2>&1; then
 	as_root udevadm control --reload 2>/dev/null || true
 	as_root udevadm trigger --sysname-match=cpu_dma_latency 2>/dev/null || true
 	as_root udevadm trigger --subsystem-match=devfreq 2>/dev/null || true
 	as_root udevadm trigger --subsystem-match=cpu 2>/dev/null || true
+	as_root udevadm trigger --action=bind --sysname-match='fda?0000.npu' 2>/dev/null || true
 fi
 # A RULE THAT IS INSTALLED IS NOT A RULE THAT TOOK, AND A DEVICE THAT EXISTS
 # IS NOT ONE THIS USER CAN OPEN. /dev/accel is root and group render (systemd's

@@ -1,0 +1,8 @@
+# The RK3588 NPU's three interrupts on one Cortex-A76 (cpu7) when rocket binds
+# a core. Left to the default spread they land on any CPU, including the
+# A55s, and every decode round waits on them: Qwen3-0.6B W4A8 decoded 34.2
+# tok/s with them roaming and 41.0 with them on cpu7, w8a8 27.6 and 31.2
+# (r572, TaishanPi 4M). The cores' addresses are the RK3588's; nothing else
+# matches. /proc/irq/N/<device> names each interrupt's owner; the helper
+# writes N's smp_affinity.
+ACTION=="bind", SUBSYSTEM=="platform", DRIVER=="rocket", KERNEL=="fdab0000.npu|fdac0000.npu|fdad0000.npu", RUN+="/bin/sh -c 'for d in /proc/irq/[0-9]*; do [ -d $$d/%k ] && echo 80 > $$d/smp_affinity; done'"

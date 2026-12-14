@@ -110,7 +110,8 @@ has "$o" "NPU DVFS is present" rk3588
 has "$o" "cannot write the NPU's min_freq" rk3588
 has "$o" "install 61-charsiu-npu-devfreq.rules" rk3588
 has "$o" "NPU interrupts on a little core" rk3588
-has "$o" "echo 7 | sudo tee /proc/irq/\$i/smp_affinity_list" rk3588
+has "$o" "63-charsiu-npu-irq.rules" rk3588
+has "$o" "udevadm trigger --action=bind --sysname-match='fda?0000.npu'" rk3588
 has "$o" "cannot open /dev/cpu_dma_latency" rk3588
 has "$o" "install 60-charsiu-cpu-dma-latency.rules" rk3588
 has "$o" "policy4: ondemand at the kernel's defaults" rk3588

@@ -503,10 +503,19 @@ esac
 
 # THE NPU INTERRUPTS. rocket registers each core's IRQ under its device
 # name. They sit on cpu0 by default, and the right place differs by chip:
-# RK3588 (r446): on cpu0, an A55, they cost about 3% of decode; on an A76
-# they are cheaper, because the A76 they go to is spare. RK3576 (r470): all
+# RK3588: left to roam they cost a sixth of decode (r572, Qwen3-0.6B W4A8
+# 34.2 against 41.0 tok/s with them on cpu7; r446 had measured about 3% from
+# cpu0), so 63-charsiu-npu-irq.rules puts them on cpu7 when rocket binds. RK3576 (r470): all
 # four A72 run the decode's threads, so an IRQ there steals from them; cpu0
 # measured about 1% faster than any A72.
+# the fix on an RK3588: the rule, or the rule applied
+irq_fix() {
+	if rule_installed 63-charsiu-npu-irq.rules; then
+		fix "the rule is installed but has not been applied: sudo udevadm trigger --action=bind --sysname-match='fda?0000.npu'"
+	else
+		fix "install 63-charsiu-npu-irq.rules into /etc/udev/rules.d (charsiu-install.sh and the .deb ship it), then: sudo udevadm control --reload && sudo udevadm trigger --action=bind --sysname-match='fda?0000.npu'"
+	fi
+}
 IRQS=$(awk '$NF ~ /\.npu$/ {sub(":", "", $1); print $1}' "$R/proc/interrupts" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')
 if [ -n "$IRQS" ] && [ -n "$FAST" ]; then
 	_on=; _fast=1; _slow=1; _span=0
@@ -526,7 +535,7 @@ if [ -n "$IRQS" ] && [ -n "$FAST" ]; then
 	if [ "$_span" = 1 ]; then
 		info "NPU interrupts may land on either cluster (irq:cpu $_on)"
 		case "$SOC" in
-		rk3588) fix "for i in $IRQS; do echo $(echo $FAST | awk '{print $NF}') | sudo tee /proc/irq/\$i/smp_affinity_list; done (until reboot)" ;;
+		rk3588) irq_fix ;;
 		rk3576) fix "for i in $IRQS; do echo 0 | sudo tee /proc/irq/\$i/smp_affinity_list; done" ;;
 		esac
 		_irqsoc=
@@ -537,8 +546,8 @@ if [ -n "$IRQS" ] && [ -n "$FAST" ]; then
 		if [ "$_fast" = 1 ]; then
 			ok "NPU interrupts on a big core (irq:cpu $_on)"
 		else
-			info "NPU interrupts on a little core (irq:cpu $_on): about 3% of decode"
-			fix "for i in $IRQS; do echo $_last | sudo tee /proc/irq/\$i/smp_affinity_list; done (until reboot)"
+			info "NPU interrupts on a little core (irq:cpu $_on): about a sixth of decode (r572)"
+			irq_fix
 		fi ;;
 	rk3576)
 		if [ "$_slow" = 1 ]; then
