@@ -246,7 +246,7 @@ w "$r/lib/modules/$kr/modules.alias" "alias of:N*T*Crockchip,rk3588-rknn-coreC* 
 o=$(run "$r")
 has "$o" "the SoC is an RK3566" rk3566-stock
 has "$o" "has no RK3566/RK3568 support (mainline has none)" rk3566-stock
-has "$o" "armbian/build#11860 once it is in Armbian edge" rk3566-stock
+has "$o" "Armbian edge 7.3.9 or newer (armbian/build#11860" rk3566-stock
 hasnt "$o" "sudo modprobe rocket" rk3566-stock
 hasnt "$o" "charsiu-install.sh --kernel" rk3566-stock
 hasnt "$o" "charsiu-install.sh offers one" rk3566-stock

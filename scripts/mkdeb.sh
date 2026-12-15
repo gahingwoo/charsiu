@@ -94,7 +94,7 @@ fi
 # fixes it needs are on one fork branch, in no distribution's kernel
 if [ -f src/npu356x.c ] && [ -f src/npu3588.c ]; then
 	CHIPS="RK3576, RK3588 and RK3566/RK3568 NPUs"
-	KNEED="$KNEED;\n the RK3566/RK3568 NPU needs rocket fixes that are not upstream\n (armbian/build#11860; preview kernel: github.com/gahingwoo/charsiu,\n release kernel-preview-1), and runs on the CPU without them"
+	KNEED="$KNEED;\n the RK3566/RK3568 NPU needs rocket fixes that are not upstream\n (Armbian's edge kernel carries them from 7.3.9, armbian/build#11860),\n and runs on the CPU without them"
 fi
 cat > "$PKG/DEBIAN/control" <<EOF
 Package: charsiu

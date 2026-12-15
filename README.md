@@ -29,7 +29,7 @@ and leaves the big cores free ([details](#rk3588-against-the-vendor)).
 |---|---|---|---|---|
 | RK3576 | `stable` | int4, one scale per 1024 inputs | `rocket` with RK3576 support ([PATCH v18](https://lore.kernel.org/all/cover.1795478392.git.gahing@gahingwoo.com/), carried by Armbian edge) | ArmSoM CM5-IO, Radxa ROCK 4D, LCKFB TaishanPi 3M |
 | RK3588 | `stable` | int4 (W4A8) for Qwen3-0.6B and Qwen3-1.7B Q8_0 with their step table and for any 4-bit (Q4_0/Q4_1) gguf on its own step table; int8 (w8a8) for every other model | mainline `rocket`; full speed needs NPU DVFS (below) | LCKFB TaishanPi 4M |
-| RK3566 / RK3568 | `stable` | fp16 for the prompt; decode on the CPU | `rocket` with Midgy BALON's RK3568 series and the RK356x fixes (posted as [RFC](https://lore.kernel.org/all/20261214064554.3678160-1-gahing@gahingwoo.com/), not merged; in [armbian/build#11860](https://github.com/armbian/build/pull/11860), and the preview kernel below); without them charsiu runs on the CPU | LCKFB TaishanPi 1M (RK3566) |
+| RK3566 / RK3568 | `stable` | fp16 for the prompt; decode on the CPU | `rocket` with Midgy BALON's RK3568 series and the RK356x fixes (posted as [RFC](https://lore.kernel.org/all/20261214064554.3678160-1-gahing@gahingwoo.com/), not merged; carried by Armbian edge from 7.3.9 through [armbian/build#11860](https://github.com/armbian/build/pull/11860)); without them charsiu runs on the CPU | LCKFB TaishanPi 1M (RK3566) |
 
 The kernel and Mesa work is in
 [linux-rockchip-npu](https://github.com/gahingwoo/linux-rockchip-npu). charsiu also
@@ -40,40 +40,50 @@ runs under Windows on Arm through
 
 | Board | Kernel | Install |
 |---|---|---|
-| RK3576 on Armbian (ArmSoM CM5-IO, Radxa ROCK 4D) | Armbian edge | `sudo apt install charsiu && charsiu pull` |
+| RK3576 on Armbian (ArmSoM CM5-IO, Radxa ROCK 4D, TaishanPi 3M) | Armbian edge | `sudo apt install charsiu && charsiu pull` |
 | Other RK3576 boards | one with the RK3576 `rocket` series; the installer says how to get Armbian's edge kernel | the installer |
-| RK3588 (TaishanPi 4M) | Armbian edge, which carries Igor Paunovic's NPU DVFS series and the TaishanPi 4M since 14 December; or the preview kernel below | the installer |
-| RK3566 / RK3568 (TaishanPi 1M) | the preview kernel below until armbian/build#11860 is in Armbian edge; any kernel for the CPU path | the installer |
+| RK3588 (TaishanPi 4M) | Armbian edge: Igor Paunovic's NPU DVFS series and the TaishanPi 4M since 14 December, the IOMMU patch from 7.3.9 | the installer |
+| RK3566 / RK3568 (TaishanPi 1M) | Armbian edge 7.3.9 or newer, with the NPU overlay on (below); any kernel for the CPU path | the installer |
 
 ```
 curl -fsSL https://raw.githubusercontent.com/gahingwoo/charsiu/stable/scripts/charsiu-install.sh | sh
 ```
 
-### Preview kernel (TaishanPi 1M and 4M)
+### Armbian edge 7.3.9 and the TaishanPi 1M
 
-The [kernel-preview-1](https://github.com/gahingwoo/charsiu/releases/tag/kernel-preview-1)
-release holds Armbian's edge kernel (7.3.8) with
-[armbian/build#11860](https://github.com/armbian/build/pull/11860) added: the RK356x
-NPU on the TaishanPi 1M, next to what Armbian edge already has for the RK3588
-(NPU DVFS, the TaishanPi 4M) and the RK3576. These two debs, installed as
-below, passed the NPU regression on a TaishanPi 1M, 4M and 3M (r586). It is not an Armbian
-release and it goes away once #11860 is in Armbian edge; charsiu's installer
-never installs a kernel by itself. On an Armbian edge image for the board:
+[armbian/build#11860](https://github.com/armbian/build/pull/11860) was merged on
+14 December, and Armbian's edge kernel carries it from 7.3.9 (beta repository,
+built 15 December): the RK356x NPU, and for the RK3588 the rocket patch that
+keeps the IOMMU attached between jobs. On a TaishanPi 1M the NPU is off in the
+device tree until its overlay is on:
 
 ```
-sha256sum -c SHA256SUMS
-sudo dpkg -i linux-image-edge-rockchip64_*.deb linux-dtb-edge-rockchip64_*.deb
-sudo apt-mark hold linux-image-edge-rockchip64 linux-dtb-edge-rockchip64
-# TaishanPi 1M only: turn the NPU on
+sudo apt update && sudo apt upgrade     # linux-image-edge-rockchip64 7.3.9 or newer
 grep -q '^overlays=' /boot/armbianEnv.txt \
   && sudo sed -i '/^overlays=/ s/$/ npu/' /boot/armbianEnv.txt \
   || echo overlays=npu | sudo tee -a /boot/armbianEnv.txt
 sudo reboot
 ```
 
-`ls /dev/accel` then shows `accel0`. To go back, `sudo apt-mark unhold` both
-packages and `sudo apt install --reinstall linux-image-edge-rockchip64
-linux-dtb-edge-rockchip64` (and drop `npu` from `overlays=` on the 1M).
+`ls /dev/accel` then shows `accel0`. The tests here (r586: TaishanPi 1M, 4M
+and 3M) ran on
+[kernel-preview-1](https://github.com/gahingwoo/charsiu/releases/tag/kernel-preview-1),
+Armbian edge 7.3.8 with the same PR, built before the merge; Armbian's own 7.3.9
+build has not been run here yet. charsiu's installer never installs a kernel
+by itself.
+
+If you installed kernel-preview-1 and held its packages, `sudo apt-mark unhold
+linux-image-edge-rockchip64 linux-dtb-edge-rockchip64` first, or `apt upgrade`
+keeps 7.3.8. For an image that cannot move to 7.3.9, kernel-preview-1 still
+works, on an Armbian edge image for the board:
+
+```
+sha256sum -c SHA256SUMS
+sudo dpkg -i linux-image-edge-rockchip64_*.deb linux-dtb-edge-rockchip64_*.deb
+sudo apt-mark hold linux-image-edge-rockchip64 linux-dtb-edge-rockchip64
+```
+
+then the overlay step above on a TaishanPi 1M.
 
 The installer builds charsiu, installs the udev rules, checks the kernel can
 drive the NPU, fetches a model and asks it something (`--dry-run` changes
@@ -238,8 +248,8 @@ rocket here is the DVFS-only build. r486 and r491 (44.8-46.9 W4A8, 34.7 w8a8)
 ran on one that also keeps the IOMMU domain attached between jobs: on one
 boot, with r572's binary and protocol, that module takes W4A8 from 40.5-40.8
 to 46.2-46.5 tok/s (r585), and three boots of the same module differ by 1-2%
-(r584). The patch is in Midgy BALON's RK3568 series, so armbian/build#11860
-and the preview kernel above carry it; Armbian edge does not yet.
+(r584). The patch is in Midgy BALON's RK3568 series, which Armbian edge
+carries from 7.3.9 (armbian/build#11860); r572 ran on 7.3.8, without it.
 
 Qwen3-4B (the numbers from open_rknpu2_lm_infer's README, its protocol: decode
 of 128 tokens after a history of 512 or 3800, a 512-token prompt, WikiText-2
@@ -280,7 +290,7 @@ logits of charsiu's own CPU w8a8 path on one, two and three cores
 CPU governor `performance`, llama.cpp on 4 threads on the four A76
 (`taskset -c 4-7`). NPU: three cores, Igor Paunovic's rocket DVFS plus a
 rocket patch that keeps the IOMMU domain attached between jobs (in
-armbian/build#11860 and the preview kernel, not yet in Armbian edge; without it Qwen3-0.6B decodes about 8% slower, Llama-3.2-1B
+Armbian edge from 7.3.9, armbian/build#11860; without it Qwen3-0.6B decodes about 8% slower, Llama-3.2-1B
 2.4% and Qwen3-1.7B 3.4%, r447), the NPU interrupts moved
 to an A76 (`/proc/irq/N/smp_affinity`; they sit on cpu0, an A55, by default,
 which costs about 3% of decode, r446), charsiu holding the NPU clock at 1 GHz
@@ -381,7 +391,7 @@ Llama-3.2-1B 20.3 / 38.8 -> 18.1 / 34.4, Qwen3-1.7B 22.6 / 54.9 -> 21.2 /
 `llama3.2-1b-q8`, `qwen3-1.7b-q8`.
 
 Mainline pins the RK3588 NPU at 200 MHz; the NPU rows need Igor Paunovic's
-rocket DVFS series, posted but not merged. Under its `simple_ondemand`
+rocket DVFS series, posted but not merged (Armbian edge carries it). Under its `simple_ondemand`
 governor a prompt starts at 200 MHz, so charsiu raises the NPU's devfreq
 `min_freq` to the maximum while it holds the NPU and puts it back at exit
 (a third off the 0.6B prompt, r447). That file is root's: the installer and a `.deb` built from `stable` or `dev`
@@ -414,8 +424,8 @@ changed only between jobs, and the v2 IOMMU compatible, plus an overlay with
 the 200-700 MHz table. The first two are
 [posted as an RFC](https://lore.kernel.org/all/20261214064554.3678160-1-gahing@gahingwoo.com/)
 on that series' thread (2026-12-14), not merged;
-all of them are in [armbian/build#11860](https://github.com/armbian/build/pull/11860)
-and in the preview kernel above. The CMAC enable is userspace's: charsiu's
+all of them are in [armbian/build#11860](https://github.com/armbian/build/pull/11860),
+merged, so in Armbian's edge kernel from 7.3.9 and in kernel-preview-1. The CMAC enable is userspace's: charsiu's
 register stream and the vision runtime's libteflon-rk356x. Notes: [docs/rk356x-notes.md](docs/rk356x-notes.md).
 
 ## Quality (RK3576)
