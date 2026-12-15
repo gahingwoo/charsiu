@@ -112,6 +112,7 @@ hasnt "$o" "rknpu" install-nonode
 # --kernel asks for the kernel step alone: still nothing to offer
 o=$(inst "$r" --kernel)
 has "$o" "kernel-preview-1" install-kernel
+has "$o" "Armbian's edge kernel carries them from 7.3.9" install-kernel
 hasnt "$o" "Fetch Armbian's edge kernel" install-kernel
 hasnt "$o" "No extlinux.conf" install-kernel
 
@@ -124,6 +125,7 @@ o=$(inst "$r" --no-build --no-model --no-demo)
 has "$o" "This board: RK3568" install-mainline
 has "$o" "has no RK3566/RK3568" install-mainline
 has "$o" "kernel-preview-1" install-mainline
+has "$o" "Armbian's edge kernel carries them from 7.3.9" install-mainline
 hasnt "$o" "modprobe rocket" install-mainline
 hasnt "$o" "Fetch Armbian's edge kernel" install-mainline
 

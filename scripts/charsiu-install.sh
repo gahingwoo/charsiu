@@ -1261,7 +1261,7 @@ npu_why() {
 	# a rehearsal's tree is deleted on the way out; name one that stays
 	[ -n "${CHARSIU_DRY_SRC:-}" ] && NPU_FIX="curl -fsSL $CHARSIU_SELF_URL | sh -s -- --kernel"
 	# on an RK3566/RK3568 there is no kernel to fetch: the fix is a pointer
-	[ "${SOC:-}" = rk356x ] && NPU_FIX="a kernel with rocket's RK356x fixes ($RK356X_BRANCH)"
+	[ "${SOC:-}" = rk356x ] && NPU_FIX="Armbian's edge kernel 7.3.9 or newer (armbian/build#11860), or for an older image $RK356X_BRANCH"
 	if [ -d "$_r/sys/module/rknpu" ]; then
 		if [ "${SOC:-}" = rk356x ]; then
 			NPU_WHY="this kernel runs Rockchip's vendor NPU driver (rknpu).
@@ -1285,7 +1285,7 @@ edge kernel has."
 		# mainline's rk356x dtsi has no NPU node at all yet
 		NPU_WHY="the device tree this board booted has no NPU node, so no
 driver can find the NPU. Mainline has none for the RK3566/RK3568 yet;
-the branch named below adds it (npu@fde40000, one core)."
+the kernel named below adds it (npu@fde40000, one core)."
 		return 0
 	fi
 	if [ $((_on + _off)) = 0 ]; then
@@ -1365,27 +1365,30 @@ driver did not take it. The kernel log says why."
 
 # where a kernel with NPU support comes from, per chip
 #
-# THE RK3566/RK3568 IS IN NO KERNEL ANYONE SHIPS. Mainline rocket has no
+# THE RK3566/RK3568 IS IN NO MAINLINE KERNEL. Mainline rocket has no
 # RK356x compatible, and the chip needs fixes in it besides (the command
 # stream counted in single entries, task chaining, the job error and
-# completion paths), found on a TaishanPi 1M; the first two are sent to the
-# RK3568 series and all are in armbian/build#11860, built as charsiu's
-# kernel-preview-1 release until that is merged. Said plainly, with no offer
-# to install anything: this installer never installs that kernel itself. charsiu still
+# completion paths), found on a TaishanPi 1M; the first two are posted as
+# an RFC to the RK3568 series and all are in armbian/build#11860, merged on
+# 2026-12-14 and in Armbian's edge kernel from 7.3.9. charsiu's
+# kernel-preview-1 release (7.3.8 with the same PR) stays for older images.
+# Said plainly, with no offer to install anything: this installer never
+# installs that kernel itself. charsiu still
 # runs on the CPU there, with the A55 row-wise dot product fix, which is in
 # the runtime and needs no kernel.
 RK356X_BRANCH="https://github.com/gahingwoo/charsiu/releases/tag/kernel-preview-1"
 case "$SOC" in
 rk3576) KERNEL_NOTE="RK3576 NPU support is not upstream yet. Armbian's edge kernel carries
 it for the boards whose support is merged there (armbian/build#11162
-ArmSoM CM5, #11163 Radxa ROCK 4D)." ;;
+ArmSoM CM5, #11163 Radxa ROCK 4D, #11324 TaishanPi 3M)." ;;
 rk3588) KERNEL_NOTE="The RK3588 NPU driver (rocket) is mainline, and Armbian's edge kernel
 has it." ;;
 rk356x) KERNEL_NOTE="The RK3566/RK3568 NPU needs rocket with fixes that are not upstream
 yet, plus the NPU node: Midgy BALON's RK3568 series with the fixes sent to
-it, carried by armbian/build#11860. Until that is in Armbian's edge
-kernel, a preview kernel for the TaishanPi 1M is on charsiu's releases page
-(installed by hand, with the steps there):
+it. Armbian's edge kernel carries them from 7.3.9 (armbian/build#11860);
+on a TaishanPi 1M also add npu to overlays= in /boot/armbianEnv.txt. For
+an older image, a preview kernel is on charsiu's releases page (installed
+by hand, with the steps there):
 
   $RK356X_BRANCH
 
