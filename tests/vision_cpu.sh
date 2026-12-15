@@ -128,17 +128,22 @@ if [ -f "$RT/libteflon-rk3576.so" ] && [ ! -e /dev/accel/accel0 ]; then
 	reason "a delegate with no NPU behind it says Mesa could not open it" "Mesa's NPU delegate could not open the NPU" \
 		CHARSIU_SOC_ROOT="$TMP/root" CHARSIU_SOC=rk3576
 fi
-# THE ALLOW-LIST: V1 is verified on the RK3576 only (r534), so on the
-# RK3588 it stays on the CPU and says so -- before the delegate is opened --
-# and --npu-anyway goes past it to the next reason.
+# THE ALLOW-LIST: V1 is verified on all three SoCs now (r534, r580), so the
+# model that is not is V1 with one byte appended (another sha256): it stays on
+# the CPU and says so -- before the delegate is opened -- and --npu-anyway
+# goes past it to the next reason.
+M_V1=$M
+cp "$M" "$TMP/unverified.tflite"; printf '\000' >>"$TMP/unverified.tflite"
+M=$TMP/unverified.tflite
 reason "a model not verified on this NPU stays on the CPU" "this model is not verified on the RK3588 NPU yet" \
 	CHARSIU_SOC_ROOT="$TMP/root" CHARSIU_SOC=rk3588
 RUNTIME=$TMP/rt reason "--npu-anyway goes past the allow-list" "the NPU delegate for the RK3588 is not installed" \
 	CHARSIU_SOC_ROOT="$TMP/root" CHARSIU_SOC=rk3588 CHARSIU_VISION_NPU_ANYWAY=1
+M=$M_V1
 
 # THE NPU PATH, with XNNPACK standing in for Teflon (tests/vision_shim.c):
-# the delegate is loaded by SoC name (with --npu-anyway: V1 is not verified
-# on the RK3566), its Prepare is wrapped, and the count
+# the delegate is loaded by SoC name (--npu-anyway kept so the stand-in runs
+# whatever the allow-list says), its Prepare is wrapped, and the count
 # it prints is what XNNPACK takes of MobileNet V1 (29 of the 31 operations
 # in two partitions, on this TensorFlow Lite 2.18.1). XNNPACK's
 # uint8 rounding is not the reference's, so only top-1 is held to it here.

@@ -509,6 +509,17 @@ static const struct {
 	 * gahingwoo/mesa-rk3576 244e40f6 or later */
 	{ "f08d447cde49b4e0446428aa921aff0a14ea589fa9c5817b31f83128e9a43c1d",
 	  "rk3576", "r571: top-1 = CPU, largest difference 3, 6.4 ms against 14.8" },
+	/* the RK3588 rows: libteflon-rk3588 at upstream Mesa 99abc485 */
+	{ "ecc3a67c47c5a609ec35f6a58a7d97532834e43df4cb7d3f1204a8164b7d20dd",
+	  "rk3588", "r580: top-1 = CPU, 997 of 1001 outputs equal, 3.9 ms against 9.6" },
+	{ "f08d447cde49b4e0446428aa921aff0a14ea589fa9c5817b31f83128e9a43c1d",
+	  "rk3588", "r580: top-1 = CPU, largest difference 4, 4.9 ms against 7.1" },
+	/* RK3566/RK3568: libteflon-rk356x at gahingwoo/mesa-rk3576 85b2fa4d on
+	 * a rocket with the RK356x support (Armbian edge with armbian/build
+	 * #11860). MobileNet V2 is NOT verified there: its adds give the wrong
+	 * class and NPU timeouts. */
+	{ "ecc3a67c47c5a609ec35f6a58a7d97532834e43df4cb7d3f1204a8164b7d20dd",
+	  "rk356x", "r580: top-1 = CPU, 999 of 1001 outputs equal, 6.1 ms against 18.1" },
 };
 
 static const uint32_t sha_k[64] = {

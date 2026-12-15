@@ -1368,22 +1368,24 @@ driver did not take it. The kernel log says why."
 # THE RK3566/RK3568 IS IN NO KERNEL ANYONE SHIPS. Mainline rocket has no
 # RK356x compatible, and the chip needs fixes in it besides (the command
 # stream counted in single entries, task chaining, the job error and
-# completion paths), found on a TaishanPi 1M and not posted. They live, with the NPU node, the
-# dt binding and an OPP overlay, on one branch of the gahingwoo/build fork,
-# whose CI builds test kernels. Said plainly, with no offer to install
-# anything: nothing this installer can fetch drives that NPU. charsiu still
+# completion paths), found on a TaishanPi 1M; the first two are sent to the
+# RK3568 series and all are in armbian/build#11860, built as charsiu's
+# kernel-preview-1 release until that is merged. Said plainly, with no offer
+# to install anything: this installer never installs that kernel itself. charsiu still
 # runs on the CPU there, with the A55 row-wise dot product fix, which is in
 # the runtime and needs no kernel.
-RK356X_BRANCH="https://github.com/gahingwoo/build/tree/rk356x-npu-1m"
+RK356X_BRANCH="https://github.com/gahingwoo/charsiu/releases/tag/kernel-preview-1"
 case "$SOC" in
 rk3576) KERNEL_NOTE="RK3576 NPU support is not upstream yet. Armbian's edge kernel carries
 it for the boards whose support is merged there (armbian/build#11162
 ArmSoM CM5, #11163 Radxa ROCK 4D)." ;;
 rk3588) KERNEL_NOTE="The RK3588 NPU driver (rocket) is mainline, and Armbian's edge kernel
 has it." ;;
-rk356x) KERNEL_NOTE="The RK3566/RK3568 NPU needs rocket with fixes that are not upstream,
-not posted and not in Armbian's kernel, plus the NPU node. So far they
-are only on one branch, with test kernels built in CI there:
+rk356x) KERNEL_NOTE="The RK3566/RK3568 NPU needs rocket with fixes that are not upstream
+yet, plus the NPU node: Midgy BALON's RK3568 series with the fixes sent to
+it, carried by armbian/build#11860. Until that is in Armbian's edge
+kernel, a preview kernel for the TaishanPi 1M is on charsiu's releases page
+(installed by hand, with the steps there):
 
   $RK356X_BRANCH
 

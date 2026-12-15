@@ -1,14 +1,35 @@
 # charsiu
 
-An open LLM runtime for the Rockchip RK3566/RK3568, RK3576 and RK3588 NPUs
-on a mainline Linux kernel. It drives the NPU through the mainline `rocket` DRM-accel driver;
-no vendor library is in the execution path.
+One open LLM runtime for three generations of Rockchip NPU (RK3566/RK3568,
+RK3576, RK3588), on the mainline Linux `rocket` driver. No vendor library is
+in the execution path.
+
+```
+curl -fsSL https://raw.githubusercontent.com/gahingwoo/charsiu/stable/scripts/charsiu-install.sh | sh
+```
+
+On the RK3576 it beats Rockchip's own closed runtime (rkllm v1.3.1) running on
+Rockchip's own kernel at its maximum NPU clock, 950 MHz; charsiu runs on
+mainline at 594 MHz. ArmSoM CM5-IO, Qwen3-0.6B, the same token ids on both
+sides ([details](#rk3576-against-the-vendor)):
+
+| | charsiu | rkllm, 950 MHz |
+|---|---:|---:|
+| Time to first token, 128-token prompt | **443 ms** | 502 ms |
+| Decode | **27.0 - 28.0 tok/s** | 23.2 - 23.75 tok/s |
+| Peak memory | **0.73 GB** | 1.12 GB |
+
+It also reads pictures, transcribes speech (Whisper), matches pictures to
+captions (CLIP) and serves an OpenAI and Anthropic compatible endpoint. On the
+RK3588, llama.cpp's Q4_0 on the four A76 decodes faster than charsiu (53.9
+against 41.0 tok/s on Qwen3-0.6B); charsiu reads the prompt about twice as fast
+and leaves the big cores free ([details](#rk3588-against-the-vendor)).
 
 | SoC | Channel | NPU weights | Kernel | Tested on |
 |---|---|---|---|---|
 | RK3576 | `stable` | int4, one scale per 1024 inputs | `rocket` with RK3576 support ([PATCH v18](https://lore.kernel.org/all/cover.1795478392.git.gahing@gahingwoo.com/), carried by Armbian edge) | ArmSoM CM5-IO, Radxa ROCK 4D, LCKFB TaishanPi 3M |
 | RK3588 | `stable` | int4 (W4A8) for Qwen3-0.6B and Qwen3-1.7B Q8_0 with their step table and for any 4-bit (Q4_0/Q4_1) gguf on its own step table; int8 (w8a8) for every other model | mainline `rocket`; full speed needs NPU DVFS (below) | LCKFB TaishanPi 4M |
-| RK3566 / RK3568 | `stable` | fp16 for the prompt; decode on the CPU | `rocket` with the RK356x fixes (not posted yet, below); without them charsiu runs on the CPU | LCKFB TaishanPi 1M (RK3566) |
+| RK3566 / RK3568 | `stable` | fp16 for the prompt; decode on the CPU | `rocket` with Midgy BALON's RK3568 series and the RK356x fixes (posted as [RFC](https://lore.kernel.org/all/20261214064554.3678160-1-gahing@gahingwoo.com/), not merged; in [armbian/build#11860](https://github.com/armbian/build/pull/11860), and the preview kernel below); without them charsiu runs on the CPU | LCKFB TaishanPi 1M (RK3566) |
 
 The kernel and Mesa work is in
 [linux-rockchip-npu](https://github.com/gahingwoo/linux-rockchip-npu). charsiu also
@@ -21,19 +42,46 @@ runs under Windows on Arm through
 |---|---|---|
 | RK3576 on Armbian (ArmSoM CM5-IO, Radxa ROCK 4D) | Armbian edge | `sudo apt install charsiu && charsiu pull` |
 | Other RK3576 boards | one with the RK3576 `rocket` series; the installer says how to get Armbian's edge kernel | the installer |
-| RK3588 (TaishanPi 4M) | mainline `rocket`; full speed needs Igor Paunovic's NPU DVFS series and the IOMMU-attach patch (see "RK3588") | the installer |
-| RK3566 / RK3568 (TaishanPi 1M) | `rocket` with the RK356x fixes, built from the `rk356x-npu-1m` branch of [gahingwoo/build](https://github.com/gahingwoo/build/tree/rk356x-npu-1m); any kernel for the CPU path | the installer |
+| RK3588 (TaishanPi 4M) | Armbian edge, which carries Igor Paunovic's NPU DVFS series and the TaishanPi 4M since 14 December; or the preview kernel below | the installer |
+| RK3566 / RK3568 (TaishanPi 1M) | the preview kernel below until armbian/build#11860 is in Armbian edge; any kernel for the CPU path | the installer |
 
 ```
 curl -fsSL https://raw.githubusercontent.com/gahingwoo/charsiu/stable/scripts/charsiu-install.sh | sh
 ```
+
+### Preview kernel (TaishanPi 1M and 4M)
+
+The [kernel-preview-1](https://github.com/gahingwoo/charsiu/releases/tag/kernel-preview-1)
+release holds Armbian's edge kernel (7.3.8) with
+[armbian/build#11860](https://github.com/armbian/build/pull/11860) added: the RK356x
+NPU on the TaishanPi 1M, next to what Armbian edge already has for the RK3588
+(NPU DVFS, the TaishanPi 4M) and the RK3576. These two debs, installed as
+below, passed the NPU regression on a TaishanPi 1M, 4M and 3M (r586). It is not an Armbian
+release and it goes away once #11860 is in Armbian edge; charsiu's installer
+never installs a kernel by itself. On an Armbian edge image for the board:
+
+```
+sha256sum -c SHA256SUMS
+sudo dpkg -i linux-image-edge-rockchip64_*.deb linux-dtb-edge-rockchip64_*.deb
+sudo apt-mark hold linux-image-edge-rockchip64 linux-dtb-edge-rockchip64
+# TaishanPi 1M only: turn the NPU on
+grep -q '^overlays=' /boot/armbianEnv.txt \
+  && sudo sed -i '/^overlays=/ s/$/ npu/' /boot/armbianEnv.txt \
+  || echo overlays=npu | sudo tee -a /boot/armbianEnv.txt
+sudo reboot
+```
+
+`ls /dev/accel` then shows `accel0`. To go back, `sudo apt-mark unhold` both
+packages and `sudo apt install --reinstall linux-image-edge-rockchip64
+linux-dtb-edge-rockchip64` (and drop `npu` from `overlays=` on the 1M).
 
 The installer builds charsiu, installs the udev rules, checks the kernel can
 drive the NPU, fetches a model and asks it something (`--dry-run` changes
 nothing). Anything that keeps charsiu off the NPU (no driver, a blacklisted
 module, a user outside the `render` group, an RK3588 kernel without NPU DVFS)
 is named with the command that fixes it. On another arm64 Debian or Ubuntu,
-take the `.deb` from the releases page (v0.2.0: RK3576 only).
+take the `.deb` from the releases page (RK3576, RK3588 and RK3566/RK3568
+from v0.3.0; v0.2.0's is RK3576 only).
 
 Then take the Q8_0 file of your model where it helps: on an RK3588 every
 model, on an RK3576 Qwen3-0.6B (`charsiu pull qwen3-0.6b-q8`): the same
@@ -43,9 +91,8 @@ them, also run int4 weights there, which is faster (RK3588, below).
 
 Three channels: `release` is the newest tagged release (vX.Y.Z), `stable` the
 stable branch between releases, and `dev` adds the board probes, the test
-corpora and `charsiu_ppl`. A fresh install takes `release` once there is a
-release newer than v0.2.0 (v0.2.0 predates the channel), and `stable` until
-then. An install from the installer switches with `charsiu update release`,
+corpora and `charsiu_ppl`. A fresh install takes `release` (v0.3.0 and later;
+v0.2.0 predates the channel). An install from the installer switches with `charsiu update release`,
 `charsiu update stable` or `charsiu update dev`; a package updates through apt.
 
 ## Use
@@ -118,8 +165,12 @@ against the CPU on a board (a table in `tools/charsiu_classify.c`, by sha256):
 MobileNet V1 on the RK3576 (r534: top-5 identical, 5.0 ms against 18.0 ms on
 the CPU) and MobileNet V2 on the RK3576 (r571: top-1 identical, largest output
 difference 3 of 255, 6.4 ms against 14.8 ms on the CPU, 63 of 65 operations on
-the NPU including its ten residual adds). `--npu-anyway` skips the table, for
-testing. `tools/vision_board.sh` puts the NPU against the CPU on one
+the NPU including its ten residual adds); on the RK3588 both (r580: top-1
+identical, V1 3.9 ms against 9.6 ms on the CPU, V2 4.9 against 7.1); on the
+RK3566/RK3568 V1 only (r580, on a kernel with the RK356x rocket support, such as
+Armbian edge with armbian/build#11860: 999 of 1001 outputs equal, 6.1 ms against
+18.1 ms on the four A55; V2's adds come out wrong there). `--npu-anyway` skips
+the table, for testing. `tools/vision_board.sh` puts the NPU against the CPU on one
 picture; `tools/vision_runtime_build.sh` rebuilds the runtime from the commits
 it names. Mesa and libdrm are MIT, TensorFlow Lite is Apache-2.0; the runtime
 carries their licences in `LICENSES`.
@@ -182,10 +233,13 @@ cited one is r572, one boot, governor `performance`, the NPU at 1 GHz,
 speculation off, and the NPU's three interrupts pinned to one A76 (`echo 80 >
 /proc/irq/N/smp_affinity`): left to roam they cost charsiu a sixth of its
 decode (W4A8 34.1-34.4, w8a8 27.5-27.8); `63-charsiu-npu-irq.rules`, which
-the installer and the .deb now ship, sets them when rocket binds. On
-an earlier boot (r486, r491) the same code decoded 44.8-46.9 (W4A8) and 34.7
-(w8a8); r486's own binary reads 38 on the r572 boot, so the gap is the boot,
-not the code, and it is not explained yet.
+the installer and the .deb now ship, sets them when rocket binds. The
+rocket here is the DVFS-only build. r486 and r491 (44.8-46.9 W4A8, 34.7 w8a8)
+ran on one that also keeps the IOMMU domain attached between jobs: on one
+boot, with r572's binary and protocol, that module takes W4A8 from 40.5-40.8
+to 46.2-46.5 tok/s (r585), and three boots of the same module differ by 1-2%
+(r584). The patch is in Midgy BALON's RK3568 series, so armbian/build#11860
+and the preview kernel above carry it; Armbian edge does not yet.
 
 Qwen3-4B (the numbers from open_rknpu2_lm_infer's README, its protocol: decode
 of 128 tokens after a history of 512 or 3800, a 512-token prompt, WikiText-2
@@ -199,9 +253,12 @@ perplexity over 32 windows of 512):
 
 charsiu decodes 1.7x (512) and 3.3x (3800) as fast as rknn-llm and reads its
 prompt at about the same rate, with lower perplexity. It is behind
-open_rknpu2_lm_infer by 5% and 10% in decode and by about 40% in the prompt.
-Most of that prompt gap is host time: summing and scaling the NPU's int4
-slices takes about 1.5 s of a 4.5 s prompt (r547). charsiu's 4B rows use a
+open_rknpu2_lm_infer by 5-10% and 10-15% in decode, depending on the boot
+(r547 above; 9.71 and 7.28 on r575's), and by about 40% in the prompt. The
+prompt gap is DRAM traffic: each K slice of 1024 writes 4 bytes an output, so
+a 512-token prompt moves ~8.3 GB of partial sums from the NPU to the CPU, as
+much as the weights themselves; overlapping the sums with the NPU hides the
+wait but slows both by the same amount (r576). charsiu's 4B rows use a
 step table, `CHARSIU_NPU3588_W4=1` and `CHARSIU_NPU_ASPLIT=0` (r519, r547). The table is
 not in a release yet, so a plain `charsiu` on this file runs w8a8.
 
@@ -222,8 +279,8 @@ logits of charsiu's own CPU w8a8 path on one, two and three cores
 
 CPU governor `performance`, llama.cpp on 4 threads on the four A76
 (`taskset -c 4-7`). NPU: three cores, Igor Paunovic's rocket DVFS plus a
-rocket patch that keeps the IOMMU domain attached between jobs (not in any
-kernel yet; without it Qwen3-0.6B decodes about 8% slower, Llama-3.2-1B
+rocket patch that keeps the IOMMU domain attached between jobs (in
+armbian/build#11860 and the preview kernel, not yet in Armbian edge; without it Qwen3-0.6B decodes about 8% slower, Llama-3.2-1B
 2.4% and Qwen3-1.7B 3.4%, r447), the NPU interrupts moved
 to an A76 (`/proc/irq/N/smp_affinity`; they sit on cpu0, an A55, by default,
 which costs about 3% of decode, r446), charsiu holding the NPU clock at 1 GHz
@@ -276,7 +333,9 @@ files it was validated on: Qwen3-0.6B Q8_0 (with eight bits kept for
 Under W4 the CPU's share of a decode call defaults to 0.15 instead of
 w8a8's 0.35 (`CHARSIU_NPU3588_CPU_FRAC`; r491 measured 0.25 on 0.6B, r508
 0.15 on 4B), same text and ppl hash. The absolute rates in this table are
-r486's boot (see the vendor section above for r572's). Decode is 1.29x and
+r486's, on the rocket module that keeps the IOMMU domain attached between
+jobs; without it 0.6B W4A8 reads 41.0 (r572, the vendor section above), and
+the two modules swapped within one boot give 40.5-40.8 and 46.2-46.5 (r585). Decode is 1.29x and
 1.46x in the table (1.31x on 0.6B in r572), and the price is perplexity: +7.5% on 0.6B and
 +2.6% on 1.7B against w8a8. Every board perplexity hash equals the desk's
 W4A8 reference. `tests/chat_quality.sh` passes on both (0.6B 29/30, 1.7B
@@ -305,7 +364,8 @@ losslessly: the same text as plain sampling for the same seed (r477).
 
 Against Rockchip's own runtime (a citation from its benchmark.md, not run
 here: Qwen3-0.6B w8a8, 32.9 tok/s decode, 128 tokens in 199 ms) charsiu's
-0.6B decode is about 5% ahead (34.7 tok/s), and its 164-token prompt (1.60
+0.6B w8a8 decode is about 5% ahead (34.7 tok/s) with the IOMMU patch above and
+about 5% behind without it (31.2, r572), and its 164-token prompt (1.60
 ms a token) at about 97% of the vendor's rate per token (r468; 1.57 ms a
 token in r476). At the vendor's own size it is level: 127 tokens take 201-204
 ms (198-200 in a second check), 99% of the vendor's rate per token, now that
@@ -325,7 +385,7 @@ rocket DVFS series, posted but not merged. Under its `simple_ondemand`
 governor a prompt starts at 200 MHz, so charsiu raises the NPU's devfreq
 `min_freq` to the maximum while it holds the NPU and puts it back at exit
 (a third off the 0.6B prompt, r447). That file is root's: the installer and a `.deb` built from `stable` or `dev`
-(the v0.2.0 `.deb` is RK3576 only) install `etc/udev/61-charsiu-npu-devfreq.rules` to give it to the `render` group. Weights are packed for the NPU at load (about 0.7 s for 0.6B, 1.4 s
+(v0.3.0 and later; the v0.2.0 `.deb` is RK3576 only) install `etc/udev/61-charsiu-npu-devfreq.rules` to give it to the `render` group. Weights are packed for the NPU at load (about 0.7 s for 0.6B, 1.4 s
 for 1B, 2.1 s for 1.7B, r468). AWQ stays on the CPU there.
 
 ## RK3566 / RK3568
@@ -347,12 +407,16 @@ tok/s, r540) at +27% perplexity, so Q8_0 stays the recommended file. On the
 A55 the CPU kernels take one row at a time; that alone took decode from 2.2 to
 5.5 tok/s and gives the same bits.
 
-The kernel needs fixes to rocket that are not posted yet (a register field
-the RK356x scales differently from the RK3588, the CMAC enable, and the job
-chaining and error paths) and an OPP overlay for 200-700 MHz. They are on the
-`rk356x-npu-1m` branch of
-[gahingwoo/build](https://github.com/gahingwoo/build/tree/rk356x-npu-1m),
-which builds the kernel in CI. Notes: [docs/rk356x-notes.md](docs/rk356x-notes.md).
+The kernel needs Midgy BALON's RK3568 `rocket` series and fixes to it: the
+command stream length counted in single entries (the RK356x counts what the
+RK3588 counts in pairs), no 1 GHz kick at probe, the submit error, the rate
+changed only between jobs, and the v2 IOMMU compatible, plus an overlay with
+the 200-700 MHz table. The first two are
+[posted as an RFC](https://lore.kernel.org/all/20261214064554.3678160-1-gahing@gahingwoo.com/)
+on that series' thread (2026-12-14), not merged;
+all of them are in [armbian/build#11860](https://github.com/armbian/build/pull/11860)
+and in the preview kernel above. The CMAC enable is userspace's: charsiu's
+register stream and the vision runtime's libteflon-rk356x. Notes: [docs/rk356x-notes.md](docs/rk356x-notes.md).
 
 ## Quality (RK3576)
 
