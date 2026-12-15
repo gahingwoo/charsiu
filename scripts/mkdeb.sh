@@ -28,7 +28,10 @@ cd "$ROOT"
 
 # vX.Y.Z on this commit is the version; otherwise a snapshot that sorts below
 # the first release and in date order among snapshots.
-commit=$(git describe --always --dirty --abbrev=12 2>/dev/null \
+# --tags --match 'v[0-9]*': actions/checkout re-creates the tag it builds as a
+# LIGHTWEIGHT tag, which plain describe skips, so v0.3.0's package recorded
+# v0.2.0-402-g... and `charsiu update release` read it as v0.2.0.
+commit=$(git describe --tags --match 'v[0-9]*' --always --dirty --abbrev=12 2>/dev/null \
 	|| cat .charsiu-commit 2>/dev/null || echo unknown)
 tag=$(git describe --tags --exact-match --match 'v[0-9]*' 2>/dev/null || true)
 if [ "$CHANNEL" = release ] && ! printf '%s\n' "$tag" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
