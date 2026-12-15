@@ -1668,7 +1668,7 @@ as_root mkdir -p "$BIN" "$SBIN" "$ETC" "$MODELS"
 # from an edited tree is not the commit it names.
 # AND A SOURCE THAT IS NOT A CHECKOUT SAYS SO. "unknown" in this file is
 # ugly on purpose; an empty file would read like a clean tree.
-_commit=$(git -C "$SRC" describe --always --dirty --abbrev=12 2>/dev/null || true)
+_commit=$(git -C "$SRC" describe --tags --match 'v[0-9]*' --always --dirty --abbrev=12 2>/dev/null || true)
 # A tarball install has no checkout, but the bootstrap wrote down which commit
 # it fetched. Same 12 characters git would print, so the two compare.
 [ -n "$_commit" ] || _commit=$(cat "$SRC/.charsiu-commit" 2>/dev/null || true)
