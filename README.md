@@ -34,7 +34,7 @@ and leaves the big cores free ([details](#rk3588-against-the-vendor)).
 The kernel and Mesa work is in
 [linux-rockchip-npu](https://github.com/gahingwoo/linux-rockchip-npu). charsiu also
 runs under Windows on Arm through
-[woa-rk3576-npu](https://github.com/gahingwoo/woa-rk3576-npu).
+[woa-rockchip-npu](https://github.com/gahingwoo/woa-rockchip-npu).
 
 ## Install
 
