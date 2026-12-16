@@ -18,7 +18,10 @@
  *
  *   input   byte (c / 16) * surface + y * line + x * 16 + c % 16, int8, at
  *           CNA_FEATURE_DATA_ADDR; line = CNA_DMA_CON1 * 4 bytes, which must
- *           be the w atoms of one row, and surface = h lines
+ *           be the w atoms of one row, and surface = h lines, which
+ *           CNA_DMA_CON2 must say: (CON2 + CON1) * 16 bytes, CON2 a 28-bit
+ *           two's complement (Mesa's and rocket-userspace's line * (h - 4) / 4,
+ *           negative below four rows; every arm, rk3588_surf_stride)
  *   weights tile_pos(K, 32, 32, o, c) at CNA_DCOMP_ADDR0, int8
  *   output  int32 at DPU_DST_BASE_ADDR + (o / 4) * surface + (y * w + x) * 16
  *           + o % 4, surface = DPU_DST_SURF_STRIDE atoms of 16 bytes
@@ -471,6 +474,24 @@ int rk3588_sim_task(const uint64_t *words, size_t n, rk3588_sim_resolve res,
 	if (!opn) {
 		*why = "no PC_OPERATION_ENABLE: the task would never start";
 		return -1;
+	}
+
+	/*
+	 * The input surface stride, every arm. A 0 below four rows (an earlier
+	 * port's reading of Mesa) puts every 16-channel surface after the first
+	 * line * (4 - h) atoms too far: wrong on the board at every h < 4, and
+	 * past the end of the input at w = 16, h = 1, where the core hung.
+	 */
+	{
+		uint32_t con2 = 0;
+		int64_t step;
+
+		NEED(0x1080, con2);
+		step = (int64_t)((int32_t)(con2 << 4) >> 4) + line;
+		if (step != (int64_t)(size0 >> 16) * (size0 & 0xffff)) {
+			*why = "CNA_DMA_CON2 does not step one w x h surface of the input";
+			return -1;
+		}
 	}
 
 	if (fmt == F16_FMT)
