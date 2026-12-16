@@ -12,10 +12,14 @@
  *   - the extra weight bank ("the calc above might be wrong on this HW")
  *   - FEATURE_GRAINS = 50 + stride + 1 ("seems to pass the most tests")
  *   - the surface stride formula, line_stride * (h / 4 - 1), which goes
- *     negative below h = 4. Mesa stores that float into an unsigned, which is
- *     undefined in C and is 0 on aarch64. It is written as 0 here so the
- *     behaviour is the same on every compiler, and it is a suspect for the
- *     "height below four computes wrong" finding on this chip, not a fix.
+ *     negative below h = 4. Mesa keeps it in an int (struct split_task,
+ *     input_surface_stride) and CNA_DMA_CON2_SURF_STRIDE masks it to the
+ *     field's 28 bits, so below four rows the CNA is given a negative stride
+ *     in two's complement: line_stride * (h - 4) / 4, the value
+ *     rocket-userspace writes too. An earlier port wrote 0 there, which
+ *     moves every 16-channel surface after the first by line_stride * (4 - h)
+ *     atoms, and the TaishanPi 4M's first run computed every h < 4 shape
+ *     wrong (w = 16, h = 1 read past its input and hung the core).
  * Changing any of them is a board question, not an edit.
  *
  * ONE TASK ONLY. rkt_split_tasks slices the input height when the input does
@@ -1041,6 +1045,22 @@ static size_t rk356x_emit(const struct rk3588_mm *mm, uint64_t *out, size_t max)
 	return e.n > max ? 0 : e.n;
 }
 
+/*
+ * CNA_DMA_CON2, the input surface stride, for a w x h cube of 16-byte atoms
+ * (line_stride = w * 4): line_stride * (h - 4) / 4 = w * (h - 4), negative
+ * below four rows and written as a 28-bit two's complement. Mesa's
+ * fill_task (an int, masked by CNA_DMA_CON2_SURF_STRIDE) and
+ * rocket-userspace's feature_surf_stride both give this. With CON1 it sums
+ * to (CON2 + CON1) * 16 = w * h * 16 bytes at every h, one surface of the
+ * cube rk3588_pack_input writes; at h = 4, 8, 16 and 32, the heights where 0
+ * and this agree or are both w * (h - 4), the board ran the int8 arm exact.
+ * Every arm uses it.
+ */
+uint32_t rk3588_surf_stride(unsigned w, unsigned h)
+{
+	return (uint32_t)((int64_t)w * ((int64_t)h - 4)) & 0x0fffffffu;
+}
+
 size_t rk3588_emit_matmul(const struct rk3588_mm *mm, uint64_t *out, size_t max)
 {
 	if (mm->rk356x)
@@ -1056,8 +1076,7 @@ size_t rk3588_emit_matmul(const struct rk3588_mm *mm, uint64_t *out, size_t max)
 
 	/* fill_task, 1x1, stride 1, no padding, input_channels_real > 1 */
 	unsigned line_stride = w * RK3588_FEATURE_ATOM / 4;
-	float surf_f = (float)line_stride * ((float)h / 4 - 1);
-	unsigned surf_stride = surf_f > 0 ? (unsigned)surf_f : 0;
+	uint32_t surf_stride = rk3588_surf_stride(w, h);
 	unsigned out_surf_stride = w * RK3588_FEATURE_ATOM * h / RK3588_FEATURE_ATOM;
 	unsigned data_entries = DIV_ROUND_UP(w * 2 * DIV_ROUND_UP(mm->k, RK3588_FEATURE_ATOM), 8);
 	unsigned surfaces_per_row = w * h * 2;
@@ -1117,13 +1136,6 @@ size_t rk3588_emit_matmul(const struct rk3588_mm *mm, uint64_t *out, size_t max)
 		con0 |= 1u << 13;               /* WEIGHT_REUSE: see struct rk3588_mm */
 
 	if (i32) {
-		/*
-		 * rocket-userspace's feature_surf_stride: line * (h - 4) / 4,
-		 * negative below four rows and written as a 28-bit two's
-		 * complement. Mesa's truncating form (0 below four rows) agrees
-		 * at every h % 4 == 0; they report this one exact at M 1..17.
-		 */
-		surf_stride = (uint32_t)((long)line_stride * ((long)h - 4) / 4) & 0x0fffffff;
 		/* their FEATURE_GRAINS is the input height plus one */
 		grains = h + 1;
 		/* SURFACE_ADD, eight atoms a pixel for a 4-byte output */
