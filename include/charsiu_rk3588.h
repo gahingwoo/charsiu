@@ -246,6 +246,9 @@ int rk3588_w4_bound_ok(const int8_t *w, unsigned k);
 /* the requantiser's two fields, exposed so a test can model it */
 void rk3588_out_cvt(const struct rk3588_mm *mm, unsigned *scale, unsigned *shift);
 
+/* CNA_DMA_CON2 for a w x h input cube, 28-bit two's complement */
+uint32_t rk3588_surf_stride(unsigned w, unsigned h);
+
 /* 0 if the shape does not fit one task; rk3588_plan_tiles splits it over N */
 size_t rk3588_emit_matmul(const struct rk3588_mm *mm, uint64_t *out, size_t max);
 
