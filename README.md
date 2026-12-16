@@ -52,8 +52,8 @@ curl -fsSL https://raw.githubusercontent.com/gahingwoo/charsiu/stable/scripts/ch
 ### Armbian edge 7.3.9 and the TaishanPi 1M
 
 [armbian/build#11860](https://github.com/armbian/build/pull/11860) was merged on
-14 December, and Armbian's edge kernel carries it from 7.3.9 (beta repository,
-built 15 December): the RK356x NPU, and for the RK3588 the rocket patch that
+14 December, and Armbian's edge kernel carries it from 7.3.9 (package 26.11.9
+in apt.armbian.com): the RK356x NPU, and for the RK3588 the rocket patch that
 keeps the IOMMU attached between jobs. On a TaishanPi 1M the NPU is off in the
 device tree until its overlay is on:
 
@@ -65,16 +65,25 @@ grep -q '^overlays=' /boot/armbianEnv.txt \
 sudo reboot
 ```
 
-`ls /dev/accel` then shows `accel0`. The tests here (r586: TaishanPi 1M, 4M
-and 3M) ran on
-[kernel-preview-1](https://github.com/gahingwoo/charsiu/releases/tag/kernel-preview-1),
-Armbian edge 7.3.8 with the same PR, built before the merge; Armbian's own 7.3.9
-build has not been run here yet. charsiu's installer never installs a kernel
-by itself.
+`ls /dev/accel` then shows `accel0`. On a TaishanPi 1M, Armbian's 7.3.9 with
+its own rocket.ko passes the same checks as kernel-preview-1 did (r588): the
+vendor 1x1 convolution 200/200, runtime PM 20/20, MobileNet V1 through Teflon
+with the CPU's top-5 (largest difference 2, 6.4 ms), and `charsiu vision`.
+charsiu's installer never installs a kernel by itself.
 
-If you installed kernel-preview-1 and held its packages, `sudo apt-mark unhold
-linux-image-edge-rockchip64 linux-dtb-edge-rockchip64` first, or `apt upgrade`
-keeps 7.3.8. For an image that cannot move to 7.3.9, kernel-preview-1 still
+kernel-preview-1's packages are numbered 27.02.0-trunk, above Armbian's
+26.11.9, so `apt upgrade` keeps them. To move from it to Armbian's kernel:
+
+```
+sudo apt-mark unhold linux-image-edge-rockchip64 linux-dtb-edge-rockchip64
+sudo apt install --allow-downgrades \
+  linux-image-edge-rockchip64=26.11.9 linux-dtb-edge-rockchip64=26.11.9
+sudo reboot
+```
+
+For an image that cannot move to 7.3.9,
+[kernel-preview-1](https://github.com/gahingwoo/charsiu/releases/tag/kernel-preview-1)
+(Armbian edge 7.3.8 with the same PR, built before the merge; r586) still
 works, on an Armbian edge image for the board:
 
 ```
