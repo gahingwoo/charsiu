@@ -29,7 +29,7 @@ export CHARSIU_KV16="${CHARSIU_KV16-0}" CHARSIU_ATTN_PV_FMA="${CHARSIU_ATTN_PV_F
 KIT=$(cd "$(dirname "$0")" && pwd)
 MODEL=${1:?usage: run-day-one.sh MODEL [CORPUS]}
 CORPUS=${2:-$KIT/long.txt}
-WANT=f0073e7c9771faf8        # desk: charsiu_ppl_r88sim and the CPU arm
+WANT=9363d6e93c06e3ac        # the board CPU arm, Linux and Windows alike (f0073e7c9771faf8 was the desk simulator)
 MODEL_MD5=45f23a28           # Qwen3-0.6B-Q4_0.gguf
 CORPUS_SHA=$(sed -n 's/^\([0-9a-f]*\)  long.txt$/\1/p' "$KIT/SHA256SUMS" 2>/dev/null)
 DESK_CALLS=12411             # token loop, -n 64, simulated on the desk
