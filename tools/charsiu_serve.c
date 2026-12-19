@@ -272,6 +272,39 @@ static size_t j_content(const char *p, const char *end, char *dst, size_t max)
 	return n;
 }
 
+/*
+ * WRITES TO THE CONNECTION GO THROUGH fwrite, NEVER fprintf. On Windows the
+ * connection is a Winsock socket behind a CRT descriptor, and the UCRT's
+ * fprintf fails on that stream (nothing is sent, the stream's error flag is
+ * set) where fputs and fwrite work: every reply arrived without its status
+ * line and body, clients took it for HTTP/0.9, and the error flag made the
+ * server think the client had gone. Formatting into a buffer first takes
+ * the path that works on both systems.
+ */
+static int out_printf(FILE *f, const char *fmt, ...)
+	__attribute__((format(printf, 2, 3)));
+static int out_printf(FILE *f, const char *fmt, ...)
+{
+	char tmp[1024], *p = tmp;
+	va_list ap;
+	int n;
+
+	va_start(ap, fmt);
+	n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+	va_end(ap);
+	if (n < 0) return n;
+	if ((size_t)n >= sizeof(tmp)) {
+		p = malloc((size_t)n + 1);
+		if (!p) return -1;
+		va_start(ap, fmt);
+		vsnprintf(p, (size_t)n + 1, fmt, ap);
+		va_end(ap);
+	}
+	if (fwrite(p, 1, (size_t)n, f) != (size_t)n) n = -1;
+	if (p != tmp) free(p);
+	return n;
+}
+
 static void j_escape(FILE *f, const char *s, size_t n)
 {
 	for (size_t i = 0; i < n; i++) {
@@ -287,7 +320,7 @@ static void j_escape(FILE *f, const char *s, size_t n)
 			/* control bytes must be escaped or the JSON is invalid
 			 * and the client drops the whole message. Everything at
 			 * 0x20 and above, utf-8 included, goes through as it is. */
-			if (c < 0x20) fprintf(f, "\\u%04x", c);
+			if (c < 0x20) out_printf(f, "\\u%04x", c);
 			else fputc(c, f);
 		}
 	}
@@ -441,7 +474,7 @@ static int build_prompt(const char *body, const char *end, char *out, size_t max
 
 static void hdr_status(FILE *f, const char *status, const char *ctype)
 {
-	fprintf(f, "HTTP/1.1 %s\r\nContent-Type: %s\r\n", status, ctype);
+	out_printf(f, "HTTP/1.1 %s\r\nContent-Type: %s\r\n", status, ctype);
 	/* so a page served from anywhere can talk to the board directly */
 	fputs("Access-Control-Allow-Origin: *\r\n"
 	      "Access-Control-Allow-Headers: *\r\n"
@@ -480,15 +513,15 @@ static void send_err(FILE *f, const char *status, int anth, const char *type,
 	va_end(ap);
 	hdr_status(f, status, "application/json");
 	if (anth) {
-		fprintf(f, "{\"type\":\"error\",\"error\":{\"type\":\"%s\","
+		out_printf(f, "{\"type\":\"error\",\"error\":{\"type\":\"%s\","
 			   "\"message\":\"", type);
 		j_escape(f, msg, strlen(msg));
 		fputs("\"}}\n", f);
 	} else {
 		fputs("{\"error\":{\"message\":\"", f);
 		j_escape(f, msg, strlen(msg));
-		fprintf(f, "\",\"type\":\"%s\",\"param\":null,", type);
-		if (code) fprintf(f, "\"code\":\"%s\"}}\n", code);
+		out_printf(f, "\",\"type\":\"%s\",\"param\":null,", type);
+		if (code) out_printf(f, "\"code\":\"%s\"}}\n", code);
 		else fputs("\"code\":null}}\n", f);
 	}
 	fprintf(stderr, "  %.3s %s\n", status, msg);
@@ -502,11 +535,11 @@ static void send_models(FILE *f, const char *path)
 	/* GET /v1/models/NAME is what an SDK's models.retrieve() calls, and it
 	 * wants the one object, not the list */
 	if (one && one[11])
-		fprintf(f, "{\"id\":\"%s\",\"object\":\"model\",\"created\":%ld,"
+		out_printf(f, "{\"id\":\"%s\",\"object\":\"model\",\"created\":%ld,"
 			   "\"owned_by\":\"charsiu\"}\n",
 			MODEL_NAME, (long)time(NULL));
 	else
-		fprintf(f, "{\"object\":\"list\",\"data\":[{\"id\":\"%s\","
+		out_printf(f, "{\"object\":\"list\",\"data\":[{\"id\":\"%s\","
 			   "\"object\":\"model\",\"created\":%ld,"
 			   "\"owned_by\":\"charsiu\"}]}\n",
 			MODEL_NAME, (long)time(NULL));
@@ -515,7 +548,7 @@ static void send_models(FILE *f, const char *path)
 static void send_health(FILE *f)
 {
 	hdr(f, "application/json");
-	fprintf(f, "{\"status\":\"ok\",\"model\":\"%s\",\"context\":%d}\n",
+	out_printf(f, "{\"status\":\"ok\",\"model\":\"%s\",\"context\":%d}\n",
 		MODEL_NAME, N_CTX);
 }
 
@@ -554,7 +587,7 @@ static void count_tokens(FILE *f, const char *body, size_t blen)
 		return;
 	}
 	hdr(f, "application/json");
-	fprintf(f, "{\"input_tokens\":%d}\n", n);
+	out_printf(f, "{\"input_tokens\":%d}\n", n);
 }
 
 /* ---- the reply, as it is written ----------------------------------------- */
@@ -611,7 +644,7 @@ static void em_write(struct emit *e, const char *s, size_t n)
 		      "\"content_block_delta\",\"index\":0,\"delta\":"
 		      "{\"type\":\"text_delta\",\"text\":\"", e->f);
 	else
-		fprintf(e->f, "data: {\"id\":\"%s\",\"object\":"
+		out_printf(e->f, "data: {\"id\":\"%s\",\"object\":"
 			   "\"chat.completion.chunk\",\"created\":%ld,"
 			   "\"model\":\"%s\",\"choices\":[{\"index\":0,"
 			   "\"delta\":{\"content\":\"",
@@ -881,7 +914,7 @@ static void chat(FILE *f, int fd, const char *body, size_t blen, int anth)
 
 	if (stream) hdr(f, "text/event-stream");
 	if (stream && anth) {
-		fprintf(f, "event: message_start\ndata: {\"type\":\"message_start\","
+		out_printf(f, "event: message_start\ndata: {\"type\":\"message_start\","
 			   "\"message\":{\"id\":\"%s\",\"type\":\"message\","
 			   "\"role\":\"assistant\",\"model\":\"%s\",\"content\":[],"
 			   "\"stop_reason\":null,\"stop_sequence\":null,"
@@ -893,7 +926,7 @@ static void chat(FILE *f, int fd, const char *body, size_t blen, int anth)
 		fflush(f);
 	} else if (stream) {
 		/* OpenAI's first chunk names the role; some clients wait for it */
-		fprintf(f, "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\","
+		out_printf(f, "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\","
 			   "\"created\":%ld,\"model\":\"%s\",\"choices\":[{\"index\":0,"
 			   "\"delta\":{\"role\":\"assistant\",\"content\":\"\"},"
 			   "\"finish_reason\":null}]}\n\n", id, created, MODEL_NAME);
@@ -939,7 +972,7 @@ static void chat(FILE *f, int fd, const char *body, size_t blen, int anth)
 	if (stream && anth) {
 		fputs("event: content_block_stop\ndata: {\"type\":"
 		      "\"content_block_stop\",\"index\":0}\n\n", f);
-		fprintf(f, "event: message_delta\ndata: {\"type\":\"message_delta\","
+		out_printf(f, "event: message_delta\ndata: {\"type\":\"message_delta\","
 			   "\"delta\":{\"stop_reason\":\"%s\",\"stop_sequence\":", why);
 		if (e.hit) {
 			fputc('"', f);
@@ -948,10 +981,10 @@ static void chat(FILE *f, int fd, const char *body, size_t blen, int anth)
 		} else {
 			fputs("null", f);
 		}
-		fprintf(f, "},\"usage\":{\"output_tokens\":%d}}\n\n", produced);
+		out_printf(f, "},\"usage\":{\"output_tokens\":%d}}\n\n", produced);
 		fputs("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n", f);
 	} else if (stream) {
-		fprintf(f, "data: {\"id\":\"%s\",\"object\":"
+		out_printf(f, "data: {\"id\":\"%s\",\"object\":"
 			   "\"chat.completion.chunk\",\"created\":%ld,\"model\":\"%s\","
 			   "\"choices\":[{\"index\":0,\"delta\":{},"
 			   "\"finish_reason\":\"%s\"}],\"usage\":{"
@@ -961,12 +994,12 @@ static void chat(FILE *f, int fd, const char *body, size_t blen, int anth)
 			n_ids, produced, n_ids + produced);
 	} else if (anth) {
 		hdr(f, "application/json");
-		fprintf(f, "{\"id\":\"%s\",\"type\":\"message\","
+		out_printf(f, "{\"id\":\"%s\",\"type\":\"message\","
 			   "\"role\":\"assistant\",\"model\":\"%s\","
 			   "\"content\":[{\"type\":\"text\",\"text\":\"",
 			id, MODEL_NAME);
 		j_escape(f, e.acc, e.alen);
-		fprintf(f, "\"}],\"stop_reason\":\"%s\",\"stop_sequence\":", why);
+		out_printf(f, "\"}],\"stop_reason\":\"%s\",\"stop_sequence\":", why);
 		if (e.hit) {
 			fputc('"', f);
 			j_escape(f, stops[e.hit - 1], strlen(stops[e.hit - 1]));
@@ -974,16 +1007,16 @@ static void chat(FILE *f, int fd, const char *body, size_t blen, int anth)
 		} else {
 			fputs("null", f);
 		}
-		fprintf(f, ",\"usage\":{\"input_tokens\":%d,\"output_tokens\":%d}}\n",
+		out_printf(f, ",\"usage\":{\"input_tokens\":%d,\"output_tokens\":%d}}\n",
 			n_ids, produced);
 	} else {
 		hdr(f, "application/json");
-		fprintf(f, "{\"id\":\"%s\",\"object\":\"chat.completion\","
+		out_printf(f, "{\"id\":\"%s\",\"object\":\"chat.completion\","
 			   "\"created\":%ld,\"model\":\"%s\",\"choices\":[{\"index\":0,"
 			   "\"message\":{\"role\":\"assistant\",\"content\":\"",
 			id, created, MODEL_NAME);
 		j_escape(f, e.acc, e.alen);
-		fprintf(f, "\"},\"finish_reason\":\"%s\"}],\"usage\":{"
+		out_printf(f, "\"},\"finish_reason\":\"%s\"}],\"usage\":{"
 			   "\"prompt_tokens\":%d,\"completion_tokens\":%d,"
 			   "\"total_tokens\":%d}}\n",
 			why, n_ids, produced, n_ids + produced);
@@ -1050,7 +1083,7 @@ static void serve_one(int fd)
 		send_health(f);
 	} else if (!strcmp(method, "GET") && !strcmp(path, "/")) {
 		hdr(f, "text/plain");
-		fprintf(f, "charsiu, model %s, context %d\n"
+		out_printf(f, "charsiu, model %s, context %d\n"
 			   "POST /v1/chat/completions      (OpenAI)\n"
 			   "POST /v1/messages              (Anthropic)\n"
 			   "POST /v1/messages/count_tokens\n"
