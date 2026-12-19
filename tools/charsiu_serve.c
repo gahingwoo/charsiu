@@ -273,14 +273,92 @@ static size_t j_content(const char *p, const char *end, char *dst, size_t max)
 }
 
 /*
- * WRITES TO THE CONNECTION GO THROUGH fwrite, NEVER fprintf. On Windows the
- * connection is a Winsock socket behind a CRT descriptor, and the UCRT's
- * fprintf fails on that stream (nothing is sent, the stream's error flag is
- * set) where fputs and fwrite work: every reply arrived without its status
- * line and body, clients took it for HTTP/0.9, and the error flag made the
- * server think the client had gone. Formatting into a buffer first takes
- * the path that works on both systems.
+ * WRITES TO THE CONNECTION GO THROUGH send(), NOT THE CRT. On Windows the
+ * connection is a Winsock socket behind a CRT descriptor (woa-rockchip-npu
+ * port/compat), and the UCRT's stdio on it is not reliable for writing:
+ * fprintf sent nothing and set the error flag (every reply lost its status
+ * line and body, clients saw HTTP/0.9, the server thought the client had
+ * gone), and with that worked around, single bytes still went missing (the
+ * LF of a CR LF, so no client found the end of the headers). Reading through
+ * the stream works and stays.
+ *
+ * So everything written to the connection collects in OUT and goes out
+ * with send() at each fflush (the stream calls one after every event) and
+ * at fclose; the stream functions below are routed here for the connection
+ * and left alone for stdout and stderr. One connection is served at a time.
  */
+static struct {
+	char buf[16384];
+	size_t n;
+	int err;                /* a send failed: the client is gone */
+} OUT;
+
+static int out_is_std(FILE *f) { return f == stdout || f == stderr; }
+
+static int out_flush(FILE *f)
+{
+	size_t done = 0;
+#ifdef MSG_NOSIGNAL
+	const int flags = MSG_NOSIGNAL;
+#else
+	const int flags = 0;
+#endif
+
+	if (out_is_std(f)) return (fflush)(f);
+	while (done < OUT.n && !OUT.err) {
+		long long w = (long long)send(fileno(f), OUT.buf + done, OUT.n - done, flags);
+		if (w <= 0) OUT.err = 1;
+		else done += (size_t)w;
+	}
+	OUT.n = 0;
+	return OUT.err ? EOF : 0;
+}
+
+static size_t out_write(const void *p, size_t size, size_t count, FILE *f)
+{
+	const char *c = p;
+	size_t left = size * count;
+
+	if (out_is_std(f)) return (fwrite)(p, size, count, f);
+	while (left) {
+		size_t k = sizeof(OUT.buf) - OUT.n;
+		if (k > left) k = left;
+		memcpy(OUT.buf + OUT.n, c, k);
+		OUT.n += k;
+		c += k;
+		left -= k;
+		if (OUT.n == sizeof(OUT.buf) && out_flush(f)) return 0;
+	}
+	return OUT.err ? 0 : count;
+}
+
+static int out_puts(const char *s, FILE *f)
+{
+	size_t n = strlen(s);
+
+	if (out_is_std(f)) return (fputs)(s, f);
+	return (!n || out_write(s, 1, n, f) == n) ? 0 : EOF;
+}
+
+static int out_putc(int ch, FILE *f)
+{
+	unsigned char b = (unsigned char)ch;
+
+	if (out_is_std(f)) return (fputc)(ch, f);
+	return out_write(&b, 1, 1, f) == 1 ? ch : EOF;
+}
+
+static int out_error(FILE *f)
+{
+	return out_is_std(f) ? (ferror)(f) : OUT.err;
+}
+
+static int out_close(FILE *f)
+{
+	if (!out_is_std(f)) out_flush(f);
+	return (fclose)(f);
+}
+
 static int out_printf(FILE *f, const char *fmt, ...)
 	__attribute__((format(printf, 2, 3)));
 static int out_printf(FILE *f, const char *fmt, ...)
@@ -300,10 +378,17 @@ static int out_printf(FILE *f, const char *fmt, ...)
 		vsnprintf(p, (size_t)n + 1, fmt, ap);
 		va_end(ap);
 	}
-	if (fwrite(p, 1, (size_t)n, f) != (size_t)n) n = -1;
+	if (out_write(p, 1, (size_t)n, f) != (size_t)n) n = -1;
 	if (p != tmp) free(p);
 	return n;
 }
+
+#define fputs(s, f)             out_puts((s), (f))
+#define fputc(c, f)             out_putc((c), (f))
+#define fwrite(p, s, n, f)      out_write((p), (s), (n), (f))
+#define fflush(f)               out_flush(f)
+#define ferror(f)               out_error(f)
+#define fclose(f)               out_close(f)
 
 static void j_escape(FILE *f, const char *s, size_t n)
 {
@@ -1044,15 +1129,12 @@ static void serve_one(int fd)
 
 	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-	/*
-	 * BINARY, OR WINDOWS REWRITES THE LINE ENDS. Without the "b" the
-	 * Windows CRT treats the socket as a text stream: CR LF pairs in the
-	 * headers came out with the LF gone ("Content-Type: ...\r" ran into the
-	 * next header) and the blank line after them as CR CR LF, so no client
-	 * could find where the headers end. POSIX ignores the "b".
-	 */
+	/* binary: the Windows CRT must not translate what it reads (POSIX
+	 * ignores the "b"); writes bypass the stream (OUT, above) */
 	f = fdopen(fd, "r+b");
 	if (!f) { close(fd); return; }
+	OUT.n = 0;
+	OUT.err = 0;
 	setvbuf(f, NULL, _IONBF, 0);
 
 	/*

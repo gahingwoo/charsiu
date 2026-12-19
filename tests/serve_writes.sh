@@ -1,13 +1,12 @@
 #!/bin/sh
-# serve_writes.sh: charsiu_serve writes to a connection through out_printf,
-# fputs, fputc and fwrite, never fprintf.
+# serve_writes.sh: charsiu_serve writes to a connection with send() (OUT),
+# never through the CRT's stream, and never with fprintf.
 #
 # On Windows the connection is a Winsock socket behind a CRT descriptor, and
-# the UCRT's fprintf fails on that stream: the status line and every
-# formatted body went missing, clients saw HTTP/0.9, and the error flag made
-# the server stop as if the client had gone (Charsiu Desktop on the
-# TaishanPi 4M and the RK3576 boards, 2026-12-19). Linux does not show it,
-# so this checks the source.
+# the UCRT's stdio on it lost writes: fprintf sent nothing (no status line,
+# no body, HTTP/0.9 to the client), and fwrite/fputs dropped single bytes
+# (the LF of a CR LF). Charsiu Desktop on the TaishanPi 4M, 2026-12-19; the
+# RK3576 boards the same. Linux does not show it, so this checks the source.
 #
 # SPDX-License-Identifier: GPL-2.0-only
 set -eu
@@ -20,6 +19,9 @@ if [ -n "$bad" ]; then
 fi
 grep -q 'static int out_printf(FILE \*f' "$src" || { echo "serve_writes: FAIL, no out_printf in $src"; exit 1; }
 echo "serve_writes: ok, no fprintf to the connection"
-# and the connection is a binary stream (the CRT's text mode broke CR LF)
-grep -q 'fdopen(fd, "r+b")' "$src" || { echo "serve_writes: FAIL, the connection is not opened \"r+b\" in $src"; exit 1; }
-echo "serve_writes: ok, the connection is a binary stream"
+# the stream calls go to OUT, which sends with send()
+for m in 'define fputs(s, f)' 'define fputc(c, f)' 'define fwrite(p, s, n, f)' 'define fflush(f)' 'define fclose(f)' 'define ferror(f)'; do
+	grep -qF "#$m" "$src" || { echo "serve_writes: FAIL, no #$m in $src"; exit 1; }
+done
+grep -q 'send(fileno(f), OUT.buf' "$src" || { echo "serve_writes: FAIL, OUT does not send() in $src"; exit 1; }
+echo "serve_writes: ok, connection writes go through send()"
