@@ -272,6 +272,125 @@ static size_t j_content(const char *p, const char *end, char *dst, size_t max)
 	return n;
 }
 
+/*
+ * WRITES TO THE CONNECTION GO THROUGH send(), NOT THE CRT. On Windows the
+ * connection is a Winsock socket behind a CRT descriptor (woa-rockchip-npu
+ * port/compat), and the UCRT's stdio on it is not reliable for writing:
+ * fprintf sent nothing and set the error flag (every reply lost its status
+ * line and body, clients saw HTTP/0.9, the server thought the client had
+ * gone), and with that worked around, single bytes still went missing (the
+ * LF of a CR LF, so no client found the end of the headers). Reading through
+ * the stream works and stays.
+ *
+ * So everything written to the connection collects in CONN (not OUT: the
+ * Windows headers define OUT away) and goes out
+ * with send() at each fflush (the stream calls one after every event) and
+ * at fclose; the stream functions below are routed here for the connection
+ * and left alone for stdout and stderr. One connection is served at a time.
+ */
+static struct {
+	char buf[16384];
+	size_t n;
+	int err;                /* a send failed: the client is gone */
+} CONN;
+
+static int out_is_std(FILE *f) { return f == stdout || f == stderr; }
+
+static int out_flush(FILE *f)
+{
+	size_t done = 0;
+#ifdef MSG_NOSIGNAL
+	const int flags = MSG_NOSIGNAL;
+#else
+	const int flags = 0;
+#endif
+
+	if (out_is_std(f)) return (fflush)(f);
+	while (done < CONN.n && !CONN.err) {
+		long long w = (long long)send(fileno(f), CONN.buf + done, CONN.n - done, flags);
+		if (w <= 0) CONN.err = 1;
+		else done += (size_t)w;
+	}
+	CONN.n = 0;
+	return CONN.err ? EOF : 0;
+}
+
+static size_t out_write(const void *p, size_t size, size_t count, FILE *f)
+{
+	const char *c = p;
+	size_t left = size * count;
+
+	if (out_is_std(f)) return (fwrite)(p, size, count, f);
+	while (left) {
+		size_t k = sizeof(CONN.buf) - CONN.n;
+		if (k > left) k = left;
+		memcpy(CONN.buf + CONN.n, c, k);
+		CONN.n += k;
+		c += k;
+		left -= k;
+		if (CONN.n == sizeof(CONN.buf) && out_flush(f)) return 0;
+	}
+	return CONN.err ? 0 : count;
+}
+
+static int out_puts(const char *s, FILE *f)
+{
+	size_t n = strlen(s);
+
+	if (out_is_std(f)) return (fputs)(s, f);
+	return (!n || out_write(s, 1, n, f) == n) ? 0 : EOF;
+}
+
+static int out_putc(int ch, FILE *f)
+{
+	unsigned char b = (unsigned char)ch;
+
+	if (out_is_std(f)) return (fputc)(ch, f);
+	return out_write(&b, 1, 1, f) == 1 ? ch : EOF;
+}
+
+static int out_error(FILE *f)
+{
+	return out_is_std(f) ? (ferror)(f) : CONN.err;
+}
+
+static int out_close(FILE *f)
+{
+	if (!out_is_std(f)) out_flush(f);
+	return (fclose)(f);
+}
+
+static int out_printf(FILE *f, const char *fmt, ...)
+	__attribute__((format(printf, 2, 3)));
+static int out_printf(FILE *f, const char *fmt, ...)
+{
+	char tmp[1024], *p = tmp;
+	va_list ap;
+	int n;
+
+	va_start(ap, fmt);
+	n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+	va_end(ap);
+	if (n < 0) return n;
+	if ((size_t)n >= sizeof(tmp)) {
+		p = malloc((size_t)n + 1);
+		if (!p) return -1;
+		va_start(ap, fmt);
+		vsnprintf(p, (size_t)n + 1, fmt, ap);
+		va_end(ap);
+	}
+	if (out_write(p, 1, (size_t)n, f) != (size_t)n) n = -1;
+	if (p != tmp) free(p);
+	return n;
+}
+
+#define fputs(s, f)             out_puts((s), (f))
+#define fputc(c, f)             out_putc((c), (f))
+#define fwrite(p, s, n, f)      out_write((p), (s), (n), (f))
+#define fflush(f)               out_flush(f)
+#define ferror(f)               out_error(f)
+#define fclose(f)               out_close(f)
+
 static void j_escape(FILE *f, const char *s, size_t n)
 {
 	for (size_t i = 0; i < n; i++) {
@@ -287,7 +406,7 @@ static void j_escape(FILE *f, const char *s, size_t n)
 			/* control bytes must be escaped or the JSON is invalid
 			 * and the client drops the whole message. Everything at
 			 * 0x20 and above, utf-8 included, goes through as it is. */
-			if (c < 0x20) fprintf(f, "\\u%04x", c);
+			if (c < 0x20) out_printf(f, "\\u%04x", c);
 			else fputc(c, f);
 		}
 	}
@@ -441,7 +560,7 @@ static int build_prompt(const char *body, const char *end, char *out, size_t max
 
 static void hdr_status(FILE *f, const char *status, const char *ctype)
 {
-	fprintf(f, "HTTP/1.1 %s\r\nContent-Type: %s\r\n", status, ctype);
+	out_printf(f, "HTTP/1.1 %s\r\nContent-Type: %s\r\n", status, ctype);
 	/* so a page served from anywhere can talk to the board directly */
 	fputs("Access-Control-Allow-Origin: *\r\n"
 	      "Access-Control-Allow-Headers: *\r\n"
@@ -480,15 +599,15 @@ static void send_err(FILE *f, const char *status, int anth, const char *type,
 	va_end(ap);
 	hdr_status(f, status, "application/json");
 	if (anth) {
-		fprintf(f, "{\"type\":\"error\",\"error\":{\"type\":\"%s\","
+		out_printf(f, "{\"type\":\"error\",\"error\":{\"type\":\"%s\","
 			   "\"message\":\"", type);
 		j_escape(f, msg, strlen(msg));
 		fputs("\"}}\n", f);
 	} else {
 		fputs("{\"error\":{\"message\":\"", f);
 		j_escape(f, msg, strlen(msg));
-		fprintf(f, "\",\"type\":\"%s\",\"param\":null,", type);
-		if (code) fprintf(f, "\"code\":\"%s\"}}\n", code);
+		out_printf(f, "\",\"type\":\"%s\",\"param\":null,", type);
+		if (code) out_printf(f, "\"code\":\"%s\"}}\n", code);
 		else fputs("\"code\":null}}\n", f);
 	}
 	fprintf(stderr, "  %.3s %s\n", status, msg);
@@ -502,11 +621,11 @@ static void send_models(FILE *f, const char *path)
 	/* GET /v1/models/NAME is what an SDK's models.retrieve() calls, and it
 	 * wants the one object, not the list */
 	if (one && one[11])
-		fprintf(f, "{\"id\":\"%s\",\"object\":\"model\",\"created\":%ld,"
+		out_printf(f, "{\"id\":\"%s\",\"object\":\"model\",\"created\":%ld,"
 			   "\"owned_by\":\"charsiu\"}\n",
 			MODEL_NAME, (long)time(NULL));
 	else
-		fprintf(f, "{\"object\":\"list\",\"data\":[{\"id\":\"%s\","
+		out_printf(f, "{\"object\":\"list\",\"data\":[{\"id\":\"%s\","
 			   "\"object\":\"model\",\"created\":%ld,"
 			   "\"owned_by\":\"charsiu\"}]}\n",
 			MODEL_NAME, (long)time(NULL));
@@ -515,7 +634,7 @@ static void send_models(FILE *f, const char *path)
 static void send_health(FILE *f)
 {
 	hdr(f, "application/json");
-	fprintf(f, "{\"status\":\"ok\",\"model\":\"%s\",\"context\":%d}\n",
+	out_printf(f, "{\"status\":\"ok\",\"model\":\"%s\",\"context\":%d}\n",
 		MODEL_NAME, N_CTX);
 }
 
@@ -554,7 +673,7 @@ static void count_tokens(FILE *f, const char *body, size_t blen)
 		return;
 	}
 	hdr(f, "application/json");
-	fprintf(f, "{\"input_tokens\":%d}\n", n);
+	out_printf(f, "{\"input_tokens\":%d}\n", n);
 }
 
 /* ---- the reply, as it is written ----------------------------------------- */
@@ -611,7 +730,7 @@ static void em_write(struct emit *e, const char *s, size_t n)
 		      "\"content_block_delta\",\"index\":0,\"delta\":"
 		      "{\"type\":\"text_delta\",\"text\":\"", e->f);
 	else
-		fprintf(e->f, "data: {\"id\":\"%s\",\"object\":"
+		out_printf(e->f, "data: {\"id\":\"%s\",\"object\":"
 			   "\"chat.completion.chunk\",\"created\":%ld,"
 			   "\"model\":\"%s\",\"choices\":[{\"index\":0,"
 			   "\"delta\":{\"content\":\"",
@@ -881,7 +1000,7 @@ static void chat(FILE *f, int fd, const char *body, size_t blen, int anth)
 
 	if (stream) hdr(f, "text/event-stream");
 	if (stream && anth) {
-		fprintf(f, "event: message_start\ndata: {\"type\":\"message_start\","
+		out_printf(f, "event: message_start\ndata: {\"type\":\"message_start\","
 			   "\"message\":{\"id\":\"%s\",\"type\":\"message\","
 			   "\"role\":\"assistant\",\"model\":\"%s\",\"content\":[],"
 			   "\"stop_reason\":null,\"stop_sequence\":null,"
@@ -893,7 +1012,7 @@ static void chat(FILE *f, int fd, const char *body, size_t blen, int anth)
 		fflush(f);
 	} else if (stream) {
 		/* OpenAI's first chunk names the role; some clients wait for it */
-		fprintf(f, "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\","
+		out_printf(f, "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\","
 			   "\"created\":%ld,\"model\":\"%s\",\"choices\":[{\"index\":0,"
 			   "\"delta\":{\"role\":\"assistant\",\"content\":\"\"},"
 			   "\"finish_reason\":null}]}\n\n", id, created, MODEL_NAME);
@@ -939,7 +1058,7 @@ static void chat(FILE *f, int fd, const char *body, size_t blen, int anth)
 	if (stream && anth) {
 		fputs("event: content_block_stop\ndata: {\"type\":"
 		      "\"content_block_stop\",\"index\":0}\n\n", f);
-		fprintf(f, "event: message_delta\ndata: {\"type\":\"message_delta\","
+		out_printf(f, "event: message_delta\ndata: {\"type\":\"message_delta\","
 			   "\"delta\":{\"stop_reason\":\"%s\",\"stop_sequence\":", why);
 		if (e.hit) {
 			fputc('"', f);
@@ -948,10 +1067,10 @@ static void chat(FILE *f, int fd, const char *body, size_t blen, int anth)
 		} else {
 			fputs("null", f);
 		}
-		fprintf(f, "},\"usage\":{\"output_tokens\":%d}}\n\n", produced);
+		out_printf(f, "},\"usage\":{\"output_tokens\":%d}}\n\n", produced);
 		fputs("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n", f);
 	} else if (stream) {
-		fprintf(f, "data: {\"id\":\"%s\",\"object\":"
+		out_printf(f, "data: {\"id\":\"%s\",\"object\":"
 			   "\"chat.completion.chunk\",\"created\":%ld,\"model\":\"%s\","
 			   "\"choices\":[{\"index\":0,\"delta\":{},"
 			   "\"finish_reason\":\"%s\"}],\"usage\":{"
@@ -961,12 +1080,12 @@ static void chat(FILE *f, int fd, const char *body, size_t blen, int anth)
 			n_ids, produced, n_ids + produced);
 	} else if (anth) {
 		hdr(f, "application/json");
-		fprintf(f, "{\"id\":\"%s\",\"type\":\"message\","
+		out_printf(f, "{\"id\":\"%s\",\"type\":\"message\","
 			   "\"role\":\"assistant\",\"model\":\"%s\","
 			   "\"content\":[{\"type\":\"text\",\"text\":\"",
 			id, MODEL_NAME);
 		j_escape(f, e.acc, e.alen);
-		fprintf(f, "\"}],\"stop_reason\":\"%s\",\"stop_sequence\":", why);
+		out_printf(f, "\"}],\"stop_reason\":\"%s\",\"stop_sequence\":", why);
 		if (e.hit) {
 			fputc('"', f);
 			j_escape(f, stops[e.hit - 1], strlen(stops[e.hit - 1]));
@@ -974,16 +1093,16 @@ static void chat(FILE *f, int fd, const char *body, size_t blen, int anth)
 		} else {
 			fputs("null", f);
 		}
-		fprintf(f, ",\"usage\":{\"input_tokens\":%d,\"output_tokens\":%d}}\n",
+		out_printf(f, ",\"usage\":{\"input_tokens\":%d,\"output_tokens\":%d}}\n",
 			n_ids, produced);
 	} else {
 		hdr(f, "application/json");
-		fprintf(f, "{\"id\":\"%s\",\"object\":\"chat.completion\","
+		out_printf(f, "{\"id\":\"%s\",\"object\":\"chat.completion\","
 			   "\"created\":%ld,\"model\":\"%s\",\"choices\":[{\"index\":0,"
 			   "\"message\":{\"role\":\"assistant\",\"content\":\"",
 			id, created, MODEL_NAME);
 		j_escape(f, e.acc, e.alen);
-		fprintf(f, "\"},\"finish_reason\":\"%s\"}],\"usage\":{"
+		out_printf(f, "\"},\"finish_reason\":\"%s\"}],\"usage\":{"
 			   "\"prompt_tokens\":%d,\"completion_tokens\":%d,"
 			   "\"total_tokens\":%d}}\n",
 			why, n_ids, produced, n_ids + produced);
@@ -1011,8 +1130,12 @@ static void serve_one(int fd)
 
 	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-	f = fdopen(fd, "r+");
+	/* binary: the Windows CRT must not translate what it reads (POSIX
+	 * ignores the "b"); writes bypass the stream (CONN, above) */
+	f = fdopen(fd, "r+b");
 	if (!f) { close(fd); return; }
+	CONN.n = 0;
+	CONN.err = 0;
 	setvbuf(f, NULL, _IONBF, 0);
 
 	/*
@@ -1050,7 +1173,7 @@ static void serve_one(int fd)
 		send_health(f);
 	} else if (!strcmp(method, "GET") && !strcmp(path, "/")) {
 		hdr(f, "text/plain");
-		fprintf(f, "charsiu, model %s, context %d\n"
+		out_printf(f, "charsiu, model %s, context %d\n"
 			   "POST /v1/chat/completions      (OpenAI)\n"
 			   "POST /v1/messages              (Anthropic)\n"
 			   "POST /v1/messages/count_tokens\n"
@@ -1219,8 +1342,26 @@ int main(int argc, char **argv)
 		CHAT == CHAT_GEMMA4 ? "gemma4" :
 		CHAT == CHAT_CHATML ? "chatml" : "llama3");
 	if (!MODEL_NAME[0] || !strcmp(MODEL_NAME, "charsiu")) {
-		const char *b = strrchr(path, '/');
+		/* the file name, after a / or (Windows) a \ */
+		const char *b = strrchr(path, '/'), *w = strrchr(path, '\\');
+		if (w && (!b || w > b)) b = w;
 		MODEL_NAME = b ? b + 1 : path;
+	}
+	/*
+	 * THE NAME GOES INTO JSON UNESCAPED ("model":"%s" in every reply), so
+	 * nothing in it may need escaping. On Windows it was the whole path,
+	 * "C:\npu\Qwen3...": \Q is no JSON escape, so no strict parser could
+	 * read a chunk. A quote, backslash or control byte becomes _.
+	 */
+	{
+		static char name[256];
+		size_t i;
+
+		snprintf(name, sizeof(name), "%s", MODEL_NAME);
+		for (i = 0; name[i]; i++)
+			if (name[i] == '"' || name[i] == '\\' || (unsigned char)name[i] < 0x20)
+				name[i] = '_';
+		MODEL_NAME = name;
 	}
 	if (N_CTX <= 0) N_CTX = (int)M.n_ctx_train;
 	ST = llama_state_new(&M, N_CTX);

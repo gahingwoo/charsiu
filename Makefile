@@ -834,6 +834,7 @@ test: $(BUILD)/charsiu_classify $(BUILD)/vision_shim.so $(BUILD)/vision_sha $(BU
 	./tests/update_check.sh
 	./tests/update_channels.sh
 	./tests/host_checks.sh
+	sh ./tests/serve_writes.sh
 	./tests/doctor_fake_root.sh
 	./tests/rk356x_user.sh
 	./tests/profile_hint.sh
