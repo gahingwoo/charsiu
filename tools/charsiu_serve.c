@@ -1342,8 +1342,26 @@ int main(int argc, char **argv)
 		CHAT == CHAT_GEMMA4 ? "gemma4" :
 		CHAT == CHAT_CHATML ? "chatml" : "llama3");
 	if (!MODEL_NAME[0] || !strcmp(MODEL_NAME, "charsiu")) {
-		const char *b = strrchr(path, '/');
+		/* the file name, after a / or (Windows) a \ */
+		const char *b = strrchr(path, '/'), *w = strrchr(path, '\\');
+		if (w && (!b || w > b)) b = w;
 		MODEL_NAME = b ? b + 1 : path;
+	}
+	/*
+	 * THE NAME GOES INTO JSON UNESCAPED ("model":"%s" in every reply), so
+	 * nothing in it may need escaping. On Windows it was the whole path,
+	 * "C:\npu\Qwen3...": \Q is no JSON escape, so no strict parser could
+	 * read a chunk. A quote, backslash or control byte becomes _.
+	 */
+	{
+		static char name[256];
+		size_t i;
+
+		snprintf(name, sizeof(name), "%s", MODEL_NAME);
+		for (i = 0; name[i]; i++)
+			if (name[i] == '"' || name[i] == '\\' || (unsigned char)name[i] < 0x20)
+				name[i] = '_';
+		MODEL_NAME = name;
 	}
 	if (N_CTX <= 0) N_CTX = (int)M.n_ctx_train;
 	ST = llama_state_new(&M, N_CTX);
