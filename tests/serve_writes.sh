@@ -1,5 +1,5 @@
 #!/bin/sh
-# serve_writes.sh: charsiu_serve writes to a connection with send() (OUT),
+# serve_writes.sh: charsiu_serve writes to a connection with send() (CONN),
 # never through the CRT's stream, and never with fprintf.
 #
 # On Windows the connection is a Winsock socket behind a CRT descriptor, and
@@ -19,9 +19,9 @@ if [ -n "$bad" ]; then
 fi
 grep -q 'static int out_printf(FILE \*f' "$src" || { echo "serve_writes: FAIL, no out_printf in $src"; exit 1; }
 echo "serve_writes: ok, no fprintf to the connection"
-# the stream calls go to OUT, which sends with send()
+# the stream calls go to CONN, which sends with send()
 for m in 'define fputs(s, f)' 'define fputc(c, f)' 'define fwrite(p, s, n, f)' 'define fflush(f)' 'define fclose(f)' 'define ferror(f)'; do
 	grep -qF "#$m" "$src" || { echo "serve_writes: FAIL, no #$m in $src"; exit 1; }
 done
-grep -q 'send(fileno(f), OUT.buf' "$src" || { echo "serve_writes: FAIL, OUT does not send() in $src"; exit 1; }
+grep -q 'send(fileno(f), CONN.buf' "$src" || { echo "serve_writes: FAIL, CONN does not send() in $src"; exit 1; }
 echo "serve_writes: ok, connection writes go through send()"

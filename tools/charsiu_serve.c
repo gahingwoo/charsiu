@@ -282,7 +282,8 @@ static size_t j_content(const char *p, const char *end, char *dst, size_t max)
  * LF of a CR LF, so no client found the end of the headers). Reading through
  * the stream works and stays.
  *
- * So everything written to the connection collects in OUT and goes out
+ * So everything written to the connection collects in CONN (not OUT: the
+ * Windows headers define OUT away) and goes out
  * with send() at each fflush (the stream calls one after every event) and
  * at fclose; the stream functions below are routed here for the connection
  * and left alone for stdout and stderr. One connection is served at a time.
@@ -291,7 +292,7 @@ static struct {
 	char buf[16384];
 	size_t n;
 	int err;                /* a send failed: the client is gone */
-} OUT;
+} CONN;
 
 static int out_is_std(FILE *f) { return f == stdout || f == stderr; }
 
@@ -305,13 +306,13 @@ static int out_flush(FILE *f)
 #endif
 
 	if (out_is_std(f)) return (fflush)(f);
-	while (done < OUT.n && !OUT.err) {
-		long long w = (long long)send(fileno(f), OUT.buf + done, OUT.n - done, flags);
-		if (w <= 0) OUT.err = 1;
+	while (done < CONN.n && !CONN.err) {
+		long long w = (long long)send(fileno(f), CONN.buf + done, CONN.n - done, flags);
+		if (w <= 0) CONN.err = 1;
 		else done += (size_t)w;
 	}
-	OUT.n = 0;
-	return OUT.err ? EOF : 0;
+	CONN.n = 0;
+	return CONN.err ? EOF : 0;
 }
 
 static size_t out_write(const void *p, size_t size, size_t count, FILE *f)
@@ -321,15 +322,15 @@ static size_t out_write(const void *p, size_t size, size_t count, FILE *f)
 
 	if (out_is_std(f)) return (fwrite)(p, size, count, f);
 	while (left) {
-		size_t k = sizeof(OUT.buf) - OUT.n;
+		size_t k = sizeof(CONN.buf) - CONN.n;
 		if (k > left) k = left;
-		memcpy(OUT.buf + OUT.n, c, k);
-		OUT.n += k;
+		memcpy(CONN.buf + CONN.n, c, k);
+		CONN.n += k;
 		c += k;
 		left -= k;
-		if (OUT.n == sizeof(OUT.buf) && out_flush(f)) return 0;
+		if (CONN.n == sizeof(CONN.buf) && out_flush(f)) return 0;
 	}
-	return OUT.err ? 0 : count;
+	return CONN.err ? 0 : count;
 }
 
 static int out_puts(const char *s, FILE *f)
@@ -350,7 +351,7 @@ static int out_putc(int ch, FILE *f)
 
 static int out_error(FILE *f)
 {
-	return out_is_std(f) ? (ferror)(f) : OUT.err;
+	return out_is_std(f) ? (ferror)(f) : CONN.err;
 }
 
 static int out_close(FILE *f)
@@ -1130,11 +1131,11 @@ static void serve_one(int fd)
 	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 	/* binary: the Windows CRT must not translate what it reads (POSIX
-	 * ignores the "b"); writes bypass the stream (OUT, above) */
+	 * ignores the "b"); writes bypass the stream (CONN, above) */
 	f = fdopen(fd, "r+b");
 	if (!f) { close(fd); return; }
-	OUT.n = 0;
-	OUT.err = 0;
+	CONN.n = 0;
+	CONN.err = 0;
 	setvbuf(f, NULL, _IONBF, 0);
 
 	/*
