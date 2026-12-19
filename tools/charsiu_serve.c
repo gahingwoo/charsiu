@@ -1044,7 +1044,14 @@ static void serve_one(int fd)
 
 	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-	f = fdopen(fd, "r+");
+	/*
+	 * BINARY, OR WINDOWS REWRITES THE LINE ENDS. Without the "b" the
+	 * Windows CRT treats the socket as a text stream: CR LF pairs in the
+	 * headers came out with the LF gone ("Content-Type: ...\r" ran into the
+	 * next header) and the blank line after them as CR CR LF, so no client
+	 * could find where the headers end. POSIX ignores the "b".
+	 */
+	f = fdopen(fd, "r+b");
 	if (!f) { close(fd); return; }
 	setvbuf(f, NULL, _IONBF, 0);
 

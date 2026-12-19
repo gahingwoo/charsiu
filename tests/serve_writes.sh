@@ -20,3 +20,6 @@ if [ -n "$bad" ]; then
 fi
 grep -q 'static int out_printf(FILE \*f' "$src" || { echo "serve_writes: FAIL, no out_printf in $src"; exit 1; }
 echo "serve_writes: ok, no fprintf to the connection"
+# and the connection is a binary stream (the CRT's text mode broke CR LF)
+grep -q 'fdopen(fd, "r+b")' "$src" || { echo "serve_writes: FAIL, the connection is not opened \"r+b\" in $src"; exit 1; }
+echo "serve_writes: ok, the connection is a binary stream"
