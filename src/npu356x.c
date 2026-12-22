@@ -137,7 +137,8 @@ struct npu356x {
 	double ms_dev, ms_pack;
 	int i8;                  /* CHARSIU_NPU356X_INT8 */
 	unsigned i8_kslice;
-	int i8_shift;            /* -1: log2(kw / 64) */
+	int i8_shift;            /* -1: log2(kw / 64) + i8_guard */
+	unsigned i8_guard;       /* CHARSIU_NPU356X_I8_GUARD */
 	float *ws;               /* int8 arm, uncached: this call's weight scales */
 	size_t wscap;
 	unsigned long ovf;       /* int8 calls given back for an inf or NaN */
@@ -210,6 +211,8 @@ static float h2f(uint16_t u)
 	return (float)h;
 }
 
+static unsigned env_tile(const char *name, unsigned def, unsigned lo, unsigned hi, unsigned step);
+
 struct npu356x *npu356x_open(void)
 {
 	struct npu356x *r;
@@ -239,6 +242,7 @@ struct npu356x *npu356x_open(void)
 	if (e && *e && atoi(e) >= 32 && atoi(e) % 32 == 0 && atoi(e) <= 1024)
 		r->i8_kslice = (unsigned)atoi(e);
 	r->i8_shift = -1;
+	r->i8_guard = env_tile("CHARSIU_NPU356X_I8_GUARD", 0, 0, 6, 1);
 	e = getenv("CHARSIU_NPU356X_I8_SHIFT");
 	if (e && *e && atoi(e) >= 0 && atoi(e) <= 15)
 		r->i8_shift = atoi(e);
@@ -628,7 +632,7 @@ static unsigned i8_shift(const struct npu356x *r, unsigned kw)
 		return (unsigned)r->i8_shift;
 	while ((64u << sh) < kw)
 		sh++;
-	return sh;
+	return sh + r->i8_guard;
 }
 
 static struct rk3588_mm i8_mm(const struct npu356x *r, unsigned mt, unsigned nt, unsigned kw)
