@@ -21,7 +21,7 @@
 # process is changed. The script stops at the first new NPU timeout in dmesg
 # and above HOT (74000) millidegrees.
 BIN=${BIN:-.}; M=${M:?the model}; REPS=${REPS:-3}; N=${N:-32}; HOT=${HOT:-74000}
-COOL=${COOL:-58000}; CORPUS=${CORPUS:-corpus}; PROMPT=${PROMPT:-p128.txt}; PPLN=${PPLN:-512}
+COOL=${COOL:-61000}; CORPUS=${CORPUS:-corpus}; PROMPT=${PROMPT:-p128.txt}; PPLN=${PPLN:-512}
 DF=$(ls -d /sys/class/devfreq/*.npu 2>/dev/null | head -1)
 timeouts() { dmesg 2>/dev/null | grep -c "timed out"; }
 temp() { cat /sys/class/thermal/thermal_zone0/temp; }
