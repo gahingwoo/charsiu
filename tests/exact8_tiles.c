@@ -377,6 +377,10 @@ int main(void)
 	unsigned fail = 0, cells = 0;
 
 	setenv("CHARSIU_NPU_KMAX", "1024", 0);
+	/* tiles run only where both cores may compute at once, which npudev.c
+	 * reads off the NPU's rail and clock; a machine without them
+	 * serialises the cores and would test no tile */
+	setenv("CHARSIU_NPU_BATCH_PARALLEL", "1", 0);
 	for (unsigned ik = 0; ik < 2; ik++) {
 		unsigned k = KS[ik];
 		struct npu_tensor t[3];
