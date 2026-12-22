@@ -1229,6 +1229,155 @@ static void aclip_table_dump(const struct npu_tensor *t, const char *name,
 	}
 }
 
+/*
+ * WHAT EIGHT BITS WOULD BUY A TENSOR, under the same calibration activations
+ * the step search used: per row the expected squared output error of the int4
+ * codes at the steps just chosen, that of the int8 codes the quantiser would
+ * write instead (one step a row, absmax / 127), and the expected squared
+ * output itself, summed over rows. CHARSIU_NPU_W4_ACLIP_ERR=<path> appends
+ * "name n k err4 err8 act8 out rel" a tensor from a run that searches: act8 is
+ * what rounding the activation to int8 adds (the third statistic, in <sq>.ae;
+ * 0 without that file), rel the mean over rows of (err4 - err8 - act8) / out. The inputs are taken as independent
+ * with the recorded mean and second moment, as in the search.
+ */
+struct i8gain {
+	const struct npu_tensor *t;
+	const struct gguf_tensor *w;
+	uint64_t k, grp, ngrp;
+	const double *h, *mu, *ae;
+	double *row;            /* err4, err8, act8, out of every row: summed in
+				 * row order, so no thread count moves a bit */
+};
+
+static void i8gain_rows(void *vc, uint64_t r0, uint64_t nr)
+{
+	struct i8gain *c = vc;
+	float *row = malloc((size_t)c->k * sizeof(float));
+
+	if (!row)
+		return;
+	for (uint64_t r = r0; r < r0 + nr; r++) {
+		double r4 = 0.0, r8 = 0.0, ra = 0.0, ro = 0.0, m4 = 0.0, m8 = 0.0, mo = 0.0;
+		float amax = 0.0f, d8;
+
+		gguf_row_f32(c->w, r, row);
+		for (uint64_t i = 0; i < c->k; i++)
+			if (fabsf(row[i]) > amax)
+				amax = fabsf(row[i]);
+		if (amax == 0.0f)
+			continue;
+		d8 = amax / 127.0f;
+		for (uint64_t g = 0; g < c->ngrp; g++) {
+			uint64_t lo = g * c->grp, hi = lo + c->grp;
+			float d = c->t->scale[r * c->ngrp + g];
+
+			if (hi > c->k || g + 1 == c->ngrp)
+				hi = c->k;
+			for (uint64_t i = lo; i < hi; i++) {
+				double x = row[i], mu = c->mu[i];
+				double var = c->h[i] - mu * mu, a4 = 0.0, a8;
+
+				if (var < 0.0)
+					var = 0.0;
+				if (d != 0.0f) {
+					int v = (int)lrintf(row[i] / d);
+
+					v = v > 7 ? 7 : v < -8 ? -8 : v;
+					a4 = x - (double)v * d;
+				}
+				a8 = x - (double)lrintf(row[i] / d8) * d8;
+				r4 += var * a4 * a4;
+				r8 += var * a8 * a8;
+				ro += var * x * x;
+				if (c->ae)
+					ra += c->ae[i] * x * x;
+				m4 += mu * a4;
+				m8 += mu * a8;
+				mo += mu * x;
+			}
+		}
+		r4 += m4 * m4;
+		r8 += m8 * m8;
+		ro += mo * mo;
+		c->row[4 * r] = r4;
+		c->row[4 * r + 1] = r8;
+		c->row[4 * r + 2] = ra;
+		c->row[4 * r + 3] = ro;
+	}
+	free(row);
+}
+
+/* this tensor's record of <CHARSIU_NPU_W4_ACLIP>.ae, or NULL */
+static double *act8_read(const char *name, uint64_t k)
+{
+	const char *ac = aclip_env();
+	char path[4300], nm[80];
+	double *v = NULL;
+	uint64_t kk;
+	FILE *f;
+
+	if (!ac || snprintf(path, sizeof(path), "%s.ae", ac) >= (int)sizeof(path))
+		return NULL;
+	f = fopen(path, "rb");
+	while (f && fread(nm, 1, sizeof(nm), f) == sizeof(nm) &&
+	       fread(&kk, sizeof(kk), 1, f) == 1) {
+		nm[sizeof(nm) - 1] = '\0';
+		if (strcmp(nm, name) || kk != k) {
+			if (fseek(f, (long)(kk * sizeof(double)), SEEK_CUR))
+				break;
+			continue;
+		}
+		v = malloc((size_t)k * sizeof(*v));
+		if (v && fread(v, sizeof(*v), k, f) != k) {
+			free(v);
+			v = NULL;
+		}
+		break;
+	}
+	if (f)
+		fclose(f);
+	return v;
+}
+
+static void i8gain_dump(const struct npu_tensor *t, const struct gguf_tensor *w,
+			uint64_t n, uint64_t k, uint64_t grp, uint64_t ngrp,
+			const double *hmu)
+{
+	const char *p = getenv("CHARSIU_NPU_W4_ACLIP_ERR");
+	struct i8gain c = { t, w, k, grp, ngrp, hmu, hmu + k,
+			    NULL, NULL };
+	double e4 = 0.0, e8 = 0.0, a8 = 0.0, out = 0.0, rel = 0.0;
+	double *ae;
+	FILE *f;
+
+	if (!p || !*p || !(c.row = calloc(4 * n, sizeof(double))))
+		return;
+	ae = act8_read(w->name, k);
+	c.ae = ae;
+	charsiu_parallel_for(i8gain_rows, &c, n);
+	for (uint64_t r = 0; r < n; r++) {
+		const double *v = c.row + 4 * r;
+
+		e4 += v[0];
+		e8 += v[1];
+		a8 += v[2];
+		out += v[3];
+		if (v[3] > 0.0)
+			rel += (v[0] - v[1] - v[2]) / v[3];
+	}
+	free(c.row);
+	free(ae);
+	f = fopen(p, "a");
+	if (!f) {
+		fprintf(stderr, "charsiu: cannot write %s\n", p);
+		return;
+	}
+	fprintf(f, "%s %llu %llu %.6e %.6e %.6e %.6e %.6e\n", w->name,
+		(unsigned long long)n, (unsigned long long)k, e4, e8,
+		a8, out, rel / (double)n);
+	fclose(f);
+}
+
 static float aclip_search(const float *row, uint64_t lo, uint64_t hi,
 			  float vmax, const struct qrows *c)
 {
@@ -2530,6 +2679,8 @@ no_awq:
 		sw = c.sw;
 		if (dump)
 			aclip_table_dump(t, w->name, n, k, grp, ngrp);
+		if (dump)
+			i8gain_dump(t, w, n, k, grp, ngrp, ah);
 		free(ah);
 		free(dtab);
 	}
@@ -2835,7 +2986,27 @@ void npu_calib_note(struct npu_tensor *t, const struct charsiu_act *a)
 		}
 	}
 	if (!t->asq)
-		t->asq = calloc(2 * t->k, sizeof(*t->asq));
+		t->asq = calloc(3 * t->k, sizeof(*t->asq));
+	/*
+	 * And what the eight-bit arm would do to the same activation: one
+	 * scale a call, absmax / 127, so a call with one large channel rounds
+	 * the small ones away. The mean square of that error is what an
+	 * int8 tensor pays on the RK3576 and an int4 one (fp16 activation)
+	 * does not.
+	 */
+	if (t->asq) {
+		float amax = 0.0f, d;
+
+		for (uint64_t i = 0; i < t->k; i++)
+			if (fabsf(xf[i]) > amax)
+				amax = fabsf(xf[i]);
+		d = amax / 127.0f;
+		for (uint64_t i = 0; amax > 0.0f && i < t->k; i++) {
+			double e = xf[i] - (double)lrintf(xf[i] / d) * d;
+
+			t->asq[2 * t->k + i] += e * e;
+		}
+	}
 	for (uint64_t i = 0; i < t->k; i++) {
 		double v = xf[i];
 

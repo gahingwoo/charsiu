@@ -197,6 +197,8 @@ static int run_pass(int pass, const char *model, const char *tmp,
 		setenv("CHARSIU_NPU_W4_ACLIP_MEAN", "1", 1);
 		snprintf(p2, sizeof(p2), "%s/raw.aclip", tmp);
 		setenv("CHARSIU_NPU_W4_ACLIP_DUMP", p2, 1);
+		snprintf(p2, sizeof(p2), "%s/err.txt", tmp);
+		setenv("CHARSIU_NPU_W4_ACLIP_ERR", p2, 1);
 	}
 	if (llama_load(&m, model) < 0)
 		return 3;
@@ -535,6 +537,12 @@ int main(int argc, char **argv)
 	}
 	snprintf(raw, sizeof(raw), "%s/raw.aclip", tmp);
 	unlink(raw);
+	{
+		char ef[4300];
+
+		snprintf(ef, sizeof(ef), "%s/err.txt", tmp);
+		unlink(ef);
+	}
 
 	t0 = now_s();
 	fprintf(stderr, "  pass 1 of 2: activation statistics (~%.0f s)\n",
@@ -564,8 +572,8 @@ int main(int argc, char **argv)
 done:
 	if (!keep) {
 		char p[4300];
-		static const char *junk[] = { "cal", "cal.sq", "raw.aclip",
-					      "sealed.aclip", "pass1.log",
+		static const char *junk[] = { "cal", "cal.sq", "cal.sq.ae", "raw.aclip",
+					      "sealed.aclip", "err.txt", "pass1.log",
 					      "pass2.log" };
 
 		for (size_t j = 0; j < sizeof(junk) / sizeof(junk[0]); j++) {
