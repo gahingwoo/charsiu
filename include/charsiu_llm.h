@@ -1570,6 +1570,13 @@ void charsiu_r88_w4_pick(int table, const char *md5, int src4,
  * variable. Applied only when the step table validates for that gguf.
  */
 const char *charsiu_r76_int8_default(const char *md5);
+/*
+ * 0 when the same table's entry for this gguf runs its int8 mix without the
+ * activation outlier split (CHARSIU_NPU_ASPLIT=0). 1 leaves it alone: another
+ * model, whose split is on, or a caller who set the variable, whose value
+ * stands.
+ */
+int charsiu_r76_asplit_default(const char *md5);
 /* 1 when the q4_0, q8_0 and q6_K matvecs take the SDOT kernels: the core has
  * dotprod (HWCAP) and CHARSIU_CPU_SDOT is not 0. Same bits either way. */
 int charsiu_cpu_sdot(void);
