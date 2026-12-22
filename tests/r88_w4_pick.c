@@ -29,7 +29,7 @@ static void clear(void)
 	static const char *const v[] = {
 		"CHARSIU_NPU3588_W4", "CHARSIU_NPU_W4V", "CHARSIU_NPU_W4_GROUP",
 		"CHARSIU_NPU_KMAX", "CHARSIU_NPU_W4_ACLIP", "CHARSIU_W4_FILE",
-		"CHARSIU_NPU_INT8_LAYERS",
+		"CHARSIU_NPU_INT8_LAYERS", "CHARSIU_NPU_ASPLIT",
 	};
 	size_t i;
 
@@ -177,6 +177,29 @@ int main(void)
 		}
 		clear();
 	}
+	/* and the outlier split: off for that same entry, on for the rest */
+	if (charsiu_r76_asplit_default(Q06) || !charsiu_r76_asplit_default(Q17) ||
+	    !charsiu_r76_asplit_default(L1B) ||
+	    !charsiu_r76_asplit_default(Q06Q4) ||
+	    !charsiu_r76_asplit_default(NULL)) {
+		printf("  FAIL rk3576 ASPLIT default\n");
+		bad++;
+	} else {
+		printf("  ok   rk3576: 0.6B Q8_0 without the split, others with\n");
+	}
+	for (int v = 0; v < 2; v++) {
+		setenv("CHARSIU_NPU_ASPLIT", v ? "1" : "0", 1);
+		/* 1 is "leave the variable alone", so the caller's value is
+		 * what npu_osplit_on reads, on either model */
+		if (!charsiu_r76_asplit_default(Q06) ||
+		    !charsiu_r76_asplit_default(L1B)) {
+			printf("  FAIL rk3576: the caller's ASPLIT=%d lost\n", v);
+			bad++;
+		} else {
+			printf("  ok   rk3576: the caller's ASPLIT=%d wins\n", v);
+		}
+	}
+	clear();
 
 	if (bad) {
 		printf("r88_w4_pick: %d FAILED\n", bad);
