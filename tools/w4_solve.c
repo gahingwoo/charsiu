@@ -27,8 +27,11 @@
  *   --ls N        least squares refits of the step for the codes, N times
  *   --tw P        weight a token by (its mean square)^-P (default 0)
  *   --hold F,..   report the output error on these ROWS too (never fitted)
- *   --only S      only tensors whose name contains S (the rest not written)
+ *   --only S      only tensors whose name contains one of S,..
+ *   --skip S,..   leave these out (tensors that stay eight bits)
+ *   --noerr       no error report, which costs about as much as a solve
  *   --dry         no output file, only the report
+ *   --selftest    check the solver on synthetic rows, no files, a second
  *
  * THE PROBLEM. One output row's error is e = w - d q over the calibration
  * rows X: minimise |X e|^2 = e^T H e over integer q in [-8, 7]. Rows are
@@ -230,7 +233,7 @@ struct block {
 
 static struct opt {
 	double rho, damp, tw;
-	int rtn, absmax, babai, cd, actorder, cross, ls, nsteps;
+	int noerr, rtn, absmax, babai, cd, actorder, cross, ls, nsteps;
 	double steps[8];
 } O = { .rho = 0.2, .damp = 0.01, .babai = 1, .cd = 3, .cross = 1,
 	.nsteps = 1, .steps = { 1.0 } };
@@ -316,8 +319,12 @@ static void block_make(struct block *b, const float *xt, size_t N, size_t ldn,
 	free(key);
 #pragma omp parallel for schedule(dynamic)
 	for (int i = 0; i < B; i += 32)
-		abt(b->xt + i * ldn, ldn, B - i < 32 ? B - i : 32, b->xt, ldn, B,
-		    ldn, b->H + (size_t)i * B, B);
+		abt(b->xt + i * ldn, ldn, B - i < 32 ? B - i : 32,
+		    b->xt + i * ldn, ldn, B - i, ldn, b->H + (size_t)i * B + i, B);
+#pragma omp parallel for schedule(dynamic, 16)
+	for (int i = 0; i < B; i++)
+		for (int j = 0; j < i; j++)
+			b->H[(size_t)i * B + j] = b->H[(size_t)j * B + i];
 	for (int i = 0; i < B; i++) tr += b->H[(size_t)i * B + i] / N;
 	tr = tr / B;
 	if (tr <= 0) tr = 1;
@@ -727,8 +734,9 @@ next:
 	{
 		double t2 = now();
 
-		er = out_err(w, Q, D, grp, xt, N < 512 ? N : 512, ldn);
-		if (xh) eh = out_err(w, Q, D, grp, xh, Nh < 512 ? Nh : 512, ldh);
+		if (!O.noerr)
+			er = out_err(w, Q, D, grp, xt, N < 512 ? N : 512, ldn);
+		if (xh && !O.noerr) eh = out_err(w, Q, D, grp, xh, Nh < 512 ? Nh : 512, ldh);
 		printf("%-26s n=%-6lu k=%-5lu g=%-5lu N=%zu  err fit %.4f held %.4f"
 		       "  prep %.1f solve %.1f s\n", w->name, (unsigned long)n,
 		       (unsigned long)k, (unsigned long)grp, N, er, eh, t1 - t0,
@@ -750,9 +758,94 @@ next:
 	free(bl); free(mu); free(sq); free(var); free(D); free(Q); free(lam); free(xw);
 }
 
+/*
+ * Correlated synthetic rows with a mean, one block: the errors handed back
+ * must be target - d q, the codes in range, the cost no higher than plain
+ * rounding's and lower with each stage, and no single code may be left that
+ * a move of one would improve once descent has stopped.
+ */
+static int selftest(void)
+{
+	enum { B = 96, N = 256, R = 7 };
+	static float xt[B * N], mu[B], sq[B], T[RC * B], E[RC * B], G[RC * B];
+	static int8_t Q[RC * B];
+	struct block b = { .lo = 0, .B = B };
+	double c[4];
+	float d[RC];
+	unsigned s = 1;
+	int bad = 0;
+	const struct opt keep = O;
+
+#define RND() ((float)((s = s * 1103515245u + 12345u) >> 16 & 32767) / 16384.0f - 1.0f)
+	for (int t = 0; t < N; t++) {
+		float z[4] = { RND(), RND(), RND(), RND() };
+
+		for (int i = 0; i < B; i++)
+			xt[i * N + t] = 0.3f * (i % 5) + z[i & 3] * 2 + 0.3f * RND();
+	}
+	for (int i = 0; i < B; i++) {
+		for (int t = 0; t < N; t++) {
+			mu[i] += xt[i * N + t] / N;
+			sq[i] += xt[i * N + t] * xt[i * N + t] / N;
+		}
+	}
+	for (int r = 0; r < R; r++) {
+		for (int i = 0; i < B; i++) T[r * B + i] = RND() * RND();
+		d[r] = r ? 0.12f : 0.0f;     /* row 0: a row of zeros */
+	}
+	for (int m = 0; m < 4; m++) {
+		O = keep;
+		O.rho = 0; O.cross = 0; O.actorder = m == 3;
+		O.babai = m >= 1; O.cd = m >= 2 ? 100 : 0;
+		block_make(&b, xt, N, N, mu, sq);
+		if (O.actorder)              /* the target in the block's order */
+			for (int r = 0; r < R; r++) {
+				float v[B];
+
+				memcpy(v, T + r * B, sizeof(v));
+				for (int i = 0; i < B; i++) T[r * B + i] = v[b.perm[i]];
+			}
+		solve_block(&b, T, d, R, Q, E, G);
+		c[m] = 0;
+		for (int r = 1; r < R; r++)
+			for (int i = 0; i < B; i++) {
+				double g = 0;
+				int q = Q[r * B + i];
+
+				for (int j = 0; j < B; j++) g += b.H[i * B + j] * E[r * B + j];
+				c[m] += g * E[r * B + i];
+				if (q < -8 || q > 7 ||
+				    fabsf(T[r * B + i] - d[r] * q - E[r * B + i]) > 1e-4f) bad |= 1;
+				if (m >= 2)
+					for (int k = -1; k <= 1; k += 2)
+						if (q + k >= -8 && q + k <= 7 &&
+						    -2 * k * d[r] * g + d[r] * d[r] * b.H[i * B + i] <
+							    -1e-3 * d[r] * d[r] * b.H[i * B + i]) bad |= 2;
+			}
+		block_free(&b);
+	}
+	O = keep;
+	printf("selftest: cost rounding %.4f, feedback %.4f, + descent %.4f, "
+	       "by energy %.4f\n", c[0], c[1], c[2], c[3]);
+	if (!(c[1] < c[0] && c[2] <= c[1] * 1.0001 && c[3] < c[0])) bad |= 4;
+	printf("selftest: %s (%d)\n", bad ? "FAILED" : "ok", bad);
+	return bad ? 1 : 0;
+}
+
+/* a comma list of substrings */
+static int listed(const char *l, const char *name)
+{
+	char b[256], *p, *q;
+
+	snprintf(b, sizeof(b), "%s", l ? l : "");
+	for (p = strtok_r(b, ",", &q); p; p = strtok_r(NULL, ",", &q))
+		if (strstr(name, p)) return 1;
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
-	const char *model = NULL, *outp = NULL, *only = NULL, *tabp = NULL;
+	const char *model = NULL, *outp = NULL, *only = NULL, *tabp = NULL, *skip = NULL;
 	struct rows fit = { 0 }, hold = { 0 };
 	struct table tab = { 0 };
 	struct gguf g;
@@ -793,6 +886,9 @@ int main(int argc, char **argv)
 				O.steps[O.nsteps++] = atof(p);
 			i++;
 		} else if (!strcmp(a, "--only")) { only = v; i++; }
+		else if (!strcmp(a, "--skip")) { skip = v; i++; }
+		else if (!strcmp(a, "--noerr")) O.noerr = 1;
+		else if (!strcmp(a, "--selftest")) return selftest();
 		else if (!strcmp(a, "--dry")) dry = 1;
 		else if (a[0] == '-') { fprintf(stderr, "what is %s\n", a); return 2; }
 		else if (!model) model = a;
@@ -833,7 +929,8 @@ int main(int argc, char **argv)
 			const struct gguf_tensor *w = &g.t[i];
 			char src[80];
 
-			if (w->n_dims != 2 || (only && !strstr(w->name, only))) continue;
+			if (w->n_dims != 2 || (only && !listed(only, w->name)) ||
+			    listed(skip, w->name)) continue;
 			source_name(w->name, src);
 			if (strcmp(src, have)) {
 				free(xt); free(xh);
