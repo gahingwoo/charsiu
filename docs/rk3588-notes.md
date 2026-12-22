@@ -15,6 +15,7 @@ Sections:
 - [Self-made step tables](#self-made-step-tables)
 - [The prompt gap](#the-prompt-gap)
 - [Decode attention and long context](#decode-attention-and-long-context)
+- [Where a decode token goes, and who should do it](#where-a-decode-token-goes-and-who-should-do-it)
 - [Qwen3-4B against open_rknpu2_lm_infer](#qwen3-4b-against-open_rknpu2_lm_infer)
 - [Ideas tried and closed](#ideas-tried-and-closed)
 
@@ -397,6 +398,76 @@ against NPU attention:
 
 This is a different protocol from the 32 x 512 WikiText-2 number in the
 next section, so the two are not comparable.
+
+## Where a decode token goes, and who should do it
+
+llama.cpp's Q4_0 on the four A76 decodes Qwen3-0.6B at 53.9 tok/s (r572).
+charsiu's W4A8 does 41.0 on that rocket module and 46.2-46.5 on the one that
+keeps the IOMMU attached (r585). This is what the logs say about the gap.
+Rates marked "derived" are bytes over the stage's time.
+
+Qwen3-0.6B Q8_0, W4A8 with mixA, 22.7 ms a token (r491: stage clocks on,
+IOMMU kept attached, a CPU share of 0.35):
+
+| stage | ms | MB read | GB/s, derived |
+|---|---:|---:|---:|
+| q k v | 4.65 | 88 | 18.9 |
+| o | 2.96 | 44 | 14.9 |
+| gate + up | 4.91 | 88 | 17.9 |
+| down | 3.50 | 55 | 15.7 |
+| the 28 layers' matrices | 16.0 | 275 | 17.2 |
+| output head (NPU) | 2.98 | 78 | 26.3 |
+| attention (CPU) | 2.71 | KV cache | |
+| norms, rope, silu, residuals | 0.95 | | |
+
+Inside the 112 layer rounds (r491 PROF; its averages mix in the prompt's
+rounds): 21 us a round of prep, packing, cache maintenance and submits, 13 of
+them the submits, before the CPU's rows start; the CPU's rows, 97 us a
+round, 10.9 ms a token at 9.4 GB/s (derived); then 4-19 us of wait and ~15 us
+of sums. On q k v the NPU had finished before the CPU's third was done.
+
+What the memory gives: four A76 reading alone 26.2 GB/s (r508), the NPU's
+three cores on the head 27-29 GB/s (r443, r491). THE TWO TOGETHER WERE NEVER
+MEASURED. r462 and r577 say not to add them: a larger share made each CPU row
+cheaper and the total no better, and on the 4B every share from 0 to 0.2 ties.
+r576 saw both sides slow down when they overlap.
+
+With 6.7 ms a token outside the layers' matrices, 53.9 tok/s needs those 275
+MB at 23.2 GB/s against 17.2 now. The options, as ceilings, not results:
+
+| option | what it can give on the 0.6B | |
+|---|---|---|
+| all of it int4 (300 MB a token) | 3.2 ms at today's rate | a quality change: 1.26 of w8a8's ppl against 1.12; not taken |
+| fewer or cheaper submits | 2.4 ms if the whole 21 us went | the rounds are data dependences, q k v and gate + up are already one each; r491's levers gave 1% |
+| another core split | nothing seen | the three cores have equal shares; r438's uneven one lost |
+| the head on the CPU | nothing | 78 MB at 26 GB/s is the NPU's 3 ms |
+| speculation | 0-7% in chat (r477) | on already; its passes go to the NPU whatever decodes |
+| the CPU's rows by a faster kernel, any share | down to 11 ms for the layers at the CPU's read rate, about 56 tok/s | `CHARSIU_NPU3588_W4_EO`, `_CPU_EARLY` |
+
+The last is the only one that reaches llama.cpp, and it does so with most of
+the matrix on the CPU: W4A8 is 355 MB a token where Q4_0 is 423, and both
+are read by the same four cores. The CPU computes the NPU's own codes, so the
+text and the logits hash are the same at any share, and prompts, speculation's
+passes and the head stay on the NPU. Off until a board has timed it:
+
+- `CHARSIU_NPU3588_W4_EO=1`: the int4 rows sixteen bytes at a time, the
+  nibbles multiplied in place against the activation's even and odd columns.
+  `tests/w4_rows.c` checks every slice length.
+- `CHARSIU_NPU3588_CPU_EARLY=1`: the submits are the first item of the CPU's
+  rows, so three threads do not wait through them.
+- `CHARSIU_NPU3588_CPU_FRAC=1`: nothing is packed or submitted for a layer.
+- `--mode both` is the first two at the measured share; `--mode npu` is a
+  share of 0 with the sums on one thread, for free cores rather than speed.
+
+`tools/rk3588_modes_kit.sh` (`make rk3588-modes-kit`) decides in one session:
+the memory together, every share from 0 to 1, each knob alone, the four modes
+with the cores they keep busy, and llama-bench Q4_0 between them. Qwen3-1.7B
+is in it because it stands differently: 21.2-21.4 tok/s (r486, r491) against
+llama.cpp's 19.3 on another boot (r445).
+
+Not measured: a stage table at the 0.15 share, or of the 1.7B; the 0.6B's
+attention since the four-query kernel; CPU load in any mode; whether the
+host codes' 4 KB pages cost the CPU's rows anything.
 
 ## Qwen3-4B against open_rknpu2_lm_infer
 

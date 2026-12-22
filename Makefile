@@ -478,6 +478,19 @@ rk3588-q4b-kit: $(BUILD)/charsiu_run.aarch64 $(BUILD)/charsiu_ppl.aarch64
 		chat_quality.py chat_quality.txt Qwen3-4B-Q8_0.gguf.aclip p512.txt p3800.txt wiki.test.raw \
 		> SHA256SUMS
 
+# RK3588 decode by mode (tools/rk3588_modes_kit.sh): the NPU, the A76 or both,
+# against the llama-bench already on the board, in one session
+MODESKIT ?= $(BUILD)/kit-rk3588-modes
+rk3588-modes-kit: $(BUILD)/charsiu_run.aarch64 $(BUILD)/charsiu_ppl.aarch64 \
+		$(BUILD)/charsiu_membw.aarch64 $(BUILD)/rk3588_gemm_bench.aarch64
+	rm -rf $(MODESKIT) && mkdir -p $(MODESKIT)
+	for b in charsiu_run charsiu_ppl charsiu_membw rk3588_gemm_bench; do \
+		cp $(BUILD)/$$b.aarch64 $(MODESKIT)/$$b || exit 1; done
+	cp tests/corpus/long.txt $(MODESKIT)/
+	cp tools/rk3588_modes_kit.sh $(MODESKIT)/run-modes.sh
+	chmod 755 $(MODESKIT)/run-modes.sh
+	cd $(MODESKIT) && sha256sum * > SHA256SUMS
+
 # Qwen3-4B decode budget on the TaishanPi 4M (tools/rk3588_decode4b_probe.sh):
 # the new charsiu_run, the decode attention bench and the CPU read bandwidth;
 # the prompts and the step table come from the r503 kit on the board.
@@ -1055,7 +1068,7 @@ $(BUILD)/even_ks: tests/even_ks.c src/kslice.h | $(BUILD)
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all board test clean rk3588-kit rk3588-w4-kit rk3588-w4ab-kit zoo-kit rk3588-q4b-kit \
+.PHONY: all board test clean rk3588-kit rk3588-modes-kit rk3588-w4-kit rk3588-w4ab-kit zoo-kit rk3588-q4b-kit \
 	rk3588-decode4b-kit rk3588-decode4b2-kit rk3588-prompt4b-kit \
 	rk3588-dattnkb-kit rk3588-dattngate-kit rk3588-promptsplit-kit \
 	rk3588-dattnconfirm-kit
