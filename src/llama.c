@@ -4163,6 +4163,52 @@ static const struct gguf_tensor *need(const struct gguf *g, const char *name)
 }
 
 /*
+ * Every buffer of the forward pass is sized from the shape keys, and every
+ * read and write of it goes by the tensor's own ne[]. A file whose two halves
+ * disagree writes past a buffer: a 4096 wide embedding row into an n_embd of
+ * 1024. So each tensor is held to its key-derived shape at load. A missing
+ * optional tensor (NULL) passes.
+ */
+static int shaped(const struct gguf_tensor *t, uint64_t k, uint64_t n)
+{
+	if (!t || (t->ne[0] == k && t->ne[1] == n &&
+		   t->ne[2] == 1 && t->ne[3] == 1))
+		return 1;
+	fprintf(stderr, "llama: %s is %llu x %llu where the file's shape keys "
+		"ask for %llu x %llu\n", t->name,
+		(unsigned long long)t->ne[0], (unsigned long long)t->ne[1],
+		(unsigned long long)k, (unsigned long long)n);
+	return 0;
+}
+
+/* One layer against the keys; L's own head and ff widths are gemma4's. */
+static int layer_shaped(const struct llama_model *m, const struct llama_layer *L)
+{
+	uint64_t d = m->n_embd, hd = L->head_dim, np = m->n_embd_pl;
+	uint64_t q = (uint64_t)m->n_head * hd;
+	uint64_t kv = (uint64_t)m->n_head_kv * hd;
+
+	/* the forward pass adds all three biases or none */
+	if (!L->bq != !L->bk || !L->bq != !L->bv) {
+		fprintf(stderr, "llama: %s has a bias on some of q, k and v "
+			"and not on all\n", L->wq->name);
+		return 0;
+	}
+	return shaped(L->attn_norm, d, 1) && shaped(L->ffn_norm, d, 1) &&
+	       shaped(L->attn_post_norm, d, 1) &&
+	       shaped(L->ffn_post_norm, d, 1) &&
+	       shaped(L->wq, d, q) && shaped(L->wk, d, kv) &&
+	       shaped(L->wv, d, kv) && shaped(L->wo, q, d) &&
+	       shaped(L->bq, q, 1) && shaped(L->bk, kv, 1) &&
+	       shaped(L->bv, kv, 1) &&
+	       shaped(L->q_norm, hd, 1) && shaped(L->k_norm, hd, 1) &&
+	       shaped(L->gate, d, L->n_ff) && shaped(L->up, d, L->n_ff) &&
+	       shaped(L->down, L->n_ff, d) &&
+	       shaped(L->pl_inp_gate, d, np) && shaped(L->pl_proj, np, d) &&
+	       shaped(L->pl_post_norm, d, 1) && shaped(L->out_scale, 1, 1);
+}
+
+/*
  * A row range of a row-major tensor, without copying: rows are contiguous and
  * every quantised type here has a fixed number of bytes per row, so a slice is
  * the same data pointer moved forward with fewer rows.
@@ -4962,6 +5008,7 @@ int llama_load(struct llama_model *m, const char *path)
 		const struct gguf_kv *ff = gguf_find(&m->gguf, key);
 
 		if (ff && ff->type == GGUF_V_ARRAY &&
+		    (ff->arr_type == GGUF_V_U32 || ff->arr_type == GGUF_V_I32) &&
 		    ff->arr_len >= m->n_layer) {
 			uint32_t i32, mx = 0;
 
@@ -4992,6 +5039,11 @@ int llama_load(struct llama_model *m, const char *path)
 
 	if (!m->n_embd || !m->n_layer || !m->n_head || !m->n_ff) {
 		fprintf(stderr, "llama: the file is missing a shape key\n");
+		goto fail;
+	}
+	if (!m->n_head_kv || m->n_head % m->n_head_kv) {
+		fprintf(stderr, "llama: %u heads do not share %u kv heads\n",
+			m->n_head, m->n_head_kv);
 		goto fail;
 	}
 	if (m->head_dim & 1) {
@@ -5163,6 +5215,12 @@ int llama_load(struct llama_model *m, const char *path)
 		snprintf(key, sizeof(key), "%s.attention.key_length_swa", arch);
 		if (gguf_get_u32(&m->gguf, key, &v2) || !v2 || (v2 & 1))
 			v2 = m->head_dim;
+		/* the cache and q, k, v are sized by head_dim alone */
+		if (v2 > m->head_dim) {
+			fprintf(stderr, "llama: a window head of %u is wider "
+				"than the full one, %u\n", v2, m->head_dim);
+			goto fail;
+		}
 		m->head_dim_swa = v2;
 		/*
 		 * THE LAYERS PAST THIS SHARE AN EARLIER LAYER'S KV, and have
@@ -5218,6 +5276,10 @@ int llama_load(struct llama_model *m, const char *path)
 	m->output = gguf_tensor(&m->gguf, "output.weight");
 	if (!m->output || !m->output->nbytes)
 		m->output = m->tok_embd;
+	if (!shaped(m->tok_embd, m->n_embd, m->n_vocab) ||
+	    !shaped(m->output, m->n_embd, m->n_vocab) ||
+	    !shaped(m->out_norm, m->n_embd, 1))
+		goto fail;
 
 	m->rope_freqs = gguf_tensor(&m->gguf, "rope_freqs.weight");
 	/*
@@ -5234,6 +5296,9 @@ int llama_load(struct llama_model *m, const char *path)
 		m->rope_freqs = gguf_tensor(&m->gguf, "rope_factors_short.weight");
 	if (m->rope_freqs && !m->rope_freqs->nbytes)
 		m->rope_freqs = NULL;
+	/* one factor a rotated pair */
+	if (!shaped(m->rope_freqs, m->head_dim / 2, 1))
+		goto fail;
 
 	/*
 	 * gemma4's per layer embedding tables. Absent everywhere else, and
@@ -5244,6 +5309,12 @@ int llama_load(struct llama_model *m, const char *path)
 		m->pl_model_proj = need(&m->gguf, "per_layer_model_proj.weight");
 		m->pl_proj_norm = need(&m->gguf, "per_layer_proj_norm.weight");
 		if (!m->pl_tok_embd || !m->pl_model_proj || !m->pl_proj_norm)
+			goto fail;
+		if (!shaped(m->pl_tok_embd, (uint64_t)m->n_embd_pl * m->n_layer,
+			    m->n_vocab) ||
+		    !shaped(m->pl_model_proj, m->n_embd,
+			    (uint64_t)m->n_embd_pl * m->n_layer) ||
+		    !shaped(m->pl_proj_norm, m->n_embd_pl, 1))
 			goto fail;
 	}
 
@@ -5456,6 +5527,8 @@ int llama_load(struct llama_model *m, const char *path)
 		}
 		T(down, "ffn_down");
 #undef T
+		if (!layer_shaped(m, L))
+			goto fail;
 	}
 
 	return 0;
