@@ -1,0 +1,242 @@
+/*
+ * ring.c -- a fixed-size ring buffer of bytes, with a small line reader on
+ * top of it. One writer and one reader; no locking is done here, so a caller
+ * that shares a ring between threads must provide its own.
+ */
+#include <errno.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+struct ring {
+	unsigned char *buf;
+	size_t cap;	/* always a power of two */
+	size_t head;	/* next byte to write, never wrapped */
+	size_t tail;	/* next byte to read, never wrapped */
+};
+
+/* Round n up to the next power of two, or return 0 if that would overflow. */
+static size_t round_pow2(size_t n)
+{
+	size_t p = 1;
+
+	while (p < n) {
+		if (p > SIZE_MAX / 2)
+			return 0;
+		p <<= 1;
+	}
+	return p;
+}
+
+int ring_init(struct ring *r, size_t want)
+{
+	size_t cap = round_pow2(want ? want : 1);
+
+	if (!cap)
+		return -EINVAL;
+	r->buf = malloc(cap);
+	if (!r->buf)
+		return -ENOMEM;
+	r->cap = cap;
+	r->head = 0;
+	r->tail = 0;
+	return 0;
+}
+
+void ring_free(struct ring *r)
+{
+	free(r->buf);
+	r->buf = NULL;
+	r->cap = 0;
+	r->head = 0;
+	r->tail = 0;
+}
+
+static inline size_t ring_used(const struct ring *r)
+{
+	return r->head - r->tail;
+}
+
+static inline size_t ring_space(const struct ring *r)
+{
+	return r->cap - ring_used(r);
+}
+
+/*
+ * Copy up to len bytes in. Returns the number of bytes actually written,
+ * which is less than len when the ring is full. The indices are allowed to
+ * run past cap and are only masked when the buffer is touched, so a full ring
+ * and an empty ring are told apart by head - tail and not by head == tail.
+ */
+size_t ring_write(struct ring *r, const void *src, size_t len)
+{
+	const unsigned char *s = src;
+	size_t n = ring_space(r), off, first;
+
+	if (len < n)
+		n = len;
+	off = r->head & (r->cap - 1);
+	first = r->cap - off;
+	if (first > n)
+		first = n;
+	memcpy(r->buf + off, s, first);
+	memcpy(r->buf, s + first, n - first);
+	r->head += n;
+	return n;
+}
+
+size_t ring_read(struct ring *r, void *dst, size_t len)
+{
+	unsigned char *d = dst;
+	size_t n = ring_used(r), off, first;
+
+	if (len < n)
+		n = len;
+	off = r->tail & (r->cap - 1);
+	first = r->cap - off;
+	if (first > n)
+		first = n;
+	memcpy(d, r->buf + off, first);
+	memcpy(d + first, r->buf, n - first);
+	r->tail += n;
+	return n;
+}
+
+/* Look at the byte i positions from the read end without consuming it. */
+static int ring_peek(const struct ring *r, size_t i)
+{
+	if (i >= ring_used(r))
+		return -1;
+	return r->buf[(r->tail + i) & (r->cap - 1)];
+}
+
+/*
+ * Read one line, including its newline, into out (at most size - 1 bytes,
+ * always terminated). Returns the length of the line, 0 if no complete line
+ * is buffered yet, or -ENOSPC if a line is longer than the caller's buffer;
+ * in that case the line is left in the ring so the caller can grow out and
+ * try again.
+ */
+ssize_t ring_getline(struct ring *r, char *out, size_t size)
+{
+	size_t used = ring_used(r), i;
+
+	if (!size)
+		return -EINVAL;
+	for (i = 0; i < used; i++) {
+		if (ring_peek(r, i) != '\n')
+			continue;
+		if (i + 1 > size - 1)
+			return -ENOSPC;
+		ring_read(r, out, i + 1);
+		out[i + 1] = '\0';
+		return (ssize_t)(i + 1);
+	}
+	return 0;
+}
+
+/* A small self test: push text through a ring that is smaller than it. */
+static int self_test(void)
+{
+	static const char text[] =
+		"first line\n"
+		"a second, rather longer line of text\n"
+		"third\n";
+	struct ring r;
+	char line[64];
+	size_t fed = 0, total = sizeof(text) - 1;
+	int lines = 0;
+	ssize_t got;
+
+	if (ring_init(&r, 16))
+		return 1;
+	while (fed < total || ring_used(&r)) {
+		fed += ring_write(&r, text + fed, total - fed);
+		got = ring_getline(&r, line, sizeof(line));
+		if (got < 0) {
+			fprintf(stderr, "line too long\n");
+			ring_free(&r);
+			return 1;
+		}
+		if (got > 0) {
+			printf("%d: %s", ++lines, line);
+			continue;
+		}
+		if (ring_space(&r) == 0) {
+			/* full and no newline: the ring is too small */
+			fprintf(stderr, "ring of %zu bytes cannot hold a line\n",
+				r.cap);
+			ring_free(&r);
+			return 1;
+		}
+		if (fed == total)
+			break;
+	}
+	ring_free(&r);
+	return lines == 3 ? 0 : 1;
+}
+
+int main(int argc, char **argv)
+{
+	(void)argc;
+	(void)argv;
+	return self_test();
+}
+
+# A short Python companion: summarise a log of the form "time level message".
+
+import collections
+import sys
+
+
+def parse(line):
+    """Split one log line into (seconds, level, message), or None."""
+    parts = line.rstrip("\n").split(" ", 2)
+    if len(parts) != 3:
+        return None
+    stamp, level, message = parts
+    try:
+        seconds = float(stamp)
+    except ValueError:
+        return None
+    return seconds, level.upper(), message
+
+
+def summarise(lines):
+    counts = collections.Counter()
+    first = last = None
+    worst = []
+    for line in lines:
+        rec = parse(line)
+        if rec is None:
+            continue
+        seconds, level, message = rec
+        counts[level] += 1
+        if first is None or seconds < first:
+            first = seconds
+        if last is None or seconds > last:
+            last = seconds
+        if level == "ERROR":
+            worst.append((seconds, message))
+    span = (last - first) if first is not None else 0.0
+    return counts, span, worst
+
+
+def main(argv):
+    path = argv[1] if len(argv) > 1 else "-"
+    stream = sys.stdin if path == "-" else open(path, encoding="utf-8")
+    with stream:
+        counts, span, worst = summarise(stream)
+    total = sum(counts.values())
+    print(f"{total} records over {span:.1f} seconds")
+    for level, n in counts.most_common():
+        print(f"  {level:<8} {n:6d}  {100.0 * n / max(total, 1):5.1f}%")
+    for seconds, message in worst[:10]:
+        print(f"  error at {seconds:.3f}: {message}")
+    return 1 if counts["ERROR"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

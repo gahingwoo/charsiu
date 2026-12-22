@@ -116,6 +116,331 @@ static uint64_t logits_fnv(uint64_t h, const float *lg, uint32_t n)
 }
 #define FNV_INIT 0xcbf29ce484222325ULL
 
+/*
+ * AGAINST A REFERENCE, NOT ONLY AGAINST THE TEXT. Perplexity asks how well a
+ * run predicts the corpus; it cannot tell a quantiser that moved every
+ * distribution a little from one that moved a few a lot, and a long passage
+ * averages both away. --ref-out writes the reference run's distribution at
+ * every scored position (its argmax and its top REF_K tokens with their log
+ * probabilities); --ref-in reads that file in another run on the same model
+ * family and corpus and reports, beside the ppl:
+ *
+ *   top1   the fraction of positions whose argmax is the reference's, which
+ *          is the rate a greedy decode follows the reference token by token
+ *   kl     KL(ref || run) over the reference's top REF_K plus one bucket for
+ *          everything else. Merging the tail can only LOWER a KL (log-sum
+ *          inequality), so this is a lower bound on the full-vocabulary KL,
+ *          and it is tight when the reference's top REF_K carries nearly all
+ *          of its mass; the tail mass is printed so a reader can see that.
+ *
+ * The file is small (REF_K * 8 bytes a position, 2 MB at 1024 positions)
+ * so it is made on the desk and copied to a board next to the corpus.
+ *
+ * THE FILE CARRIES THE TOKENS IT WAS SCORED ON. A reference from another
+ * tokenizer, corpus or length is refused rather than compared: two runs that
+ * scored different positions are not two arms.
+ */
+#define REF_K 256
+#define REF_MAGIC "CSREF001"
+
+struct refpos {
+	uint32_t next, argmax, id[REF_K];
+	float lp[REF_K];
+};
+
+struct scorer {
+	double nll;
+	uint64_t fnv;
+	int scored, top1;
+	FILE *ref_out;
+	struct refpos *ref;	/* --ref-in, one per scored position */
+	int ref_n;
+	double kl_sum, kl_max, tail_sum;
+	int agree;
+	double *kls;
+	uint32_t ord[REF_K];
+};
+
+/* one scored row: logits lg at prefix length pos+1, predicting next */
+static int score_row(struct scorer *S, const float *lg, uint32_t nv,
+		     uint32_t next, int pos)
+{
+	float mx = lg[0], sum = 0.0f;
+	uint32_t j, am = 0;
+	double lse;
+
+	S->fnv = logits_fnv(S->fnv, lg, nv);
+	/* log softmax, shifted by the max so the exp cannot overflow */
+	for (j = 1; j < nv; j++)
+		if (lg[j] > mx) { mx = lg[j]; am = j; }
+	for (j = 0; j < nv; j++)
+		sum += expf(lg[j] - mx);
+	/* the same arithmetic as before the reference existed, so the nll
+	 * printed in %a is the one every earlier run printed */
+	S->nll -= (double)(lg[next] - mx) - log((double)sum);
+	lse = (double)mx + log((double)sum);
+	/* the prefix length, not the position: position pos has seen pos+1
+	 * tokens, which is what another runtime has to be fed to be asked
+	 * the same question */
+	if (S->top1)
+		printf("%d %u %u\n", pos + 1, am, next);
+
+	if (S->ref_out) {
+		struct refpos r;
+		uint32_t k, w;
+
+		memset(&r, 0, sizeof(r));
+		r.next = next;
+		r.argmax = am;
+		/* insertion into a sorted REF_K: the largest, in order */
+		for (k = 0; k < REF_K; k++)
+			S->ord[k] = UINT32_MAX;
+		for (j = 0; j < nv; j++) {
+			if (S->ord[REF_K - 1] != UINT32_MAX &&
+			    lg[j] <= lg[S->ord[REF_K - 1]])
+				continue;
+			w = REF_K - 1;
+			while (w > 0 && (S->ord[w - 1] == UINT32_MAX ||
+					 lg[S->ord[w - 1]] < lg[j])) {
+				S->ord[w] = S->ord[w - 1];
+				w--;
+			}
+			S->ord[w] = j;
+		}
+		for (k = 0; k < REF_K; k++) {
+			r.id[k] = S->ord[k];
+			r.lp[k] = (float)((double)lg[S->ord[k]] - lse);
+		}
+		if (fwrite(&r, sizeof(r), 1, S->ref_out) != 1)
+			return -1;
+	}
+	if (S->ref) {
+		const struct refpos *r;
+		double kl = 0.0, pin = 0.0, qin = 0.0, ptail, qtail;
+		uint32_t k;
+
+		if (S->scored >= S->ref_n) {
+			fprintf(stderr, "--ref-in: the reference scored %d "
+				"positions and this run scores more\n", S->ref_n);
+			return -1;
+		}
+		r = &S->ref[S->scored];
+		if (r->next != next) {
+			fprintf(stderr, "--ref-in: position %d predicts token %u"
+				" here and %u in the reference: another corpus,"
+				" length or tokenizer\n", pos, next, r->next);
+			return -1;
+		}
+		for (k = 0; k < REF_K; k++) {
+			double p = exp((double)r->lp[k]);
+			double lq = (double)lg[r->id[k]] - lse;
+
+			if (r->id[k] >= nv) {
+				fprintf(stderr, "--ref-in: token id %u past this"
+					" vocabulary (%u)\n", r->id[k], nv);
+				return -1;
+			}
+			kl += p * ((double)r->lp[k] - lq);
+			pin += p;
+			qin += exp(lq);
+		}
+		ptail = 1.0 - pin;
+		qtail = 1.0 - qin;
+		if (ptail > 1e-12) {
+			if (qtail < 1e-12) qtail = 1e-12;
+			kl += ptail * log(ptail / qtail);
+		} else
+			ptail = 0.0;
+		if (kl < 0.0) kl = 0.0;	/* rounding at kl ~ 1e-9 */
+		S->kls[S->scored] = kl;
+		S->kl_sum += kl;
+		if (kl > S->kl_max) S->kl_max = kl;
+		S->tail_sum += ptail;
+		S->agree += am == r->argmax;
+	}
+	S->scored++;
+	return 0;
+}
+
+static int dbl_cmp(const void *a, const void *b)
+{
+	double x = *(const double *)a, y = *(const double *)b;
+
+	return x < y ? -1 : x > y;
+}
+
+static int ref_load(struct scorer *S, const char *file, uint32_t nv, int n_ids,
+		    const int32_t *ids)
+{
+	FILE *f = fopen(file, "rb");
+	char magic[8];
+	uint32_t hdr[3];
+	int i;
+
+	if (!f) { perror(file); return -1; }
+	if (fread(magic, 8, 1, f) != 1 || memcmp(magic, REF_MAGIC, 8) ||
+	    fread(hdr, sizeof(hdr), 1, f) != 1) {
+		fprintf(stderr, "%s: not a charsiu_ppl reference\n", file);
+		fclose(f);
+		return -1;
+	}
+	if (hdr[0] != REF_K || hdr[1] != nv) {
+		fprintf(stderr, "%s: K %u vocabulary %u, this run K %d "
+			"vocabulary %u\n", file, hdr[0], hdr[1], REF_K, nv);
+		fclose(f);
+		return -1;
+	}
+	S->ref_n = (int)hdr[2];
+	S->ref = malloc((size_t)S->ref_n * sizeof(*S->ref));
+	S->kls = calloc((size_t)S->ref_n + 1, sizeof(*S->kls));
+	if (!S->ref || !S->kls ||
+	    fread(S->ref, sizeof(*S->ref), (size_t)S->ref_n, f) != (size_t)S->ref_n) {
+		fprintf(stderr, "%s: short file\n", file);
+		fclose(f);
+		return -1;
+	}
+	fclose(f);
+	/* the token stream, before any forward pass is spent */
+	for (i = 0; i < S->ref_n && i + 1 < n_ids; i++)
+		if (S->ref[i].next != (uint32_t)ids[i + 1]) {
+			fprintf(stderr, "%s: token %d is %u in the reference "
+				"and %d here: another corpus or tokenizer\n",
+				file, i + 1, S->ref[i].next, ids[i + 1]);
+			return -1;
+		}
+	return 0;
+}
+
+static int ref_report(struct scorer *S)
+{
+	double p50, p99;
+	int q;
+
+	if (!S->ref)
+		return 0;
+	if (S->scored != S->ref_n) {
+		fprintf(stderr, "--ref-in: the reference scored %d positions "
+			"and this run %d: not the same question\n",
+			S->ref_n, S->scored);
+		return -1;
+	}
+	/* the mean of each quarter, in order: how much of a small difference
+	 * between two arms is one stretch of the text */
+	printf("ref  kl by quarter");
+	for (q = 0; q < 4; q++) {
+		int a = S->scored * q / 4, b = S->scored * (q + 1) / 4, j;
+		double t = 0.0;
+
+		for (j = a; j < b; j++)
+			t += S->kls[j];
+		printf(" %.5f", b > a ? t / (b - a) : 0.0);
+	}
+	printf("\n");
+	qsort(S->kls, (size_t)S->scored, sizeof(*S->kls), dbl_cmp);
+	p50 = S->kls[S->scored / 2];
+	p99 = S->kls[(int)(0.99 * (S->scored - 1))];
+	printf("ref  top1 %.4f (%d/%d)  kl mean %.5f  p50 %.5f  p99 %.5f  "
+	       "max %.4f  ref tail mass %.5f (K %d)\n",
+	       (double)S->agree / S->scored, S->agree, S->scored,
+	       S->kl_sum / S->scored, p50, p99, S->kl_max,
+	       S->tail_sum / S->scored, REF_K);
+	return 0;
+}
+
+/*
+ * --qa: GREEDY ANSWERS, SCORED WITHOUT DECODING. Each line of TEXT is
+ * "prompt<TAB>answer". The answer's tokens are fed teacher-forced after the
+ * prompt and each one is checked against the argmax at its position: every
+ * one matching is exactly "a greedy decode from the prompt writes the
+ * answer", in one forward pass a token and with no stopping rule to argue
+ * about. A pass/fail count moves in whole items, so each item also reports
+ * the answer's mean log probability, which moves before the item flips.
+ *
+ * The answer is tokenised JOINTLY with its prompt and split where the
+ * prompt's own tokens end; an item whose prompt does not tokenise to a
+ * prefix of the joint string is refused rather than scored on a token
+ * boundary nobody would feed.
+ */
+/* \n, \t and \\ in place, so a line can carry a code prompt */
+static void unescape(char *s)
+{
+	char *d = s;
+
+	for (; *s; s++) {
+		if (*s == '\\' && s[1]) {
+			s++;
+			*d++ = *s == 'n' ? '\n' : *s == 't' ? '\t' : *s;
+		} else
+			*d++ = *s;
+	}
+	*d = 0;
+}
+
+static int run_qa(struct llama_model *m, struct tokenizer *tk, char *text,
+		  int n_ctx)
+{
+	char *line = text, *nl, *tab;
+	int items = 0, pass = 0, refused = 0, idx = 0;
+	double lp_all = 0.0;
+	int32_t *a = malloc(8192 * sizeof(*a)), *b = malloc(8192 * sizeof(*b));
+	char *joint = malloc(65536);
+
+	if (!a || !b || !joint) return 1;
+	for (; line && *line; line = nl) {
+		int na, nb, k, ok = 1;
+		double lp = 0.0;
+		struct llama_state *st;
+
+		nl = strchr(line, '\n');
+		if (nl) *nl++ = 0;
+		if (!*line || *line == '#') continue;
+		tab = strchr(line, '\t');
+		if (!tab) { fprintf(stderr, "--qa: no tab in \"%s\"\n", line); return 1; }
+		*tab = 0;
+		idx++;		/* the item's number among the data lines */
+		unescape(line);
+		unescape(tab + 1);
+		snprintf(joint, 65536, "%s%s", line, tab + 1);
+		na = tokenizer_encode(tk, line, 1, a, 8192);
+		nb = tokenizer_encode(tk, joint, 1, b, 8192);
+		if (na < 1 || nb <= na || nb > n_ctx || memcmp(a, b, na * sizeof(*a))) {
+			printf("qa REFUSED  item %d (prompt is not a token prefix"
+			       " of prompt+answer)\n", idx);
+			refused++;
+			continue;
+		}
+		st = llama_state_new(m, n_ctx);
+		if (!st) { fprintf(stderr, "state failed\n"); return 1; }
+		for (k = 0; k + 1 < nb; k++) {
+			const float *lg = llama_forward(st, b[k], k);
+			float mx;
+			double sum = 0.0;
+			uint32_t j, am = 0;
+
+			if (!lg) { fprintf(stderr, "forward failed\n"); return 1; }
+			if (k + 1 < na) continue;
+			mx = lg[0];
+			for (j = 1; j < m->n_vocab; j++)
+				if (lg[j] > mx) { mx = lg[j]; am = j; }
+			for (j = 0; j < m->n_vocab; j++)
+				sum += exp((double)(lg[j] - mx));
+			lp += (double)(lg[b[k + 1]] - mx) - log(sum);
+			ok &= am == (uint32_t)b[k + 1];
+		}
+		llama_state_free(st);
+		lp /= nb - na;
+		items++;
+		pass += ok;
+		lp_all += lp;
+		printf("qa %s  lp %8.4f  item %d\n", ok ? "PASS" : "FAIL", lp,
+		       idx);
+	}
+	printf("qa %d/%d greedy answers  mean answer logp %.4f  refused %d\n",
+	       pass, items, items ? lp_all / items : 0.0, refused);
+	free(a); free(b); free(joint);
+	return refused ? 1 : 0;
+}
+
 int main(int argc, char **argv)
 {
 	/*
@@ -136,13 +461,15 @@ int main(int argc, char **argv)
 	int32_t *ids = NULL;
 	char *text = NULL;
 	size_t tlen = 0, cap = 0;
-	int n_ctx = 512, want = 0, n = 0, i, scored = 0, batch = 0, top1 = 0, verify = 0;
+	int n_ctx = 512, want = 0, n = 0, i, batch = 0, verify = 0, qa = 0;
 	int prefix = 0, windows = 0, n_all = 0, w;
 	int32_t *all;
-	double nll = 0.0;
-	uint64_t fnv = FNV_INIT;
-	const char *path = NULL, *tfile = NULL;
+	struct scorer S;
+	const char *path = NULL, *tfile = NULL, *ref_in = NULL, *ref_out = NULL;
 	FILE *f;
+
+	memset(&S, 0, sizeof(S));
+	S.fnv = FNV_INIT;
 
 	for (i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "-c") && i + 1 < argc)
@@ -164,7 +491,13 @@ int main(int argc, char **argv)
 		 * top-1 agreement against a common origin is the only shape of
 		 * accuracy comparison their runtime admits. */
 		else if (!strcmp(argv[i], "--top1"))
-			top1 = 1;
+			S.top1 = 1;
+		else if (!strcmp(argv[i], "--ref-out") && i + 1 < argc)
+			ref_out = argv[++i];
+		else if (!strcmp(argv[i], "--ref-in") && i + 1 < argc)
+			ref_in = argv[++i];
+		else if (!strcmp(argv[i], "--qa"))
+			qa = 1;
 		/* --prefix P: the first P tokens as ONE prompt (the runner's
 		 * llama_prefill_batch, so the prompt path's arithmetic), then
 		 * the token loop for the rest. Scores the P-1..n-2 predictions
@@ -190,10 +523,17 @@ int main(int argc, char **argv)
 		fprintf(stderr, "usage: charsiu_ppl MODEL.gguf TEXT [-c ctx]"
 			" [-n tokens] [--batch | --verify | --prefix P] [--top1]"
 			" [--windows W]\n"
+			"           [--ref-out FILE | --ref-in FILE] [--qa]\n"
 			"  --top1  print \"prefix_len argmax_id actual_id\" a line,"
 			" so a runtime that\n"
 			"          cannot be asked for logits can be scored against"
-			" the same origin\n");
+			" the same origin\n"
+			"  --ref-out FILE  write this run's top-%d distribution at"
+			" each position\n"
+			"  --ref-in FILE   report top-1 agreement and KL against"
+			" such a file\n"
+			"  --qa    TEXT is prompt<TAB>answer lines: greedy"
+			" answer checks\n", REF_K);
 		return 2;
 	}
 	f = fopen(tfile, "rb");
@@ -214,13 +554,15 @@ int main(int argc, char **argv)
 	if (llama_load(&m, path) < 0) { fprintf(stderr, "load failed\n"); return 1; }
 	tk = tokenizer_from_gguf(&m.gguf);
 	if (!tk) { fprintf(stderr, "no tokenizer\n"); return 1; }
+	if (qa)
+		return run_qa(&m, tk, text, n_ctx);
 	ids = malloc((tlen + 8) * sizeof(*ids));
 	n = tokenizer_encode(tk, text, windows ? 0 : 1, ids, (int)(tlen + 8));
 	if (n < 2) { fprintf(stderr, "text too short: %d tokens\n", n); return 1; }
 	n_all = n;
 	all = ids;
-	if (windows && (verify || top1 || want)) {
-		fprintf(stderr, "--windows: no -n/--verify/--top1\n");
+	if (windows && (verify || S.top1 || want || ref_in || ref_out)) {
+		fprintf(stderr, "--windows: no -n/--verify/--top1/--ref-*\n");
 		return 2;
 	}
 	if (windows && (long)windows * n_ctx > n_all) {
@@ -230,6 +572,19 @@ int main(int argc, char **argv)
 	}
 	if (want && n > want) n = want;
 	if (n > n_ctx) n = n_ctx;
+
+	if (ref_in && ref_load(&S, ref_in, m.n_vocab, n, ids))
+		return 1;
+	if (ref_out) {
+		uint32_t hdr[3] = { REF_K, m.n_vocab, (uint32_t)(n - 1) };
+
+		S.ref_out = fopen(ref_out, "wb");
+		if (!S.ref_out || fwrite(REF_MAGIC, 8, 1, S.ref_out) != 1 ||
+		    fwrite(hdr, sizeof(hdr), 1, S.ref_out) != 1) {
+			perror(ref_out);
+			return 1;
+		}
+	}
 
 	st = llama_state_new(&m, n_ctx);
 	if (!st) { fprintf(stderr, "state failed\n"); return 1; }
@@ -307,48 +662,40 @@ int main(int argc, char **argv)
 				return 1;
 			}
 			for (r = 0; r < w && a + r + 1 < n; r++) {
-				const float *lg = lga + (size_t)r * m.n_vocab;
-				float mx = lg[0], sum = 0.0f;
-				uint32_t j;
-
 				if (windows && a + r + 1 < (prefix > 0 ? prefix : 1))
 					continue;
-
-				fnv = logits_fnv(fnv, lg, m.n_vocab);
-
-				for (j = 1; j < m.n_vocab; j++)
-					if (lg[j] > mx) mx = lg[j];
-				for (j = 0; j < m.n_vocab; j++)
-					sum += expf(lg[j] - mx);
-				nll -= (double)(lg[ids[a + r + 1]] - mx)
-				       - log((double)sum);
-				scored++;
+				if (score_row(&S, lga + (size_t)r * m.n_vocab,
+					      m.n_vocab, (uint32_t)ids[a + r + 1],
+					      a + r))
+					return 1;
 			}
-			if (scored)
-				fprintf(stderr, "\r  %d/%d  ppl %.4f", scored, n - 1,
-					exp(nll / scored));
+			if (S.scored)
+				fprintf(stderr, "\r  %d/%d  ppl %.4f", S.scored,
+					n - 1, exp(S.nll / S.scored));
 		}
 		if (windows)
 			fprintf(stderr, "\r  window %d/%d  %d targets  ppl %.4f\n",
-				w + 1, windows, scored, exp(nll / scored));
+				w + 1, windows, S.scored, exp(S.nll / S.scored));
 		}
 		ids = all;
 		free(lga);
 		fprintf(stderr, "\r%*s\r", 40, "");
 		fprintf(stderr, "charsiu_ppl: logits fnv64 %016llx  nll %a\n",
-			(unsigned long long)fnv, nll);
+			(unsigned long long)S.fnv, S.nll);
 		if (windows)
 			printf("ppl %.4f  over %d scored positions in %d windows of %d"
 			       " (targets %d-%d, text %d tokens)  (%s, --batch in"
 			       " chunks of %d, ceiling %d)\n",
-			       exp(nll / scored), scored, windows, n_ctx,
+			       exp(S.nll / S.scored), S.scored, windows, n_ctx,
 			       prefix > 0 ? prefix : 1, n_ctx - 1, n_all, path,
 			       chunk, cap);
 		else
 		printf("ppl %.4f  over %d scored positions of %d tokens"
 		       "  (%s, %s in chunks of %d, ceiling %d)\n",
-		       exp(nll / scored), scored, n, path,
+		       exp(S.nll / S.scored), S.scored, n, path,
 		       verify ? "--verify" : "--batch", chunk, cap);
+		if (ref_report(&S) || (S.ref_out && fclose(S.ref_out)))
+			return 1;
 		llama_state_free(st);
 		tokenizer_free(tk);
 		llama_free(&m);
@@ -368,9 +715,10 @@ int main(int argc, char **argv)
 	}
 	i = 0;
 	if (prefix > 0) {
-		if (batch || prefix >= n - 1) {
-			fprintf(stderr, "--prefix %d: needs the token loop and "
-				"fewer than %d tokens\n", prefix, n - 1);
+		if (batch || prefix >= n - 1 || ref_in || ref_out) {
+			fprintf(stderr, "--prefix %d: needs the token loop, "
+				"fewer than %d tokens and no reference file\n",
+				prefix, n - 1);
 			return 2;
 		}
 		if (llama_prefill_batch(st, &m, ids, prefix, 0)) {
@@ -382,35 +730,22 @@ int main(int argc, char **argv)
 	for (; i + 1 < n; i++) {
 		const float *lg = prefix > 0 && i == prefix - 1
 				? st->logits : llama_forward(st, ids[i], i);
-		float mx = lg[0], sum = 0.0f;
-		uint32_t j, am = 0;
 
 		if (!lg) { fprintf(stderr, "forward failed at %d\n", i); return 1; }
-		fnv = logits_fnv(fnv, lg, m.n_vocab);
-		/* log softmax, shifted by the max so the exp cannot overflow */
-		for (j = 1; j < m.n_vocab; j++)
-			if (lg[j] > mx) { mx = lg[j]; am = j; }
-		for (j = 0; j < m.n_vocab; j++)
-			sum += expf(lg[j] - mx);
-		nll -= (double)(lg[ids[i + 1]] - mx) - log((double)sum);
-		/* the prefix length, not i: position i has seen i+1 tokens,
-		 * which is what another runtime has to be fed to be asked the
-		 * same question */
-		if (top1)
-			printf("%d %u %u\n", i + 1, am, ids[i + 1]);
-		scored++;
+		if (score_row(&S, lg, m.n_vocab, (uint32_t)ids[i + 1], i))
+			return 1;
 		if ((i & 31) == 31)
-			fprintf(stderr, "\r  %d/%d  ppl %.4f", scored, n - 1,
-				exp(nll / scored));
+			fprintf(stderr, "\r  %d/%d  ppl %.4f", S.scored, n - 1,
+				exp(S.nll / S.scored));
 	}
 	if (windows)
 		fprintf(stderr, "\r  window %d/%d  %d targets  ppl %.4f\n",
-			w + 1, windows, scored, exp(nll / scored));
+			w + 1, windows, S.scored, exp(S.nll / S.scored));
 	}
 	ids = all;
 	fprintf(stderr, "\r%*s\r", 40, "");
 	fprintf(stderr, "charsiu_ppl: logits fnv64 %016llx  nll %a\n",
-		(unsigned long long)fnv, nll);
+		(unsigned long long)S.fnv, S.nll);
 	/* an offline weight file that matched nothing must not read as one
 	 * that matched everything: say how many tensors it actually supplied */
 	if (getenv("CHARSIU_W4_FILE")) {
@@ -426,12 +761,14 @@ int main(int argc, char **argv)
 	if (windows)
 		printf("ppl %.4f  over %d scored positions in %d windows of %d"
 		       " (targets %d-%d, text %d tokens)  (%s)\n",
-		       exp(nll / scored), scored, windows, n_ctx,
+		       exp(S.nll / S.scored), S.scored, windows, n_ctx,
 		       prefix > 0 ? prefix : 1, n_ctx - 1, n_all, path);
 	else
 	printf("ppl %.4f  over %d scored positions of %d tokens  (%s%s)\n",
-	       exp(nll / scored), scored, n, path,
+	       exp(S.nll / S.scored), S.scored, n, path,
 	       prefix > 0 ? ", after a batched prompt prefix" : "");
+	if (ref_report(&S) || (S.ref_out && fclose(S.ref_out)))
+		return 1;
 	llama_state_free(st);
 	tokenizer_free(tk);
 	llama_free(&m);
