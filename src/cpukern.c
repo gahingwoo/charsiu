@@ -530,63 +530,18 @@ DOT_FN BODY dot_q6_K(const uint8_t *p, uint64_t nb,
 }
 
 /*
- * ---- the same three for an in-order core ----
+ * ---- q8_0 and q6_K for an in-order core ----
  *
- * Measured on a Cortex-A55 (RK3566, one core at 1.8 GHz, weights in L1) and
- * not taken from a model of it: llvm-mca's A55 says an SDOT chain stalls, and
- * two blocks in four chains lost 4% on q4_0 and 2.5% on q8_0 there, so the
- * accumulator is forwarded and one chain is right. What the A55 did pay for
- * is the loads: LD1 of four registers, which llama.cpp's q8_0 kernel uses
- * (ggml-cpu/arch/arm/repack.cpp), made that one 16% faster than the kernel
- * above. q6_K, with more to unpack, gains 15% from two runs at a time.
+ * From readings on a Cortex-A55 (RK3566, one core at 1.8 GHz, weights in L1),
+ * not from a model of it. llvm-mca's A55 says an SDOT chain stalls, but two
+ * blocks in four chains lost 4% on q4_0 and 2.5% on q8_0 there: the
+ * accumulator is forwarded and one chain is right. The loads are what q8_0
+ * paid for: LD1 of four registers, as in llama.cpp's q8_0 kernel
+ * (ggml-cpu/arch/arm/repack.cpp), took it from 4.46 to 5.08 GB/s (llama.cpp's
+ * own 5.20). The same change cost q4_0 6%, so q4_0 has no version here. q6_K,
+ * with more to unpack, gains 15% from two runs at a time.
  */
 #define A55_FN __attribute__((target("arch=armv8.2-a+dotprod,tune=cortex-a55")))
-
-A55_FN static void a55_q4_0(const uint8_t *p, uint64_t nb,
-			    const struct charsiu_act *a, size_t ahead, float *y)
-{
-	const uint8x16_t hi = vdupq_n_u8(0xf0);
-	const int8_t *x = a->q;
-	const float *da = a->d;
-	float32x4_t s = vdupq_n_f32(0.0f);
-
-	while (nb) {
-		uint64_t m = nb < 8 ? nb : 8;
-		const uint8_t *h = p;
-
-		p += 64;
-		nb -= m;
-		for (; m; m--) {
-			uint8x16x4_t b;
-			int8x16x2_t xx;
-			int32x4_t t;
-
-			MCA_BEGIN("a55_q4_0");
-			b = vld1q_u8_x4(p);
-			xx = vld1q_s8_x2(x);
-			AHEAD(p);
-#define LO(i) vreinterpretq_s8_u8(vshlq_n_u8(b.val[i], 4))
-#define HI(i) vreinterpretq_s8_u8(vandq_u8(b.val[i], hi))
-			t = vdotq_laneq_s32(vdupq_n_s32(0), LO(0), xx.val[0], 0);
-			t = vdotq_laneq_s32(t, LO(1), xx.val[0], 1);
-			t = vdotq_laneq_s32(t, LO(2), xx.val[0], 2);
-			t = vdotq_laneq_s32(t, LO(3), xx.val[0], 3);
-			t = vdotq_laneq_s32(t, HI(0), xx.val[1], 0);
-			t = vdotq_laneq_s32(t, HI(1), xx.val[1], 1);
-			t = vdotq_laneq_s32(t, HI(2), xx.val[1], 2);
-			t = vdotq_laneq_s32(t, HI(3), xx.val[1], 3);
-#undef LO
-#undef HI
-			s = STEP(s, h, *da, vcvtq_n_f32_s32(t, 4));
-			x += 32;
-			da++;
-			p += 64;
-			h += 8;
-			MCA_END();
-		}
-	}
-	vst1q_f32(y, s);
-}
 
 A55_FN static void a55_q8_0(const uint8_t *p, uint64_t nb,
 			    const struct charsiu_act *a, size_t ahead, float *y)
@@ -993,11 +948,9 @@ static void groups(const struct cpukern *k, const struct charsiu_act *a,
 {
 	const uint8_t *p = k->data + g * k->panel;
 
-	if (k->layout == CPUKERN_DOT && in_order()) {
+	if (k->layout == CPUKERN_DOT && k->type != Q4_0 && in_order()) {
 		for (; n; n--, p += k->panel, y += 4)
-			if (k->type == Q4_0)
-				a55_q4_0(p, k->nc / 32, a, ahead, y);
-			else if (k->type == Q8_0)
+			if (k->type == Q8_0)
 				a55_q8_0(p, k->nc / 32, a, ahead, y);
 			else
 				a55_q6_K(p, k->nc / 256, a, xs, ahead, y);
