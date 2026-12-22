@@ -1171,39 +1171,61 @@ static inline int8x16_t codes16(float32x4_t a, float32x4_t b, float32x4_t c, flo
 }
 
 /*
- * Q8_0 straight from its blocks (fp16 scale, 32 codes) into the pack, without
+ * The 32 codes of a gguf block: Q8_0 (34 bytes) has them as they are, Q4_0
+ * (18) as nibbles plus 8, the first 16 in the low halves.
+ */
+#define Q8_BLK 34u
+#define Q4_BLK 18u
+static inline int8x16x2_t blk_codes(const uint8_t *b, unsigned bs)
+{
+	int8x16x2_t q;
+
+	if (bs == Q8_BLK) {
+		q.val[0] = vld1q_s8((const int8_t *)b + 2);
+		q.val[1] = vld1q_s8((const int8_t *)b + 18);
+	} else {
+		uint8x16_t v = vld1q_u8(b + 2);
+
+		q.val[0] = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(v, vdupq_n_u8(15))), vdupq_n_s8(8));
+		q.val[1] = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(v, 4)), vdupq_n_s8(8));
+	}
+	return q;
+}
+
+/*
+ * Q8_0 and Q4_0 straight from their blocks (fp16 scale, 32 codes) into the pack, without
  * the float row between: the same d * q that gguf_row_f32 rounds, then the
  * same conversion. The largest |d q| of a block is d times its largest |q|,
  * so int8's scale needs no product per weight. d32 is the step in bytes from
  * one 32-channel atom of a kernel to its next.
  */
-static float q8_pack_i8(uint8_t *out, size_t d32, const uint8_t *blk, unsigned nb)
+static float q8_pack_i8(uint8_t *out, size_t d32, const uint8_t *blk, unsigned nb, unsigned bs)
 {
 	float amax = 0, sc, inv;
 
 	for (unsigned b = 0; b < nb; b++) {
-		int8x16x2_t q = vld1q_s8_x2((const int8_t *)blk + b * 34 + 2);
+		int8x16x2_t q = blk_codes(blk + b * bs, bs);
 		/* vabs of -128 is 128 read unsigned */
 		unsigned mq = vmaxvq_u8(vmaxq_u8(vreinterpretq_u8_s8(vabsq_s8(q.val[0])),
 						 vreinterpretq_u8_s8(vabsq_s8(q.val[1]))));
 		uint16_t h;
 		float v;
 
-		memcpy(&h, blk + b * 34, 2);
+		memcpy(&h, blk + b * bs, 2);
 		v = fabsf(h2f(h) * (float)mq);
 		amax = v > amax ? v : amax;
 	}
 	sc = amax > 0 ? amax / 127.0f : 1.0f;
 	inv = 1.0f / sc;
 	for (unsigned b = 0; b < nb; b++) {
-		const int8_t *q = (const int8_t *)blk + b * 34 + 2;
+		int8x16x2_t q = blk_codes(blk + b * bs, bs);
 		uint16_t h;
 		float32x4_t d, vi = vdupq_n_f32(inv);
 
-		memcpy(&h, blk + b * 34, 2);
+		memcpy(&h, blk + b * bs, 2);
 		d = vdupq_n_f32(h2f(h));
 		for (unsigned i = 0; i < 32; i += 16) {
-			int8x16_t v = vld1q_s8(q + i);
+			int8x16_t v = q.val[i / 16];
 			int16x8_t lo = vmovl_s8(vget_low_s8(v)), hi = vmovl_high_s8(v);
 #define P356_F(e) vmulq_f32(vmulq_f32(d, vcvtq_f32_s32(e)), vi)
 			vst1q_s8((int8_t *)out + b * d32 + i,
@@ -1216,18 +1238,18 @@ static float q8_pack_i8(uint8_t *out, size_t d32, const uint8_t *blk, unsigned n
 }
 
 /* d16: the step in bytes from one 16-channel fp16 atom of a kernel to its next */
-static void q8_pack_f16(uint8_t *out, size_t d16, const uint8_t *blk, unsigned nb)
+static void q8_pack_f16(uint8_t *out, size_t d16, const uint8_t *blk, unsigned nb, unsigned bs)
 {
 	for (unsigned b = 0; b < nb; b++) {
-		const int8_t *q = (const int8_t *)blk + b * 34 + 2;
+		int8x16x2_t q = blk_codes(blk + b * bs, bs);
 		uint16_t h;
 		float32x4_t d;
 
-		memcpy(&h, blk + b * 34, 2);
+		memcpy(&h, blk + b * bs, 2);
 		d = vdupq_n_f32(h2f(h));
 		for (unsigned i = 0; i < 2; i++) {
 			uint16_t *o = (uint16_t *)(out + (b * 2 + i) * d16);
-			int8x16_t v = vld1q_s8(q + i * 16);
+			int8x16_t v = q.val[i];
 			int16x8_t lo = vmovl_s8(vget_low_s8(v)), hi = vmovl_high_s8(v);
 #define P356_F(e) vmulq_f32(d, vcvtq_f32_s32(e))
 			vst1q_u16(o, vreinterpretq_u16_f16(vcvt_high_f16_f32(
@@ -1329,22 +1351,24 @@ static void wpack_rows(void *ctx, uint64_t g0, uint64_t ng)
 		unsigned t = c / r->nt, o = c % r->nt;
 
 #ifdef P356_NEON
-		if (j->w->type == GGML_Q8_0 && r->ks % 32 == 0 && j->k % 32 == 0) {
+		if ((j->w->type == GGML_Q8_0 || j->w->type == GGML_Q4_0) &&
+		    r->ks % 32 == 0 && j->k % 32 == 0) {
+			const unsigned bs = j->w->type == GGML_Q8_0 ? Q8_BLK : Q4_BLK;
 			const uint8_t *blk = (const uint8_t *)j->w->data +
-					     ((size_t)j->n0 + c) * (j->k / 32) * 34;
+					     ((size_t)j->n0 + c) * (j->k / 32) * bs;
 
 			for (unsigned s = 0; s < j->kss; s++) {
 				unsigned kw = pipe_kw(r, j->k, s);
-				const uint8_t *b = blk + (size_t)s * (r->ks / 32) * 34;
+				const uint8_t *b = blk + (size_t)s * (r->ks / 32) * bs;
 				uint8_t *d = j->dst + pipe_woff(r, j->k, j->nch, t, s) +
 					     (size_t)(o / grp) * grp * kw * es +
 					     (size_t)(o % grp) * cg * es;
 
 				if (r->i8)
 					j->ws[(size_t)s * j->nch + c] =
-						q8_pack_i8(d, (size_t)grp * cg, b, kw / 32);
+						q8_pack_i8(d, (size_t)grp * cg, b, kw / 32, bs);
 				else
-					q8_pack_f16(d, (size_t)grp * cg * es, b, kw / 32);
+					q8_pack_f16(d, (size_t)grp * cg * es, b, kw / 32, bs);
 			}
 			if (j->wc)              /* while the row is in the cache */
 				row_cols(r, j->wc, j->dst, j->k, j->nch, c);
