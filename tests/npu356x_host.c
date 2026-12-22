@@ -1,0 +1,301 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Jiaxing Hu <gahing@gahingwoo.com>
+/*
+ * The RK356x prompt backend with the NPU replaced by src/npu356x_sim.c.
+ *
+ * THE REFERENCE IS THE SCALAR BACKEND (CHARSIU_NPU356X_PIPE=0), the code
+ * the TaishanPi 1M ran in r536 and r545, on the same simulator; the rule is
+ * equality of the float bits. Every arm of CHARSIU_NPU356X_PIPE is held to it:
+ * chunks of one and of many channel tiles, taller tasks, weight reuse, the
+ * pack cache, a cache too small for the model, and an input declared unchanged.
+ * A cell depends on its own row and channel only, so the tile's height and
+ * width may not change a bit either.
+ *
+ * AND THE REFERENCE IS HELD TO THE MODEL'S ARITHMETIC: a float dot product, to
+ * the backend's own error (2^-10 of sum |w x| for fp16, 1.5e-2 for int8), so
+ * two arms wrong in the same way do not pass.
+ */
+#define _POSIX_C_SOURCE 200809L
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "charsiu.h"
+#include "charsiu_llm.h"
+#include "charsiu_npu356x.h"
+#include "charsiu_npu356x_sim.h"
+
+static uint32_t xs = 0x6a09e667u;
+static uint32_t rnd(void) { xs ^= xs << 13; xs ^= xs >> 17; xs ^= xs << 5; return xs; }
+
+/* the same matrix as an F16 tensor, which has no block path */
+static struct gguf_tensor as_f16(const struct gguf_tensor *w)
+{
+	struct gguf_tensor t = *w;
+	size_t k = w->ne[0], n = w->ne[1];
+	uint16_t *d = malloc(k * n * 2);
+	float *row = malloc(k * 4);
+
+	for (size_t o = 0; o < n; o++) {
+		gguf_row_f32(w, o, row);
+		for (size_t c = 0; c < k; c++) {
+			__fp16 h = (__fp16)row[c];
+
+			memcpy(&d[o * k + c], &h, 2);
+		}
+	}
+	free(row);
+	t.type = GGML_F16;
+	t.data = d;
+	t.nbytes = k * n * 2;
+	return t;
+}
+
+static struct gguf_tensor q8(unsigned k, unsigned n)
+{
+	struct gguf_tensor t = { .n_dims = 2, .ne = { k, n, 1, 1 }, .type = GGML_Q8_0 };
+	size_t blocks = (size_t)k / 32 * n;
+	uint8_t *d = malloc(blocks * 34);
+
+	for (size_t b = 0; b < blocks; b++) {
+		uint16_t s = (uint16_t)(0x1000 + rnd() % 0x400);    /* about 5e-4 */
+
+		memcpy(d + b * 34, &s, 2);
+		for (unsigned i = 0; i < 32; i++)
+			d[b * 34 + 2 + i] = (uint8_t)(rnd() % 256 - 128);
+		if (b % 97 == 5)                 /* a block of zeros */
+			memset(d + b * 34 + 2, 0, 32);
+	}
+	t.data = d;
+	t.nbytes = blocks * 34;
+	return t;
+}
+
+static const char *const names[] = { "CHARSIU_NPU356X_PIPE", "CHARSIU_NPU356X_MTILE",
+	"CHARSIU_NPU356X_NTILE", "CHARSIU_NPU356X_WREUSE", "CHARSIU_NPU356X_CACHE",
+	"CHARSIU_NPU356X_CACHE_MB", "CHARSIU_NPU356X_CHUNK_KB" };
+
+struct arm {
+	const char *what;
+	const char *v[7];
+	int reuses;
+};
+
+static const struct arm arms[] = {
+	{ "pipeline",             { "1" }, 0 },
+	{ "one tile a chunk",     { "1", 0, 0, 0, 0, 0, "64" }, 0 },
+	{ "cache",                { "1", 0, 0, 0, "1" }, 0 },
+	{ "cache of 1 MB",        { "1", 0, 0, 0, "1", "1", "256" }, 0 },
+	{ "weight reuse",         { "1", 0, 0, "1" }, 1 },
+	{ "64 rows",              { "1", "64" }, 0 },
+	{ "96 rows",              { "1", "96" }, 0 },
+	{ "160 rows",             { "1", "160" }, 0 },
+	{ "8 rows",               { "1", "8" }, 0 },
+	{ "48 channels",          { "1", 0, "48" }, 0 },
+	{ "96 rows, reuse, cache", { "1", "96", 0, "1", "1" }, 1 },
+};
+#define NARMS (sizeof(arms) / sizeof(*arms))
+
+static struct npu356x *open_arm(const struct arm *a, int i8)
+{
+	for (unsigned i = 0; i < 7; i++)
+		if (a && a->v[i])
+			setenv(names[i], a->v[i], 1);
+		else
+			unsetenv(names[i]);
+	if (!a)
+		setenv("CHARSIU_NPU356X_PIPE", "0", 1);
+	setenv("CHARSIU_NPU356X_INT8", i8 ? "1" : "0", 1);
+	setenv("CHARSIU_NPU356X_KVUP", "1", 1);
+	memset(&sim356x_stats, 0, sizeof(sim356x_stats));
+	return npu356x_open();
+}
+
+static int fails;
+static void check(int ok, const char *fmt, const char *a, unsigned b, unsigned c, unsigned d)
+{
+	if (!ok) {
+		printf("FAIL ");
+		printf(fmt, a, b, c, d);
+		printf("\n");
+		fails++;
+	}
+}
+
+int main(void)
+{
+	/* two matrices a shape: q then k on one input, as a layer sends them */
+	static const struct { unsigned k, n, n2; } sh[] = {
+		{ 1024, 2048, 1024 }, { 1024, 3072, 3072 }, { 3072, 1024, 16 }, { 576, 1536, 192 },
+		{ 1600, 208, 80 }, { 32, 16, 16 },
+	};
+	static const unsigned ms[] = { 8, 13, 32, 80, 144, 161 };
+
+	setenv("CHARSIU_SOC", "rk356x", 1);
+	charsiu_threads_start(4);
+	for (int i8 = 0; i8 < 2; i8++)
+	for (unsigned q = 0; q < sizeof(sh) / sizeof(*sh); q++) {
+		unsigned k = sh[q].k;
+
+		/* 32 codes of int8 pass 65504 here: the shift is log2(K / 64), and
+		 * the call goes back to the CPU by design. No model has a K of 32 */
+		if (i8 && k == 32)
+			continue;
+		struct gguf_tensor w[2] = { q8(k, sh[q].n), q8(k, sh[q].n2) };
+
+		if (q % 2) {                     /* the second matrix as F16 */
+			struct gguf_tensor f = as_f16(&w[1]);
+
+			free((void *)w[1].data);
+			w[1] = f;
+		}
+		float *X[6], *Y[6][2];
+
+		{       /* the reference, and the reference's reference */
+			struct npu356x *r = open_arm(NULL, i8);
+
+			for (unsigned mi = 0; mi < 6; mi++) {
+				unsigned m = ms[mi];
+
+				X[mi] = malloc((size_t)m * k * 4);
+				for (size_t i = 0; i < (size_t)m * k; i++)
+					X[mi][i] = (float)((int)(rnd() % 20001) - 10000) / 3000.0f *
+						   (rnd() % 300 ? 1 : 8);
+				for (unsigned t = 0; t < 2; t++) {
+					unsigned n = (unsigned)w[t].ne[1];
+
+					Y[mi][t] = malloc((size_t)m * n * 4);
+					check(!npu356x_matmul(r, &w[t], X[mi], m, Y[mi][t]),
+					      "%s refused: k %u m %u t %u", "reference", k, m, t);
+				}
+			}
+			npu356x_close(r);
+			float *row = malloc(k * 4);
+			double worst = 0;
+
+			for (unsigned o = 0; o < sh[q].n; o += 7) {
+				gguf_row_f32(&w[0], o, row);
+				for (unsigned y = 0; y < ms[3]; y += 5) {
+					double s = 0, mag = 0, e;
+
+					for (unsigned c = 0; c < k; c++) {
+						double p = (double)row[c] * X[3][(size_t)y * k + c];
+
+						s += p;
+						mag += fabs(p);
+					}
+					e = fabs(Y[3][0][(size_t)y * sh[q].n + o] - s) / mag;
+					worst = e > worst ? e : worst;
+				}
+			}
+			free(row);
+			printf("%s K %4u N %4u/%-4u reference within %.1e of sum|wx|\n",
+			       i8 ? "int8" : "fp16", k, sh[q].n, sh[q].n2, worst);
+			check(worst < (i8 ? 1.5e-2 : 1.0 / 1024), "%s off the float dot, k %u n %u i8 %u",
+			      "reference", k, sh[q].n, (unsigned)i8);
+		}
+		for (unsigned a = 0; a < NARMS; a++) {
+			/* 160 rows of 1024 halves are more than the whole CBUF */
+			int fits = i8 || !arms[a].v[1] || atoi(arms[a].v[1]) < 128;
+			struct npu356x *r = open_arm(&arms[a], i8);
+			float *got = malloc((size_t)161 * 3072 * 4);
+
+			check((r != NULL) == fits, "%s opens or not (k %u, %u %u)", arms[a].what, k, 0, 0);
+			if (!r) {
+				free(got);
+				continue;
+			}
+			for (unsigned pass = 0; pass < 2; pass++)
+				for (unsigned mi = 0; mi < 6; mi++)
+					for (unsigned t = 0; t < 2; t++) {
+						size_t b = (size_t)ms[mi] * w[t].ne[1] * 4;
+						int rc;
+
+						memset(got, 0x7f, b);
+						rc = t ? npu356x_matmul_same(r, &w[t], X[mi], ms[mi], got)
+						       : npu356x_matmul(r, &w[t], X[mi], ms[mi], got);
+						check(!rc, "%s refused: k %u m %u t %u", arms[a].what, k,
+						      ms[mi], t);
+						check(!memcmp(got, Y[mi][t], b),
+						      "%s differs: k %u m %u t %u", arms[a].what, k, ms[mi], t);
+					}
+			/* the arm did what its name says */
+			check(!sim356x_stats.refused, "%s: %u tasks refused (k %u i8 %u)", arms[a].what,
+			      (unsigned)sim356x_stats.refused, k, (unsigned)i8);
+			check(!!sim356x_stats.reused == arms[a].reuses, "%s: weight reuse seen %u (k %u i8 %u)",
+			      arms[a].what, (unsigned)sim356x_stats.reused, k, (unsigned)i8);
+			if (arms[a].v[1])
+				check(sim356x_stats.max_h == (unsigned)atoi(arms[a].v[1]),
+				      "%s: tallest task %u (k %u i8 %u)", arms[a].what, sim356x_stats.max_h,
+				      k, (unsigned)i8);
+			if (q == 1)
+				printf("  %-22s %6lu tasks  weights %6.1f MB  inputs %5.1f  outputs %5.1f"
+				       "  %u jobs queued at most, widest %u\n", arms[a].what,
+				       sim356x_stats.tasks, sim356x_stats.weight_bytes / 1e6,
+				       sim356x_stats.input_bytes / 1e6, sim356x_stats.output_bytes / 1e6,
+				       sim356x_stats.max_queued, sim356x_stats.max_n);
+			npu356x_close(r);
+			free(got);
+		}
+		/* a new input at the old address must be packed again */
+		{
+			struct npu356x *r = open_arm(&arms[0], i8);
+			size_t b = (size_t)ms[2] * sh[q].n * 4;
+			float *one = malloc(b), *two = malloc(b);
+
+			check(!npu356x_matmul(r, &w[0], X[2], ms[2], one), "%s %u%u%u", "refused", k, 0, 0);
+			for (unsigned i = 0; i < k; i++)
+				X[2][i] = -X[2][i];
+			/* too few rows: refused, and still a new input */
+			check(npu356x_matmul(r, &w[0], X[2], 4, two) != 0, "%s %u%u%u", "4 rows taken", k, 0, 0);
+			check(!npu356x_matmul_same(r, &w[0], X[2], ms[2], two), "%s %u%u%u", "refused", k, 0, 0);
+			check(memcmp(one, two, b) != 0, "%s (k %u, %u %u)", "a stale input was reused", k, 0, 0);
+			npu356x_close(r);
+			free(one);
+			free(two);
+		}
+		for (unsigned mi = 0; mi < 6; mi++) {
+			free(X[mi]);
+			free(Y[mi][0]);
+			free(Y[mi][1]);
+		}
+		free((void *)w[0].data);
+		free((void *)w[1].data);
+	}
+	/* an overflowing fp16 row is reported, and the backend stays on */
+	{
+		struct npu356x *r = open_arm(&arms[0], 0);
+		struct gguf_tensor w = q8(1024, 64);
+		float *X = malloc(32 * 1024 * 4), *Y = malloc(32 * 64 * 4);
+
+		const unsigned *bad;
+
+		for (unsigned i = 0; i < 32 * 1024; i++)
+			X[i] = i / 1024 == 5 || i / 1024 == 17 ? 60000.0f : 1.0f;
+		/* two rows of 32: only they come back, the others are answers */
+		check(!npu356x_matmul(r, &w, X, 32, Y), "%s %u%u%u", "refused for two rows", 0, 0, 0);
+		check(npu356x_bad_rows(r, &bad) == 2 && bad[0] == 5 && bad[1] == 17,
+		      "%s %u%u%u", "the bad rows are not 5 and 17", 0, 0, 0);
+		for (unsigned i = 0; i < 32 * 64; i++)
+			if (i / 64 != 5 && i / 64 != 17)
+				check(isfinite(Y[i]), "%s %u%u%u", "an unreported inf", i, 0, 0);
+		for (unsigned i = 0; i < 32 * 1024; i++)
+			X[i] = 60000.0f;
+		check(npu356x_matmul(r, &w, X, 32, Y) != 0, "%s %u%u%u", "every row bad and taken", 0, 0, 0);
+		for (unsigned i = 0; i < 32 * 1024; i++)
+			X[i] = 1.0f;
+		check(!npu356x_matmul(r, &w, X, 32, Y) && !npu356x_bad_rows(r, &bad),
+		      "%s %u%u%u", "off after an inf", 0, 0, 0);
+		npu356x_close(r);
+		unsetenv("CHARSIU_NPU356X_KVUP");
+		r = npu356x_open();
+		check(npu356x_matmul_same(r, &w, X, 32, Y) != 0, "%s %u%u%u", "KVUP is not off by default", 0, 0, 0);
+		npu356x_close(r);
+		free((void *)w.data);
+		free(X);
+		free(Y);
+	}
+	printf("npu356x_host: %s\n", fails ? "FAIL" : "PASS");
+	return fails != 0;
+}

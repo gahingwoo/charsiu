@@ -169,6 +169,18 @@ struct rk3588_mm {
 	 * difference was found.
 	 */
 	unsigned rk356x;
+
+	/*
+	 * rk356x_out_f16: the int8 program with a 16-bit float output (DPU
+	 * DATA_FORMAT out precision fp16, in and proc int8), the vendor
+	 * rk3566 compiler's int8-convolution fp16-out words: BS core
+	 * bypassed (so no bias), BS_OW_CFG SIZE_E 3, SURFACE_ADD four
+	 * surfaces. The accumulator goes through OUT_CVT (offset 0, scale 1,
+	 * shift rk356x_out_shift) and comes out in the fp16 program's layout
+	 * (rk356x_unpack_output_f16). The K=256 control is exact on a
+	 * TaishanPi 1M (r542); other shapes not yet run.
+	 */
+	unsigned rk356x_out_f16, rk356x_out_shift;
 };
 
 #define RK356X_CBUF_BANKS   8

@@ -4,19 +4,22 @@
  * Does the RK356x prompt backend (src/npu356x.c) compute a model's
  * projections? One tensor at a time, against the CPU in double precision.
  *
- *   npu356x_check MODEL.gguf [TENSOR ...] [--m M] [--scale S]
+ *   npu356x_check MODEL.gguf [TENSOR ...] [--m M] [--scale S] [--tol T] [--reps N]
  *
  * X is M rows of normally distributed values times S (default 1, M 80). A
  * cell's error is |npu - cpu| over sum |w x| of its row; the backend's own
  * bound is about 2^-10 of that (fp16 operands and output, rk3588_gemm_test
  * --rk356x --f16). Printed per tensor: the worst and the mean error, and the
  * largest |output|, so an fp16 overflow (|y| near 65504) shows.
+ * --tol is the worst error that passes (2e-3; the int8 arm needs about 1e-2).
+ * --reps N makes N calls and prints the time of one.
  */
 #define _POSIX_C_SOURCE 200809L
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "charsiu.h"
 #include "charsiu_llm.h"
@@ -34,14 +37,14 @@ int main(int argc, char **argv)
 	static const char *dflt[] = { "blk.0.ffn_gate.weight", "blk.0.ffn_up.weight",
 				      "blk.0.ffn_down.weight", "blk.13.ffn_down.weight", NULL };
 	const char *names[32];
-	unsigned nn = 0, m = 80;
-	double scale = 1.0;
+	unsigned nn = 0, m = 80, reps = 1;
+	double scale = 1.0, tol = 2e-3, ms[256];
 	struct gguf g;
 	struct npu356x *r;
 	int rc = 0;
 
 	if (argc < 2) {
-		fprintf(stderr, "usage: npu356x_check MODEL.gguf [TENSOR ...] [--m M] [--scale S]\n");
+		fprintf(stderr, "usage: npu356x_check MODEL.gguf [TENSOR ...] [--m M] [--scale S] [--tol T] [--reps N]\n");
 		return 2;
 	}
 	for (int i = 2; i < argc; i++) {
@@ -49,7 +52,12 @@ int main(int argc, char **argv)
 			m = (unsigned)atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--scale") && i + 1 < argc)
 			scale = atof(argv[++i]);
-		else if (nn < 31)
+		else if (!strcmp(argv[i], "--tol") && i + 1 < argc)
+			tol = atof(argv[++i]);
+		else if (!strcmp(argv[i], "--reps") && i + 1 < argc) {
+			reps = (unsigned)atoi(argv[++i]);
+			reps = reps < 1 ? 1 : reps > 256 ? 256 : reps;
+		} else if (nn < 31)
 			names[nn++] = argv[i];
 	}
 	if (!nn)
@@ -59,6 +67,7 @@ int main(int argc, char **argv)
 		fprintf(stderr, "cannot open %s\n", argv[1]);
 		return 2;
 	}
+	charsiu_threads_start(0);   /* the pipeline packs on the pool */
 	r = npu356x_open();
 	if (!r) {
 		fprintf(stderr, "no RK356x NPU\n");
@@ -81,10 +90,30 @@ int main(int argc, char **argv)
 		row = malloc((size_t)k * sizeof(float));
 		for (size_t i = 0; i < (size_t)m * k; i++)
 			X[i] = (float)(gauss() * scale);
+		for (unsigned i = 1; i < reps; i++) {   /* the first packs or caches */
+			struct timespec a, b;
+
+			clock_gettime(CLOCK_MONOTONIC, &a);
+			if (npu356x_matmul(r, w, X, m, Y))
+				break;
+			clock_gettime(CLOCK_MONOTONIC, &b);
+			ms[i - 1] = (b.tv_sec - a.tv_sec) * 1e3 + (b.tv_nsec - a.tv_nsec) / 1e6;
+		}
 		if (npu356x_matmul(r, w, X, m, Y)) {
 			printf("%-28s %ux%u refused or failed\n", names[t], n, k);
 			rc = 1;
 			goto next;
+		}
+		if (reps > 1) {
+			for (unsigned i = 1; i < reps - 1; i++)
+				for (unsigned h = i; h && ms[h] < ms[h - 1]; h--) {
+					double x = ms[h];
+
+					ms[h] = ms[h - 1];
+					ms[h - 1] = x;
+				}
+			printf("%-28s %u calls: median %.2f ms, best %.2f, worst %.2f\n", names[t],
+			       reps - 1, ms[(reps - 1) / 2], ms[0], ms[reps - 2]);
 		}
 		for (unsigned o = 0; o < n; o++) {
 			gguf_row_f32(w, o, row);
@@ -117,8 +146,8 @@ int main(int argc, char **argv)
 		}
 		printf("%-28s %5ux%-5u M=%-4u worst %.2e mean %.2e of sum|wx|, max |y| %.1f  %s\n",
 		       names[t], n, k, m, worst, sum / ((double)m * n), ymax,
-		       worst <= 2e-3 ? "OK" : "BAD");
-		if (worst > 2e-3)
+		       worst <= tol ? "OK" : "BAD");
+		if (worst > tol)
 			rc = 1;
 next:
 		free(X);

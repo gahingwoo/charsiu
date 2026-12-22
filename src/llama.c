@@ -12811,6 +12811,25 @@ int llama_npu_is_rk3588(const struct llama_state *s)
 	return s && s->r88;
 }
 
+/* the RK3566/RK3568's prompt backend; a row it could not hold is done here */
+static int r356_rows(struct llama_state *s, const struct gguf_tensor *w,
+		     const float *X, int n, float *Y, uint32_t k, uint32_t nout,
+		     int same)
+{
+	const unsigned *bad;
+	unsigned nbad;
+
+	if (!s->r356 || w->ne[0] != k || w->ne[1] != nout)
+		return 0;
+	if (same ? npu356x_matmul_same(s->r356, w, X, (unsigned)n, Y)
+		 : npu356x_matmul(s->r356, w, X, (unsigned)n, Y))
+		return 0;
+	nbad = npu356x_bad_rows(s->r356, &bad);
+	for (unsigned i = 0; i < nbad; i++)
+		matvec(s, w, X + (size_t)bad[i] * k, Y + (size_t)bad[i] * nout);
+	return 1;
+}
+
 /* n rows through one set of weights, or the same thing a row at a time */
 /* whether the hardware would take a batch of this tensor, without trying one */
 static int will_batch(struct llama_state *s, const struct gguf_tensor *w)
@@ -12879,8 +12898,7 @@ static int matmul_rows_x(struct llama_state *s, const struct gguf_tensor *w,
 	}
 	if (r88_rows(s, w, X, n, Y, k, nout))
 		return 1;
-	if (s->r356 && w->ne[0] == k && w->ne[1] == nout &&
-	    !npu356x_matmul(s->r356, w, X, (unsigned)n, Y))
+	if (r356_rows(s, w, X, n, Y, k, nout, 0))
 		return 1;
 	if (stage_on > 0)
 		bmm_fell_rows += (unsigned long)n;
@@ -13045,6 +13063,8 @@ static int matmul_rows_same_x(struct llama_state *s,
 		}
 	}
 	if (r88_rows(s, w, X, n, Y, k, nout))
+		return 1;
+	if (r356_rows(s, w, X, n, Y, k, nout, 1))
 		return 1;
 	if (stage_on > 0)
 		bmm_fell_rows += (unsigned long)n;

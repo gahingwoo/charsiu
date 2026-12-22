@@ -44,6 +44,22 @@
  * --rk356x runs the RK3566/RK3568 program (rk3588_mm.rk356x) on that NPU.
  * The first timeout ends the run: no further job is submitted.
  *
+ *   rk3588_gemm_test --rk356x --i8f16 [K] [N]
+ *
+ * --i8f16 IS THE int8 PROGRAM WITH AN fp16 OUTPUT (rk356x_out_f16): DPU
+ * DATA_FORMAT out precision fp16 with int8 in and proc, the word the vendor
+ * uses on its int8 convolutions with fp16 output. The K=256 control is
+ * exact on a TaishanPi 1M (r542). Operands are in [-8, 7] (CHARSIU_I8F16_WIDE=1: all of
+ * int8); a cell passes when |got - acc * 2^-shift| <= 2^-10 |acc * 2^-shift|
+ * + 1 (fp16 rounding, plus one unit for an integer shift ahead of the
+ * conversion), the shift CHARSIU_I8F16_SHIFT (default 0). The rotated-B
+ * reference must fail more than half the cells.
+ *
+ * CHARSIU_GEMM_REPS=N, any int8 arm: the job is submitted N more times and
+ * the median wall time from submit to output is printed, with the weight
+ * bytes over it. CHARSIU_GEMM_SECONDS=S stops the repeats after S seconds;
+ * CHARSIU_GEMM_ONLY_CONTROL=1 ends the run after the control shape.
+ *
  *   rk3588_gemm_test --f16
  *
  * --f16 IS THE fp16 ARM (rk3588_mm.f16: fp16 in, fp32 out), at the shapes
@@ -74,6 +90,15 @@ static int g_f16_dead;       /* a timeout: no further submit */
 static unsigned g_slack = 1; /* --no-slack makes it 0; the int8 arm ignores it */
 static int g_rk356x;         /* --rk356x: the RK3566/RK3568 program, its device */
 static int g_dead;           /* a timeout: no further submit, the run stops */
+static int g_i8f16;          /* --i8f16: int8 in, fp16 out (rk356x_out_f16) */
+static unsigned g_i8f16_shift; /* CHARSIU_I8F16_SHIFT, the OUT_CVT shift */
+static int g_i8f16_wide;     /* CHARSIU_I8F16_WIDE=1: operands over all of int8 */
+
+static int score_i8f16(const struct rk3588_mm *mm, const void *raw,
+		       const uint8_t *A, const uint8_t *B);
+static void time_reps(struct charsiu_device *dev, const struct rk3588_mm *mm,
+		      struct charsiu_bo *reg, unsigned nreg, uint32_t *ins, uint32_t *outs,
+		      struct charsiu_bo *ob);
 
 struct score {
 	unsigned exact, near, wrong, distinct;
@@ -284,6 +309,7 @@ static int run(struct charsiu_device *dev, unsigned w, unsigned h,
 		.input_zp = 0x80, .weight_zp = 0x80, .output_zp = 0x80,
 		.input_scale = 1.0f, .weight_scale = 1.0f,
 		.rk356x = (unsigned)g_rk356x,
+		.rk356x_out_f16 = (unsigned)g_i8f16, .rk356x_out_shift = g_i8f16_shift,
 	};
 	struct charsiu_bo in = { 0 }, wt = { 0 }, bs = { 0 }, ob = { 0 }, reg = { 0 };
 	unsigned m = w * h;
@@ -320,8 +346,10 @@ oom:
 		goto out;
 	}
 	if (!g_i32) {
-		for (size_t i = 0; i < (size_t)m * k; i++) A[i] = (uint8_t)(0x80 + rnd(-8, 7));
-		for (size_t i = 0; i < (size_t)n * k; i++) B[i] = (uint8_t)(0x80 + rnd(-8, 7));
+		int lo = g_i8f16_wide ? -128 : -8, hi = g_i8f16_wide ? 127 : 7;
+
+		for (size_t i = 0; i < (size_t)m * k; i++) A[i] = (uint8_t)(0x80 + rnd(lo, hi));
+		for (size_t i = 0; i < (size_t)n * k; i++) B[i] = (uint8_t)(0x80 + rnd(lo, hi));
 	}
 
 	/* the i32 output gets a bank of margin past its cube, as rocket-userspace's does */
@@ -384,9 +412,14 @@ oom:
 		g_dead = 1;
 		goto out;
 	}
-	if (g_i32) {
-		rc = score_i32(&mm, ob.map, k, A, B);
+	if (g_i32 || g_i8f16) {
+		rc = g_i32 ? score_i32(&mm, ob.map, k, A, B) : score_i8f16(&mm, ob.map, A, B);
 		charsiu_bo_fini(dev, &ob);
+		if (rc == 1 && getenv("CHARSIU_GEMM_REPS")) {
+			uint32_t ins[3] = { in.handle, wt.handle, bs.handle }, outs[1] = { ob.handle };
+
+			time_reps(dev, &mm, &reg, (unsigned)nreg, ins, outs, &ob);
+		}
 		goto out;
 	}
 	rk3588_unpack_output(&mm, ob.map, C);
@@ -400,6 +433,11 @@ oom:
 
 		printf("%5u exact %4u near %5u wrong  %3u distinct  %s\n",
 		       s.exact, s.near, s.wrong, s.distinct, ok ? "PASS" : "FAIL");
+		if (ok && getenv("CHARSIU_GEMM_REPS")) {
+			uint32_t ins[3] = { in.handle, wt.handle, bs.handle }, outs[1] = { ob.handle };
+
+			time_reps(dev, &mm, &reg, (unsigned)nreg, ins, outs, &ob);
+		}
 		if (ok) {
 			struct score x;
 
@@ -648,6 +686,102 @@ static float h2f(uint16_t u)
 	return (float)h;
 }
 
+/* --i8f16: 1 pass, 0 fail; prints the verdict */
+static int score_i8f16(const struct rk3588_mm *mm, const void *raw,
+		       const uint8_t *A, const uint8_t *B)
+{
+	unsigned m = mm->w * mm->h;
+	size_t cells = (size_t)m * mm->n;
+	uint16_t *C = malloc(cells * 2);
+	int32_t *R = malloc(cells * sizeof(*R));
+	double sc = ldexp(1.0, -(int)mm->rk356x_out_shift), worst = 0;
+	unsigned bad = 0, rbad = 0, nan = 0;
+	int ok = 0;
+
+	if (!C || !R) {
+		printf("out of memory\n");
+		goto out;
+	}
+	rk356x_unpack_output_f16(mm, raw, C);
+	/* CHARSIU_GEMM_RAWDUMP=FILE: the raw output buffer, then the int32 reference */
+	if (getenv("CHARSIU_GEMM_RAWDUMP")) {
+		FILE *f = fopen(getenv("CHARSIU_GEMM_RAWDUMP"), "wb");
+
+		reference_i32(m, mm->k, mm->n, A, B, 0, R);
+		if (f) {
+			fwrite(raw, 1, rk3588_output_bytes(mm) + 32768, f);
+			fwrite(R, sizeof(*R), cells, f);
+			fclose(f);
+		}
+	}
+	for (int pass = 0; pass < 2; pass++) {
+		reference_i32(m, mm->k, mm->n, A, B, (unsigned)pass, R);
+		for (size_t i = 0; i < cells; i++) {
+			double g = h2f(C[i]), want = R[i] * sc, e = fabs(g - want);
+			int fail = !(e <= ldexp(fabs(want), -10) + 1.0);
+
+			if (pass) {
+				rbad += fail;
+				continue;
+			}
+			if (g != g || isinf(g))
+				nan++;
+			bad += fail;
+			if (fabs(want) >= 1 && e / fabs(want) > worst)
+				worst = e / fabs(want);
+		}
+	}
+	ok = !bad && rbad * 2 > cells;
+	printf("%7zu cells %6u off %4u nan/inf  worst %.2e rel  rotated %u off  %s\n",
+	       cells, bad, nan, worst, rbad, ok ? "PASS" : bad ? "FAIL" : "VOID");
+	if (bad) {
+		reference_i32(m, mm->k, mm->n, A, B, 0, R);
+		printf("      got :");
+		for (unsigned i = 0; i < 6 && i < cells; i++) printf(" %10.2f", h2f(C[i]));
+		printf("\n      want:");
+		for (unsigned i = 0; i < 6 && i < cells; i++) printf(" %10.2f", R[i] * sc);
+		printf("\n");
+	}
+out:
+	free(C); free(R);
+	return ok;
+}
+
+/* CHARSIU_GEMM_REPS: the same job again, median submit-to-output time */
+static void time_reps(struct charsiu_device *dev, const struct rk3588_mm *mm,
+		      struct charsiu_bo *reg, unsigned nreg, uint32_t *ins, uint32_t *outs,
+		      struct charsiu_bo *ob)
+{
+	unsigned n = (unsigned)atoi(getenv("CHARSIU_GEMM_REPS"));
+	const char *e = getenv("CHARSIU_GEMM_SECONDS");
+	double until = e ? now_us() + atof(e) * 1e6 : 0;
+	double *t = malloc((n ? n : 1) * sizeof(*t)), wb = (double)rk3588_weight_bytes(mm);
+	unsigned done = 0;
+
+	if (!t || !n)
+		goto out;
+	for (; done < n && !g_dead && (!until || now_us() < until); done++) {
+		double t0 = now_us();
+
+		if (charsiu_submit(dev, reg, nreg, ins, 3, outs, 1))
+			break;
+		if (charsiu_bo_prep(dev, ob, 2000000000)) {
+			printf("      timed out in the timing loop; no further submit\n");
+			g_dead = 1;
+			break;
+		}
+		charsiu_bo_fini(dev, ob);
+		t[done] = now_us() - t0;
+	}
+	if (done) {
+		qsort(t, done, sizeof(*t), cmp_double);
+		printf("      %u reps: median %.1f us a job, %.0f weight bytes, %.2f GB/s of weights\n",
+		       done, t[done / 2], wb, wb / t[done / 2] / 1e3);
+	}
+out:
+	free(t);
+}
+
 /* one fp16 shape, M = h rows; 1 pass, 0 fail, -1 could not run */
 static int run_f16(struct charsiu_device *dev, unsigned h, unsigned k, unsigned n,
 		   const char *label)
@@ -859,6 +993,8 @@ int main(int argc, char **argv)
 			g_slack = 0;
 		else if (!strcmp(argv[i], "--rk356x"))
 			g_rk356x = 1;
+		else if (!strcmp(argv[i], "--i8f16"))
+			g_i8f16 = 1;
 		else
 			argv[j++] = argv[i];
 	}
@@ -895,20 +1031,32 @@ int main(int argc, char **argv)
 		charsiu_close(dev);
 		return rc;
 	}
+	if (g_i8f16 && !g_rk356x) {
+		fprintf(stderr, "--i8f16 is an RK356x arm: add --rk356x\n");
+		charsiu_close(dev);
+		return 2;
+	}
+	if (getenv("CHARSIU_I8F16_SHIFT"))
+		g_i8f16_shift = (unsigned)atoi(getenv("CHARSIU_I8F16_SHIFT"));
+	g_i8f16_wide = getenv("CHARSIU_I8F16_WIDE") && *getenv("CHARSIU_I8F16_WIDE") == '1';
 	printf("RK3588 emitter, %s, K=%u N=%u\n\n",
-	       g_i32 ? "int8 in, int32 out (rocket-userspace's program)" : "int8 in and out", k, n);
+	       g_i32 ? "int8 in, int32 out (rocket-userspace's program)" :
+	       g_i8f16 ? "int8 in, fp16 out (rk356x_out_f16)" : "int8 in and out", k, n);
+	if (g_i8f16)
+		printf("OUT_CVT shift %u, operands %s\n\n", g_i8f16_shift,
+		       g_i8f16_wide ? "over all of int8" : "in [-8, 7]");
 
-	printf("the control, %s:\n", g_i32 ? "w = 1, h = 4" : "Mesa's square shape");
-	if ((g_i32 ? run(dev, 1, 4, k, n, "control") : run(dev, 4, 4, k, n, "control")) != 1) {
+	printf("the control, %s:\n", g_i32 || g_i8f16 ? "w = 1, h = 4" : "Mesa's square shape");
+	if ((g_i32 || g_i8f16 ? run(dev, 1, 4, k, n, "control") : run(dev, 4, 4, k, n, "control")) != 1) {
 		printf("\nTHE CONTROL DID NOT PASS. The emitter is wrong; nothing below "
 		       "would mean anything, so nothing below runs.\n");
 		charsiu_close(dev);
 		return 2;
 	}
 
-	if (g_dead) {
+	if (g_dead || getenv("CHARSIU_GEMM_ONLY_CONTROL")) {
 		charsiu_close(dev);
-		return 2;
+		return g_dead ? 2 : 0;
 	}
 	printf("\nM on the height (w = 1):\n");
 	for (unsigned i = 0; i < sizeof(ms) / sizeof(ms[0]); i++, total++)

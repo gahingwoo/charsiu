@@ -28,7 +28,9 @@ MK="$ROOT/Makefile"
 fail=0
 
 # name:reason. These need something a bare checkout does not have.
-EXCEPT="arch_sanity.sh:needs a directory of models and built binaries
+EXCEPT="emit_same.sh:needs the git history of another commit; ci_r356x.sh runs it
+ci_r356x.sh:a CI runner script, its suites run by make test
+arch_sanity.sh:needs a directory of models and built binaries
 chat_quality.sh:takes a model file and about 45 minutes
 fake_charsiu_run.sh:a stand-in binary that board_arms.sh runs, not a test
 get_stall.sh:run by .github/workflows/scripts.yml, which installs every wget it needs
