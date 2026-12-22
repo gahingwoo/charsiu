@@ -543,6 +543,342 @@ DOT_FN BODY dot_q6_K(const uint8_t *p, uint64_t nb,
  */
 #define A55_FN __attribute__((target("arch=armv8.2-a+dotprod,tune=cortex-a55")))
 
+/*
+ * Four activations at once (dot4_*, the same sums and the same float step) by
+ * hand. The compiler's order of dot4_q4_0 ran at 4.40 GB/s of weights times
+ * activations on an A55 where llama.cpp's hand-written gemm runs at 6.23; the
+ * operations are the same ones, so what is left is their order. A 128-bit
+ * operation fills both of the A55's vector pipes and a 128-bit load holds the
+ * issue, but a 64-bit load goes beside one: so every vector comes in as two
+ * 64-bit halves under other work and is joined with INS, the way XNNPACK's
+ * Cortex-A55 kernels do it. A block's float step waits until the next block's
+ * loads. The first one adds a zero sum under a zero scale, +0 to +0.
+ */
+/* 64 bytes of weights a block; the block before's float step runs under this one's loads */
+A55_FN static void a55_4_q4_0(const uint8_t *p, uint64_t nb,
+			      const struct charsiu_act *a, float *const *y)
+{
+	float32x4_t s0 = vdupq_n_f32(0.0f), s1 = s0, s2 = s0, s3 = s0;
+	const int8_t *a0 = a[0].q, *a1 = a[1].q, *a2 = a[2].q, *a3 = a[3].q;
+	const float *d0 = a[0].d, *d1 = a[1].d, *d2 = a[2].d, *d3 = a[3].d;
+	const uint8x16_t hi = vdupq_n_u8(0xf0);
+
+	while (nb) {
+		uint64_t m = nb < 8 ? nb : 8;
+
+		/* x15 walks the eight blocks' scales */
+		p += 64;
+		nb -= m;
+		__asm__ volatile(
+			"sub x15, %[p], 64\n"
+			"movi v16.4s, 0\n"
+			"movi v17.4s, 0\n"
+			"movi v18.4s, 0\n"
+			"movi v19.4s, 0\n"
+			"movi v8.4s, 0\n"
+			"movi v9.4s, 0\n"
+			"movi v10.4s, 0\n"
+			"movi v11.4s, 0\n"
+		"1:\n"
+			"scvtf v12.4s, v16.4s, 4\n"
+			"ldr d0, [%[p], 0]\n"
+			"scvtf v13.4s, v17.4s, 4\n"
+			"ldr x9, [%[p], 8]\n"
+			"scvtf v14.4s, v18.4s, 4\n"
+			"ldr d1, [%[p], 16]\n"
+			"scvtf v15.4s, v19.4s, 4\n"
+			"ldr x10, [%[p], 24]\n"
+			"ins v0.d[1], x9\n"
+			"ldr d2, [%[p], 32]\n"
+			"movi v16.4s, 0\n"
+			"ldr x11, [%[p], 40]\n"
+			"ins v1.d[1], x10\n"
+			"ldr d3, [%[p], 48]\n"
+			"movi v17.4s, 0\n"
+			"ldr x12, [%[p], 56]\n"
+			"add %[p], %[p], 64\n"
+			"ins v2.d[1], x11\n"
+			"ldr d20, [%[a0], 0]\n"
+			"movi v18.4s, 0\n"
+			"ldr x13, [%[a0], 8]\n"
+			"ins v3.d[1], x12\n"
+			"ldr d21, [%[a1], 0]\n"
+			"movi v19.4s, 0\n"
+			"ldr x14, [%[a1], 8]\n"
+			"ins v20.d[1], x13\n"
+			"ldr d22, [%[a2], 0]\n"
+			"fmul v12.4s, v8.4s, v12.4s\n"
+			"ldr x9, [%[a2], 8]\n"
+			"ins v21.d[1], x14\n"
+			"ldr d23, [%[a3], 0]\n"
+			"fmul v13.4s, v9.4s, v13.4s\n"
+			"ldr x10, [%[a3], 8]\n"
+			"ins v22.d[1], x9\n"
+			"fmul v14.4s, v10.4s, v14.4s\n"
+			"ins v23.d[1], x10\n"
+			"fmul v15.4s, v11.4s, v15.4s\n"
+			"fadd %[s0].4s, %[s0].4s, v12.4s\n"
+			"fadd %[s1].4s, %[s1].4s, v13.4s\n"
+			"fadd %[s2].4s, %[s2].4s, v14.4s\n"
+			"fadd %[s3].4s, %[s3].4s, v15.4s\n"
+			"shl v4.16b, v0.16b, 4\n"
+			"ldr d28, [%[a0], 16]\n"
+			"shl v5.16b, v1.16b, 4\n"
+			"ldr x9, [%[a0], 24]\n"
+			"add %[a0], %[a0], 32\n"
+			"sdot v16.4s, v4.16b, v20.4b[0]\n"
+			"ldr d29, [%[a1], 16]\n"
+			"sdot v17.4s, v4.16b, v21.4b[0]\n"
+			"ldr x10, [%[a1], 24]\n"
+			"add %[a1], %[a1], 32\n"
+			"ins v28.d[1], x9\n"
+			"ldr d30, [%[a2], 16]\n"
+			"sdot v18.4s, v4.16b, v22.4b[0]\n"
+			"ldr x11, [%[a2], 24]\n"
+			"add %[a2], %[a2], 32\n"
+			"ins v29.d[1], x10\n"
+			"ldr d31, [%[a3], 16]\n"
+			"sdot v19.4s, v4.16b, v23.4b[0]\n"
+			"ldr x12, [%[a3], 24]\n"
+			"add %[a3], %[a3], 32\n"
+			"ins v30.d[1], x11\n"
+			"shl v4.16b, v2.16b, 4\n"
+			"ins v31.d[1], x12\n"
+			"sdot v16.4s, v5.16b, v20.4b[1]\n"
+			"sdot v17.4s, v5.16b, v21.4b[1]\n"
+			"sdot v18.4s, v5.16b, v22.4b[1]\n"
+			"sdot v19.4s, v5.16b, v23.4b[1]\n"
+			"shl v5.16b, v3.16b, 4\n"
+			"sdot v16.4s, v4.16b, v20.4b[2]\n"
+			"sdot v17.4s, v4.16b, v21.4b[2]\n"
+			"sdot v18.4s, v4.16b, v22.4b[2]\n"
+			"sdot v19.4s, v4.16b, v23.4b[2]\n"
+			"sdot v16.4s, v5.16b, v20.4b[3]\n"
+			"sdot v17.4s, v5.16b, v21.4b[3]\n"
+			"sdot v18.4s, v5.16b, v22.4b[3]\n"
+			"sdot v19.4s, v5.16b, v23.4b[3]\n"
+			"and v0.16b, v0.16b, %[hi].16b\n"
+			"ldr d20, [x15], 8\n"
+			"and v1.16b, v1.16b, %[hi].16b\n"
+			"ldr s8, [%[d0]], 4\n"
+			"sdot v16.4s, v0.16b, v28.4b[0]\n"
+			"ldr s9, [%[d1]], 4\n"
+			"sdot v17.4s, v0.16b, v29.4b[0]\n"
+			"ldr s10, [%[d2]], 4\n"
+			"sdot v18.4s, v0.16b, v30.4b[0]\n"
+			"fcvtl v20.4s, v20.4h\n"
+			"ldr s11, [%[d3]], 4\n"
+			"sdot v19.4s, v0.16b, v31.4b[0]\n"
+			"and v2.16b, v2.16b, %[hi].16b\n"
+			"sdot v16.4s, v1.16b, v28.4b[1]\n"
+			"sdot v17.4s, v1.16b, v29.4b[1]\n"
+			"sdot v18.4s, v1.16b, v30.4b[1]\n"
+			"sdot v19.4s, v1.16b, v31.4b[1]\n"
+			"and v3.16b, v3.16b, %[hi].16b\n"
+			"sdot v16.4s, v2.16b, v28.4b[2]\n"
+			"sdot v17.4s, v2.16b, v29.4b[2]\n"
+			"sdot v18.4s, v2.16b, v30.4b[2]\n"
+			"fmul v8.4s, v20.4s, v8.s[0]\n"
+			"subs %[m], %[m], 1\n"
+			"sdot v19.4s, v2.16b, v31.4b[2]\n"
+			"fmul v9.4s, v20.4s, v9.s[0]\n"
+			"sdot v16.4s, v3.16b, v28.4b[3]\n"
+			"fmul v10.4s, v20.4s, v10.s[0]\n"
+			"sdot v17.4s, v3.16b, v29.4b[3]\n"
+			"fmul v11.4s, v20.4s, v11.s[0]\n"
+			"sdot v18.4s, v3.16b, v30.4b[3]\n"
+			"sdot v19.4s, v3.16b, v31.4b[3]\n"
+			"b.ne 1b\n"
+			"scvtf v12.4s, v16.4s, 4\n"
+			"scvtf v13.4s, v17.4s, 4\n"
+			"scvtf v14.4s, v18.4s, 4\n"
+			"scvtf v15.4s, v19.4s, 4\n"
+			"fmul v12.4s, v8.4s, v12.4s\n"
+			"fmul v13.4s, v9.4s, v13.4s\n"
+			"fmul v14.4s, v10.4s, v14.4s\n"
+			"fmul v15.4s, v11.4s, v15.4s\n"
+			"fadd %[s0].4s, %[s0].4s, v12.4s\n"
+			"fadd %[s1].4s, %[s1].4s, v13.4s\n"
+			"fadd %[s2].4s, %[s2].4s, v14.4s\n"
+			"fadd %[s3].4s, %[s3].4s, v15.4s\n"
+			: [p] "+r"(p), [m] "+r"(m), [a0] "+r"(a0),
+			  [a1] "+r"(a1), [a2] "+r"(a2), [a3] "+r"(a3),
+			  [d0] "+r"(d0), [d1] "+r"(d1), [d2] "+r"(d2), [d3] "+r"(d3),
+			  [s0] "+w"(s0), [s1] "+w"(s1), [s2] "+w"(s2), [s3] "+w"(s3)
+			: [hi] "w"(hi)
+			: "cc", "memory", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+			  "v0", "v1", "v2", "v3", "v4", "v5", "v8", "v9", "v10", "v11",
+			  "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21",
+			  "v22", "v23", "v28", "v29", "v30", "v31");
+	}
+	vst1q_f32(y[0], s0); vst1q_f32(y[1], s1);
+	vst1q_f32(y[2], s2); vst1q_f32(y[3], s3);
+}
+
+/* 128 bytes of weights a block; the block before's float step runs under this one's loads */
+A55_FN static void a55_4_q8_0(const uint8_t *p, uint64_t nb,
+			      const struct charsiu_act *a, float *const *y)
+{
+	float32x4_t s0 = vdupq_n_f32(0.0f), s1 = s0, s2 = s0, s3 = s0;
+	const int8_t *a0 = a[0].q, *a1 = a[1].q, *a2 = a[2].q, *a3 = a[3].q;
+	const float *d0 = a[0].d, *d1 = a[1].d, *d2 = a[2].d, *d3 = a[3].d;
+
+	while (nb) {
+		uint64_t m = nb < 8 ? nb : 8;
+
+		/* x15 walks the eight blocks' scales */
+		p += 64;
+		nb -= m;
+		__asm__ volatile(
+			"sub x15, %[p], 64\n"
+			"movi v16.4s, 0\n"
+			"movi v17.4s, 0\n"
+			"movi v18.4s, 0\n"
+			"movi v19.4s, 0\n"
+			"movi v8.4s, 0\n"
+			"movi v9.4s, 0\n"
+			"movi v10.4s, 0\n"
+			"movi v11.4s, 0\n"
+		"1:\n"
+			"scvtf v12.4s, v16.4s\n"
+			"ldr d0, [%[p], 0]\n"
+			"scvtf v13.4s, v17.4s\n"
+			"ldr x9, [%[p], 8]\n"
+			"scvtf v14.4s, v18.4s\n"
+			"ldr d1, [%[p], 16]\n"
+			"scvtf v15.4s, v19.4s\n"
+			"ldr x10, [%[p], 24]\n"
+			"ins v0.d[1], x9\n"
+			"ldr d2, [%[p], 32]\n"
+			"movi v16.4s, 0\n"
+			"ldr x11, [%[p], 40]\n"
+			"ins v1.d[1], x10\n"
+			"ldr d3, [%[p], 48]\n"
+			"movi v17.4s, 0\n"
+			"ldr x12, [%[p], 56]\n"
+			"ins v2.d[1], x11\n"
+			"ldr d20, [%[a0], 0]\n"
+			"movi v18.4s, 0\n"
+			"ldr x13, [%[a0], 8]\n"
+			"ins v3.d[1], x12\n"
+			"ldr d21, [%[a1], 0]\n"
+			"movi v19.4s, 0\n"
+			"ldr x14, [%[a1], 8]\n"
+			"ins v20.d[1], x13\n"
+			"ldr d22, [%[a2], 0]\n"
+			"fmul v12.4s, v8.4s, v12.4s\n"
+			"ldr x9, [%[a2], 8]\n"
+			"ins v21.d[1], x14\n"
+			"ldr d23, [%[a3], 0]\n"
+			"fmul v13.4s, v9.4s, v13.4s\n"
+			"ldr x10, [%[a3], 8]\n"
+			"ins v22.d[1], x9\n"
+			"fmul v14.4s, v10.4s, v14.4s\n"
+			"ins v23.d[1], x10\n"
+			"fmul v15.4s, v11.4s, v15.4s\n"
+			"fadd %[s0].4s, %[s0].4s, v12.4s\n"
+			"fadd %[s1].4s, %[s1].4s, v13.4s\n"
+			"fadd %[s2].4s, %[s2].4s, v14.4s\n"
+			"fadd %[s3].4s, %[s3].4s, v15.4s\n"
+			"sdot v16.4s, v0.16b, v20.4b[0]\n"
+			"ldr d28, [%[a0], 16]\n"
+			"sdot v17.4s, v0.16b, v21.4b[0]\n"
+			"ldr x9, [%[a0], 24]\n"
+			"add %[a0], %[a0], 32\n"
+			"sdot v18.4s, v0.16b, v22.4b[0]\n"
+			"ldr d29, [%[a1], 16]\n"
+			"sdot v19.4s, v0.16b, v23.4b[0]\n"
+			"ldr x10, [%[a1], 24]\n"
+			"add %[a1], %[a1], 32\n"
+			"ins v28.d[1], x9\n"
+			"ldr d30, [%[a2], 16]\n"
+			"sdot v16.4s, v1.16b, v20.4b[1]\n"
+			"ldr x11, [%[a2], 24]\n"
+			"add %[a2], %[a2], 32\n"
+			"ins v29.d[1], x10\n"
+			"ldr d31, [%[a3], 16]\n"
+			"sdot v17.4s, v1.16b, v21.4b[1]\n"
+			"ldr x12, [%[a3], 24]\n"
+			"add %[a3], %[a3], 32\n"
+			"ins v30.d[1], x11\n"
+			"ldr d4, [%[p], 64]\n"
+			"sdot v18.4s, v1.16b, v22.4b[1]\n"
+			"ldr x13, [%[p], 72]\n"
+			"ins v31.d[1], x12\n"
+			"ldr d5, [%[p], 80]\n"
+			"sdot v19.4s, v1.16b, v23.4b[1]\n"
+			"ldr x14, [%[p], 88]\n"
+			"ins v4.d[1], x13\n"
+			"ldr d6, [%[p], 96]\n"
+			"sdot v16.4s, v2.16b, v20.4b[2]\n"
+			"ldr x9, [%[p], 104]\n"
+			"ins v5.d[1], x14\n"
+			"ldr d7, [%[p], 112]\n"
+			"sdot v17.4s, v2.16b, v21.4b[2]\n"
+			"ldr x10, [%[p], 120]\n"
+			"add %[p], %[p], 128\n"
+			"ins v6.d[1], x9\n"
+			"sdot v18.4s, v2.16b, v22.4b[2]\n"
+			"ins v7.d[1], x10\n"
+			"sdot v19.4s, v2.16b, v23.4b[2]\n"
+			"sdot v16.4s, v3.16b, v20.4b[3]\n"
+			"sdot v17.4s, v3.16b, v21.4b[3]\n"
+			"sdot v18.4s, v3.16b, v22.4b[3]\n"
+			"sdot v19.4s, v3.16b, v23.4b[3]\n"
+			"sdot v16.4s, v4.16b, v28.4b[0]\n"
+			"ldr d20, [x15], 8\n"
+			"sdot v17.4s, v4.16b, v29.4b[0]\n"
+			"ldr s8, [%[d0]], 4\n"
+			"sdot v18.4s, v4.16b, v30.4b[0]\n"
+			"ldr s9, [%[d1]], 4\n"
+			"sdot v19.4s, v4.16b, v31.4b[0]\n"
+			"ldr s10, [%[d2]], 4\n"
+			"sdot v16.4s, v5.16b, v28.4b[1]\n"
+			"fcvtl v20.4s, v20.4h\n"
+			"ldr s11, [%[d3]], 4\n"
+			"sdot v17.4s, v5.16b, v29.4b[1]\n"
+			"sdot v18.4s, v5.16b, v30.4b[1]\n"
+			"sdot v19.4s, v5.16b, v31.4b[1]\n"
+			"sdot v16.4s, v6.16b, v28.4b[2]\n"
+			"sdot v17.4s, v6.16b, v29.4b[2]\n"
+			"sdot v18.4s, v6.16b, v30.4b[2]\n"
+			"fmul v8.4s, v20.4s, v8.s[0]\n"
+			"subs %[m], %[m], 1\n"
+			"sdot v19.4s, v6.16b, v31.4b[2]\n"
+			"fmul v9.4s, v20.4s, v9.s[0]\n"
+			"sdot v16.4s, v7.16b, v28.4b[3]\n"
+			"fmul v10.4s, v20.4s, v10.s[0]\n"
+			"sdot v17.4s, v7.16b, v29.4b[3]\n"
+			"fmul v11.4s, v20.4s, v11.s[0]\n"
+			"sdot v18.4s, v7.16b, v30.4b[3]\n"
+			"sdot v19.4s, v7.16b, v31.4b[3]\n"
+			"b.ne 1b\n"
+			"scvtf v12.4s, v16.4s\n"
+			"scvtf v13.4s, v17.4s\n"
+			"scvtf v14.4s, v18.4s\n"
+			"scvtf v15.4s, v19.4s\n"
+			"fmul v12.4s, v8.4s, v12.4s\n"
+			"fmul v13.4s, v9.4s, v13.4s\n"
+			"fmul v14.4s, v10.4s, v14.4s\n"
+			"fmul v15.4s, v11.4s, v15.4s\n"
+			"fadd %[s0].4s, %[s0].4s, v12.4s\n"
+			"fadd %[s1].4s, %[s1].4s, v13.4s\n"
+			"fadd %[s2].4s, %[s2].4s, v14.4s\n"
+			"fadd %[s3].4s, %[s3].4s, v15.4s\n"
+			: [p] "+r"(p), [m] "+r"(m), [a0] "+r"(a0),
+			  [a1] "+r"(a1), [a2] "+r"(a2), [a3] "+r"(a3),
+			  [d0] "+r"(d0), [d1] "+r"(d1), [d2] "+r"(d2), [d3] "+r"(d3),
+			  [s0] "+w"(s0), [s1] "+w"(s1), [s2] "+w"(s2), [s3] "+w"(s3)
+			:
+			: "cc", "memory", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+			  "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11",
+			  "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21",
+			  "v22", "v23", "v28", "v29", "v30", "v31");
+	}
+	vst1q_f32(y[0], s0); vst1q_f32(y[1], s1);
+	vst1q_f32(y[2], s2); vst1q_f32(y[3], s3);
+}
+
 A55_FN static void a55_q8_0(const uint8_t *p, uint64_t nb,
 			    const struct charsiu_act *a, size_t ahead, float *y)
 {
@@ -1038,6 +1374,13 @@ void cpukern_rows(const struct cpukern *k, const struct charsiu_act *a,
 DOT_FN static void four_dot(const struct cpukern *k, const struct charsiu_act *a,
 			    const uint8_t *p, float *const *y)
 {
+	if (in_order()) {
+		if (k->type == Q4_0)
+			a55_4_q4_0(p, k->nc / 32, a, y);
+		else
+			a55_4_q8_0(p, k->nc / 32, a, y);
+		return;
+	}
 	if (k->type == Q4_0)
 		dot4_q4_0(p, k->nc / 32, a, 0, y);
 	else

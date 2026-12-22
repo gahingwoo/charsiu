@@ -34,6 +34,7 @@ for v in dot v8; do
 done
 for t in q4_0 q8_0 q6_K; do for mb in 0.1 400; do
 	taskset -c 1 "$O/cpukern_bench_ggml.dot" 1024 $mb 9 $t
+	[ $mb = 400 ] || CHARSIU_CPU_INORDER=1 taskset -c 1 "$O/cpukern_bench_ggml.dot" 1024 $mb 9 $t
 	CHARSIU_CPU_SDOT=0 taskset -c 1 "$O/cpukern_bench_ggml.v8" 1024 $mb 9 $t
 done; done
 
