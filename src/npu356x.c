@@ -29,8 +29,8 @@
  * turns the backend off for the process and the caller takes the CPU path.
  *
  *   CHARSIU_NPU356X=0     off
- *   CHARSIU_NPU356X_MIN   the fewest rows a call takes (default I8_MIN_ROWS in
- *                         int8, 8 in fp16); a shorter chunk is the CPU's
+ *   CHARSIU_NPU356X_MIN   the fewest rows a call takes (default i8_min_rows
+ *                         in int8, 8 in fp16); a shorter chunk is the CPU's
  *
  * THE int8 ARM (the default; CHARSIU_NPU356X_INT8=0 is fp16, with k, v and up
  * on the CPU, and CHARSIU_NPU356X_PIPE=0 implies it): w8a8 with an fp16 output (rk3588_mm
@@ -180,11 +180,17 @@ static int pipe_matmul(struct npu356x *r, const struct gguf_tensor *w,
 
 /*
  * The rows from which int8 beats the four A55 with their repacked weights.
- * Packing costs the same for any number of rows, so there is one: on a
- * TaishanPi 1M Qwen3-0.6B takes about 0.74 s + 16 ms a token in int8 and
- * 56 ms a token on the CPU at 28 tokens (Q4_0), which meet near 19.
+ * Packing costs the same for any number of rows, so there is one, and it is
+ * later for a Q4_0 tensor, which the CPU reads at half the bytes. TaishanPi 1M,
+ * Qwen3-0.6B, seconds of prompt, the CPU against int8:
+ *            28 tokens       46          82          127
+ *   Q4_0  1.12   1.12   1.66  1.44   2.61  1.97   3.93  2.78
+ *   Q8_0  1.64   1.16                             4.86  2.86
  */
-#define I8_MIN_ROWS 24u
+static unsigned i8_min_rows(const struct gguf_tensor *w)
+{
+	return w->type == GGML_Q4_0 ? 36 : 24;
+}
 #define I8_NTILE 128u   /* int8 channels a task: the fp16 tile's weight bytes */
 
 static double now_ms(void)
@@ -247,8 +253,8 @@ struct npu356x *npu356x_open(void)
 	e = getenv("CHARSIU_NPU356X_I8_SHIFT");
 	if (e && *e && atoi(e) >= 0 && atoi(e) <= 15)
 		r->i8_shift = atoi(e);
-	if (!r->min_rows)
-		r->min_rows = r->i8 ? I8_MIN_ROWS : 8;
+	if (!r->min_rows && !r->i8)
+		r->min_rows = 8;
 	/* fp16 keeps what was measured with it: k, v and up on the CPU */
 	r->kvup = charsiu_env_flag("CHARSIU_NPU356X_KVUP", r->i8);
 	if (pipe && pipe_open(r)) {
@@ -2029,7 +2035,7 @@ static int matmul_any(struct npu356x *r, const struct gguf_tensor *w,
 	if (!same)
 		r->in_x = NULL;
 	r->nbad = 0;
-	if (r->dead || m < r->min_rows || w->n_dims < 2)
+	if (r->dead || w->n_dims < 2 || m < (r->min_rows ? r->min_rows : i8_min_rows(w)))
 		return -1;
 	if (w->type != GGML_Q8_0 && w->type != GGML_Q4_0 && w->type != GGML_F16)
 		return -1;
