@@ -67,6 +67,7 @@ int main(int argc, char **argv)
 		fprintf(stderr, "cannot open %s\n", argv[1]);
 		return 2;
 	}
+	charsiu_threads_start(0);   /* the pipeline packs on the pool */
 	r = npu356x_open();
 	if (!r) {
 		fprintf(stderr, "no RK356x NPU\n");

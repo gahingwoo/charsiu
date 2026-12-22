@@ -29,6 +29,29 @@
 static uint32_t xs = 0x6a09e667u;
 static uint32_t rnd(void) { xs ^= xs << 13; xs ^= xs >> 17; xs ^= xs << 5; return xs; }
 
+/* the same matrix as an F16 tensor, which has no block path */
+static struct gguf_tensor as_f16(const struct gguf_tensor *w)
+{
+	struct gguf_tensor t = *w;
+	size_t k = w->ne[0], n = w->ne[1];
+	uint16_t *d = malloc(k * n * 2);
+	float *row = malloc(k * 4);
+
+	for (size_t o = 0; o < n; o++) {
+		gguf_row_f32(w, o, row);
+		for (size_t c = 0; c < k; c++) {
+			__fp16 h = (__fp16)row[c];
+
+			memcpy(&d[o * k + c], &h, 2);
+		}
+	}
+	free(row);
+	t.type = GGML_F16;
+	t.data = d;
+	t.nbytes = k * n * 2;
+	return t;
+}
+
 static struct gguf_tensor q8(unsigned k, unsigned n)
 {
 	struct gguf_tensor t = { .n_dims = 2, .ne = { k, n, 1, 1 }, .type = GGML_Q8_0 };
@@ -40,7 +63,9 @@ static struct gguf_tensor q8(unsigned k, unsigned n)
 
 		memcpy(d + b * 34, &s, 2);
 		for (unsigned i = 0; i < 32; i++)
-			d[b * 34 + 2 + i] = (uint8_t)(rnd() % 255 - 127);
+			d[b * 34 + 2 + i] = (uint8_t)(rnd() % 256 - 128);
+		if (b % 97 == 5)                 /* a block of zeros */
+			memset(d + b * 34 + 2, 0, 32);
 	}
 	t.data = d;
 	t.nbytes = blocks * 34;
@@ -116,6 +141,13 @@ int main(void)
 		if (i8 && k == 32)
 			continue;
 		struct gguf_tensor w[2] = { q8(k, sh[q].n), q8(k, sh[q].n2) };
+
+		if (q % 2) {                     /* the second matrix as F16 */
+			struct gguf_tensor f = as_f16(&w[1]);
+
+			free((void *)w[1].data);
+			w[1] = f;
+		}
 		float *X[6], *Y[6][2];
 
 		{       /* the reference, and the reference's reference */
