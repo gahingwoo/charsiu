@@ -17,6 +17,10 @@
 #   NPU=1        adds the NPU arm (the prompt, and decode where the NPU does it)
 #   KERN=0       leaves out the kernels alone      E2E=0 leaves out the models
 #   PRFM="0 256" sweeps CHARSIU_CPU_PRFM in the kernels
+#                Never run it back to back on a board without a fan: a
+#                TaishanPi 1M (RK3566) reached 92 C and reset that way. HOT
+#                (default 78000 on the RK356x, 85000 on the others) stops the
+#                whole kit; on the RK356x COOL defaults to 52000 and N to 40.
 #   SHORT=1      leaves out the 127-token prompt
 #   N=128        tokens to decode               COOL=52000 waits before every arm
 #                until the board is under that many millidegrees, so that a
@@ -36,7 +40,21 @@ case $C in
 *) echo "not one of the three boards: $C"; exit 2 ;;
 esac
 REPS=${REPS:-3}; P=$(head -c 540 long.txt)
-N=${N:-128}
+if [ $B = rk356x ]; then COOL=${COOL:-52000}; N=${N:-40}; HOT=${HOT:-78000}; fi
+N=${N:-128}; HOT=${HOT:-85000}
+# run a command, and stop it and the kit if the board gets to HOT
+watch() {
+	"$@" & w=$!
+	while kill -0 $w 2>/dev/null; do
+		if [ "$(cat /sys/class/thermal/thermal_zone0/temp)" -ge "$HOT" ]; then
+			kill $w; sleep 1; kill -9 $w 2>/dev/null
+			echo "STOPPED: the board reached $HOT mC" >&3; echo hot > hot; break
+		fi
+		sleep 0.5
+	done
+	wait $w 2>/dev/null
+}
+rm -f hot; exec 3>&1
 F=/sys/devices/system/cpu/cpu$ONE/cpufreq
 tis() { cat $F/stats/time_in_state 2>/dev/null > $1; }
 cool() {
@@ -60,20 +78,24 @@ free -m | sed -n 2p
 ch() { # label binary model args, environment in E
 	l=$1; b=$2; m=$3; shift 3; cool
 	# shellcheck disable=SC2086
-	env $E taskset -c $CPUS ./$b $m -t 4 --spec 0 --ignore-eos -n $N "$@" > out.txt 2> err.txt
+	watch env $E taskset -c $CPUS ./$b $m -t 4 --spec 0 --ignore-eos -n $N "$@" > out.txt 2> err.txt
+	[ ! -f hot ] || exit 3
 	echo "$l $(basename $m .gguf) | $(cat err.txt out.txt | grep -E 'prompt [0-9]+ tok in' | tail -1) | text $(sed '/tok\/s/d' out.txt | sha256sum | cut -c1-12) | $(en)"
 }
 lb1() { # label binary model args
 	l=$1; b=$2; m=$3; shift 3; cool
-	x=$(taskset -c $CPUS ./$b -m $m -t 4 -r 1 "$@" 2>/dev/null | grep -E 'pp[0-9]|tg[0-9]' | awk -F'|' '{print $(NF-2), $(NF-1)}')
+	watch taskset -c $CPUS ./$b -m $m -t 4 -r 1 "$@" 2>/dev/null > o1.txt
+	x=$(cat o1.txt | grep -E 'pp[0-9]|tg[0-9]' | awk -F'|' '{print $(NF-2), $(NF-1)}')
+	[ ! -f hot ] || exit 3
 	echo "$l $(basename $m .gguf) | $x tok/s | $(en)"
 }
 
 if [ "${KERN:-1}" = 1 ]; then
-	./cpukern_exact || echo "THE KERNELS ARE NOT EXACT HERE"
+	watch ./cpukern_exact || echo "THE KERNELS ARE NOT EXACT HERE"
 	for t in 1 4; do echo "$(CHARSIU_THREADS=$t CHARSIU_SECONDS=4 taskset -c $CPUS ./charsiu_membw 2>&1 | tail -1)"; done
 	for d in ${PRFM:-0}; do for t in q4_0 q8_0 q6_K; do for mb in 0.02 0.2 64; do
-		echo "prfm $d"; CHARSIU_CPU_PRFM=$d taskset -c $ONE ./cpukern_bench 1024 $mb 5 $t
+		cool; echo "prfm $d"; watch env CHARSIU_CPU_PRFM=$d taskset -c $ONE ./cpukern_bench 1024 $mb 5 $t
+		[ ! -f hot ] || exit 3
 	done; done; done
 	echo "# after the kernels $(st)"
 fi
