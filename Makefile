@@ -1109,6 +1109,11 @@ $(BUILD)/pool_bench.aarch64: tools/pool_bench.c src/vision.c src/image.c $(LLM) 
 $(BUILD)/npu356x_host: tests/npu356x_host.c src/npu356x_sim.c $(LLM) | $(BUILD)
 	$(CC) $(CFLAGS) -DCHARSIU_RK356X_SIM -o $@ $^ -lm -lpthread
 
+# The same end to end, run by hand: CHARSIU_SOC=rk356x CHARSIU_NPU=1. Its int8
+# arithmetic is the board's; its fp16 sums are fp32 rounded once.
+$(BUILD)/charsiu_ppl_r356sim: tools/charsiu_ppl.c src/npu356x_sim.c $(LLM) | $(BUILD)
+	$(CC) $(CFLAGS) -DCHARSIU_RK356X_SIM -o $@ $^ -lm -lpthread
+
 # The RK356x prompt backend against the CPU, one tensor at a time, on the
 # board (tools/npu356x_check.c).
 $(BUILD)/npu356x_check.aarch64: tools/npu356x_check.c $(LLM) | $(BUILD)
