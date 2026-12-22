@@ -1806,12 +1806,14 @@ void cpukern_decode_here(int on)
 /*
  * With g_here a prompt was already answered to by the NPU and decode is all
  * the CPU will do: q4_0 is repacked over the first eight tokens (18 pay for
- * it on an A55) and q8_0 after 128 (184).
+ * it on an A55) and q8_0 after 128 (184). Two and not one: the prompt's own
+ * last row goes through the head here, and repacking that made the first token
+ * later.
  */
 static unsigned pay_tokens(uint32_t type)
 {
 	if (g_here)
-		return type == Q8_0 ? 128 : 1;
+		return type == Q8_0 ? 128 : 2;
 	return type == Q8_0 ? 256 : 32;
 }
 
