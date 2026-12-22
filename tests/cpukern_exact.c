@@ -107,7 +107,10 @@ static float ref_row(uint32_t type, const uint8_t *row, const struct charsiu_act
 	return s;
 }
 
-/* mode 0 random, 1 every code at its lowest, 2 at its highest */
+/*
+ * mode 0 random, 1 every code at its lowest, 2 at its highest, 3 random codes
+ * under one scale (a scale of 2^15 beside one of 2^-14 hides a code's change)
+ */
 static uint8_t *weights(uint32_t type, uint64_t rows, uint64_t k, int mode)
 {
 	unsigned bs = block(type), dof = type == Q6_K ? 208 : 0;
@@ -115,12 +118,14 @@ static uint8_t *weights(uint32_t type, uint64_t rows, uint64_t k, int mode)
 	uint8_t *w = malloc(nb * bs);
 
 	for (uint64_t i = 0; i < nb; i++) {
-		uint16_t d = rnd_half();
+		uint16_t d = mode == 3 ? 0x3c00 : rnd_half();
 
 		for (unsigned j = 0; j < bs; j++)
-			w[i * bs + j] = mode == 0 ? (uint8_t)rnd() :
+			w[i * bs + j] = mode == 0 || mode == 3 ? (uint8_t)rnd() :
 				mode == 1 ? (type == Q8_0 ? 0x80 : 0) :
 				(type == Q8_0 ? 0x7f : 0xff);
+		if (type == Q6_K && mode == 3)
+			memset(w + i * bs + 192, 1, 16);
 		memcpy(w + i * bs + dof, &d, 2);
 	}
 	return w;
@@ -153,7 +158,7 @@ static int check(enum cpukern_layout lay, uint32_t type, uint64_t rows, uint64_t
 	t.nbytes = rows * rs;
 	t.data = weights(type, rows, k, mode);
 	for (uint64_t i = 0; i < k; i++)
-		x[i] = mode ? (rnd() & 1 || mode == 2 ? 3.0f : -3.0f) :
+		x[i] = mode == 1 || mode == 2 ? (rnd() & 1 || mode == 2 ? 3.0f : -3.0f) :
 			((float)(rnd() % 20001) - 10000.0f) / 997.0f *
 			(rnd() % 97 == 0 ? 50.0f : 1.0f);
 	charsiu_act_alloc(&a, (int)k);
@@ -232,7 +237,7 @@ int main(void)
 				here += check(lay, ty[t], 6, ks[i], 1, 0);
 				here += check(lay, ty[t], 6, ks[i], 2, 0);
 			}
-			if (!check(lay, ty[t], 8, 256, 0, 1)) {
+			if (!check(lay, ty[t], 8, 256, 3, 1)) {
 				printf("  a flipped bit in type %u was not seen\n", ty[t]);
 				here++;
 			}

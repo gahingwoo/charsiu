@@ -154,6 +154,13 @@ struct charsiu_act {
 	float *d;            /* nb scales */
 	float *bs;           /* nb block sums of f, for the types with an offset */
 	int quantised;
+	/*
+	 * Set by the owner when no tensor of the model has an offset (q4_1):
+	 * bs is then not filled. 32 dependent adds a block, kept in the
+	 * scalar order for q4_1's bits, are the dearest part of the block on
+	 * an A55. 0, the default, fills it.
+	 */
+	int nosum;
 
 	/*
 	 * The SAME vector under ONE scale, which is the shape the NPU takes:

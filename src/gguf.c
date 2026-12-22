@@ -1446,7 +1446,7 @@ void charsiu_act_blocks(struct charsiu_act *a)
 			d = amax / 127.0f;
 			id = d != 0.0f ? 1.0f / d : 0.0f;
 			if (act_codes(x + base, 32, id, a->q + base)) {
-				for (int j = 0; j < 32; j++)
+				for (int j = 0; j < 32 && !a->nosum; j++)
 					sum += x[base + j];
 				a->d[i] = d;
 				a->bs[i] = sum;

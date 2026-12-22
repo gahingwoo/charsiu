@@ -3480,6 +3480,61 @@ static void rk3576_stage_all(struct llama_state *s)
 	charsiu_mem_report("after staging");
 }
 
+/*
+ * q, k and v, or gate and up, as ONE pool job when all of them decode on the
+ * CPU from repacked weights: they multiply the same activation, and a job
+ * each is a fan out, a fan in and a tail each. The rows of the tensors laid
+ * end to end; every row is computed as it would be alone, so the bits are
+ * the same. CHARSIU_CPU_GROUP=0 is a job a tensor.
+ */
+struct ck_group {
+	const struct cpukern *k[3];
+	float *y[3];
+	uint64_t at[4];
+	const struct charsiu_act *a;
+	unsigned n;
+};
+
+static void ck_group_rows(void *ctx, uint64_t r0, uint64_t n)
+{
+	const struct ck_group *g = ctx;
+
+	for (unsigned i = 0; i < g->n; i++) {
+		uint64_t lo = r0 > g->at[i] ? r0 : g->at[i];
+		uint64_t hi = r0 + n < g->at[i + 1] ? r0 + n : g->at[i + 1];
+
+		if (lo < hi)
+			cpukern_rows(g->k[i], g->a, g->y[i], lo - g->at[i], hi - lo);
+	}
+}
+
+static int matvec_cpu_group(struct llama_state *s, const struct gguf_tensor **w,
+			    float **y, unsigned n)
+{
+	static int on = -1;
+	struct ck_group g;
+
+	if (on < 0)
+		on = charsiu_env_flag("CHARSIU_CPU_GROUP", 1);
+	/* matvec_again's test for the NPU's number format, the other way up */
+	if (!on || g_pool.n <= 1 ||
+	    (npu_mode() && s->act.npu_ok && !r88_decode_cpu(s)))
+		return -1;
+	g.at[0] = 0;
+	for (unsigned i = 0; i < n; i++) {
+		g.k[i] = cpukern_get(w[i]);
+		if (!g.k[i])
+			return -1;
+		g.y[i] = y[i];
+		g.at[i + 1] = g.at[i] + w[i]->ne[1];
+	}
+	g.a = &s->act;
+	g.n = n;
+	act_blocks_timed(&s->act);
+	pool_run(ck_group_rows, &g, g.at[n], CPUKERN_ROWS);
+	return 0;
+}
+
 static void matvec_pair(struct llama_state *s, const float *x,
 			const struct gguf_tensor *wa, float *ya,
 			const struct gguf_tensor *wb, float *yb,
@@ -3569,6 +3624,8 @@ static void matvec_pair(struct llama_state *s, const float *x,
 		}
 	}
 
+	if (!matvec_cpu_group(s, w, y, n))
+		return;
 	for (i = 0; i < n; i++)
 		matvec_again(s, w[i], y[i]);
 }
@@ -6258,6 +6315,11 @@ struct llama_state *llama_state_new(const struct llama_model *m, int n_ctx)
 			llama_state_free(s);
 			return NULL;
 		}
+		/* only q4_1 (ggml type 3) reads the activation's block sums */
+		s->act.nosum = 1;
+		for (uint64_t i = 0; i < m->gguf.n_tensors; i++)
+			if (m->gguf.t[i].type == 3)
+				s->act.nosum = 0;
 	}
 
 	/* nine per layer plus the output head */
