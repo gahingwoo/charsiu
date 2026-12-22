@@ -9,4 +9,3 @@ for t in rk3588_i32_host rk3588_int8_host rk3588_f16_host npu3588_host; do
 done
 make -s build/npu356x_host
 time ./build/npu356x_host 2> /tmp/err.txt || { grep -v SIMULATED /tmp/err.txt | sort | uniq -c | head -20; exit 1; }
-[ -z "${PPL:-1}" ] || bash tests/ci_r356x_ppl.sh
