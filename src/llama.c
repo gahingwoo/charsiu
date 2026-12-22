@@ -6382,7 +6382,7 @@ void llama_state_free(struct llama_state *s)
 				char sp[256];
 				FILE *sf;
 
-				for (uint64_t j = 0; j < 3 * t->k; j++)
+				for (uint64_t j = 0; j < 4 * t->k; j++)
 					t->asq[j] /= (double)t->acalls;
 				snprintf(sp, sizeof(sp), "%s.sq",
 					 getenv("CHARSIU_CALIB"));
@@ -6395,7 +6395,8 @@ void llama_state_free(struct llama_state *s)
 					fclose(sf);
 				}
 				/* <file>.sq.ae: the mean squared error of an
-				 * int8 activation (npuquant.c, act8_read) */
+				 * int8 activation, plain and then with the
+				 * outlier split (npuquant.c, act8_read) */
 				snprintf(sp, sizeof(sp), "%s.sq.ae",
 					 getenv("CHARSIU_CALIB"));
 				sf = fopen(sp, wrote > 1 ? "ab" : "wb");
@@ -6403,7 +6404,7 @@ void llama_state_free(struct llama_state *s)
 					fwrite(t->name, 1, sizeof(t->name), sf);
 					fwrite(&t->k, sizeof(t->k), 1, sf);
 					fwrite(t->asq + 2 * t->k,
-					       sizeof(double), t->k, sf);
+					       sizeof(double), 2 * t->k, sf);
 					fclose(sf);
 				}
 			}

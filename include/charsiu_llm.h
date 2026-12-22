@@ -260,8 +260,9 @@ struct npu_tensor {
 	uint64_t acalls;
 	double *asq;       /* k, the running sums of x*x and of x over the same
 			    * run: what CHARSIU_NPU_W4_ACLIP weighs the int4
-			    * rounding error by. 3k doubles: sq, sum, and the sum
-			    * of an int8 activation's squared error. */
+			    * rounding error by. 4k doubles: sq, sum, and the sums
+			    * of an int8 activation's squared error, plain
+			    * and with the outlier split. */
 	double *acov;      /* k*k, upper triangle, one named tensor only */
 	float *xcal;       /* nxcal * k input vectors, for offline GPTQ */
 	unsigned nxcal;
