@@ -58,8 +58,8 @@ ls -l $M; CHARSIU_THREADS=$T CHARSIU_SECONDS=3 "$O/charsiu_membw.aarch64" 2>&1 |
 
 run() { # label env... -- model
 	local l=$1; shift
-	env "$@" 2>&1 >/tmp/txt | grep -E "tok/s" | sed "s/^/$l /"
-	echo "$l text $(sha256sum < /tmp/txt | cut -c1-12)"
+	env "$@" >/tmp/txt 2>/tmp/err || echo "$l: rc $?"
+	echo "$l $(cat /tmp/err /tmp/txt | grep -E 'prompt [0-9]+ tok in' | sed 's/.*| gen/gen/') text $(sed '/tok\/s/d' /tmp/txt | sha256sum | cut -c1-12)"
 }
 C="$O/charsiu_run.aarch64"
 for n in $T 1; do for m in q4 q4std q8; do

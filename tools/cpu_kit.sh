@@ -19,8 +19,9 @@
 #   PRFM="0 256" sweeps CHARSIU_CPU_PRFM in the kernels
 #                Never run it back to back on a board without a fan: a
 #                TaishanPi 1M (RK3566) reached 92 C and reset that way. HOT
-#                (default 78000 on the RK356x, 85000 on the others) stops the
-#                whole kit; on the RK356x COOL defaults to 52000 and N to 40.
+#                (default 78000 on the RK356x, 95000 on the others) stops the
+#                whole kit; COOL defaults to 52000 on the RK356x (and N to 40),
+#                to 68000 on the others.
 #   SHORT=1      leaves out the 127-token prompt
 #   N=128        tokens to decode               COOL=52000 waits before every arm
 #                until the board is under that many millidegrees, so that a
@@ -41,7 +42,7 @@ case $C in
 esac
 REPS=${REPS:-3}; P=$(head -c 540 long.txt)
 if [ $B = rk356x ]; then COOL=${COOL:-52000}; N=${N:-40}; HOT=${HOT:-78000}; fi
-N=${N:-128}; HOT=${HOT:-85000}
+N=${N:-128}; HOT=${HOT:-95000}; COOL=${COOL:-68000}
 # run a command, and stop it and the kit if the board gets to HOT
 watch() {
 	"$@" & w=$!
