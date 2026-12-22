@@ -64,7 +64,7 @@ run() {   # arm, extra charsiu_run arguments
 	a=$1; shift; r=$BIN/charsiu_run; [ "$a" = base ] && r=$BASE
 	# shellcheck disable=SC2046
 	env $(arm "$a") "$r" "$M" "$@" > /tmp/r356.$$ 2>&1
-	h=$(grep -av '^\[load\|^charsiu' /tmp/r356.$$ | sed 's/charsiu: .*//;s/\[load .*//' | md5sum | cut -c1-12)
+	h=$(grep -av '^\[load\|^\[first\|^charsiu' /tmp/r356.$$ | sed 's/charsiu: .*//;s/\[load .*//' | md5sum | cut -c1-12)
 	grep -ao '\[load .*' /tmp/r356.$$ | while read -r l; do echo "$a | $l | text $h"; done
 	[ -n "$SAY" ] && grep -a 'rk356x\|stage\|ms a row' /tmp/r356.$$
 	rm -f /tmp/r356.$$
