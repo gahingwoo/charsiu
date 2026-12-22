@@ -21,8 +21,7 @@ submitted to the NPU since the last reset.
 ## CPU decode against llama.cpp (2026-12-23)
 
 The four A55 decode, so this is the board's decode speed. src/cpukern.c
-repacks the weights four rows at a time (what and why: the last section of
-rk3576-port-notes.md). The text is the same as before.
+repacks the weights four rows at a time (what and why: [rk3576-notes.md](rk3576-notes.md)). The text is the same as before.
 
 TaishanPi 1M, kernel 7.3.9, Qwen3-0.6B, 4 threads, governor performance, a
 127-token prompt then 40 tokens. llama.cpp de66854b3, armv8.2-a+dotprod+fp16.
@@ -48,7 +47,7 @@ q4_0 and cost q8_0 up to 45%.
 
 What it costs: repacking the weights, 0.6 GB in 1.2-1.3 s for the Q8_0 file
 here, once a run and only when a prompt or the tokens so far have earned it
-back (rk3576-port-notes.md); the table was taken with everything repacked in
+back (rk3576-notes.md); the table was taken with everything repacked in
 the prompt. Peak memory goes from 424 to 503 MB for Q4_0 and from 705
 to 857 for Q8_0, and those bytes are anonymous where the file's pages could be
 dropped. A tensor is left as it is when memory is short, and all copies are

@@ -21,6 +21,9 @@ old ones incomparable; a new question gets a new file next to these.
   7fd405ffb641d25ddbed66f3c6414fbe  calib.txt    562 B
   96bd8dd96214fcc776d55bbacb643dc8  ppl.txt     1003 B
   9c1f92b423e3ab3d3f9279a8d70a4ae6  long2.txt   2983 B
+  f84ecf70fc1ac58f908b669209fcd70f  eval-manual.txt  (see "The evaluation suite")
+  eca4aa2330bc46eff9ee0bc88add4060  eval-code.txt
+  32de0b3191dadae48d0d0e5f7d64bc24  eval-zh.txt
 ```
 
 `ppl.txt` is a prefix of `long.txt` -- the first fourteen lines -- and is kept
@@ -160,3 +163,36 @@ paragraph is here so it is not resolved silently.
 descend from the Q8_0 file, because there the question is which QUANTISER is
 better and a source that is already four bits flatters whichever one is asked
 to quantise it again.
+
+## The evaluation suite: three more domains, a reference, and answers
+
+2026-12-12. Every accuracy figure above is perplexity of English narrative at
+300 tokens or fewer. `tests/eval_suite.sh` adds what that cannot see:
+
+- **`eval-manual.txt`**: technical, procedural English (servicing a
+  cup-and-cone hub, a thermostatic radiator valve). Numbers, units, steps.
+- **`eval-code.txt`**: a C ring buffer and a Python log summariser with their
+  comments. Low entropy, where a quantiser's damage shows as confident wrong
+  tokens rather than a slightly flatter distribution.
+- **`eval-zh.txt`**: Chinese prose (a watch repairer on an old street).
+  Multilingual tokens are the ones a small model has the least margin on.
+- **`eval-qa.txt`**: one prompt and its exact continuation a line, scored by
+  `charsiu_ppl --qa` as "would a greedy decode write this answer" plus the
+  answer's mean log probability.
+
+All four were written for this tree on that date and are not from any
+published source, so no model has memorised them and there is no licence to
+carry. Each prose file is over 1024 tokens on Qwen3's tokenizer, so the suite
+scores the second half of a 1024-token context that the older files never
+reach. Same rule as the others: they are inputs, they do not get edited, and
+`tests/corpus_fixed.sh` holds their hashes.
+
+**Against a reference, not only against the text.** `charsiu_ppl --ref-out`
+writes a run's top 256 log probabilities at every position; `--ref-in` scores
+another run against them: top-1 agreement (the rate a greedy decode follows
+the reference token by token) and KL(reference || run) over the reference's
+top 256 plus a tail bucket, which is a lower bound on the full KL. The
+reference is made once on the desk with the plain CPU path on the best file
+there is (f16 where one exists), and copied to a board with `make eval-kit
+REFDIR=...`. A reference file carries its token stream, so another
+tokenizer, corpus or length is refused rather than scored.

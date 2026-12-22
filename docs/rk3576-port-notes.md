@@ -28,7 +28,7 @@ RK3576 path already has the mechanism; read the code named.
 
 | # | RK3588 work (round, what it bought) | RK3576 today | Same hardware mechanism? | Expected RK3576 gain | Cost / risk | Verdict |
 |---|---|---|---|---|---|---|
-| 1 | rocket keeps the IOMMU domain attached (r446: tiny job 70 -> 38 us, 0.6B decode +9%) | not charsiu: rfc-send-attach 0001/0002, written ON the RK3576 (ROCK 4D, +4% decode); the 3M's Armbian edge kernel does not carry it (r470 tiny job 44-49 us) | yes, same rocket job path | decode +3..5% (0.6B more: ~113 calls a token at ~30 us) | a module build for the 3M, mainline-shaped; | do first, on the board |
+| 1 | rocket keeps the IOMMU domain attached (r446: tiny job 70 -> 38 us, 0.6B decode +9%) | not charsiu: rfc-send-attach 0001/0002, written ON the RK3576 (ROCK 4D, +4% decode); the 3M's kernel did not carry it at r470 (tiny job 44-49 us); its 7.3.8 with armbian/build#11860, on the board since 2026-12-15, does | yes, same rocket job path | decode +3..5% (0.6B more: ~113 calls a token at ~30 us) | a module build for the 3M, mainline-shaped; | do first, on the board |
 | 2 | prompt pipeline, half A on the NPU while half B's CPU stage runs (r463/r465: prompt -10..-15%) | partial: MM_PIPE (read d0 during hw d1), DEFER_READ (q/k/v, gate/up), r408 gather in the fence; no row-half pipeline | yes (async submit, two fds) | 1.7B prompt: the unhidden fence is 1.20 of 6.96 ms a row, so <= 17%, realistically 5-10% | high: async begin/end in npudev, a second output set per geometry (the whole-BO sync lesson), llama.c chunk split; exact by construction (rows do not depend on m, r471) but no RK3576 simulator, board-only | best prompt lever; next round's design work |
 | 3 | CPU share of decode (r462: +3..6%; r491: 0.25 under W4) | exists: CHARSIU_NPU_CPU_FRAC (single and group paths), default 0; r371 ran it on one thread: -42% at 0.10 | the split is; the arithmetic is not (int4 x fp16 in fp32 on the CPU is not the NPU's sum, so text moves; the RK3588's int32 is exact) | A72 int4 ~0.5 GB/s a thread (r371: 16x the NPU a row), NPU 18.5 GB/s: balance near f = 0.1 on four threads, ideal +5..8% on the big calls; the RK3588 kept about a quarter of its ideal, so 0..3% | low for the pool (done here); two costs stay: a split tensor refuses the batched path (prompt a row at a time) and loses early done | RAN, DEAD (r507): no arm beat f=0 on 0.6B or 1.7B; the weights already stream at 17-18 GB/s, so CPU rows only take bandwidth. Mechanism stays, default 0 |
 | 4 | staging 5.7x (r467: memcpy group packer on the pool, NEON int8 quantise, NEON row decode) | eager staging exists (rk3576_stage_all), quant_rows is pooled; where the 6-11 s goes is not printed | the RK3588 packer is its own layout; the row decode is shared gguf.c | unknown until split; it is the largest single time a one-shot `charsiu run` pays | instrument first (exact) | IMPLEMENTED: the split line; the packer port waits on it |
@@ -293,74 +293,3 @@ against 11-15 s with no cache, which also reads the 1.8 GB gguf.
 
 Board: the same tests/board_startup_3576.sh (format 1 files are rebuilt on
 the cold arm).
-
-## The CPU path against llama.cpp (2026-12-23)
-
-Row 9 above guessed that decode from the gguf's blocks would lose on the A72
-and asked for a llama-bench first. This is that measurement, and what closed
-the gap. It is the path a run without the NPU takes, and decode on an RK3566.
-
-What was slow: gguf_matvec took one row at a time (four with SDOT on an
-out-of-order core), so every 18-byte block paid a sum across lanes, a scalar
-half conversion and a scalar float step, and four rows were four streams.
-llama.cpp interleaves four rows (ggml-cpu/repack.cpp) and pays those once for
-four. src/cpukern.c does the same with its own layout (src/cpukern.h: eight
-blocks' scales in one line, the codes after them aligned to 64), for q4_0,
-q8_0 and q6_K, with SDOT and without. The text does not move: the float step
-is the old expression in the old order (tests/cpukern_exact.c, memcmp).
-
-- A tensor is repacked on the pool once that pays: at a prompt of 16 tokens
-  (q8_0: 24), or after 32 decoded ones (q8_0: 256), then a few tensors a
-  token. Until then the file's layout and the old kernels run. The counts and
-  the readings behind them are in src/cpukern.c (pay_rows). One the NPU takes
-  is never asked for, and nothing is repacked when the memory plan already
-  left something out.
-- A prompt's rows go through the weights together, four activations a kernel;
-  they went one row at a time and read every weight from memory for each.
-- q, k and v (gate and up) are one pool job.
-- CHARSIU_CPU_REPACK=0, CHARSIU_CPU_BATCH=0 and CHARSIU_CPU_GROUP=0 are the
-  old behaviour of each.
-
-TaishanPi 3M, four A72 (cpu4-7), 4 threads, Qwen3-0.6B, governor performance,
-every arm started under 68 C, medians of 3 interleaved repeats, llama.cpp
-de66854b3 built for armv8-a. Two jobs, separated by a semicolon: 128 tokens
-decoded, the prompt still a row at a time; 64 tokens, the prompt batched.
-
-| | Q4_0 decode at 127 | Q8_0 decode at 127 | Q4_0 prompt of 127 | Q8_0 prompt |
-|---|---:|---:|---:|---:|
-| dev 315aa75 | 15.7 | 10.1 | 23.3 | 15.3 |
-| llama.cpp | 16.7; 17.4 | 9.6; 9.9 | 69.6; 70.4 | 54.7; 54.6 |
-| cpukern | 18.2; 18.7 | 10.3; 10.6 | 28.9; 51.2 | 13.9; 37.8 |
-
-All tok/s. From an empty context Q4_0 ties llama.cpp (18.95 against 18.91) and
-Q8_0 is 2.7% ahead (10.55 against 10.27). The dev arm's mean clock was about 7%
-under the others'. Four A72 read memory at 7.5 GB/s here and one kernel does
-3.8 GB/s of q4_0 and 7.1 of q8_0 (1.7 and 3.6 before), so decode is at the
-memory now and a faster kernel would not show. The prompt still loses.
-
-THE NPU PATH DOES NOT CHANGE. A routed projection never reaches cpukern_get,
-and nothing was repacked in these runs: Qwen3-0.6B Q8_0 at int4 with its step
-table, 127 tokens then 128, four interleaved pairs in one boot, dev 25.7-26.6
-tok/s and 509-528 ms, this branch 25.7-26.5 and 511-524, the same text.
-
-Costs on the A72: repacking Q4_0 takes 0.26-0.31 s and Q8_0 0.63-0.88 s, once
-a run. It was done at first use to begin with, and a one-token prompt went
-from 0.1 to 0.75-1.0 s with Q8_0, which is why it waits until it pays. Peak
-memory with everything repacked 366 -> 445 MB and 650 -> 802 MB.
-The tables here were taken with everything repacked from the start
-(CHARSIU_CPU_REPACK=2 is that).
-
-Short prompts, dev 315aa75 against c02f68a, medians of three interleaved
-repeats, prompt ms (Qwen3-0.6B on the CPU, 4 threads, the same text in every
-pair):
-
-| prompt | 3M Q4_0 | 3M Q8_0 | 1M Q4_0 | 1M Q8_0 |
-|---|---:|---:|---:|---:|
-| 1 token | 74 -> 73 | 107 -> 106 | 146 -> 146 | 191 -> 192 |
-| 21 tokens | 1014 -> 627 | 1578 -> 1096 | 1933 -> 1003 | 2497 -> 1453 |
-| 127 tokens | 5535 -> 2529 | 8439 -> 3454 | | |
-
-Two larger files on the 3M's A72, the same text as dev: Llama-3.2-1B Q4_0, a
-128-token prompt 11.8 -> 5.5 s and decode 8.14 -> 9.01 tok/s (three pairs);
-Phi-3.5-mini Q4_0 on the 4 GB board, one pair, a 136-token prompt 62.6 -> 26.0
-s with 1.89 GB repacked in 4.5 s and never less than 1.5 GB available.

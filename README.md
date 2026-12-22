@@ -20,7 +20,9 @@ sides ([details](#rk3576-against-the-vendor)):
 | Peak memory | **0.73 GB** | 1.12 GB |
 
 It also reads pictures, transcribes speech (Whisper), matches pictures to
-captions (CLIP) and serves an OpenAI and Anthropic compatible endpoint. On the
+captions (CLIP) and serves an OpenAI and Anthropic compatible endpoint. Its CPU
+decode is ahead of llama.cpp's on the RK3576 and the RK3566
+([RK3576](#rk3576-against-the-vendor), [RK3566](#rk3566--rk3568)). On the
 RK3588, llama.cpp's Q4_0 on the four A76 decodes faster than charsiu (53.9
 against 41.0 tok/s on Qwen3-0.6B); charsiu reads the prompt about twice as fast
 and leaves the big cores free ([details](#rk3588-against-the-vendor)).
@@ -138,7 +140,7 @@ v0.2.0 predates the channel). An install from the installer switches with `chars
 | `CHARSIU_NPU3588_DATTN=0` | RK3588: decode attention on the CPU at any length (default: on the NPU from 3072 positions, `CHARSIU_NPU3588_DATTN_MIN`) |
 | `CHARSIU_NPU356X=0` | RK3566/RK3568: the prompt on the CPU too |
 | `CHARSIU_CPU_HOLD=0` | leave the CPU clock to the governor (default: held at max while the NPU is open) |
-| `CHARSIU_NPU_INT8_LAYERS=` | all int4 (default on Qwen3-0.6B Q8_0 with its table: eight bits in `ffn_down` 0-6 and attention 14-27) |
+| `CHARSIU_NPU_INT8_LAYERS=` | all int4 (default: eight bits in `attn_k` and `attn_v` on llama and gemma3 models; in `ffn_down` 0-6 and attention 14-27 on Qwen3-0.6B Q8_0 with its table; all int4 elsewhere) |
 
 Defaults that changed the numbers, each measured on a board before it was
 turned on (2026-12-12): the fp16 KV cache gives the same text on the RK3576 at
@@ -227,6 +229,15 @@ pp128/tg128 pinned to cpu4-7; charsiu Qwen3-0.6B Q8_0 with its step table,
 | charsiu, NPU | **26.0 - 26.5** | **127 tokens in 557-573 ms** |
 | llama.cpp Q4_0, 4 x A72 | 19.5 | 128 tokens in 1.53 s |
 | llama.cpp Q8_0, 4 x A72 | 10.4 | 128 tokens in 1.95 s |
+
+Without the NPU (`CHARSIU_NPU=0`), Qwen3-0.6B on the four A72 against llama.cpp
+de66854b3, medians of three interleaved repeats, 2026-12-23
+([details](docs/rk3576-notes.md#the-cpu-path-against-llamacpp-2026-12-23)):
+
+| | Q4_0 decode after 127 tokens | Q8_0 decode | Q4_0 prompt | Q8_0 prompt |
+|---|---:|---:|---:|---:|
+| charsiu, CPU | **18.7** | **10.6** | 51.2 | 37.8 |
+| llama.cpp | 17.4 | 9.9 | **70.4** | **54.6** |
 
 ## RK3588 against the vendor
 
@@ -412,19 +423,28 @@ for 1B, 2.1 s for 1.7B, r468). AWQ stays on the CPU there.
 The RK356x NPU has one core and no int32 output, so charsiu runs the prompt's
 matmuls on it in fp16 and decodes on the four A55s. The CPU decode reads at
 82-87% of the board's memory rate (r538), so moving decode to the NPU would
-gain little. TaishanPi 1M (RK3566), Qwen3-0.6B Q8_0, NPU at 700 MHz, a
-141-token prompt, two runs per row in one boot (r536):
+gain little. TaishanPi 1M (RK3566, no fan), Qwen3-0.6B, defaults, a
+124-token prompt and 32 tokens decoded in a fresh process, three interleaved
+repeats, the same text in every pair (2026-12-23):
 
-| | Prompt tok/s | Decode tok/s |
-|---|---:|---:|
-| CPU | 10.3 - 10.4 | 7.07 - 7.10 |
-| NPU, fp16 | **12.6 - 12.8** | 7.06 - 7.09 |
+| | Q4_0 prompt | Q4_0 decode | Q8_0 prompt | Q8_0 decode |
+|---|---:|---:|---:|---:|
+| v0.3.2 | 11.1 - 11.3 s | 6.9 - 7.0 tok/s | 11.6 - 12.1 s | 6.6 tok/s |
+| now | **3.7 - 3.8 s** | **7.6 - 7.8 tok/s** | **3.9 s** | **6.7 tok/s** |
 
-Perplexity changes by +0.4% (long.txt 34.28 to 34.43) and the 30-reply chat
-check passes, 29/30. A Q4_0 file decodes 1.33x faster on the CPU (9.33-9.38
-tok/s, r540) at +27% perplexity, so Q8_0 stays the recommended file. On the
-A55 the CPU kernels take one row at a time; that alone took decode from 2.2 to
-5.5 tok/s and gives the same bits.
+The new CPU kernels start only once a run is long enough to pay for repacking
+the weights. With them in full use, `CHARSIU_NPU=0`, four A55, against llama.cpp
+de66854b3 (medians of three jobs, a 127-token prompt, then decode):
+
+| | Q4_0 decode | Q8_0 decode | Q4_0 prompt | Q8_0 prompt |
+|---|---:|---:|---:|---:|
+| charsiu, CPU | **11.5** | **6.8** | 32.5 | 21.5 |
+| llama.cpp | 9.9 | 6.2 | **48.6** | **35.9** |
+
+All tok/s. The fp16 prompt changes perplexity by +0.4% (long.txt 34.28 to
+34.43) and the 30-reply chat check passes, 29/30. A Q4_0 file decodes faster at
++27% perplexity, so Q8_0 stays the recommended file. The board reaches its
+thermal limit in minutes under load; cool it.
 
 The kernel needs Midgy BALON's RK3568 `rocket` series and fixes to it: the
 command stream length counted in single entries (the RK356x counts what the
@@ -439,27 +459,32 @@ register stream and the vision runtime's libteflon-rk356x. Notes: [docs/rk356x-n
 
 ## Quality (RK3576)
 
-Perplexity on long.txt (300 tokens in the logged runs, r461 and r473). The NPU's int4 costs quality against llama.cpp's q4_0
-on the CPU; almost half of the loss is in the first two layers, which
-`CHARSIU_NPU_INT8_LAYERS=0-1` keeps in int8 for 1-6% more prompt time and
-4-10% less decode. It is off by default because it changes the text.
+Perplexity on three texts (long / heldout3 / wiki, lower is better; TaishanPi
+3M, 2026-12-23). The NPU's int4 has one scale for 1024 weights where a Q4_0 file
+has one for 32, and that costs quality against the same file on the CPU.
 
-| Model | llama.cpp q4_0, CPU | charsiu NPU | charsiu NPU, `INT8_LAYERS=0-1` |
-|---|---:|---:|---:|
-| Qwen3-0.6B | 43.7 | 81.5 | 76.8 |
-| Llama-3.2-1B | 18.0 | 33.3 | 22.6 |
-| Qwen3-1.7B | 21.3 | 36.8 | 34.9 |
+| Model | The gguf on the CPU | NPU, default | NPU, all int4 |
+|---|---|---|---|
+| SmolLM2-1.7B Q4_0 | 12.8 / 11.5 / 10.6 | 17.3 / 13.5 / 15.6 | 23.2 / 16.3 / 19.2 |
+| gemma-3-1b Q4_0 | 43.9 / 39.2 / 47.4 | 52.9 / 48.7 / 50.0 | 54.6 / 51.1 / 51.8 |
+| Llama-3.2-1B Q8_0 | 17.8 / 18.3 / 14.1 | 22.2 / 21.0 / 17.9 | 22.7 / 22.2 / 20.2 |
+| Llama-3.2-1B Q4_0 | 19.8 / 20.8 / 17.4 | 21.0 / 22.8 / 21.5 | 22.2 / 23.3 / 22.3 |
+| Qwen3-0.6B Q8_0 | 34.5 / 29.7 / 26.6 | 38.7 / 35.2 / 28.3 | 44.2 / 37.9 / 30.3 |
+| Qwen3-1.7B Q8_0 | 21.1 / 23.2 / 18.8 | 21.9 / 26.8 / 20.3 | the default |
 
-The charsiu NPU column for the Qwen3 models is in board logs r461 and r473
-(TaishanPi 3M); the other cells are from a CM5-IO run of 2026-11-25 that is
-not in the board logs, and its Llama file is not r473's (which reads 29.8).
+- llama and gemma3 models keep the k and v projections of every layer in int8
+  by default. It costs 5% of decode on Llama-3.2-1B and gemma-3-1b and 11% on
+  SmolLM2-1.7B, and 4-12% of prompt time. gemma-3-1b and SmolLM2-1.7B fail the
+  chat check in all int4 and pass it with this default.
+- Qwen3-0.6B Q8_0 with its published step table has its own mix, Qwen3-1.7B Q8_0
+  with its table is all int4, and so are other Qwen3 files and every other
+  architecture, where the k and v default lost or was not measured.
+- `CHARSIU_NPU_INT8_LAYERS=` (empty) runs everything in int4.
+- For Qwen3-0.6B take the Q8_0 file (`charsiu pull qwen3-0.6b-q8`): the NPU
+  rounds a Q4_0 file a second time.
 
-These are from Q4_0 files, which the NPU rounds a second time. For Qwen3-0.6B
-the file matters: from `Qwen3-0.6B-Q8_0.gguf` (`charsiu pull qwen3-0.6b-q8`)
-the same int4 scores 59.5 instead of 81.5 on long.txt and 99.9 instead of
-136.2 on a held-out passage (TaishanPi 3M, r461), at the same decode
-and prompt speed, for 280 MB more memory. For Llama-3.2-1B and Qwen3-1.7B a
-Q8_0 file moves it by under 6%, either way.
+What else was tried, and what it cost:
+[docs/rk3576-notes.md](docs/rk3576-notes.md#which-projections-stay-at-eight-bits).
 
 ## Measuring
 
