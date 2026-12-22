@@ -372,6 +372,15 @@ struct npu3588 {
 	 */
 	double cpu_frac, cpu_frac_head;
 	int hyb_dot;
+	/*
+	 * CHARSIU_NPU3588_W4_EO=1 (default 0, no board has run it): the CPU's
+	 * int4 channels through w4_dot_eo, which reads the row a whole register
+	 * at a time against the activation split once a call into its even and
+	 * odd columns (eo, eocap bytes). The same int32 as w4_dot.
+	 */
+	int w4_eo;
+	int8_t *eo;
+	size_t eocap;
 	unsigned long cpu_rows_done, cpu_calls;
 	double cpu_ms;
 	/* PROF: the out prep that ends every wait, by out size (<64 KiB, <1 MiB, more) */
@@ -1292,6 +1301,7 @@ struct npu3588 *npu3588_open(void)
 	r->cpu_frac = env_frac("CHARSIU_NPU3588_CPU_FRAC", 0.35);
 	r->cpu_frac_head = env_frac("CHARSIU_NPU3588_CPU_FRAC_HEAD", 0.0);
 	r->hyb_dot = cpu_has_dot();
+	r->w4_eo = charsiu_env_flag("CHARSIU_NPU3588_W4_EO", 0);
 	{
 		const char *e = getenv("CHARSIU_NPU_SPIN_US");
 
@@ -1526,6 +1536,7 @@ void npu3588_close(struct npu3588 *r)
 	free(r->ooi);
 	free(r->oov);
 	free(r->acc);
+	free(r->eo);
 	free(r);
 }
 
@@ -1620,10 +1631,12 @@ void npu3588_report(const struct npu3588 *r)
 			r->bpt[7], r->bpt[8]);
 	if (r->cpu_frac > 0.0 || r->cpu_frac_head > 0.0)
 		fprintf(stderr, "charsiu: rk3588 CPU share of decode calls (CHARSIU_NPU3588_CPU_FRAC "
-			"%g, head %g, %s): %lu calls, %lu rows, %.1f ms, %.1f us a call\n",
+			"%g, head %g, %s): %lu calls, %lu rows, %.1f ms, %.1f us a call; "
+			"int4 rows by %s\n",
 			r->cpu_frac, r->cpu_frac_head, r->hyb_dot ? "SDOT" : "no SDOT",
 			r->cpu_calls, r->cpu_rows_done, r->cpu_ms,
-			r->cpu_calls ? r->cpu_ms * 1e3 / r->cpu_calls : 0.0);
+			r->cpu_calls ? r->cpu_ms * 1e3 / r->cpu_calls : 0.0,
+			r->w4_eo && r->hyb_dot ? "even/odd columns" : "zipped columns");
 	if (r->sched && r->nscls) {
 		char buf[2048];
 		size_t o = 0;
@@ -3536,6 +3549,8 @@ struct cpu_ctx {
 	const int8_t *q1;
 	int dot;
 	float d1;                /* int4: the token's activation scale */
+	/* CHARSIU_NPU3588_W4_EO: q1's even and odd columns, or NULL */
+	const int8_t *xe, *xo;
 };
 
 /* channels a pool item: a few rows, so a 1024-row share is ~40 items */
@@ -3647,9 +3662,107 @@ static float w4_cpu_channel(const struct r88_ent *e, unsigned o, const int8_t *q
 	return (float)(acc * d1);
 }
 
+/*
+ * THE SAME SUM WITHOUT UNPACKING THE ROW (CHARSIU_NPU3588_W4_EO). Byte j of a
+ * row holds columns 2j (low nibble) and 2j + 1 (high). Shifted left by four,
+ * or masked to its top nibble, a byte read as int8 is sixteen times the code,
+ * so two SDOTs against the even and the odd columns of x give 16 * dot over
+ * 32 columns: load, shift, mask and two SDOTs, where w4_dot takes the row
+ * eight bytes at a time through two shifts, a widening pair and a zip. Every
+ * term is a multiple of 16, so the shift back is exact, and 1024 columns of
+ * at most 128 * 127 are 2^24, far inside int32. The idea of leaving the
+ * codes in the high nibble is llama.cpp's q4_0 kernels'; the code is ours.
+ */
+#if defined(__aarch64__)
+static int32_t w4_dot_eo(const int8_t *row, const int8_t *x, const int8_t *xe,
+			 const int8_t *xo, unsigned lo, unsigned len)
+{
+	const uint8_t *b = (const uint8_t *)row + (lo >> 1);
+	const int8_t *e = xe + (lo >> 1), *o = xo + (lo >> 1);
+	const uint8x16_t top = vdupq_n_u8(0xf0);
+	int32x4_t a0 = vdupq_n_s32(0), a1 = a0, a2 = a0, a3 = a0;
+	unsigned nb = len >> 1, j = 0;
+	int32_t s;
+
+	for (; j + 32 <= nb; j += 32) {
+		uint8x16_t w0 = vld1q_u8(b + j), w1 = vld1q_u8(b + j + 16);
+
+		SDOT(a0, vreinterpretq_s8_u8(vshlq_n_u8(w0, 4)), vld1q_s8(e + j));
+		SDOT(a1, vreinterpretq_s8_u8(vandq_u8(w0, top)), vld1q_s8(o + j));
+		SDOT(a2, vreinterpretq_s8_u8(vshlq_n_u8(w1, 4)), vld1q_s8(e + j + 16));
+		SDOT(a3, vreinterpretq_s8_u8(vandq_u8(w1, top)), vld1q_s8(o + j + 16));
+	}
+	for (; j + 16 <= nb; j += 16) {
+		uint8x16_t w0 = vld1q_u8(b + j);
+
+		SDOT(a0, vreinterpretq_s8_u8(vshlq_n_u8(w0, 4)), vld1q_s8(e + j));
+		SDOT(a1, vreinterpretq_s8_u8(vandq_u8(w0, top)), vld1q_s8(o + j));
+	}
+	s = vaddvq_s32(vaddq_s32(vaddq_s32(a0, a1), vaddq_s32(a2, a3))) / 16;
+	for (unsigned i = lo + 2 * j; i < lo + len; i++)
+		s += (int32_t)w4_code(row, i) * (int32_t)x[i];
+	return s;
+}
+#endif
+
+/* q1's even and odd columns into r->eo, once a call; NULL xe when it cannot */
+static void eo_split(struct npu3588 *r, struct cpu_ctx *cc, unsigned k)
+{
+	size_t h = (k + 1) / 2;
+	int8_t *e, *o;
+	unsigned j = 0;
+
+	if (r->eocap < 2 * h) {
+		int8_t *n = realloc(r->eo, 2 * h);
+
+		if (!n)
+			return;
+		r->eo = n;
+		r->eocap = 2 * h;
+	}
+	e = r->eo;
+	o = r->eo + h;
+#if defined(__aarch64__)
+	for (; j + 16 <= k / 2; j += 16) {
+		int8x16x2_t v = vld2q_s8(cc->q1 + 2 * j);
+
+		vst1q_s8(e + j, v.val[0]);
+		vst1q_s8(o + j, v.val[1]);
+	}
+#endif
+	for (; j < k / 2; j++) {
+		e[j] = cc->q1[2 * j];
+		o[j] = cc->q1[2 * j + 1];
+	}
+	if (k & 1)
+		e[k / 2] = cc->q1[k - 1];
+	cc->xe = e;
+	cc->xo = o;
+}
+
 static void cpu_items_w4(const struct cpu_ctx *x, const struct cpu_seg *g, unsigned o,
 			 unsigned nr)
 {
+#if defined(__aarch64__)
+	if (x->xe) {
+		const struct r88_ent *e = g->e;
+
+		/* w4_cpu_channel's expression in its order, its sum by w4_dot_eo */
+		for (unsigned r = o; r < o + nr; r++) {
+			const int8_t *row = e->t->q + (size_t)r * w4_stride(e);
+			double acc = 0.0;
+
+			for (unsigned s = 0; s < e->ks; s++) {
+				double part = (double)w4_dot_eo(row, x->q1, x->xe, x->xo,
+								slice_k0(e, s), slice_kw(e, s));
+
+				acc += part * e->t->scale[(size_t)r * e->ks + s];
+			}
+			g->y[r] = (float)(acc * x->d1);
+		}
+		return;
+	}
+#endif
 	for (unsigned r = o; r < o + nr; r++)
 		g->y[r] = w4_cpu_channel(g->e, r, x->q1, x->d1, x->dot);
 }
@@ -3692,11 +3805,13 @@ static unsigned long cpu_rows(struct npu3588 *r, struct r88_ent *const *es, unsi
 	struct cpu_ctx cc;
 	uint64_t items = 0;
 	unsigned long rows = 0;
+	int w4 = 0;
 
 	cc.nseg = 0;
 	cc.q1 = q1;
 	cc.dot = r->hyb_dot;
 	cc.d1 = r->dec_d1;
+	cc.xe = cc.xo = NULL;
 	for (unsigned c = 0; c < r->ncores; c++)
 		for (unsigned i = 0; i < ne; i++) {
 			const struct r88_ent *e = es[i];
@@ -3715,8 +3830,11 @@ static unsigned long cpu_rows(struct npu3588 *r, struct r88_ent *const *es, unsi
 			g->first = items;
 			items += (o1 - o0 + CPU_ITEM - 1) / CPU_ITEM;
 			rows += o1 - o0;
+			w4 |= e->w4;
 			cc.nseg++;
 		}
+	if (w4 && r->w4_eo && r->hyb_dot)
+		eo_split(r, &cc, es[0]->k);
 	if (items)
 		charsiu_parallel_for(cpu_items, &cc, items);
 	return rows;
