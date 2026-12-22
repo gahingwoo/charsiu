@@ -7,17 +7,18 @@
 # r528: Qwen3-0.6B Q8_0 with its default int8 mix was wrong past one chunk
 # with the batched group call (ppl 1766.78 against 36.44 with
 # CHARSIU_NPU_BATCH_GROUP=0). r533 localised it to the int8 device's own
-# group call, and this build refuses only that (CHARSIU_NPU_GROUP_MIX,
-# default alt). Arms:
-#   def      this build's default (no group on the int8 device)
+# group call. The cause was the row tiles (CHARSIU_NPU_MTILE) running before
+# the int8 device's row scales were computed; tests/exact8_tiles.c holds it on
+# the desk. Every arm must now give group0's hashes. Arms:
+#   def      this build's default (groups on both devices)
 #   group0   CHARSIU_NPU_BATCH_GROUP=0, r528's correct reference
 #   mixoff   CHARSIU_NPU_GROUP_MIX=off: no group at all on a mixed model
-#   mixon    CHARSIU_NPU_GROUP_MIX=on: the old behaviour, expected WRONG
-# def and mixoff must equal group0 everywhere; mixon wrong confirms the
-# build still reproduces r528.
+#   mixon    CHARSIU_NPU_GROUP_MIX=on: the default again; wrong on a build
+#            from before the fix
 #
-# For the root cause inside the int8 device's group (not run by default;
-# ARMS="mixon mz mp mc" picks them), mixon with one existing knob each:
+# For telling causes apart on such a build (not run by default;
+# ARMS="mixon mt mz mp mc" picks them), mixon with one existing knob each:
+#   mt   CHARSIU_NPU_MTILE=1: no row tiles. The one that is right.
 #   mz   CHARSIU_NPU_BATCH_ZERO=1: Y zeroed before the gather. If this alone
 #        fixes it, the gather adds into the previous chunk's Y (a first
 #        write taken as an add) -- which would explain "only past one chunk".
@@ -65,6 +66,7 @@ arm_env() {
 	group0) echo "CHARSIU_NPU_BATCH_GROUP=0" ;;
 	mixoff) echo "CHARSIU_NPU_GROUP_MIX=off" ;;
 	mixon)  echo "CHARSIU_NPU_GROUP_MIX=on" ;;
+	mt)     echo "CHARSIU_NPU_GROUP_MIX=on CHARSIU_NPU_MTILE=1" ;;
 	mz)     echo "CHARSIU_NPU_GROUP_MIX=on CHARSIU_NPU_BATCH_ZERO=1" ;;
 	mp)     echo "CHARSIU_NPU_GROUP_MIX=on CHARSIU_NPU_MM_PIPE=0" ;;
 	mc)     echo "CHARSIU_NPU_GROUP_MIX=on CHARSIU_NPU_PACK2_COPY=0" ;;

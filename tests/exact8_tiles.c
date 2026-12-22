@@ -1,0 +1,326 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Jiaxing Hu <gahing@gahingwoo.com>
+/*
+ * THE EIGHT BIT DEVICE'S BATCHED CALLS, ON A DEVICE THAT IS A LOOP.
+ *
+ * src/npudev.c is included whole and the six calls it makes into the kernel
+ * are replaced: a buffer object is calloc, a register stream is the job's own
+ * struct, and a submit computes the int32 accumulators from the packed input
+ * and weight bytes and writes them where charsiu_acc_index says the DPU does.
+ * So it checks the host half only -- which row scale packs and dequantises
+ * which row, the offsets, the banks, the first writes -- and says nothing
+ * about the silicon.
+ *
+ * What it is for (r528, r533): a row tiled group on the exact8 device packed
+ * and dequantised with the row scales the previous call had left, and
+ * Qwen3-0.6B with its int8 mix read ppl 1766.78 for 36.44. Every y here is
+ * compared by its bits with the row loop's arithmetic, for groups and single
+ * tensors, with rows whose scales are far apart, at widths that tile and
+ * widths that do not, in an order that leaves another call's scales behind.
+ */
+#define _GNU_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define charsiu_open        fake_open
+#define charsiu_close       fake_close
+#define charsiu_bo_alloc    fake_bo_alloc
+#define charsiu_bo_free     fake_bo_free
+#define charsiu_bo_prep     fake_bo_prep
+#define charsiu_bo_poll     fake_bo_poll
+#define charsiu_bo_fini     fake_bo_fini
+#define charsiu_submit_jobs fake_submit_jobs
+#define charsiu_emit_job    fake_emit_job
+#include "../src/npudev.c"
+
+#define NBO 4096
+static struct { uint64_t dma; size_t size; uint8_t *map; } bos[NBO];
+static unsigned nbo;
+static uint64_t next_dma = 0x100000;
+static unsigned long jobs_run;
+
+struct charsiu_device *fake_open(const char *path)
+{
+	(void)path;
+	return calloc(1, 64);
+}
+
+void fake_close(struct charsiu_device *dev) { free(dev); }
+
+int fake_bo_alloc(struct charsiu_device *dev, size_t size, struct charsiu_bo *bo)
+{
+	(void)dev;
+	if (nbo == NBO)
+		return -1;
+	size = (size + 4095) & ~(size_t)4095;
+	bo->map = calloc(1, size);
+	bo->size = size;
+	bo->handle = nbo + 1;
+	bo->dma_address = next_dma;
+	next_dma += size + 4096;
+	bos[nbo].dma = bo->dma_address;
+	bos[nbo].size = size;
+	bos[nbo].map = bo->map;
+	nbo++;
+	return 0;
+}
+
+void fake_bo_free(struct charsiu_device *dev, struct charsiu_bo *bo)
+{
+	(void)dev;
+	if (!bo || !bo->map)
+		return;
+	bos[bo->handle - 1].size = 0;
+	free(bo->map);
+	bo->map = NULL;
+}
+
+int fake_bo_prep(struct charsiu_device *dev, struct charsiu_bo *bo, int64_t t)
+{
+	(void)dev; (void)bo; (void)t;
+	return 0;
+}
+
+int fake_bo_poll(struct charsiu_device *dev, struct charsiu_bo *bo)
+{
+	(void)dev; (void)bo;
+	return 0;
+}
+
+int fake_bo_fini(struct charsiu_device *dev, struct charsiu_bo *bo)
+{
+	(void)dev; (void)bo;
+	return 0;
+}
+
+size_t fake_emit_job(const struct charsiu_job *job, uint64_t *out, size_t max)
+{
+	if (max * 8 < sizeof(*job))
+		return 0;
+	memcpy(out, job, sizeof(*job));
+	return (sizeof(*job) + 7) / 8;
+}
+
+static uint8_t *at(uint64_t dma, size_t len)
+{
+	for (unsigned i = 0; i < nbo; i++)
+		if (bos[i].size && dma >= bos[i].dma &&
+		    dma + len <= bos[i].dma + bos[i].size)
+			return bos[i].map + (dma - bos[i].dma);
+	fprintf(stderr, "exact8_tiles: a task addresses %llx + %zu, outside "
+		"every buffer\n", (unsigned long long)dma, len);
+	exit(1);
+}
+
+/* where the packer puts weight (n, k): asked of the packer, a digit at a time */
+static const uint32_t *weight_map(const struct charsiu_matmul *mm)
+{
+	static struct { unsigned k, n; uint32_t *ix; } c[16];
+	static unsigned nc;
+	size_t nw = (size_t)mm->k * mm->n, wb = charsiu_weight_bytes(mm);
+	uint8_t *src, *dst;
+	uint32_t *id, *ix;
+
+	for (unsigned i = 0; i < nc; i++)
+		if (c[i].k == mm->k && c[i].n == mm->n)
+			return c[i].ix;
+	src = malloc(nw);
+	dst = malloc(wb);
+	id = calloc(wb, sizeof(*id));
+	ix = malloc(nw * sizeof(*ix));
+	for (unsigned dig = 0; dig < 4; dig++) {
+		for (size_t i = 0; i < nw; i++)
+			src[i] = (uint8_t)((((i + 1) >> (8 * dig)) & 0xff) + 0x80);
+		memset(dst, 0, wb);
+		charsiu_pack_weights_rows(mm, src, dst, 0, mm->n);
+		for (size_t b = 0; b < wb; b++)
+			id[b] |= (uint32_t)dst[b] << (8 * dig);
+	}
+	for (size_t b = 0; b < wb; b++)
+		if (id[b])
+			ix[id[b] - 1] = (uint32_t)b;
+	free(src); free(dst); free(id);
+	if (nc == 16)
+		exit(1);
+	c[nc].k = mm->k; c[nc].n = mm->n; c[nc].ix = ix;
+	return c[nc++].ix;
+}
+
+int fake_submit_jobs(struct charsiu_device *dev, const struct charsiu_joblist *jl,
+		     unsigned n)
+{
+	(void)dev;
+	for (unsigned l = 0; l < n; l++)
+		for (unsigned i = 0; i < jl[l].task_count; i++) {
+			struct charsiu_job j;
+			unsigned m, k, nn;
+			const int8_t *in, *w;
+			const uint32_t *ix;
+			int32_t *out;
+			size_t atom;
+
+			memcpy(&j, at(jl[l].tasks[i].regcmd, sizeof(j)), sizeof(j));
+			m = j.mm.m; k = j.mm.k; nn = j.mm.n;
+			atom = charsiu_feature_atom(CHARSIU_INT8);
+			in = (const int8_t *)at(j.input_addr, (size_t)m * k);
+			w = (const int8_t *)at(j.weight_addr,
+					       charsiu_weight_bytes(&j.mm));
+			out = (int32_t *)at(j.output_addr, (size_t)m * nn * 4);
+			ix = weight_map(&j.mm);
+			for (unsigned r = 0; r < m; r++)
+				for (unsigned c = 0; c < nn; c++) {
+					int32_t a = 0;
+
+					for (unsigned q = 0; q < k; q++)
+						a += (int32_t)in[(q / atom) * m * atom
+								 + r * atom + q % atom]
+						   * w[ix[(size_t)c * k + q]];
+					out[charsiu_acc_index(r, c, m, 0)] = a;
+				}
+			jobs_run++;
+		}
+	return 0;
+}
+
+static uint32_t rng = 1;
+static uint32_t rnd(void) { return rng = rng * 1664525u + 1013904223u; }
+
+static void make_tensor(struct npu_tensor *t, unsigned k, unsigned n,
+			const char *name)
+{
+	memset(t, 0, sizeof(*t));
+	t->k = k;
+	t->n = n;
+	t->q = malloc((size_t)k * n);
+	t->scale = malloc(n * sizeof(*t->scale));
+	t->wsum = calloc(n, sizeof(*t->wsum));
+	snprintf(t->name, sizeof(t->name), "%s", name);
+	for (unsigned r = 0; r < n; r++) {
+		t->scale[r] = 0.001f * (float)(1 + (rnd() >> 20) % 97);
+		for (unsigned c = 0; c < k; c++) {
+			t->q[(size_t)r * k + c] = (int8_t)((int)((rnd() >> 16) % 255) - 127);
+			t->wsum[r] += t->q[(size_t)r * k + c];
+		}
+	}
+}
+
+/* rows whose scales differ by up to three orders: a borrowed scale shows */
+static void make_x(float *X, unsigned m, unsigned k)
+{
+	for (unsigned r = 0; r < m; r++) {
+		float s = 0.01f * (float)(1 + (rnd() >> 12) % 1000);
+
+		for (unsigned c = 0; c < k; c++)
+			X[(size_t)r * k + c] = s * ((float)(rnd() >> 8) / 8388608.0f
+						    - 1.0f);
+	}
+}
+
+/* the row loop: charsiu_act_q1's codes, npu_matvec's sum and dequantise */
+static unsigned check(const struct npu_tensor *t, const float *X, unsigned m,
+		      const float *Y)
+{
+	unsigned bad = 0;
+	int *q = malloc(t->k * sizeof(*q));
+
+	for (unsigned r = 0; r < m; r++) {
+		const float *x = X + (size_t)r * t->k;
+		float amax = 0.0f, d1, id;
+
+		for (unsigned c = 0; c < t->k; c++)
+			amax = fabsf(x[c]) > amax ? fabsf(x[c]) : amax;
+		d1 = amax / 127.0f;
+		id = d1 != 0.0f ? 1.0f / d1 : 0.0f;
+		for (unsigned c = 0; c < t->k; c++) {
+			int v = (int)lrintf(x[c] * id);
+
+			q[c] = v > 127 ? 127 : v < -127 ? -127 : v;
+		}
+		for (unsigned o = 0; o < t->n; o++) {
+			int32_t a = 0;
+			float y;
+
+			for (unsigned c = 0; c < t->k; c++)
+				a += q[c] * t->q[(size_t)o * t->k + c];
+			y = exact8_y(a, t->scale[o], d1);
+			bad += memcmp(&y, Y + (size_t)r * t->n + o, sizeof(y)) != 0;
+		}
+	}
+	free(q);
+	return bad;
+}
+
+int main(void)
+{
+	/* 160 is a prompt chunk and tiles in three, 148 r533's last chunk, 76
+	 * the narrowest that tiles, 74 does not (and goes first, so there are
+	 * scales to borrow), 6 is a verify pass's bank */
+	static const unsigned MS[] = { 74, 160, 148, 6, 160, 74, 76, 80, 160 };
+	static const unsigned KS[] = { 1024, 1536 };
+	unsigned fail = 0, cells = 0;
+
+	setenv("CHARSIU_NPU_KMAX", "1024", 0);
+	for (unsigned ik = 0; ik < 2; ik++) {
+		unsigned k = KS[ik];
+		struct npu_tensor t[3];
+		struct charsiu_npu *g = charsiu_npu_open_mode(k, 256, 8, 0);
+		float *X = malloc((size_t)160 * k * sizeof(*X)), *Y[3];
+		int id[3];
+
+		if (!g) {
+			fprintf(stderr, "exact8_tiles: no device\n");
+			return 1;
+		}
+		g->exact8 = 1;          /* what the int4 device's open does */
+		g->readfuse = 0;
+		make_tensor(&t[0], k, 256, "q");
+		make_tensor(&t[1], k, 128, "k");
+		make_tensor(&t[2], k, 128, "v");
+		for (unsigned i = 0; i < 3; i++) {
+			id[i] = charsiu_npu_add(g, &t[i]);
+			Y[i] = malloc((size_t)160 * t[i].n * sizeof(float));
+			if (id[i] < 0) {
+				fprintf(stderr, "exact8_tiles: not staged\n");
+				return 1;
+			}
+		}
+		for (unsigned im = 0; im < sizeof(MS) / sizeof(*MS); im++) {
+			unsigned m = MS[im], bad;
+
+			make_x(X, m, k);
+			for (unsigned i = 0; i < 3; i++)
+				memset(Y[i], 0x7f, (size_t)m * t[i].n * 4);
+			if (charsiu_npu_matmul_group(g, id, 3, X, m, Y)) {
+				printf("k %u m %u: the group was refused\n", k, m);
+				fail++;
+				continue;
+			}
+			bad = check(&t[0], X, m, Y[0]) + check(&t[1], X, m, Y[1])
+			    + check(&t[2], X, m, Y[2]);
+			if (bad)
+				printf("k %u m %u group: %u of %u wrong\n", k, m,
+				       bad, m * 512);
+			fail += bad != 0;
+			cells++;
+			make_x(X, m, k);
+			memset(Y[0], 0x7f, (size_t)m * t[0].n * 4);
+			if (charsiu_npu_matmul(g, id[0], X, m, Y[0]) ||
+			    (bad = check(&t[0], X, m, Y[0]))) {
+				printf("k %u m %u single: wrong or refused\n", k, m);
+				fail++;
+			}
+			cells++;
+		}
+		if (mtile_n() > 1 && !g->btile_calls) {
+			printf("k %u: nothing was tiled, so the tiles were not "
+			       "tested\n", k);
+			fail++;
+		}
+		charsiu_npu_close(g);
+	}
+	printf("exact8_tiles: %u calls, %lu tasks, %u wrong\n", cells, jobs_run,
+	       fail);
+	return fail != 0;
+}

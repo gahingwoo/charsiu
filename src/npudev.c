@@ -453,6 +453,8 @@ struct charsiu_npu {
 	unsigned in_ks;            /* K slices g->in has room for */
 	float *bd1x;               /* exact8: each row's whole-K d1 */
 	unsigned bd1x_n;
+	unsigned bd1x_r0;          /* the row of that array this call's row 0
+				    * is: a row tile's first row, else 0 */
 	/*
 	 * CHARSIU_NPU_W4_MIDRISE: the vendor's grid, w = (s + 0.5) * d, with no
 	 * code for zero. The hardware still computes sum(s * a), so the half
@@ -896,7 +898,7 @@ struct charsiu_npu {
 	/* charsiu_npu_matmul_group: calls taken, their members, calls that
 	 * returned -1 and left the members to the per-tensor path */
 	unsigned long bgroup_n, bgroup_members, bgroup_fell;
-	unsigned long bgroup_mixed;   /* refused: on the int8 device (r533) */
+	unsigned long bgroup_mixed;   /* refused by CHARSIU_NPU_GROUP_MIX */
 	double balloc_us;	/* the output BO allocation, inside prep */
 	unsigned balloc_n;
 	double bprewarm_us;	/* the same, done at staging by charsiu_npu_prewarm */
@@ -2832,9 +2834,8 @@ void charsiu_npu_close(struct charsiu_npu *g)
 			" members, %lu fell back to one tensor a call\n",
 			g->bgroup_n, g->bgroup_members, g->bgroup_fell);
 	if (g->bgroup_mixed)
-		fprintf(stderr, "charsiu: %lu grouped batches ran as one tensor a "
-			"call on the int8 device "
-			"(CHARSIU_NPU_GROUP_MIX, r528/r533)\n", g->bgroup_mixed);
+		fprintf(stderr, "charsiu NPU: %lu grouped batches refused "
+			"(CHARSIU_NPU_GROUP_MIX)\n", g->bgroup_mixed);
 	/* THE POSITIVE TELL for the small-m bank, under the stage clock only:
 	 * zero swaps on a run that verified means every call shared one bank */
 	if (charsiu_env_flag("CHARSIU_STAGES", 0) && small_m())
@@ -8913,7 +8914,8 @@ static void tail_scale_apply(struct charsiu_npu *g,
 			     int fused)
 {
 	if (g->exact8) {
-		struct exact8_tail_job tj = { Y, e->t->scale, g->bd1x,
+		struct exact8_tail_job tj = { Y, e->t->scale,
+					      g->bd1x + g->bd1x_r0,
 					      (unsigned)e->t->n };
 		double ts = now_us();
 
@@ -9225,9 +9227,10 @@ static void batch_pack_slice(struct charsiu_npu *g, const struct npu_entry *e,
 		if (g->exact8) {
 			/* d1 is the row's, from exact8_rows; the read back
 			 * does not take it from bd1 at all */
-			struct qpack_job qj = { g->bscr, g->bq, g->bd1x, sk };
+			struct qpack_job qj = { g->bscr, g->bq,
+						g->bd1x + g->bd1x_r0, sk };
 
-			memcpy(g->bd1 + (size_t)ki * m, g->bd1x,
+			memcpy(g->bd1 + (size_t)ki * m, g->bd1x + g->bd1x_r0,
 			       (size_t)m * sizeof(*g->bd1));
 			if (g->packpool == 1 ||
 			    (g->packpool == 2 && m > 1))
@@ -9637,18 +9640,18 @@ static int npu_matmul_inner(struct charsiu_npu *g, int id, const float *X,
 	if (g->exact8) {
 		defer = 0;
 		g->reuse_ask = 0;
-		if (exact8_rows(g, X, m, (unsigned)e->t->k))
-			return -1;
 	}
 	/* ROW TILES, when asked and when this call can take them; 1 is a
 	 * decline with nothing done. A deferred read keeps the untiled call:
 	 * the deferral machinery is one tensor's one buffer. */
-	if (!defer && !g->exact8) {
+	if (!defer) {
 		int tr = npu_mtile_try(g, &id, 1, X, m, &Y);
 
 		if (tr <= 0)
 			return tr;
 	}
+	if (g->exact8 && exact8_rows(g, X, m, (unsigned)e->t->k))
+		return -1;
 	/*
 	 * AN int8 TENSOR MAY NOT DEFER ITS GATHER, and this cost two
 	 * board rounds to find.
@@ -10652,6 +10655,7 @@ static int mtile_issue(struct mtile_call *c, struct mtile_blk *B)
 	unsigned i, j;
 
 	mtile_bank_in(c, B->bank);
+	g->bd1x_r0 = B->r0;
 	for (i = 0; i < c->n; i++) {
 		unsigned mo = c->nsl[i][0] > c->nsl[i][1] ? c->nsl[i][0]
 							  : c->nsl[i][1];
@@ -10787,13 +10791,14 @@ static int mtile_issue(struct mtile_call *c, struct mtile_blk *B)
 
 /* fence and read one block, device by device in ascending order, then its
  * scale; the bank goes back in first because an int8 read takes its row
- * scales out of the bank's d1 */
+ * scales out of the bank's d1 (exact8's come from bd1x, at the block's row) */
 static int mtile_complete(struct mtile_call *c, struct mtile_blk *B)
 {
 	struct charsiu_npu *g = c->g;
 	unsigned i;
 
 	mtile_bank_in(c, B->bank);
+	g->bd1x_r0 = B->r0;
 	for (unsigned d = 0; d < g->ndev; d++)
 		for (i = 0; i < c->n; i++) {
 			struct npu_outbuf *ob = &g->obuf[B->obi[i]];
@@ -10883,6 +10888,17 @@ static int npu_mtile_try(struct charsiu_npu *g, const int *ids, unsigned n,
 	/* from here nothing declines */
 	if (npu_flush_pending(g))
 		return -1;
+	/*
+	 * THE EIGHT BIT DEVICE'S ROW SCALES, for every row of the call, and
+	 * then each block reads its own (g->bd1x_r0). The tiles shipped
+	 * without this: a group tiled before exact8_rows had run, so it packed
+	 * and dequantised with the scales the PREVIOUS untiled call had left,
+	 * and blocks past the first with rows 0.. of those -- ppl 1766.78 for
+	 * 36.44 on Qwen3-0.6B (r528). It looked like "past one chunk" because
+	 * a tile needs an even width of 76 rows: r514's one chunk was 255.
+	 */
+	if (g->exact8 && exact8_rows(g, X, m, (unsigned)es[0]->t->k))
+		return -1;
 	/* the large bank live, so neither swap below crosses the small one */
 	if (bank_select(g, m))
 		return -1;
@@ -10944,6 +10960,7 @@ static int npu_mtile_try(struct charsiu_npu *g, const int *ids, unsigned n,
 	g->btile_blocks += T;
 	rc = 0;
 out:
+	g->bd1x_r0 = 0;
 	mtile_bank_out(&c);
 	for (unsigned b = 0; b < T; b++) {
 		for (i = 0; i < blk[b].claimed; i++) {
@@ -11354,29 +11371,17 @@ out:
 }
 
 /*
- * NOT A GROUP ON THE INT8 DEVICE (r528, r533).
+ * THE INT8 DEVICE'S GROUP (r528, r533), refused for a while and now fixed.
  *
  * TaishanPi 3M, Qwen3-0.6B Q8_0 with its default int8 mix (0-6:ffn_down,
- * 14-27:attn on the int8 device g->alt): with the group call, a prompt
- * past one chunk came out wrong -- charsiu_ppl --batch over 320 tokens in
- * chunks of 160 read ppl 1766.78 (fnv64 d8ec692263cc8f6d) against 36.44
- * (213fcf0dc5e4418c) with CHARSIU_NPU_BATCH_GROUP=0, and the greedy text of a
- * 520-token prompt differed. Qwen3-1.7B and SmolLM2, which have no int8
- * device, were identical either way. One chunk (r514's 255 tokens, short
- * chats) never reached it.
+ * 14-27:attn on the int8 device g->alt): charsiu_ppl --batch over 320 tokens
+ * in chunks of 160 read ppl 1766.78 against 36.44 with
+ * CHARSIU_NPU_BATCH_GROUP=0. The cause was the row tiles, which ran before
+ * exact8_rows: see npu_mtile_try. tests/exact8_tiles.c holds it.
  *
- * r533 localised it to the int8 device's OWN group: refusing only the
- * groups whose members are on g->alt (the int4 device keeps its groups)
- * equals BATCH_GROUP=0 on every check -- ppl 36.4403 at 320 tokens, 38.9231
- * (f38dcd5f17f84adb) at 1000, greedy texts at ~520 and ~1500 tokens --
- * and is the fastest correct arm: 0.6B p520 2431-2489 ms against 2658-2675
- * refusing every group on a mixed model, p1500 8178-8181 against
- * 8816-8923. The cause inside that group call is not found yet; those q,
- * k and v run as the per tensor calls the int8 device has always made.
- *
- * CHARSIU_NPU_GROUP_MIX: "alt" (the default) as above; "off" refuses every
- * group on a model with an int8 device (r533's def, correct, slower); "on"
- * is the old behaviour, wrong, for reproducing it (r533: 1766.78 / 1312.80).
+ * CHARSIU_NPU_GROUP_MIX: "on" (the default) groups on either device; "alt"
+ * refuses the int8 device's groups, "off" every group on a model with an
+ * int8 device. Both remain as the controls.
  */
 static int group_mix(void)
 {
@@ -11386,7 +11391,7 @@ static int group_mix(void)
 		const char *e = getenv("CHARSIU_NPU_GROUP_MIX");
 
 		v = e && !strcmp(e, "off") ? 0
-		  : e && !strcmp(e, "on") ? 2 : 1;
+		  : e && !strcmp(e, "alt") ? 1 : 2;
 	}
 	return v;
 }
@@ -11396,20 +11401,19 @@ int charsiu_npu_matmul_group(struct charsiu_npu *g, const int *ids,
 			     float *const *Ys)
 {
 	double t0 = now_us();
-	int rc;
+	int rc, where;
 
 	if (!g)
 		return -1;
-	if (g->alt && (group_mix() == 0 ||
-		       (group_mix() == 1 && alt_ids(g, ids, n)))) {
+	where = alt_ids(g, ids, n);
+	if (g->alt && (group_mix() == 0 || (group_mix() == 1 && where))) {
 		g->bgroup_mixed++;
 		return -1;
 	}
-	if (alt_ids(g, ids, n)) {
+	if (where) {
 		int aids[NPU_GROUP_MAX];
 
-		if (alt_ids(g, ids, n) < 0 || n > NPU_GROUP_MAX ||
-		    npu_flush_pending(g))
+		if (where < 0 || n > NPU_GROUP_MAX || npu_flush_pending(g))
 			return -1;
 		for (unsigned i = 0; i < n; i++)
 			aids[i] = ids[i] - NPU_ALT_ID;
