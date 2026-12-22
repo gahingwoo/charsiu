@@ -136,6 +136,20 @@ void cpukern_never(int on);
 /* the repacked form if it exists already; counts nothing, makes nothing */
 const struct cpukern *cpukern_have(const struct gguf_tensor *w);
 /*
+ * Repack these tensors on a thread of their own while the NPU runs a prompt,
+ * for a chip whose decode is the CPU's: the cores mostly wait then, and decode
+ * starts on the repacked weights without anybody having paid for them. The
+ * thread runs under SCHED_IDLE, so any other work goes first. The first call
+ * decides; later ones do nothing. All or none: none when memory does not
+ * cover every tensor. cpukern_get and cpukern_have hand out what is ready.
+ *
+ * cpukern_settle stops the thread, before decode wants every core. What it
+ * had not reached stays in the file's layout until decode has earned it.
+ * Both on the calling thread, outside any pool job.
+ */
+void cpukern_background(const struct gguf_tensor *const *w, unsigned n);
+void cpukern_settle(void);
+/*
  * Called by the decode loop, outside any pool job and with no cpukern pointer
  * in hand, with the bytes of new memory (the KV cache) the next step touches.
  * When little is left the copies are freed for good and every matvec is

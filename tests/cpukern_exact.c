@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "../src/cpukern.h"
 
@@ -275,6 +276,38 @@ static int check_store(void)
 	bad += cpukern_get(&t, CPUKERN_NOW) != NULL;
 	cpukern_forget(t.data, t.nbytes);
 	setenv("CHARSIU_MEM_AVAIL_MB", "4000", 1);
+	/* the thread: what it finished is handed out, what it did not is earned */
+	{
+		const struct gguf_tensor *list[2] = { &t, &t };
+		float y[16], z[16];
+		struct charsiu_act a;
+		float x[64];
+
+		for (int i = 0; i < 64; i++)
+			x[i] = (float)(i % 13) - 6.0f;
+		charsiu_act_alloc(&a, 64);
+		charsiu_act_set(&a, x, 64);
+		charsiu_act_blocks(&a);
+		cpukern_background(list, 2);
+		for (int i = 0; i < 2000 && !(k = cpukern_get(&t, 2)); i++)
+			usleep(1000);
+		bad += !k;
+		if (k)
+			cpukern_rows(k, &a, y, 0, 16);
+		gguf_matvec(&t, &a, z, 0, 16);
+		bad += memcmp(y, z, sizeof(z)) != 0;
+		cpukern_forget(t.data, t.nbytes);
+		/* stopped at once: the tensor is still to be had */
+		cpukern_background(list, 1);
+		cpukern_settle();
+		k = cpukern_get(&t, CPUKERN_NOW);
+		bad += !k;
+		if (k)
+			cpukern_rows(k, &a, y, 0, 16);
+		bad += memcmp(y, z, sizeof(z)) != 0;
+		cpukern_forget(t.data, t.nbytes);
+		charsiu_act_free(&a);
+	}
 	/* q4_0 earns it with a prompt of 16 or with 32 single tokens */
 	bad += cpukern_get(&t, 8) != NULL || cpukern_have(&t) != NULL;
 	for (n = 0; n < 31; n++)

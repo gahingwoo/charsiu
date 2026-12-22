@@ -9,6 +9,8 @@
  * gguf.c's kernels compute and the text must not move with the kernel.
  */
 #define _GNU_SOURCE
+#include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1596,31 +1598,25 @@ static struct entry *find(const struct gguf_tensor *w)
 	return NULL;
 }
 
-const struct cpukern *cpukern_have(const struct gguf_tensor *w)
+/* an empty copy of w: described, allocated, not filled */
+static struct cpukern *blank(const struct gguf_tensor *w)
 {
-	const struct entry *e = g_never ? NULL : find(w);
+	struct cpukern *k = malloc(sizeof(*k));
+	void *buf = k ? arena(cpukern_size(w)) : NULL;
 
-	return e ? e->k : NULL;
-}
-
-/* the copy itself; NULL when memory does not allow one */
-static struct cpukern *repack(const struct gguf_tensor *w)
-{
-	size_t n = cpukern_size(w);
-	double t0 = now_ms();
-	struct cpukern *k;
-	void *buf;
-
-	if (!fits(n))
-		return NULL;
-	k = malloc(sizeof(*k));
-	buf = k ? arena(n) : NULL;
 	if (!buf || cpukern_init(k, w, cpukern_cpu_layout(), buf)) {
 		free(k);
 		return NULL;
 	}
-	charsiu_parallel_for(pack_groups, k, k->nr / CPUKERN_ROWS);
-	g_bytes += n;
+	return k;
+}
+
+/* a filled copy goes into the books, and the file's pages of it go back */
+static void book(const struct cpukern *k)
+{
+	const struct gguf_tensor *w = &k->w;
+
+	g_bytes += cpukern_size(w);
 	g_packed++;
 	g_made++;
 	g_most = g_bytes > g_most ? g_bytes : g_most;
@@ -1633,6 +1629,128 @@ static struct cpukern *repack(const struct gguf_tensor *w)
 		if (hi > lo && charsiu_env_flag("CHARSIU_CPU_REPACK_DROP", 1))
 			madvise((void *)lo, hi - lo, MADV_DONTNEED);
 	}
+}
+
+/* ---- the background thread ------------------------------------------------ */
+
+enum { BG_TODO, BG_BUSY, BG_READY, BG_TAKEN };
+
+/*
+ * One tensor of the thread's list. k is made by the calling thread before the
+ * thread starts; whoever moves state from TODO to BUSY or TAKEN fills it, and
+ * READY publishes it. A tensor the thread was stopped in goes back to TODO.
+ */
+struct bg_job {
+	struct cpukern *k;
+	int state;
+};
+
+static struct bg_job *g_bg;
+static unsigned g_nbg;
+static pthread_t g_bg_th;
+static int g_bg_on, g_bg_stop, g_bg_asked;
+
+static void *bg_main(void *arg)
+{
+	struct sched_param sp = { 0 };
+
+	(void)arg;
+	/* a kernel that refuses leaves an ordinary thread */
+	pthread_setschedparam(pthread_self(), SCHED_IDLE, &sp);
+	for (unsigned i = 0; i < g_nbg; i++) {
+		struct bg_job *j = &g_bg[i];
+		uint64_t ng = j->k->nr / CPUKERN_ROWS, g = 0;
+		int want = BG_TODO;
+
+		if (__atomic_load_n(&g_bg_stop, __ATOMIC_RELAXED))
+			break;
+		if (!__atomic_compare_exchange_n(&j->state, &want, BG_BUSY, 0,
+						 __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+			continue;
+		for (; g < ng && !__atomic_load_n(&g_bg_stop, __ATOMIC_RELAXED); g += 16)
+			cpukern_pack(j->k, g, ng - g < 16 ? ng - g : 16);
+		__atomic_store_n(&j->state, g < ng ? BG_TODO : BG_READY, __ATOMIC_RELEASE);
+	}
+	return NULL;
+}
+
+void cpukern_settle(void)
+{
+	if (!g_bg_on)
+		return;
+	__atomic_store_n(&g_bg_stop, 1, __ATOMIC_RELAXED);
+	pthread_join(g_bg_th, NULL);
+	g_bg_on = 0;
+}
+
+static struct bg_job *bg_find(const struct gguf_tensor *w)
+{
+	for (unsigned i = 0; i < g_nbg; i++) {
+		const struct gguf_tensor *t = &g_bg[i].k->w;
+
+		if (t->data == w->data && t->ne[0] == w->ne[0] &&
+		    t->ne[1] == w->ne[1] && t->type == w->type)
+			return &g_bg[i];
+	}
+	return NULL;
+}
+
+/* the thread's copy of w if it is finished; it is the caller's from here */
+static struct cpukern *bg_take(const struct gguf_tensor *w)
+{
+	struct bg_job *j = g_nbg ? bg_find(w) : NULL;
+
+	if (!j || __atomic_load_n(&j->state, __ATOMIC_ACQUIRE) != BG_READY)
+		return NULL;
+	j->state = BG_TAKEN;
+	book(j->k);
+	return j->k;
+}
+
+const struct cpukern *cpukern_have(const struct gguf_tensor *w)
+{
+	struct entry *e = g_never ? NULL : find(w);
+
+	if (e && !e->k && g_nbg)
+		e->k = bg_take(w);
+	return e ? e->k : NULL;
+}
+
+/* forget the list; copies nobody took are freed, their memory with the arena */
+static void bg_drop(void)
+{
+	cpukern_settle();
+	for (unsigned i = 0; i < g_nbg; i++)
+		if (g_bg[i].state != BG_TAKEN)
+			free(g_bg[i].k);
+	free(g_bg);
+	g_bg = NULL;
+	g_nbg = 0;
+	g_bg_asked = 0;
+}
+
+/* the copy itself; NULL when memory does not allow one */
+static struct cpukern *repack(const struct gguf_tensor *w)
+{
+	struct bg_job *j = g_nbg ? bg_find(w) : NULL;
+	double t0 = now_ms();
+	struct cpukern *k;
+
+	if (j) {
+		int want = BG_TODO;
+
+		/* the thread is in it: the file's layout until it is out */
+		if (!__atomic_compare_exchange_n(&j->state, &want, BG_TAKEN, 0,
+						 __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+			return NULL;
+		k = j->k;
+	} else {
+		k = fits(cpukern_size(w)) ? blank(w) : NULL;
+		if (!k)
+			return NULL;
+	}
+	charsiu_parallel_for(pack_groups, k, k->nr / CPUKERN_ROWS);
+	book(k);
 	g_ms += now_ms() - t0;
 	return k;
 }
@@ -1722,18 +1840,53 @@ const struct cpukern *cpukern_get(const struct gguf_tensor *w, unsigned rows)
 		e->type = w->type;
 		e->refused = !cpukern_size(w);
 	}
+	if (!e->k && g_nbg)
+		e->k = bg_take(w);
 	if (e->k || e->refused || !earned(e, rows))
 		return e->k;
-	/* made or refused, it is decided once */
+	/* made or refused, it is decided once, unless the thread has it now */
 	e->k = repack(w);
-	e->refused = !e->k;
+	e->refused = !e->k && !(g_nbg && bg_find(w));
 	return e->k;
+}
+
+void cpukern_background(const struct gguf_tensor *const *w, unsigned n)
+{
+	size_t total = 0;
+
+	if (g_bg_asked || g_never || g_gone ||
+	    !charsiu_env_flag("CHARSIU_CPU_REPACK", 1) ||
+	    !charsiu_env_flag("CHARSIU_CPU_REPACK_BG", 1))
+		return;
+	g_bg_asked = 1;
+	for (unsigned i = 0; i < n; i++)
+		if (!cpukern_have(w[i]))
+			total += cpukern_size(w[i]);
+	if (!total || !fits(total))
+		return;
+	g_bg = calloc(n, sizeof(*g_bg));
+	if (!g_bg)
+		return;
+	for (unsigned i = 0; i < n; i++) {
+		/* a tied head is in the list twice at most; once is enough */
+		if (!cpukern_size(w[i]) || cpukern_have(w[i]) || bg_find(w[i]))
+			continue;
+		g_bg[g_nbg].k = blank(w[i]);
+		if (!g_bg[g_nbg].k)
+			break;
+		g_nbg++;
+	}
+	g_bg_stop = 0;
+	if (g_nbg && !pthread_create(&g_bg_th, NULL, bg_main, NULL))
+		g_bg_on = 1;
 }
 
 void cpukern_forget(const void *lo, size_t n)
 {
 	unsigned j = 0, left = 0;
 
+	/* the thread may be reading the mapping that goes */
+	bg_drop();
 	for (int i = 0; i < NFILE; i++)
 		if (g_file[i].lo == lo)
 			g_file[i].n = 0;
@@ -1768,7 +1921,7 @@ void cpukern_room(size_t about_to_touch)
 	static size_t since;
 	uint64_t avail;
 
-	if (!g_bytes)
+	if (!g_bytes && !g_nbg)
 		return;
 	/* /proc/meminfo is a tenth of a millisecond on a little core */
 	since += about_to_touch;
@@ -1778,6 +1931,7 @@ void cpukern_room(size_t about_to_touch)
 	avail = charsiu_mem_available();
 	if (!avail || avail > about_to_touch + ROOM_LEFT)
 		return;
+	bg_drop();
 	for (unsigned i = 0; i < g_nent; i++)
 		free(g_ent[i].k);
 	g_nent = 0;
