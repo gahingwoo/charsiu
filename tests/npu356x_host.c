@@ -153,6 +153,8 @@ int main(void)
 	static const unsigned ms[] = { 8, 13, 32, 80, 144, 161 };
 
 	setenv("CHARSIU_SOC", "rk356x", 1);
+	setenv("CHARSIU_NPU356X_MIN", "8", 1);
+	setenv("CHARSIU_NPU356X_I8_TOP", "0", 1);   /* the reference has none */
 	charsiu_threads_start(4);
 	for (int i8 = 0; i8 < 2; i8++)
 	for (unsigned q = 0; q < sizeof(sh) / sizeof(*sh); q++) {
@@ -348,7 +350,7 @@ int main(void)
 		free((void *)w.data);
 		free(X); free(Y[0]); free(Y[1]); free(Z); free(row);
 	}
-	unsetenv("CHARSIU_NPU356X_I8_TOP");
+	setenv("CHARSIU_NPU356X_I8_TOP", "0", 1);
 	/* an overflowing fp16 row is reported, and the backend stays on */
 	{
 		struct npu356x *r = open_arm(&arms[0], 0);
@@ -381,6 +383,48 @@ int main(void)
 		free((void *)w.data);
 		free(X);
 		free(Y);
+	}
+	/*
+	 * THE DEFAULTS are int8 with four out and k, v and up on the NPU;
+	 * CHARSIU_NPU356X_INT8=0 is fp16 with those three on the CPU.
+	 */
+	{
+		static const char *const all[] = { "CHARSIU_NPU356X_INT8", "CHARSIU_NPU356X_I8_TOP",
+			"CHARSIU_NPU356X_KVUP", "CHARSIU_NPU356X_PIPE" };
+		static const char *const spelt[2][4] = { { "1", "4", "1", "1" }, { "0", "0", "0", "1" } };
+		struct gguf_tensor w = q8(1024, 256);
+		unsigned m = 144, k = 1024;
+		size_t b = (size_t)m * 256 * 4;
+		float *X = malloc((size_t)m * k * 4), *Y[4];
+
+		for (size_t i = 0; i < (size_t)m * k; i++)
+			X[i] = (float)((int)(rnd() % 2001) - 1000) / 500.0f * (rnd() % 200 ? 1 : 9);
+		for (unsigned i = 0; i < 7; i++)
+			unsetenv(names[i]);
+		for (unsigned a = 0; a < 4; a++) {       /* default, spelt out, INT8=0, spelt out */
+			struct npu356x *r;
+
+			for (unsigned i = 0; i < 4; i++)
+				if (a & 1)
+					setenv(all[i], spelt[a / 2][i], 1);
+				else
+					unsetenv(all[i]);
+			if (a == 2)
+				setenv("CHARSIU_NPU356X_INT8", "0", 1);
+			r = npu356x_open();
+			Y[a] = malloc(b);
+			check(!npu356x_matmul(r, &w, X, m, Y[a]), "%s refused (%u %u %u)", "defaults", a, 0, 0);
+			check((npu356x_matmul_same(r, &w, X, m, Y[a]) == 0) == (a < 2),
+			      "%s: k, v and up on the wrong side (%u %u %u)", "defaults", a, 0, 0);
+			npu356x_close(r);
+		}
+		check(!memcmp(Y[0], Y[1], b), "%s: not int8 with four out (%u %u %u)", "defaults", 0, 0, 0);
+		check(!memcmp(Y[2], Y[3], b), "%s: INT8=0 is not fp16 (%u %u %u)", "defaults", 0, 0, 0);
+		check(memcmp(Y[0], Y[2], b) != 0, "%s: int8 and fp16 are the same (%u %u %u)", "defaults", 0, 0, 0);
+		for (unsigned a = 0; a < 4; a++)
+			free(Y[a]);
+		free(X);
+		free((void *)w.data);
 	}
 	printf("npu356x_host: %s\n", fails ? "FAIL" : "PASS");
 	return fails != 0;

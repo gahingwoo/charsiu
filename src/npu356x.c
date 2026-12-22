@@ -29,10 +29,11 @@
  * turns the backend off for the process and the caller takes the CPU path.
  *
  *   CHARSIU_NPU356X=0     off
- *   CHARSIU_NPU356X_MIN   the fewest rows a call takes (default 8)
+ *   CHARSIU_NPU356X_MIN   the fewest rows a call takes (default I8_MIN_ROWS in
+ *                         int8, 8 in fp16); a shorter chunk is the CPU's
  *
- * THE int8 ARM (CHARSIU_NPU356X_INT8=1, off by default until its ppl and
- * chat gates pass on a board): w8a8 with an fp16 output (rk3588_mm
+ * THE int8 ARM (the default; CHARSIU_NPU356X_INT8=0 is fp16, with k, v and up
+ * on the CPU, and CHARSIU_NPU356X_PIPE=0 implies it): w8a8 with an fp16 output (rk3588_mm
  * rk356x_out_f16, every shape exact on a TaishanPi 1M, r544), half the
  * weight bytes of the fp16 arm. Scales are per (row, K slice) on both
  * sides, which the K slicing gives for free: each slice is its own task
@@ -49,12 +50,13 @@
  * |acc| in the tens of thousands. A call with an inf or a NaN in its output
  * is given back to the CPU (counted, not fatal).
  *
- * CHARSIU_NPU356X_KVUP=1 (the default): llama.c names k, v and up as calls
+ * CHARSIU_NPU356X_KVUP (default 1 in int8, 0 in fp16): llama.c names k, v and up as calls
  * whose input is the previous call's (q's and gate's), and that entry never
  * reached this backend, so those three, a third of a layer's weights on
  * Qwen3-0.6B, ran on the CPU a row at a time in every measurement up to r545
  * (its 224 calls over two 28-layer prompts are 4 a layer: q, o, gate, down).
- * This sends them here too, in the same arithmetic; 0 leaves them on the CPU.
+ * 1 sends them here too, in the same arithmetic; 0 leaves them on the CPU. In
+ * fp16 that stopped paying once the CPU repacked its weights.
  *
  * CHARSIU_NPU356X_PIPE=1 (the default; 0 is the code above it): the same
  * tasks' arithmetic with the host side rewritten; see THE PIPELINE below. Same
@@ -174,6 +176,13 @@ static void pipe_close(struct npu356x *r);
 static int pipe_matmul(struct npu356x *r, const struct gguf_tensor *w,
 		       const float *X, unsigned m, float *Y, int same);
 
+/*
+ * The rows from which int8 beats the four A55 with their repacked weights.
+ * Packing costs the same for any number of rows, so there is one: on a
+ * TaishanPi 1M Qwen3-0.6B takes about 0.74 s + 16 ms a token in int8 and
+ * 56 ms a token on the CPU at 28 tokens (Q4_0), which meet near 19.
+ */
+#define I8_MIN_ROWS 24u
 #define I8_NTILE 128u   /* int8 channels a task: the fp16 tile's weight bytes */
 
 static double now_ms(void)
@@ -205,6 +214,7 @@ struct npu356x *npu356x_open(void)
 {
 	struct npu356x *r;
 	const char *e;
+	int pipe;
 
 	if (!charsiu_env_flag("CHARSIU_NPU356X", 1))
 		return NULL;
@@ -217,12 +227,13 @@ struct npu356x *npu356x_open(void)
 		return NULL;
 	}
 	e = getenv("CHARSIU_NPU356X_MIN");
-	r->min_rows = e && *e ? (unsigned)atoi(e) : 8;
+	r->min_rows = e && *e ? (unsigned)atoi(e) : 0;
 	r->cache = charsiu_env_flag("CHARSIU_NPU356X_CACHE", 0);
 	e = getenv("CHARSIU_NPU356X_KSLICE");
 	if (e && *e && atoi(e) >= 16 && atoi(e) % 16 == 0 && atoi(e) <= 1024)
 		KSLICE = (unsigned)atoi(e);
-	r->i8 = charsiu_env_flag("CHARSIU_NPU356X_INT8", 0);
+	pipe = charsiu_env_flag("CHARSIU_NPU356X_PIPE", 1);
+	r->i8 = charsiu_env_flag("CHARSIU_NPU356X_INT8", pipe);
 	r->i8_kslice = 1024;
 	e = getenv("CHARSIU_NPU356X_I8_KSLICE");
 	if (e && *e && atoi(e) >= 32 && atoi(e) % 32 == 0 && atoi(e) <= 1024)
@@ -231,8 +242,11 @@ struct npu356x *npu356x_open(void)
 	e = getenv("CHARSIU_NPU356X_I8_SHIFT");
 	if (e && *e && atoi(e) >= 0 && atoi(e) <= 15)
 		r->i8_shift = atoi(e);
-	r->kvup = charsiu_env_flag("CHARSIU_NPU356X_KVUP", 1);
-	if (charsiu_env_flag("CHARSIU_NPU356X_PIPE", 1) && pipe_open(r)) {
+	if (!r->min_rows)
+		r->min_rows = r->i8 ? I8_MIN_ROWS : 8;
+	/* fp16 keeps what was measured with it: k, v and up on the CPU */
+	r->kvup = charsiu_env_flag("CHARSIU_NPU356X_KVUP", r->i8);
+	if (pipe && pipe_open(r)) {
 		npu356x_close(r);
 		return NULL;
 	}
@@ -987,7 +1001,7 @@ out:
  *                           shift overflows on a prompt's outlier tokens, one or
  *                           two rows of 144, and the whole call on the CPU cost
  *                           more than the NPU saved there
- *   CHARSIU_NPU356X_I8_TOP  int8: the N (0..8, default 0) largest activations of
+ *   CHARSIU_NPU356X_I8_TOP  int8: the N (0..8, default 4) largest activations of
  *                           every (row, K slice) leave the int8 code and are
  *                           multiplied on the CPU in fp32, so the scale is the
  *                           next one's. int8 has one scale for 1024 inputs, and
@@ -1098,7 +1112,7 @@ static int pipe_open(struct npu356x *r)
 	r->wreuse = charsiu_env_flag("CHARSIU_NPU356X_WREUSE", 0);
 	r->badrows = charsiu_env_flag("CHARSIU_NPU356X_BADROWS", 1);
 	r->lean = charsiu_env_flag("CHARSIU_NPU356X_LEAN", 0);
-	r->top = r->i8 ? env_tile("CHARSIU_NPU356X_I8_TOP", 0, 0, 8, 1) : 0;
+	r->top = r->i8 ? env_tile("CHARSIU_NPU356X_I8_TOP", 4, 0, 8, 1) : 0;
 	for (r->nt = nt; r->nt >= 16; r->nt -= 16) {
 		struct rk3588_mm mm = pipe_mm(r, r->mt, r->nt, r->ks);
 
