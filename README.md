@@ -138,7 +138,7 @@ v0.2.0 predates the channel). An install from the installer switches with `chars
 | `CHARSIU_NPU3588_DATTN=0` | RK3588: decode attention on the CPU at any length (default: on the NPU from 3072 positions, `CHARSIU_NPU3588_DATTN_MIN`) |
 | `CHARSIU_NPU356X=0` | RK3566/RK3568: the prompt on the CPU too |
 | `CHARSIU_CPU_HOLD=0` | leave the CPU clock to the governor (default: held at max while the NPU is open) |
-| `CHARSIU_NPU_INT8_LAYERS=` | all int4 (default: eight bits in `attn_k` and `attn_v`; on Qwen3-0.6B Q8_0 with its table, `ffn_down` 0-6 and attention 14-27; on Qwen3-1.7B Q8_0 with its table, all int4) |
+| `CHARSIU_NPU_INT8_LAYERS=` | all int4 (default: eight bits in `attn_k` and `attn_v` on llama and gemma3 models; in `ffn_down` 0-6 and attention 14-27 on Qwen3-0.6B Q8_0 with its table; all int4 elsewhere) |
 
 Defaults that changed the numbers, each measured on a board before it was
 turned on (2026-12-12): the fp16 KV cache gives the same text on the RK3576 at
@@ -439,31 +439,32 @@ register stream and the vision runtime's libteflon-rk356x. Notes: [docs/rk356x-n
 
 ## Quality (RK3576)
 
-Perplexity on long.txt (300 tokens in the logged runs, r461 and r473). The NPU's int4 costs quality against llama.cpp's q4_0
-on the CPU. By default the k and v projections of every layer stay in int8, which
-lowers perplexity on SmolLM2-1.7B, gemma-3-1b and Llama-3.2-1B for up to 11%
-less decode
-([measurements](docs/rk3576-port-notes.md#which-projections-stay-at-eight-bits));
-`CHARSIU_NPU_INT8_LAYERS=` (empty) runs everything in int4. Qwen3-0.6B and
-Qwen3-1.7B Q8_0 with their published step tables keep their own validated
-settings. The table below predates this default.
+Perplexity on three texts (long / heldout3 / wiki, lower is better; TaishanPi
+3M, 2026-12-23). The NPU's int4 has one scale for 1024 weights where a Q4_0 file
+has one for 32, and that costs quality against the same file on the CPU.
 
-| Model | llama.cpp q4_0, CPU | charsiu NPU | charsiu NPU, `INT8_LAYERS=0-1` |
-|---|---:|---:|---:|
-| Qwen3-0.6B | 43.7 | 81.5 | 76.8 |
-| Llama-3.2-1B | 18.0 | 33.3 | 22.6 |
-| Qwen3-1.7B | 21.3 | 36.8 | 34.9 |
+| Model | The gguf on the CPU | NPU, default | NPU, all int4 |
+|---|---|---|---|
+| SmolLM2-1.7B Q4_0 | 12.8 / 11.5 / 10.6 | 17.3 / 13.5 / 15.6 | 23.2 / 16.3 / 19.2 |
+| gemma-3-1b Q4_0 | 43.9 / 39.2 / 47.4 | 52.9 / 48.7 / 50.0 | 54.6 / 51.1 / 51.8 |
+| Llama-3.2-1B Q8_0 | 17.8 / 18.3 / 14.1 | 22.2 / 21.0 / 17.9 | 22.7 / 22.2 / 20.2 |
+| Llama-3.2-1B Q4_0 | 19.8 / 20.8 / 17.4 | 21.0 / 22.8 / 21.5 | 22.2 / 23.3 / 22.3 |
+| Qwen3-0.6B Q8_0 | 34.5 / 29.7 / 26.6 | 38.7 / 35.2 / 28.3 | 44.2 / 37.9 / 30.3 |
+| Qwen3-1.7B Q8_0 | 21.1 / 23.2 / 18.8 | 21.9 / 26.8 / 20.3 | the default |
 
-The charsiu NPU column for the Qwen3 models is in board logs r461 and r473
-(TaishanPi 3M); the other cells are from a CM5-IO run of 2026-11-25 that is
-not in the board logs, and its Llama file is not r473's (which reads 29.8).
+- llama and gemma3 models keep the k and v projections of every layer in int8
+  by default. It costs 5% of decode on Llama-3.2-1B and gemma-3-1b and 11% on
+  SmolLM2-1.7B, and 4-12% of prompt time. gemma-3-1b and SmolLM2-1.7B fail the
+  chat check in all int4 and pass it with this default.
+- Qwen3-0.6B Q8_0 with its published step table has its own mix, Qwen3-1.7B Q8_0
+  with its table is all int4, and so are other Qwen3 files and every other
+  architecture, where the k and v default lost or was not measured.
+- `CHARSIU_NPU_INT8_LAYERS=` (empty) runs everything in int4.
+- For Qwen3-0.6B take the Q8_0 file (`charsiu pull qwen3-0.6b-q8`): the NPU
+  rounds a Q4_0 file a second time.
 
-These are from Q4_0 files, which the NPU rounds a second time. For Qwen3-0.6B
-the file matters: from `Qwen3-0.6B-Q8_0.gguf` (`charsiu pull qwen3-0.6b-q8`)
-the same int4 scores 59.5 instead of 81.5 on long.txt and 99.9 instead of
-136.2 on a held-out passage (TaishanPi 3M, r461), at the same decode
-and prompt speed, for 280 MB more memory. For Llama-3.2-1B and Qwen3-1.7B a
-Q8_0 file moves it by under 6%, either way.
+What else was tried, and what it cost:
+[docs/rk3576-port-notes.md](docs/rk3576-port-notes.md#which-projections-stay-at-eight-bits).
 
 ## Measuring
 
