@@ -24,8 +24,8 @@ I="$P CHARSIU_NPU356X_INT8=1 CHARSIU_NPU356X_CACHE=1"
 env_of() {
 	case $1 in
 	cpu)    echo CHARSIU_NPU=0;;
-	fp16)   echo "$P";;
-	i8)     echo "$I";;
+	fp16)   echo "$P CHARSIU_NPU356X_INT8=0";;
+	i8)     echo "$I CHARSIU_NPU356X_I8_TOP=0";;
 	i8top*) echo "$I CHARSIU_NPU356X_I8_TOP=${1#i8top}";;
 	esac
 }
