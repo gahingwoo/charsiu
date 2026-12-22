@@ -12,6 +12,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <math.h>
 
 #if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
@@ -1178,6 +1179,12 @@ struct llama_model {
 	 * calibrated for it first.
 	 */
 	char selfcal[1024];
+	/*
+	 * The same gguf when its int8 layers on an RK3576 may be chosen from
+	 * its own calibration (llama.c r76_mix); empty for a model with a
+	 * published table and once the choice was dropped for memory.
+	 */
+	char mixcal[1024];
 };
 
 /*
@@ -1531,6 +1538,18 @@ int charsiu_aclip_cache_path(const char *model, const char *md5, char *out,
 int charsiu_aclip_sealed_for(const char *table, const char *md5,
 			     unsigned long long size);
 int charsiu_aclip_selfcal(const char *model);
+
+/*
+ * The RK3576's int8 layers for any gguf (src/int8mix.c): reads a calibration
+ * record (<table>.mix, sealed to a gguf's md5 and size) and writes the
+ * CHARSIU_NPU_INT8_LAYERS spec that spends `budget_pct` percent more weight
+ * bytes best. split: the device's int8 activation has the outlier split.
+ * Returns the number of calls (q+k+v, o, gate+up, down) chosen, -1 when the
+ * record is missing, another file's or cut short; *used_pct is what it adds.
+ */
+int charsiu_int8mix_pick(FILE *f, const char *md5, unsigned long long size,
+			 double budget_pct, int split, char *spec, size_t max,
+			 double *used_pct);
 
 /*
  * RK3588 int4 weights (W4A8) by default, only for a model W4A8 was validated

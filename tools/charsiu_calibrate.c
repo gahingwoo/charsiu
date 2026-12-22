@@ -425,6 +425,44 @@ static void eta(double wg, double *p1, double *p2)
 
 static int md5_hex_of(const unsigned char *b, size_t n, char out[33]);
 
+/*
+ * <out>.mix, what eight bits would buy each matrix (src/int8mix.c reads it):
+ * the search's error record under a header naming the gguf. Written whole and
+ * renamed, before the table, so a table never waits for a record.
+ */
+static int write_mix(const char *model, const char *err, const char *tmp,
+		     const char *out)
+{
+	char md5[33], line[512], path[4300], to[4300];
+	struct stat sb;
+	FILE *in = fopen(err, "r"), *f;
+	int bad, rows = 0;
+
+	if (!in)
+		return -1;
+	snprintf(path, sizeof(path), "%s/mix", tmp);
+	snprintf(to, sizeof(to), "%s.mix", out);
+	f = stat(model, &sb) || charsiu_model_md5(model, md5) ? NULL
+							     : fopen(path, "w");
+	if (!f) {
+		fclose(in);
+		return -1;
+	}
+	fprintf(f, "charsiu-int8mix 1 md5=%s size=%llu\n", md5,
+		(unsigned long long)sb.st_size);
+	while (fgets(line, sizeof(line), in)) {
+		fputs(line, f);
+		rows++;
+	}
+	bad = ferror(in) || ferror(f) || fflush(f) || fsync(fileno(f)) || !rows;
+	fclose(in);
+	if (fclose(f) || bad || rename(path, to)) {
+		unlink(path);
+		return -1;
+	}
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	const char *model = NULL, *out = NULL, *tfile = NULL, *keep = NULL;
@@ -559,6 +597,15 @@ int main(int argc, char **argv)
 	snprintf(note, sizeof(note), "selfcal calib=%.8s mean=1 grp=1024 a16 "
 		 "tok<=%d", tmd5, CALIB_TOKENS);
 	snprintf(tmpout, sizeof(tmpout), "%s/sealed.aclip", tmp);
+	{
+		char ef[4300];
+
+		snprintf(ef, sizeof(ef), "%s/err.txt", tmp);
+		if (write_mix(model, ef, tmp, out))
+			fprintf(stderr, "charsiu_calibrate: no %s.mix: every "
+				"layer of this model stays int4 on an RK3576\n",
+				out);
+	}
 	if (seal(model, raw, tmpout, note, &ntens) ||
 	    rename(tmpout, out)) {
 		fprintf(stderr, "charsiu_calibrate: cannot write %s (%s)\n",
@@ -573,7 +620,7 @@ done:
 	if (!keep) {
 		char p[4300];
 		static const char *junk[] = { "cal", "cal.sq", "cal.sq.ae", "raw.aclip",
-					      "sealed.aclip", "err.txt", "pass1.log",
+					      "sealed.aclip", "err.txt", "mix", "pass1.log",
 					      "pass2.log" };
 
 		for (size_t j = 0; j < sizeof(junk) / sizeof(junk[0]); j++) {
