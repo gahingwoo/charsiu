@@ -6305,11 +6305,13 @@ struct llama_state *llama_state_new(const struct llama_model *m, int n_ctx)
 
 	/*
 	 * The int8 activation's outliers go to a float half (charsiu_act's
-	 * osplit) wherever that half is added back: the CPU reference and the
-	 * RK3588 backend. Never with the RK3576 device open, whose int8 paths
-	 * multiply q1 and nothing else.
+	 * osplit) wherever that half is added back: the CPU reference, the
+	 * RK3588 backend, and the RK3576's int8 device under a width mix. Not
+	 * with an RK3576 device opened for eight bits throughout, which
+	 * multiplies q1 and nothing else.
 	 */
-	s->act.osplit = npu_osplit_on() && !s->pool.dev;
+	s->act.osplit = npu_osplit_on() &&
+			(!s->pool.dev || charsiu_npu_splits(s->pool.dev));
 
 	if (!s->kcache || !s->vcache || !s->x || !s->xb || !s->xb2 || !s->hb ||
 	    !s->hb2 || !s->q || !s->k || !s->v || !s->att || !s->logits) {

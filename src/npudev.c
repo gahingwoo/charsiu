@@ -457,6 +457,13 @@ struct charsiu_npu {
 	unsigned bd1x_n;
 	unsigned bd1x_r0;          /* the row of that array this call's row 0
 				    * is: a row tile's first row, else 0 */
+	/* and each row's outlier channels, taken out of that scale and added
+	 * back in float (charsiu_act's osplit); as many rows as bd1x */
+	struct ex8_out {
+		unsigned no;
+		int oi[CHARSIU_ACT_OMAX];
+		float ov[CHARSIU_ACT_OMAX];
+	} *bout8;
 	/*
 	 * CHARSIU_NPU_W4_MIDRISE: the vendor's grid, w = (s + 0.5) * d, with no
 	 * code for zero. The hardware still computes sum(s * a), so the half
@@ -1951,6 +1958,28 @@ static inline float exact8_y(int32_t acc, float scale, float d1)
 	return (float)(v * d1);
 }
 
+/*
+ * THE FLOAT HALF OF A SPLIT ACTIVATION (charsiu_act's osplit). The int8 device
+ * was packed zeros for the row's outlier channels, so y still owes
+ * W[:, oi] * ov. npu_matvec adds it after its own dequantise, and so does
+ * every path here, which keeps the token loop, the batch and the CPU
+ * reference one arithmetic. SmolLM2-1.7B in eight bits does not talk without
+ * it: one channel at the first token is a hundred times the vector's RMS.
+ */
+static void ex8_outliers(const struct charsiu_npu *g, const struct npu_entry *e,
+			 const struct charsiu_act *a, float *y)
+{
+	if (!g->exact8 || !a->no)
+		return;
+	npu_outlier_prepare((struct npu_tensor *)e->t, (unsigned)a->no, a->oi);
+	npu_outlier_add(e->t, (unsigned)a->no, a->oi, a->ov, y, 0, e->t->n);
+}
+
+int charsiu_npu_splits(const struct charsiu_npu *g)
+{
+	return g && (g->exact8 || g->alt);
+}
+
 static int alt_ids(const struct charsiu_npu *g, const int *ids, unsigned n)
 {
 	unsigned i, k = 0;
@@ -2967,6 +2996,7 @@ void charsiu_npu_close(struct charsiu_npu *g)
 	free(g->tasks);
 	free(g->handles);
 	free(g->bd1x);
+	free(g->bout8);
 	free(g);
 }
 
@@ -6254,6 +6284,7 @@ gathered:
 			for (i = 0; i < (unsigned)e->t->n; i++)
 				y[i] = exact8_y(g->acc[i], e->t->scale[i],
 						a->d1);
+			ex8_outliers(g, e, a, y);
 		} else
 		for (i = 0; i < (unsigned)e->t->n; i++)
 			y[i] = w4_for(g, e->t)
@@ -8090,6 +8121,7 @@ struct qpack_job {
 struct exact8_job {
 	const float *X;
 	float *d1;
+	struct ex8_out *out;       /* NULL with the outlier split off */
 	unsigned k;
 };
 
@@ -8101,6 +8133,19 @@ static void exact8_rows_w(void *ctx, uint64_t r0, uint64_t nr)
 		const float *x = j->X + (size_t)r * j->k;
 		float amax = 0.0f;
 
+		if (j->out) {
+			struct charsiu_act a;
+
+			memset(&a, 0, sizeof(a));
+			a.f = x;
+			a.n = (int)j->k;
+			a.osplit = 1;
+			j->d1[r] = charsiu_act_d1(&a);
+			j->out[r].no = (unsigned)a.no;
+			memcpy(j->out[r].oi, a.oi, sizeof(a.oi));
+			memcpy(j->out[r].ov, a.ov, sizeof(a.ov));
+			continue;
+		}
 		for (unsigned i = 0; i < j->k; i++) {
 			float av = x[i] < 0.0f ? -x[i] : x[i];
 
@@ -8118,14 +8163,20 @@ static int exact8_rows(struct charsiu_npu *g, const float *X, unsigned m,
 
 	if (g->bd1x_n < m) {
 		float *t = realloc(g->bd1x, (size_t)m * sizeof(*t));
+		struct ex8_out *o;
 
 		if (!t)
 			return -1;
 		g->bd1x = t;
+		o = realloc(g->bout8, (size_t)m * sizeof(*o));
+		if (!o)
+			return -1;
+		g->bout8 = o;
 		g->bd1x_n = m;
 	}
 	j.X = X;
 	j.d1 = g->bd1x;
+	j.out = npu_osplit_on() ? g->bout8 : NULL;
 	j.k = k;
 	if (g->packpool && (size_t)m * k >= 65536)
 		charsiu_parallel_for(exact8_rows_w, &j, m);
@@ -9009,6 +9060,8 @@ struct exact8_tail_job {
 	float *Y;
 	const float *scale, *d1;
 	unsigned n;
+	const struct npu_tensor *t;
+	const struct ex8_out *out;  /* NULL when no row has an outlier */
 };
 
 static void exact8_tail_rows(void *ctx, uint64_t r0, uint64_t nr)
@@ -9025,6 +9078,9 @@ static void exact8_tail_rows(void *ctx, uint64_t r0, uint64_t nr)
 			memcpy(&v, y + i, sizeof(v));
 			y[i] = exact8_y(v, j->scale[i], d1);
 		}
+		if (j->out && j->out[r].no)
+			npu_outlier_add(j->t, j->out[r].no, j->out[r].oi,
+					j->out[r].ov, y, 0, j->n);
 	}
 }
 
@@ -9035,8 +9091,19 @@ static void tail_scale_apply(struct charsiu_npu *g,
 	if (g->exact8) {
 		struct exact8_tail_job tj = { Y, e->t->scale,
 					      g->bd1x + g->bd1x_r0,
-					      (unsigned)e->t->n };
+					      (unsigned)e->t->n, e->t, NULL };
 		double ts = now_us();
+
+		/* the columns copied out here, not on the pool: it writes t */
+		for (unsigned r = 0; npu_osplit_on() && r < m; r++) {
+			const struct ex8_out *o = g->bout8 + g->bd1x_r0 + r;
+
+			if (!o->no)
+				continue;
+			npu_outlier_prepare((struct npu_tensor *)e->t, o->no,
+					    o->oi);
+			tj.out = g->bout8 + g->bd1x_r0;
+		}
 
 		if (g->poolread == 1 ||
 		    (g->poolread == 2 &&
@@ -9356,6 +9423,18 @@ static void batch_pack_slice(struct charsiu_npu *g, const struct npu_entry *e,
 				charsiu_parallel_for(exact8_qpack_w, &qj, m);
 			else
 				exact8_qpack_w(&qj, 0, m);
+			/* an outlier is the float half's: a zero here */
+			for (unsigned r = 0; npu_osplit_on() && r < m; r++) {
+				const struct ex8_out *o =
+					g->bout8 + g->bd1x_r0 + r;
+
+				for (unsigned j = 0; j < o->no; j++)
+					if ((unsigned)o->oi[j] >= s->k0 &&
+					    (unsigned)o->oi[j] < s->k0 + sk)
+						g->bq[(size_t)r * sk
+						      + (unsigned)o->oi[j]
+						      - s->k0] = 128;
+			}
 		} else if (qpack_plain()) {
 			for (unsigned r = 0; r < m; r++) {
 				float mx = 0.0f, d1, id1;
@@ -12226,12 +12305,13 @@ int charsiu_npu_matvec_group(struct charsiu_npu *g, const int *ids, unsigned n,
 			 * the control a wrong answer, which is worse than
 			 * having no control.
 			 */
-			if (g->exact8)
+			if (g->exact8) {
 				for (unsigned q = 0; q < (unsigned)e->t->n; q++)
 					ys[i][q] = exact8_y(g->acc[q],
 							    e->t->scale[q],
 							    a->d1);
-			else
+				ex8_outliers(g, e, a, ys[i]);
+			} else
 			for (unsigned q = 0; q < (unsigned)e->t->n; q++)
 				ys[i][q] = w4_for(g, e->t)
 					 ? (grp ? g->accf[q]

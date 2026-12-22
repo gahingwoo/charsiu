@@ -17,6 +17,13 @@
  * compared by its bits with the row loop's arithmetic, for groups and single
  * tensors, with rows whose scales are far apart, at widths that tile and
  * widths that do not, in an order that leaves another call's scales behind.
+ *
+ * And the outlier split (CHARSIU_NPU_ASPLIT): every fifth row has one or two
+ * channels a hundred times the rest, as SmolLM2-1.7B's first token does. The
+ * reference is npu_matvec, which adds the float half, so a path that forgets
+ * it differs; and those rows are held to the unquantised product as well,
+ * which only the split passes. With CHARSIU_NPU_ASPLIT=0 that second check
+ * must fail, or it checks nothing.
  */
 #define _GNU_SOURCE
 #include <stdint.h>
@@ -211,44 +218,71 @@ static void make_x(float *X, unsigned m, unsigned k)
 {
 	for (unsigned r = 0; r < m; r++) {
 		float s = 0.01f * (float)(1 + (rnd() >> 12) % 1000);
+		float *x = X + (size_t)r * k;
 
 		for (unsigned c = 0; c < k; c++)
-			X[(size_t)r * k + c] = s * ((float)(rnd() >> 8) / 8388608.0f
-						    - 1.0f);
+			x[c] = s * ((float)(rnd() >> 8) / 8388608.0f - 1.0f);
+		if (r % 5 == 1)
+			x[(r * 37 + 11) % k] = 100.0f * s;
+		if (r % 10 == 6)
+			x[k - 1 - r % 7] = -140.0f * s;
 	}
 }
 
-/* the row loop: charsiu_act_q1's codes, npu_matvec's sum and dequantise */
-static unsigned check(const struct npu_tensor *t, const float *X, unsigned m,
-		      const float *Y)
-{
-	unsigned bad = 0;
-	int *q = malloc(t->k * sizeof(*q));
+static unsigned long nsplit, nrough;
 
-	for (unsigned r = 0; r < m; r++) {
-		const float *x = X + (size_t)r * t->k;
-		float amax = 0.0f, d1, id;
+/* row x as llama.c's matvec would quantise it */
+static void act_of(struct charsiu_act *a, const struct npu_tensor *t,
+		   const float *x)
+{
+	a->f = x;
+	a->n = (int)t->k;
+	a->nb = (int)((t->k + 31) / 32);
+	a->npu_ok = 1;
+	a->osplit = npu_osplit_on();
+	a->q1_valid = 0;
+	charsiu_act_q1(a);
+}
+
+/* one row against npu_matvec by its bits; a split row against the float
+ * product too */
+static unsigned check_row(const struct npu_tensor *t, struct charsiu_act *a,
+			  const float *x, int outlier, const float *y)
+{
+	float *ref = malloc(t->n * sizeof(*ref));
+	unsigned bad = 0;
+	double se = 0.0, sy = 0.0;
+
+	act_of(a, t, x);
+	npu_matvec(t, a, ref, 0, t->n);
+	for (unsigned o = 0; o < t->n; o++)
+		bad += memcmp(ref + o, y + o, sizeof(*y)) != 0;
+	nsplit += a->no > 0;
+	for (unsigned o = 0; outlier && o < t->n; o++) {
+		double v = 0.0;
 
 		for (unsigned c = 0; c < t->k; c++)
-			amax = fabsf(x[c]) > amax ? fabsf(x[c]) : amax;
-		d1 = amax / 127.0f;
-		id = d1 != 0.0f ? 1.0f / d1 : 0.0f;
-		for (unsigned c = 0; c < t->k; c++) {
-			int v = (int)lrintf(x[c] * id);
-
-			q[c] = v > 127 ? 127 : v < -127 ? -127 : v;
-		}
-		for (unsigned o = 0; o < t->n; o++) {
-			int32_t a = 0;
-			float y;
-
-			for (unsigned c = 0; c < t->k; c++)
-				a += q[c] * t->q[(size_t)o * t->k + c];
-			y = exact8_y(a, t->scale[o], d1);
-			bad += memcmp(&y, Y + (size_t)r * t->n + o, sizeof(y)) != 0;
-		}
+			v += (double)x[c] * t->q[(size_t)o * t->k + c];
+		v *= t->scale[o];
+		se += (y[o] - v) * (y[o] - v);
+		sy += v * v;
 	}
-	free(q);
+	/* one channel is at most sqrt(K) times the RMS it is part of, so at K
+	 * 1024 the threshold of 32 never takes one out */
+	nrough += outlier && t->k > 1024 && se > 0.02 * 0.02 * sy;
+	free(ref);
+	return bad;
+}
+
+static unsigned check(const struct npu_tensor *t, struct charsiu_act *a,
+		      const float *X, unsigned m, const float *Y)
+{
+	unsigned bad = 0;
+
+	for (unsigned r = 0; r < m; r++)
+		bad += check_row(t, a, X + (size_t)r * t->k,
+				 r % 5 == 1 || r % 10 == 6,
+				 Y + (size_t)r * t->n);
 	return bad;
 }
 
@@ -258,7 +292,7 @@ int main(void)
 	 * the narrowest that tiles, 74 does not (and goes first, so there are
 	 * scales to borrow), 6 is a verify pass's bank */
 	static const unsigned MS[] = { 74, 160, 148, 6, 160, 74, 76, 80, 160 };
-	static const unsigned KS[] = { 1024, 1536 };
+	static const unsigned KS[] = { 1024, 4096 };
 	unsigned fail = 0, cells = 0;
 
 	setenv("CHARSIU_NPU_KMAX", "1024", 0);
@@ -268,11 +302,15 @@ int main(void)
 		struct charsiu_npu *g = charsiu_npu_open_mode(k, 256, 8, 0);
 		float *X = malloc((size_t)160 * k * sizeof(*X)), *Y[3];
 		int id[3];
+		struct charsiu_act a;
 
 		if (!g) {
 			fprintf(stderr, "exact8_tiles: no device\n");
 			return 1;
 		}
+		memset(&a, 0, sizeof(a));
+		if (charsiu_act_alloc(&a, (int)k))
+			return 1;
 		g->exact8 = 1;          /* what the int4 device's open does */
 		g->readfuse = 0;
 		make_tensor(&t[0], k, 256, "q");
@@ -297,8 +335,8 @@ int main(void)
 				fail++;
 				continue;
 			}
-			bad = check(&t[0], X, m, Y[0]) + check(&t[1], X, m, Y[1])
-			    + check(&t[2], X, m, Y[2]);
+			bad = check(&t[0], &a, X, m, Y[0]) + check(&t[1], &a, X, m, Y[1])
+			    + check(&t[2], &a, X, m, Y[2]);
 			if (bad)
 				printf("k %u m %u group: %u of %u wrong\n", k, m,
 				       bad, m * 512);
@@ -307,11 +345,31 @@ int main(void)
 			make_x(X, m, k);
 			memset(Y[0], 0x7f, (size_t)m * t[0].n * 4);
 			if (charsiu_npu_matmul(g, id[0], X, m, Y[0]) ||
-			    (bad = check(&t[0], X, m, Y[0]))) {
+			    (bad = check(&t[0], &a, X, m, Y[0]))) {
 				printf("k %u m %u single: wrong or refused\n", k, m);
 				fail++;
 			}
 			cells++;
+			/* the token loop, the group and one tensor alone */
+			for (unsigned r = 0; r < 7 && r < m; r++) {
+				const float *x = X + (size_t)r * k;
+				int out = r % 5 == 1 || r % 10 == 6;
+				float *ys[3] = { Y[0], Y[1], Y[2] };
+
+				act_of(&a, &t[0], x);
+				bad = charsiu_npu_matvec_group(g, id, 3, &a, ys) != 0;
+				for (unsigned i = 0; i < 3 && !bad; i++)
+					bad += check_row(&t[i], &a, x, out, Y[i]);
+				act_of(&a, &t[1], x);
+				memset(Y[1], 0x7f, t[1].n * 4);
+				bad += charsiu_npu_matvec(g, id[1], &a, Y[1]) != 0;
+				bad += check_row(&t[1], &a, x, out, Y[1]);
+				if (bad)
+					printf("k %u row %u of the token loop: "
+					       "%u wrong\n", k, r, bad);
+				fail += bad != 0;
+				cells += 2;
+			}
 		}
 		if (mtile_n() > 1 && !g->btile_calls) {
 			printf("k %u: nothing was tiled, so the tiles were not "
@@ -319,6 +377,12 @@ int main(void)
 			fail++;
 		}
 		charsiu_npu_close(g);
+	}
+	if (npu_osplit_on() ? !nsplit || nrough : nsplit || !nrough) {
+		printf("exact8_tiles: outlier split %s, %lu rows split and "
+		       "%lu far from the float product\n",
+		       npu_osplit_on() ? "on" : "off", nsplit, nrough);
+		fail++;
 	}
 	printf("exact8_tiles: %u calls, %lu tasks, %u wrong\n", cells, jobs_run,
 	       fail);
