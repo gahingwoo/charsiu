@@ -43,8 +43,8 @@
  * 1024-wide input, at four times the tasks). Codes are symmetric, in
  * [-127, 127]: no zero point, so the program needs no bias (f16o reads
  * none). The accumulator goes through OUT_CVT's shift before the fp16
- * conversion (r544: the shift applies first, an integer shift), so a cell
- * loses up to 2^shift of |acc| and overflows past 65504 * 2^shift. The
+ * conversion (r544: the shift applies first, an integer shift that rounds half
+ * to even), so a cell loses up to half of 2^shift of |acc| and overflows past 65504 * 2^shift. The
  * shift is CHARSIU_NPU356X_I8_SHIFT, default log2(kw / 64) for a slice of
  * kw (4 at 1024): |acc| up to about 1M, a loss of 16 against a typical
  * |acc| in the tens of thousands. A call with an inf or a NaN in its output

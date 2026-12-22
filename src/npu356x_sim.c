@@ -19,7 +19,9 @@
  * board tests confirmed for a task of up to 32 rows (r536, r544); that a taller
  * task or WEIGHT_REUSE behaves this way on the chip is the board's question.
  * The int8 accumulator is exact; the fp16 one is an fp32 sum in lanes, not the
- * MAC's rounding, and the shift before the fp16 output is taken as arithmetic.
+ * MAC's rounding. The shift before the fp16 output rounds half to even, as all
+ * 512 cells of two dumps of the control do on a TaishanPi 1M (shifts 4 and 6,
+ * rk3588_gemm_test --rk356x --i8f16 with CHARSIU_GEMM_RAWDUMP).
  */
 #define SIM356X_IMPL
 #include <stdio.h>
@@ -123,6 +125,14 @@ static float from_half(uint16_t u)
 	return h;
 }
 
+/* v / 2^sh, a half to the even neighbour */
+static int32_t round_shift(int32_t v, unsigned sh)
+{
+	int32_t q = v >> sh, r = v - q * (1 << sh), half = sh ? 1 << (sh - 1) : 0;
+
+	return q + (sh && (r > half || (r == half && (q & 1))));
+}
+
 /* output channels o0 .. o0 + n */
 static void mac_rows(void *ctx, uint64_t o0, uint64_t n)
 {
@@ -176,7 +186,7 @@ static void mac_rows(void *ctx, uint64_t o0, uint64_t n)
 #endif
 				for (; c < j->k; c++)
 					s += (int32_t)x[c] * ri[c];
-				h = to_half((float)(s >> j->shift));
+				h = to_half((float)round_shift(s, j->shift));
 			}
 			memcpy(j->out + ((o / 4) * j->spx + p) * 8 + (o % 4) * 2, &h, 2);
 		}
