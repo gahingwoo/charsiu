@@ -14,11 +14,11 @@
 # time, and the line under it says how much. The NPU arms decode on the CPU with
 # whatever kernels their build has. ARMS and REPS choose; ROT=1 starts one arm later; N tokens decoded.
 #
-# Before every arm it cools to COOL millidegrees; it stops at HOT. The mean and
+# Before every arm it cools to COOL millidegrees; it kills an arm at HOT. The mean and
 # the lowest CPU clock and the highest temperature of an arm end its line: only
 # arms that kept the same clock compare the code.
 T=/sys/class/thermal/thermal_zone0/temp; F=/sys/devices/system/cpu/cpu0/cpufreq
-COOL=${COOL:-60000}; HOT=${HOT:-76000}; N=${N:-32}; REPS=${REPS:-1}; TMP=${TMPDIR:-$PWD}
+COOL=${COOL:-60000}; HOT=${HOT:-77500}; N=${N:-32}; REPS=${REPS:-1}; TMP=${TMPDIR:-$PWD}
 DF=$(ls -d /sys/class/devfreq/*.npu | head -1); T0=$(dmesg | grep -c "timed out")
 watch() {  # pid: the clocks and the heat while it runs
 	hi=0; lo=9999999; sum=0; n=0; up=0
@@ -26,7 +26,7 @@ watch() {  # pid: the clocks and the heat while it runs
 		c=$(cat $F/scaling_cur_freq); t=$(cat $T); n=$((n + 1)); sum=$((sum + c / 1000))
 		[ "$c" -lt $lo ] && lo=$c; [ "$t" -gt $hi ] && hi=$t
 		[ "$(cat "$DF/cur_freq")" -ge 700000000 ] && up=$((up + 1))
-		[ "$t" -gt "$HOT" ] && { kill "$1"; echo "STOP: $t"; exit 1; }
+		[ "$t" -gt "$HOT" ] && { kill "$1"; S="too hot"; return 1; }
 		sleep 0.2
 	done
 	S="CPU mean $((sum / n)) min $((lo / 1000)) MHz, max $((hi / 1000)) C, NPU at 700 MHz in $up of $n"
@@ -34,7 +34,8 @@ watch() {  # pid: the clocks and the heat while it runs
 go() {  # label, model, command
 	l=$1; m=$2; shift 2
 	w=0; while [ "$(cat $T)" -gt "$COOL" ] && [ $w -lt 100 ]; do sleep 3; w=$((w + 1)); done
-	"$@" > "$TMP/j.$$" 2>&1 & watch $!
+	"$@" > "$TMP/j.$$" 2>&1 &
+	watch $! || { echo "$l | $(basename "$m" .gguf) | killed at $((t / 1000)) C, no number"; return 0; }
 	r=$(grep -ao '\[load .*' "$TMP/j.$$"; awk -F'|' '/ (pp|tg)[0-9]/{print $(NF-2), $(NF-1), "tok/s"}' "$TMP/j.$$")
 	echo "$l | $(basename "$m" .gguf) | $r | $S"
 	# the part of a fresh process's prompt that is repacking (the CPU) or
