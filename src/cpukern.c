@@ -1134,6 +1134,8 @@ struct entry {
 	uint64_t ne0, ne1;
 	uint32_t type;
 	struct cpukern *k;
+	int refused;            /* there is none and never will be */
+	unsigned single;        /* activations multiplied one at a time so far */
 };
 
 static struct chunk *g_chunks;
@@ -1189,9 +1191,8 @@ static void *arena(size_t n)
 
 static int fits(size_t n)
 {
-	const char *e = getenv("CHARSIU_MEM_MARGIN_MB");
 	uint64_t avail = charsiu_mem_available();
-	uint64_t want = n + (e && *e ? strtoull(e, NULL, 0) : 256) * 1048576ull;
+	uint64_t want = n + charsiu_mem_margin(avail);
 	static int said;
 
 	/* no /proc/meminfo: nothing to go by, and nothing to refuse on */
@@ -1236,6 +1237,63 @@ static void pack_groups(void *ctx, uint64_t g0, uint64_t ng)
 	cpukern_pack(ctx, g0, ng);
 }
 
+static int g_never;
+
+void cpukern_never(int on)
+{
+	g_never = on;
+}
+
+static struct entry *find(const struct gguf_tensor *w)
+{
+	for (unsigned i = 0; i < g_nent; i++)
+		if (g_ent[i].src == w->data && g_ent[i].ne0 == w->ne[0] &&
+		    g_ent[i].ne1 == w->ne[1] && g_ent[i].type == w->type)
+			return &g_ent[i];
+	return NULL;
+}
+
+const struct cpukern *cpukern_have(const struct gguf_tensor *w)
+{
+	const struct entry *e = g_never ? NULL : find(w);
+
+	return e ? e->k : NULL;
+}
+
+/* the copy itself; NULL when memory does not allow one */
+static struct cpukern *repack(const struct gguf_tensor *w)
+{
+	size_t n = cpukern_size(w);
+	double t0 = now_ms();
+	struct cpukern *k;
+	void *buf;
+
+	if (!fits(n))
+		return NULL;
+	k = malloc(sizeof(*k));
+	buf = k ? arena(n) : NULL;
+	if (!buf || cpukern_init(k, w, cpukern_cpu_layout(), buf)) {
+		free(k);
+		return NULL;
+	}
+	charsiu_parallel_for(pack_groups, k, k->nr / CPUKERN_ROWS);
+	g_bytes += n;
+	g_packed++;
+	g_made++;
+	g_most = g_bytes > g_most ? g_bytes : g_most;
+	if (in_file(w)) {
+		/* whole pages of the original only */
+		uintptr_t pg = (uintptr_t)sysconf(_SC_PAGESIZE);
+		uintptr_t lo = ((uintptr_t)w->data + pg - 1) / pg * pg;
+		uintptr_t hi = ((uintptr_t)w->data + w->nbytes) / pg * pg;
+
+		if (hi > lo && charsiu_env_flag("CHARSIU_CPU_REPACK_DROP", 1))
+			madvise((void *)lo, hi - lo, MADV_DONTNEED);
+	}
+	g_ms += now_ms() - t0;
+	return k;
+}
+
 static void say(void)
 {
 	fprintf(stderr, "charsiu: %u tensors repacked for the CPU, %.0f MB in %.0f ms "
@@ -1243,65 +1301,89 @@ static void say(void)
 		(double)g_most / 1048576.0, g_ms);
 }
 
-const struct cpukern *cpukern_get(const struct gguf_tensor *w)
+/*
+ * WHEN A REPACK HAS PAID FOR ITSELF, in activations. Qwen3-0.6B, 4 threads,
+ * dev 315aa75 against the repacked kernels, 2026-12-23:
+ *
+ *                    A72 (RK3576)      A55 (RK3566)
+ *            q4_0    0.29 s / 26 ms    ~0.7 s / 58 ms    a prompt's row
+ *            q8_0    0.75 s / 45 ms    1.25 s / 70 ms
+ *            q4_0    0.29 s / 8.7 ms   ~0.7 s / 39 ms    a decoded token
+ *            q8_0    0.75 s / 2 ms     1.25 s / 7 ms
+ *
+ * cost / saving is 12 rows and 33 or 18 tokens for q4_0, 17 rows and 375 or
+ * 184 tokens for q8_0. The ~0.7 s is the q8_0 rate over q4_0's bytes. q6_K
+ * was only timed alone on one core (it gains 2.3x to 3.7x); it is given
+ * q4_0's counts.
+ */
+static unsigned pay_rows(uint32_t type)
+{
+	return type == Q8_0 ? 24 : 16;
+}
+
+static unsigned pay_tokens(uint32_t type)
+{
+	return type == Q8_0 ? 256 : 32;
+}
+
+/* tokens over which decode spreads the repacking of a model */
+#define SPREAD 32
+
+/*
+ * Whether this call earns e's repack: a batch of pay_rows on its own, or
+ * pay_tokens single activations so far. A shorter batch is refused here and
+ * comes back a row at a time (matvec), which is where it is counted. A tensor
+ * that single activations earned waits up to SPREAD - 1 more by its place in
+ * the model, so the cost is spread and not one long pause.
+ */
+static int earned(struct entry *e, unsigned rows)
+{
+	if (rows >= CPUKERN_NOW)
+		return 1;
+	if (rows > 1)
+		return rows >= pay_rows(e->type);
+	return ++e->single >= pay_tokens(e->type) + (unsigned)((e - g_ent) % SPREAD);
+}
+
+const struct cpukern *cpukern_get(const struct gguf_tensor *w, unsigned rows)
 {
 	static int on = -1;
 	struct entry *e;
-	size_t n;
 
 	if (on < 0)
-		on = charsiu_env_flag("CHARSIU_CPU_REPACK", 1);
-	if (!on || g_gone)
+		on = charsiu_env_flag("CHARSIU_CPU_REPACK", 1) *
+		     (getenv("CHARSIU_CPU_REPACK") &&
+		      *getenv("CHARSIU_CPU_REPACK") == '2' ? 2 : 1);
+	if (!on || g_gone || g_never)
 		return NULL;
+	if (on == 2)
+		rows = CPUKERN_NOW;
 	if (!g_ent && charsiu_diag())
 		atexit(say);
-	for (unsigned i = 0; i < g_nent; i++)
-		if (g_ent[i].src == w->data && g_ent[i].ne0 == w->ne[0] &&
-		    g_ent[i].ne1 == w->ne[1] && g_ent[i].type == w->type)
-			return g_ent[i].k;
-	n = cpukern_size(w);
-	if (g_nent == g_cap) {
-		unsigned cap = g_cap ? g_cap * 2 : 256;
+	e = find(w);
+	if (!e) {
+		if (g_nent == g_cap) {
+			unsigned cap = g_cap ? g_cap * 2 : 256;
+			struct entry *t = realloc(g_ent, cap * sizeof(*t));
 
-		e = realloc(g_ent, cap * sizeof(*e));
-		if (!e)
-			return NULL;
-		g_ent = e;
-		g_cap = cap;
-	}
-	/* remembered either way, so a refusal is decided once */
-	e = &g_ent[g_nent++];
-	memset(e, 0, sizeof(*e));
-	e->src = w->data;
-	e->ne0 = w->ne[0];
-	e->ne1 = w->ne[1];
-	e->type = w->type;
-	if (n && !g_gone && fits(n)) {
-		struct cpukern *k = malloc(sizeof(*k));
-		void *buf = k ? arena(n) : NULL;
-		double t0 = now_ms();
-
-		if (!buf || cpukern_init(k, w, cpukern_cpu_layout(), buf)) {
-			free(k);
-			return NULL;
+			if (!t)
+				return NULL;
+			g_ent = t;
+			g_cap = cap;
 		}
-		charsiu_parallel_for(pack_groups, k, k->nr / CPUKERN_ROWS);
-		e->k = k;
-		g_bytes += n;
-		g_packed++;
-		g_made++;
-		g_most = g_bytes > g_most ? g_bytes : g_most;
-		if (in_file(w)) {
-			/* whole pages of the original only */
-			uintptr_t pg = (uintptr_t)sysconf(_SC_PAGESIZE);
-			uintptr_t lo = ((uintptr_t)w->data + pg - 1) / pg * pg;
-			uintptr_t hi = ((uintptr_t)w->data + w->nbytes) / pg * pg;
-
-			if (hi > lo && charsiu_env_flag("CHARSIU_CPU_REPACK_DROP", 1))
-				madvise((void *)lo, hi - lo, MADV_DONTNEED);
-		}
-		g_ms += now_ms() - t0;
+		e = &g_ent[g_nent++];
+		memset(e, 0, sizeof(*e));
+		e->src = w->data;
+		e->ne0 = w->ne[0];
+		e->ne1 = w->ne[1];
+		e->type = w->type;
+		e->refused = !cpukern_size(w);
 	}
+	if (e->k || e->refused || !earned(e, rows))
+		return e->k;
+	/* made or refused, it is decided once */
+	e->k = repack(w);
+	e->refused = !e->k;
 	return e->k;
 }
 

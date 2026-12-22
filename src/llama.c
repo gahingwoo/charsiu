@@ -3522,7 +3522,8 @@ static int matvec_cpu_group(struct llama_state *s, const struct gguf_tensor **w,
 		return -1;
 	g.at[0] = 0;
 	for (unsigned i = 0; i < n; i++) {
-		g.k[i] = cpukern_get(w[i]);
+		/* matvec_again asks for the ones that are not there yet */
+		g.k[i] = cpukern_have(w[i]);
 		if (!g.k[i])
 			return -1;
 		g.y[i] = y[i];
@@ -3708,7 +3709,7 @@ static void matvec_again(struct llama_state *s, const struct gguf_tensor *w,
 	} else {
 		/* the repacked weights, made here the first time (cpukern.h):
 		 * the same bits as gguf_matvec's */
-		ck = cpukern_get(w);
+		ck = cpukern_get(w, 1);
 		act_blocks_timed(a);
 	}
 
@@ -6170,6 +6171,8 @@ again:
 		if (charsiu_env_flag("CHARSIU_MEM_VERBOSE", 0))
 			fputs(line, stderr);
 	}
+	/* short of memory already: the CPU reads the file, whose pages can go */
+	cpukern_never(p.mode != CHARSIU_MEM_FULL);
 	switch (p.mode) {
 	case CHARSIU_MEM_CPU:
 		cpu = 1;
@@ -12744,7 +12747,7 @@ static int matmul_cpu(struct llama_state *s, const struct gguf_tensor *w,
 		on = charsiu_env_flag("CHARSIU_CPU_BATCH", 1);
 	if (!on || n < 2 || npu_mode() || w->ne[0] != k || w->ne[1] != nout)
 		return -1;
-	g.ck = cpukern_get(w);
+	g.ck = cpukern_get(w, (unsigned)n);
 	if (!g.ck)
 		return -1;
 	if (wide < k) {

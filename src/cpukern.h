@@ -14,7 +14,7 @@
  * WHAT A CALLER NEEDS (the NPU backend that wants the CPU to take part of a
  * matrix, and llama.c's decode, which gives it all of one):
  *
- *	const struct cpukern *k = cpukern_get(w);    // calling thread, once
+ *	const struct cpukern *k = cpukern_get(w, m); // calling thread, m activations
  *	charsiu_act_blocks(a);                       // calling thread
  *	if (k)
  *		cpukern_rows(k, a, y, r0, n);        // any thread, any range
@@ -100,9 +100,21 @@ void cpukern_rows_m(const struct cpukern *k, const struct charsiu_act *a,
 		    unsigned m, float *y, uint64_t ystride, uint64_t r0, uint64_t n);
 
 /*
- * The repacked form of w, made on the first call (on the thread pool) and
- * kept until cpukern_forget. NULL when there is none: a type without a
- * kernel, CHARSIU_CPU_REPACK=0, or not enough memory. The calling thread only,
+ * The repacked form of w, made on the thread pool WHEN IT PAYS and kept until
+ * cpukern_forget. `rows` is how many activations the caller is about to
+ * multiply w by: a prompt's rows, 1 for a decoded token.
+ *
+ * Repacking reads and writes every weight once, 0.3 to 1.3 s for a 0.6B file
+ * on the boards, so a short question would answer later with it than without.
+ * So a tensor stays in the file's layout until one prompt is long enough to
+ * earn its cost back, or the calls so far would have (short prompts and
+ * decoded tokens add up over a conversation). After that decode repacks a few
+ * tensors a token, not all in one. The counts are in cpukern.c with the
+ * readings they come from. CPUKERN_NOW repacks at once, for a caller that
+ * knows better (a backend at load).
+ *
+ * NULL when there is none (yet): not paid for, a type without a kernel,
+ * CHARSIU_CPU_REPACK=0 (=2 is CPUKERN_NOW everywhere), or too little memory. The calling thread only,
  * and never from inside a pool job. A tensor that never decodes on the CPU is
  * never asked for and costs nothing.
  *
@@ -113,7 +125,16 @@ void cpukern_rows_m(const struct cpukern *k, const struct charsiu_act *a,
  * (CHARSIU_MEM_MARGIN_MB, default 256), and cpukern_room gives it all back
  * when a filling context needs the memory.
  */
-const struct cpukern *cpukern_get(const struct gguf_tensor *w);
+#define CPUKERN_NOW (1u << 30)
+const struct cpukern *cpukern_get(const struct gguf_tensor *w, unsigned rows);
+/*
+ * on: use and make no copies from now on, because the memory plan already had to
+ * leave something out (llama.c), and the file's pages can be dropped under
+ * pressure where a copy cannot.
+ */
+void cpukern_never(int on);
+/* the repacked form if it exists already; counts nothing, makes nothing */
+const struct cpukern *cpukern_have(const struct gguf_tensor *w);
 /*
  * Called by the decode loop, outside any pool job and with no cpukern pointer
  * in hand, with the bytes of new memory (the KV cache) the next step touches.

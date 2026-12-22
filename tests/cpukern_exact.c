@@ -272,19 +272,27 @@ static int check_store(void)
 	t.nbytes = 16 * 36;
 	t.data = weights(Q4_0, 16, 64, 0);
 	setenv("CHARSIU_MEM_AVAIL_MB", "100", 1);
-	bad += cpukern_get(&t) != NULL;
+	bad += cpukern_get(&t, CPUKERN_NOW) != NULL;
 	cpukern_forget(t.data, t.nbytes);
 	setenv("CHARSIU_MEM_AVAIL_MB", "4000", 1);
-	k = cpukern_get(&t);
-	bad += !k || cpukern_get(&t) != k;
+	/* q4_0 earns it with a prompt of 16 or with 32 single tokens */
+	bad += cpukern_get(&t, 8) != NULL || cpukern_have(&t) != NULL;
+	for (n = 0; n < 31; n++)
+		bad += cpukern_get(&t, 1) != NULL;
+	bad += cpukern_get(&t, 1) == NULL || cpukern_have(&t) == NULL;
+	cpukern_forget(t.data, t.nbytes);
+	bad += cpukern_get(&t, 15) != NULL || cpukern_get(&t, 16) == NULL;
+	cpukern_forget(t.data, t.nbytes);
+	k = cpukern_get(&t, CPUKERN_NOW);
+	bad += !k || cpukern_get(&t, CPUKERN_NOW) != k;
 	cpukern_stats(&bytes, &n, &ms);
 	bad += n != 1 || bytes != cpukern_size(&t);
 	cpukern_room(64u << 20);
-	bad += cpukern_get(&t) != k;
+	bad += cpukern_get(&t, CPUKERN_NOW) != k;
 	setenv("CHARSIU_MEM_AVAIL_MB", "100", 1);
 	cpukern_room(64u << 20);
 	setenv("CHARSIU_MEM_AVAIL_MB", "4000", 1);
-	bad += cpukern_get(&t) != NULL;
+	bad += cpukern_get(&t, CPUKERN_NOW) != NULL;
 	cpukern_stats(&bytes, &n, &ms);
 	bad += n != 0 || bytes != 0;
 	free((void *)t.data);
