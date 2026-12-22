@@ -925,16 +925,16 @@ $(BUILD)/pack_f16run: tests/pack_f16run.c include/charsiu.h | $(BUILD)
 # charsiu serve's hang-up check on loopback sockets: a half-closed client
 # (nc -N) is still waiting for its answer, a reset one is gone
 $(BUILD)/peer_gone: tests/peer_gone.c src/peergone.h | $(BUILD)
-	$(CC) $(CFLAGS) -o $@ $<
+	$(CC) $(CFLAGS) -Isrc -o $@ $<
 
 $(BUILD)/sentinel: tests/sentinel.c src/sentinel.h | $(BUILD)
-	$(CC) $(CFLAGS) -o $@ $<
+	$(CC) $(CFLAGS) -Isrc -o $@ $<
 
 # the RK3576 CPU share (CHARSIU_NPU_CPU_FRAC) cut across the pool against one
 # call over all its rows, and both against a double reference: the pool may
 # only move WHERE a row is summed, never what it sums to
 $(BUILD)/cpu_rows_pool: tests/cpu_rows_pool.c src/cpurows.h | $(BUILD)
-	$(CC) $(CFLAGS) -o $@ $< -lm -lpthread
+	$(CC) $(CFLAGS) -Isrc -o $@ $< -lm -lpthread
 
 # the weight cache directory's ceiling (charsiu_cache_prune) on fake models
 $(BUILD)/cache_prune: tests/cache_prune.c $(LLM) | $(BUILD)

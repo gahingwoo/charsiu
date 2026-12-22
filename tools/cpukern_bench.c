@@ -123,6 +123,8 @@ int main(int argc, char **argv)
 					cpukern_rows_m(&ck, a4, 4, y, rows, 0, rows);
 				} else {
 #ifdef BENCH_GGML
+					if (arm == GGML4 && type == 14)
+						continue;
 					if (arm == GGML4) {
 						int d = ck.layout == CPUKERN_DOT;
 
