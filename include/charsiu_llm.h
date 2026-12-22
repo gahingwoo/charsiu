@@ -550,6 +550,9 @@ int  charsiu_npu_matmul_same_defer(struct charsiu_npu *g, int id,
 				   const float *X, unsigned m, float *Y);
 int  charsiu_npu_flush(struct charsiu_npu *g);
 
+/* the next _same call's input is not what any earlier call packed: for a
+ * leading tensor the caller computes without the device */
+void charsiu_npu_new_input(struct charsiu_npu *g);
 int  charsiu_npu_matmul_same(struct charsiu_npu *g, int id, const float *X,
 			     unsigned m, float *Y);
 /*

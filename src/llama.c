@@ -12605,6 +12605,8 @@ static int matmul_rows_x(struct llama_state *s, const struct gguf_tensor *w,
 	int id = npu_id_for(s, w);   /* stages the tensor on first use */
 
 	bmm_calls++;
+	if (id < 0)     /* the _same calls after this one must repack */
+		charsiu_npu_new_input(s->pool.dev);
 	if (id >= 0) {
 		w0 = stage_on > 0 ? charsiu_npu_batch_wall(s->pool.dev, 0) : 0.0;
 		if (!(defer ? charsiu_npu_matmul_defer(s->pool.dev, id, X,

@@ -10421,15 +10421,43 @@ static int npu_matmul_inner(struct charsiu_npu *g, int id, const float *X,
 	return 0;
 }
 
+/*
+ * A LEADER THAT THIS DEVICE NEVER SEES IS STILL A LEADER (reusekey.h). The
+ * caller's next "same input as the call before" is about ITS last call, and
+ * under a width mix that one may have gone to the int8 device, or to the CPU.
+ * The keys here then still described an older X at the same address. It takes
+ * a leader whose buffer and K are also those of this device's LAST call: with
+ * attn_q in eight bits that is layer 0 after an all-rows output head (both
+ * read s->bxb), so gemma-3-1b multiplied layer 0's k and v by the previous
+ * chunk's final hidden states, ppl 2.9e8. gate after attn_output, and q after
+ * ffn_down, met another buffer and repacked. So a leader drops the keys
+ * wherever it runs: every leading entry below, and llama.c for a tensor that
+ * has no id at all.
+ */
+void charsiu_npu_new_input(struct charsiu_npu *g)
+{
+	if (g)
+		reuse_keys_drop(g->bin_key, 2);
+}
+
+/* a batched call on the int8 device, which neither defers nor reuses; the
+ * main device's deferred gather goes out first */
+static int alt_matmul(struct charsiu_npu *g, int id, const float *X,
+		      unsigned m, float *Y)
+{
+	return npu_flush_pending(g) ? -1
+	     : charsiu_npu_matmul(g->alt, id - NPU_ALT_ID, X, m, Y);
+}
+
 int charsiu_npu_matmul(struct charsiu_npu *g, int id, const float *X,
 		       unsigned m, float *Y)
 {
 	double t0 = now_us();
 	int rc;
 
+	charsiu_npu_new_input(g);
 	if (alt_id(g, id))
-		return npu_flush_pending(g) ? -1
-		     : charsiu_npu_matmul(g->alt, id - NPU_ALT_ID, X, m, Y);
+		return alt_matmul(g, id, X, m, Y);
 	g->reuse_ask = 0;
 	rc = npu_matmul_inner(g, id, X, m, Y, 0);
 	g->bwall_us += now_us() - t0;
@@ -10591,8 +10619,9 @@ int charsiu_npu_matmul_defer(struct charsiu_npu *g, int id, const float *X,
 	int rc;
 
 	/* exact8 neither defers nor reuses: the plain call */
+	charsiu_npu_new_input(g);
 	if (alt_id(g, id))
-		return charsiu_npu_matmul(g, id, X, m, Y);
+		return alt_matmul(g, id, X, m, Y);
 	g->reuse_ask = 0;
 	rc = npu_matmul_inner(g, id, X, m, Y, defer_read_on());
 	g->bwall_us += now_us() - t0;
@@ -10605,9 +10634,10 @@ int charsiu_npu_matmul_same_defer(struct charsiu_npu *g, int id,
 	double t0 = now_us();
 	int rc;
 
-	/* exact8 neither defers nor reuses: the plain call */
+	/* exact8 neither defers nor reuses: the plain call. NOT a leader:
+	 * what the main device holds is still this X */
 	if (alt_id(g, id))
-		return charsiu_npu_matmul(g, id, X, m, Y);
+		return alt_matmul(g, id, X, m, Y);
 	g->reuse_ask = reuse_enabled();
 	rc = npu_matmul_inner(g, id, X, m, Y, defer_read_on());
 	g->bwall_us += now_us() - t0;
@@ -10628,9 +10658,10 @@ int charsiu_npu_matmul_same(struct charsiu_npu *g, int id, const float *X,
 	double t0 = now_us();
 	int rc;
 
-	/* exact8 neither defers nor reuses: the plain call */
+	/* exact8 neither defers nor reuses: the plain call. NOT a leader:
+	 * what the main device holds is still this X */
 	if (alt_id(g, id))
-		return charsiu_npu_matmul(g, id, X, m, Y);
+		return alt_matmul(g, id, X, m, Y);
 	g->reuse_ask = reuse_enabled();
 	rc = npu_matmul_inner(g, id, X, m, Y, 0);
 	g->reuse_ask = 0;
@@ -11613,6 +11644,7 @@ int charsiu_npu_matmul_group(struct charsiu_npu *g, const int *ids,
 
 		if (n > NPU_GROUP_MAX || npu_flush_pending(g))
 			return -1;
+		charsiu_npu_new_input(g);
 		if (where < 0) {
 			unsigned ord[NPU_GROUP_MAX];
 			unsigned na = alt_split(g, ids, n, ord);

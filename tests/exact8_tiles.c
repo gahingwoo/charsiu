@@ -170,6 +170,22 @@ int fake_submit_jobs(struct charsiu_device *dev, const struct charsiu_joblist *j
 
 			memcpy(&j, at(jl[l].tasks[i].regcmd, sizeof(j)), sizeof(j));
 			m = j.mm.m; k = j.mm.k; nn = j.mm.n;
+			if (j.mm.wdtype == CHARSIU_INT4) {
+				/* not the arithmetic, a digest: any change of
+				 * the packed input changes every output */
+				const uint8_t *b = at(j.input_addr,
+						      (size_t)m * k * 2);
+				float *fo = (float *)at(j.output_addr,
+							(size_t)m * nn * 4);
+				uint32_t h = 2166136261u;
+
+				for (size_t q = 0; q < (size_t)m * k * 2; q++)
+					h = (h ^ b[q]) * 16777619u;
+				for (size_t q = 0; q < (size_t)m * nn; q++)
+					fo[q] = (float)(h >> 12);
+				jobs_run++;
+				continue;
+			}
 			atom = charsiu_feature_atom(CHARSIU_INT8);
 			in = (const int8_t *)at(j.input_addr, (size_t)m * k);
 			w = (const int8_t *)at(j.weight_addr,
@@ -286,6 +302,71 @@ static unsigned check(const struct npu_tensor *t, struct charsiu_act *a,
 	return bad;
 }
 
+static void make_w4(struct npu_tensor *t, unsigned k, unsigned n,
+		    const char *name)
+{
+	make_tensor(t, k, n, name);
+	t->packed = 1;          /* two codes a byte: the first half of q */
+}
+
+/*
+ * A FOLLOWER AFTER A LEADER ON THE OTHER DEVICE. One X buffer, as llama.c
+ * keeps one for a layer's normed input: an int4 tensor packs its first
+ * contents, the contents change, the int8 tensor leads, and the int4 ones
+ * follow with "same input". They must answer as they do on their own.
+ */
+static unsigned across_widths(unsigned k, unsigned m)
+{
+	struct npu_tensor t[4];
+	struct charsiu_npu *g;
+	float *X = malloc((size_t)m * k * sizeof(*X));
+	float *Y[4], *ref = malloc((size_t)m * 256 * sizeof(*ref));
+	int id[4];
+	unsigned bad = 0;
+
+	setenv("CHARSIU_NPU_INT8_LAYERS", "0:attn_q", 1);
+	g = charsiu_npu_open_mode(k, 16384, 8, 1);
+	if (!g || !g->alt) {
+		printf("across the widths: no int8 device\n");
+		return 1;
+	}
+	make_w4(&t[0], k, 256, "blk.0.ffn_up.weight");
+	make_tensor(&t[1], k, 256, "blk.0.attn_q.weight");
+	make_w4(&t[2], k, 128, "blk.0.attn_k.weight");
+	make_w4(&t[3], k, 128, "blk.0.attn_v.weight");
+	for (unsigned i = 0; i < 4; i++) {
+		id[i] = charsiu_npu_add(g, &t[i]);
+		Y[i] = malloc((size_t)m * 256 * sizeof(float));
+		if (id[i] < 0) {
+			printf("across the widths: %s not staged\n", t[i].name);
+			return 1;
+		}
+	}
+	for (unsigned way = 0; way < 3; way++) {
+		make_x(X, m, k);
+		bad += charsiu_npu_matmul(g, id[0], X, m, Y[0]) != 0;
+		make_x(X, m, k);
+		if (way == 0)           /* q leads on the int8 device */
+			bad += charsiu_npu_matmul_defer(g, id[1], X, m, Y[1]) != 0;
+		else if (way == 1)
+			bad += charsiu_npu_matmul(g, id[1], X, m, Y[1]) != 0;
+		else                    /* q leads on the CPU */
+			charsiu_npu_new_input(g);
+		bad += charsiu_npu_matmul_same_defer(g, id[2], X, m, Y[2]) != 0;
+		bad += charsiu_npu_matmul_same(g, id[3], X, m, Y[3]) != 0;
+		bad += charsiu_npu_flush(g) != 0;
+		for (unsigned i = 2; i < 4; i++) {
+			bad += charsiu_npu_matmul(g, id[i], X, m, ref) != 0;
+			bad += memcmp(ref, Y[i], (size_t)m * t[i].n * 4) != 0;
+		}
+	}
+	if (bad)
+		printf("across the widths, k %u m %u: %u wrong\n", k, m, bad);
+	charsiu_npu_close(g);
+	unsetenv("CHARSIU_NPU_INT8_LAYERS");
+	return bad != 0;
+}
+
 int main(void)
 {
 	/* 160 is a prompt chunk and tiles in three, 148 r533's last chunk, 76
@@ -299,7 +380,7 @@ int main(void)
 	for (unsigned ik = 0; ik < 2; ik++) {
 		unsigned k = KS[ik];
 		struct npu_tensor t[3];
-		struct charsiu_npu *g = charsiu_npu_open_mode(k, 256, 8, 0);
+		struct charsiu_npu *g = charsiu_npu_open_mode(k, 16384, 8, 0);
 		float *X = malloc((size_t)160 * k * sizeof(*X)), *Y[3];
 		int id[3];
 		struct charsiu_act a;
@@ -378,6 +459,9 @@ int main(void)
 		}
 		charsiu_npu_close(g);
 	}
+	fail += across_widths(1152, 64);        /* gemma-3-1b's K */
+	fail += across_widths(1024, 74);
+	cells += 2;
 	if (npu_osplit_on() ? !nsplit || nrough : nsplit || !nrough) {
 		printf("exact8_tiles: outlier split %s, %lu rows split and "
 		       "%lu far from the float product\n",
