@@ -88,6 +88,9 @@ static void rows_open(struct rows *s, const char *path)
 		r.x = (const uint16_t *)(p + off + 96);
 		off += 96 + r.k * r.m * 2;
 		if (off > (size_t)sb.st_size) break;
+		/* an odd last chunk is refused by the int8 device and comes back
+		 * wrong from the fallback (seen on three models): not data */
+		if (r.m & 1) continue;
 		s->r = realloc(s->r, (s->n + 1) * sizeof(r));
 		s->r[s->n++] = r;
 	}
