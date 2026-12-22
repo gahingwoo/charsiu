@@ -36,5 +36,7 @@ int npu356x_matmul_same(struct npu356x *r, const struct gguf_tensor *w,
  * until the next call.
  */
 unsigned npu356x_bad_rows(const struct npu356x *r, const unsigned **rows);
+/* the chunks of weights taken from the pack file so far (tests) */
+unsigned long npu356x_file_hits(const struct npu356x *r);
 
 #endif

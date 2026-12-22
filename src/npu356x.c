@@ -60,12 +60,16 @@
  * tasks' arithmetic with the host side rewritten; see THE PIPELINE below. Same
  * bits as without it, but for a row with an inf or a NaN (_BADROWS).
  */
-#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE       /* mincore */
+#include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "charsiu.h"
 #include "charsiu_llm.h"
@@ -97,6 +101,25 @@ struct cache_ent {
 struct topx {
 	float x;                 /* 0: none */
 	unsigned c;              /* its column, then its index in ucol */
+};
+
+/* THE PACK FILE: its header, one entry a chunk, then the chunks */
+#define PF_MAGIC  0x46503335u    /* "53PF" */
+#define PF_FORMAT 1u             /* bump when the pack, its scales or its order change */
+#define PF_PAGE   4096u
+struct pf_head {
+	uint32_t magic, format, ks, nt, chunk_kb, count;
+	uint64_t size;           /* of the whole file */
+	char stamp[72];          /* the model's size and mtime, from the runner */
+};
+struct pf_ent {
+	char name[80];
+	uint32_t type, k, n0, nch;
+	uint64_t off, ws, bytes; /* the pack, its scales, the pack's length */
+};
+struct pf_seen {
+	const struct gguf_tensor *w;
+	unsigned n0, nch;
 };
 
 /* CHARSIU_NPU356X_PIPE: one chunk of channel tiles in flight */
@@ -153,6 +176,14 @@ struct npu356x {
 	const float *in_x;       /* what the input buffer holds, NULL: nothing */
 	unsigned in_m, in_k;
 	double ms_in, ms_out, ms_top;
+
+	const char *pf_path;     /* THE PACK FILE */
+	const uint8_t *pf;       /* its mapping, or NULL */
+	size_t pf_size;
+	unsigned pf_next;        /* where the next chunk probably is */
+	struct pf_seen *seen;    /* the chunks this process packed, to write it */
+	unsigned nseen, seencap;
+	unsigned long pf_hits, pf_cold;
 	unsigned long ucols;
 	unsigned long in_reused, wtasks;
 	int badrows;             /* CHARSIU_NPU356X_BADROWS */
@@ -999,6 +1030,7 @@ out:
  *                           one core. PREP_BO waits for writers only, so it
  *                           never held back the packing of a buffer a job
  *                           still reads; the order of this file does that
+ *   --cache, CHARSIU_WCACHE=1  int8: the packs on disk, see THE PACK FILE
  *   CHARSIU_NPU356X_CACHE=1 keeps the packs, here too; _CACHE_MB caps them
  *                           (0: no cap), and what does not fit is packed a call
  *
@@ -1084,6 +1116,9 @@ static unsigned env_tile(const char *name, unsigned def, unsigned lo, unsigned h
 	return (unsigned)v;
 }
 
+static void pf_open(struct npu356x *r);
+static void pf_close(struct npu356x *r);
+
 static int pipe_open(struct npu356x *r)
 {
 	uint64_t probe[TASK_WORDS];
@@ -1110,6 +1145,7 @@ static int pipe_open(struct npu356x *r)
 			"staying on the CPU\n", r->mt, r->ks);
 		return -1;
 	}
+	pf_open(r);
 	if (charsiu_diag())
 		fprintf(stderr, "charsiu: rk356x NPU pipeline: %s, %u rows x %u channels x K %u a "
 			"task%s\n", r->i8 ? "int8" : "fp16", r->mt, r->nt, r->ks,
@@ -1145,6 +1181,7 @@ static void pipe_close(struct npu356x *r)
 		free(sl->wc);
 		free(sl->tasks);
 	}
+	pf_close(r);
 	free(r->tx);
 	free(r->ucol);
 	free(r->umap);
@@ -1648,6 +1685,259 @@ static int pipe_fill(struct npu356x *r, struct charsiu_bo *bo)
 	return r->lean ? 0 : charsiu_bo_prep(r->dev, bo, WAIT_NS);
 }
 
+/*
+ * THE PACK FILE. Packing Qwen3-0.6B's int8 weights takes 1.1 s of a 127-token
+ * prompt's 2.8, in every process. With --cache or CHARSIU_WCACHE=1 the packs
+ * are written once, when the state is closed and the answer is out, to the
+ * file the runner names in CHARSIU_NPU_CACHE; later runs copy them from it.
+ *
+ * ONLY WHAT IS IN THE PAGE CACHE IS USED. A TaishanPi 1M reads its eMMC at
+ * 182 MB/s, so 440 MB would take 2.4 s, twice the packing it replaces. A chunk
+ * with a page missing is packed from the gguf, which decode needs in memory
+ * anyway. So the first run after a boot packs, and its close reads the file
+ * in for the next one.
+ *
+ * NOT FOR A MODEL TOO BIG TO SIT BESIDE ITS FILE: when the packs and the
+ * weights they come from are over half of the memory, neither is written nor
+ * read, because they would push each other out.
+ *
+ * The header names the model (the runner's stamp), the format and the tile; an
+ * entry its tensor, type and channels. Anything else than an equal header, or
+ * a file shorter than it says, is a file to write again. It is written under a
+ * temporary name and renamed, never in place: another process may map it.
+ */
+static const char *pf_stamp(void)
+{
+	const char *e = getenv("CHARSIU_NPU_CACHE_STAMP");
+
+	return e && *e ? e : "unstamped";
+}
+
+static struct pf_head pf_want(const struct npu356x *r)
+{
+	struct pf_head h = { PF_MAGIC, PF_FORMAT, r->ks, r->nt, (uint32_t)(r->chunk >> 10), 0, 0, "" };
+
+	snprintf(h.stamp, sizeof(h.stamp), "%s", pf_stamp());
+	return h;
+}
+
+static void pf_open(struct npu356x *r)
+{
+	const char *p = getenv("CHARSIU_NPU_CACHE");
+	struct pf_head h, want = pf_want(r);
+	struct stat sb;
+	void *m;
+	int fd;
+
+	if (!r->i8 || r->cache || !p || !*p)
+		return;
+	r->pf_path = p;
+	fd = open(p, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return;
+	if (fstat(fd, &sb) || (size_t)sb.st_size < sizeof(h) ||
+	    pread(fd, &h, sizeof(h), 0) != (ssize_t)sizeof(h))
+		goto out;
+	want.count = h.count;
+	want.size = h.size;
+	if (memcmp(&h, &want, sizeof(h)) || h.size != (uint64_t)sb.st_size ||
+	    h.count > (h.size - sizeof(h)) / sizeof(struct pf_ent))
+		goto out;
+	m = mmap(NULL, (size_t)sb.st_size, PROT_READ, MAP_SHARED, fd, 0);
+	if (m != MAP_FAILED) {
+		r->pf = m;
+		r->pf_size = (size_t)sb.st_size;
+	}
+out:
+	close(fd);
+}
+
+/* every page of [off, off + len) in memory? */
+static int pf_resident(const struct npu356x *r, uint64_t off, size_t len)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+	size_t a = off / pg * pg, n = (off + len - a + pg - 1) / pg;
+	unsigned char v[256];
+
+	while (n) {
+		size_t c = n < sizeof(v) ? n : sizeof(v);
+
+		if (mincore((void *)(uintptr_t)(r->pf + a), c * pg, v))
+			return 0;
+		for (size_t i = 0; i < c; i++)
+			if (!(v[i] & 1))
+				return 0;
+		a += c * pg;
+		n -= c;
+	}
+	return 1;
+}
+
+static const struct pf_ent *pf_find(struct npu356x *r, const struct gguf_tensor *w,
+				    unsigned n0, unsigned nch, size_t need, size_t nws)
+{
+	const struct pf_head *h = (const void *)r->pf;
+	const struct pf_ent *e = (const void *)(r->pf + sizeof(*h));
+
+	if (!r->pf)
+		return NULL;
+	for (unsigned i = 0; i < h->count; i++) {
+		const struct pf_ent *x = &e[(r->pf_next + i) % h->count];
+
+		if (x->n0 != n0 || x->nch != nch || x->k != w->ne[0] || x->type != w->type ||
+		    strncmp(x->name, w->name, sizeof(x->name)))
+			continue;
+		if (x->bytes != need || x->off % 16 || x->ws % 16 ||
+		    x->off > r->pf_size || need > r->pf_size - x->off ||
+		    x->ws > r->pf_size || nws * sizeof(float) > r->pf_size - x->ws)
+			return NULL;
+		r->pf_next = (unsigned)(x - e) + 1;
+		if (!pf_resident(r, x->ws, nws * sizeof(float)) || !pf_resident(r, x->off, need)) {
+			r->pf_cold++;
+			return NULL;
+		}
+		return x;
+	}
+	return NULL;
+}
+
+struct pf_copy {
+	uint8_t *dst;
+	const uint8_t *src;
+	size_t n;
+};
+#define PF_PIECE 65536u
+
+static void pf_copy_rows(void *ctx, uint64_t p0, uint64_t np)
+{
+	struct pf_copy *j = ctx;
+	size_t a = p0 * PF_PIECE, b = (p0 + np) * PF_PIECE;
+
+	memcpy(j->dst + a, j->src + a, (b < j->n ? b : j->n) - a);
+}
+
+/* remember a chunk packed from the gguf, for pf_write */
+static void pf_note(struct npu356x *r, const struct gguf_tensor *w, unsigned n0, unsigned nch)
+{
+	if (!r->pf_path || r->pf)
+		return;
+	for (unsigned i = 0; i < r->nseen; i++)
+		if (r->seen[i].w == w && r->seen[i].n0 == n0)
+			return;
+	if (r->nseen == r->seencap) {
+		unsigned cap = r->seencap ? r->seencap * 2 : 512;
+		struct pf_seen *g = realloc(r->seen, cap * sizeof(*g));
+
+		if (!g)
+			return;          /* a file with fewer chunks */
+		r->seen = g;
+		r->seencap = cap;
+	}
+	r->seen[r->nseen++] = (struct pf_seen){ w, n0, nch };
+}
+
+static int pf_put(int fd, const void *p, size_t n)
+{
+	while (n) {
+		ssize_t w = write(fd, p, n);
+
+		if (w <= 0)
+			return -1;
+		p = (const char *)p + w;
+		n -= (size_t)w;
+	}
+	return 0;
+}
+
+static void pf_write(struct npu356x *r)
+{
+	struct pf_head h = pf_want(r);
+	struct pf_ent *e = calloc(r->nseen, sizeof(*e));
+	uint64_t at = (sizeof(h) + r->nseen * sizeof(*e) + PF_PAGE - 1) / PF_PAGE * PF_PAGE, in = 0;
+	uint64_t mem = (uint64_t)sysconf(_SC_PHYS_PAGES) * (uint64_t)sysconf(_SC_PAGESIZE);
+	uint8_t *buf = NULL;
+	size_t cap = 0;
+	char tmp[600];
+	double t0 = now_ms();
+	int fd = -1, ok = 0;
+
+	if (!e)
+		return;
+	h.count = r->nseen;
+	for (unsigned i = 0; i < r->nseen; i++) {
+		const struct pf_seen *v = &r->seen[i];
+		unsigned k = (unsigned)v->w->ne[0], kss = (k + r->ks - 1) / r->ks;
+		size_t ws = ((size_t)v->nch * kss * sizeof(float) + PF_PAGE - 1) / PF_PAGE * PF_PAGE;
+		size_t need = pipe_wtotal(r, k, v->nch);
+		size_t whole = ws + (need + PF_PAGE - 1) / PF_PAGE * PF_PAGE;
+
+		snprintf(e[i].name, sizeof(e[i].name), "%s", v->w->name);
+		e[i].type = v->w->type;
+		e[i].k = k;
+		e[i].n0 = v->n0;
+		e[i].nch = v->nch;
+		e[i].ws = at;
+		e[i].off = at + ws;
+		e[i].bytes = need;
+		at += whole;
+		cap = whole > cap ? whole : cap;
+		in += v->w->nbytes / v->w->ne[1] * v->nch;
+	}
+	h.size = at;
+	if (at + in > mem / 2)
+		goto out;
+	snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", r->pf_path, (long)getpid());
+	fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+	buf = malloc(cap > PF_PAGE ? cap : PF_PAGE);
+	if (fd < 0 || !buf || pf_put(fd, &h, sizeof(h)) || pf_put(fd, e, r->nseen * sizeof(*e)))
+		goto out;
+	memset(buf, 0, PF_PAGE);
+	if (pf_put(fd, buf, (PF_PAGE - (sizeof(h) + r->nseen * sizeof(*e)) % PF_PAGE) % PF_PAGE))
+		goto out;
+	r->nu = 0;
+	for (unsigned i = 0; i < r->nseen; i++) {
+		const struct pf_seen *v = &r->seen[i];
+		size_t ws = e[i].off - e[i].ws;
+		struct wpack_job j = { .r = r, .w = v->w, .n0 = v->n0, .nch = v->nch, .k = e[i].k,
+				       .kss = (e[i].k + r->ks - 1) / r->ks, .grp = 16,
+				       .dst = buf + ws, .ws = (float *)buf };
+
+		memset(buf, 0, cap);
+		charsiu_parallel_for(wpack_rows, &j, (v->nch + 15) / 16);
+		if (j.fail || pf_put(fd, buf, ws + (e[i].bytes + PF_PAGE - 1) / PF_PAGE * PF_PAGE))
+			goto out;
+	}
+	ok = 1;
+out:
+	if (fd >= 0) {
+		if (close(fd))
+			ok = 0;
+		if (!ok || rename(tmp, r->pf_path))
+			remove(tmp);
+		else if (charsiu_diag())
+			fprintf(stderr, "charsiu: rk356x NPU: wrote %.0f MB of packed weights to %s "
+				"in %.0f ms\n", (double)at / 1e6, r->pf_path, now_ms() - t0);
+	}
+	free(buf);
+	free(e);
+}
+
+static void pf_close(struct npu356x *r)
+{
+	if (r->pf) {
+		if (r->calls)
+			fprintf(stderr, "charsiu: rk356x NPU pipeline: %lu chunks from the pack file, "
+				"%lu not in memory\n", r->pf_hits, r->pf_cold);
+		/* read what was missing, for the next run; the kernel does it after us */
+		if (r->pf_cold)
+			posix_madvise((void *)(uintptr_t)r->pf, r->pf_size, POSIX_MADV_WILLNEED);
+		munmap((void *)(uintptr_t)r->pf, r->pf_size);
+	} else if (r->pf_path && r->nseen && !r->dead) {
+		pf_write(r);
+	}
+	free(r->seen);
+}
+
 /* the weights of chunk [n0, n0 + nch), cached or packed into the slot */
 static struct charsiu_bo *pipe_weights(struct npu356x *r, struct pipe_slot *sl,
 				       const struct gguf_tensor *w, unsigned n0, unsigned nch)
@@ -1657,6 +1947,7 @@ static struct charsiu_bo *pipe_weights(struct npu356x *r, struct pipe_slot *sl,
 	struct wpack_job j = { .r = r, .w = w, .n0 = n0, .nch = nch, .k = k, .kss = kss,
 			       .grp = r->i8 ? 16 : 8 };
 	struct charsiu_bo *bo = &sl->wt;
+	const struct pf_ent *pe;
 	int keep = 0;
 
 	if (r->cache) {
@@ -1716,7 +2007,18 @@ static struct charsiu_bo *pipe_weights(struct npu356x *r, struct pipe_slot *sl,
 		j.wc = sl->wc;
 		sl->wc_done = 1;
 	}
-	charsiu_parallel_for(wpack_rows, &j, (nch + j.grp - 1) / j.grp);
+	pe = pf_find(r, w, n0, nch, need, nws);
+	if (pe) {
+		struct pf_copy c = { bo->map, r->pf + pe->off, need };
+
+		charsiu_parallel_for(pf_copy_rows, &c, (need + PF_PIECE - 1) / PF_PIECE);
+		memcpy(j.ws, r->pf + pe->ws, nws * sizeof(float));
+		sl->wc_done = 0;         /* the columns are read from the pack */
+		r->pf_hits++;
+	} else {
+		charsiu_parallel_for(wpack_rows, &j, (nch + j.grp - 1) / j.grp);
+		pf_note(r, w, n0, nch);
+	}
 	charsiu_bo_fini(r->dev, bo);
 	if (j.fail)
 		goto fail;
@@ -2037,4 +2339,9 @@ unsigned npu356x_bad_rows(const struct npu356x *r, const unsigned **rows)
 {
 	*rows = r ? r->badlist : NULL;
 	return r ? r->nbad : 0;
+}
+
+unsigned long npu356x_file_hits(const struct npu356x *r)
+{
+	return r ? r->pf_hits : 0;
 }

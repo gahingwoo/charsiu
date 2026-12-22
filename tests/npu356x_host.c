@@ -15,11 +15,13 @@
  * the backend's own error (2^-10 of sum |w x| for fp16, 1.5e-2 for int8), so
  * two arms wrong in the same way do not pass.
  */
-#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "charsiu.h"
 #include "charsiu_llm.h"
@@ -347,6 +349,77 @@ int main(void)
 		}
 		free((void *)w.data);
 		free(X); free(Y[0]); free(Y[1]); free(Z); free(row);
+	}
+	/*
+	 * THE PACK FILE: the first backend writes it at its close, the second
+	 * reads it, and both give the bits of one without a file. Another stamp,
+	 * another tile and a cut file are each a file to ignore.
+	 */
+	{
+		static const struct arm v = { "pack file", { "1" }, 0 };
+		struct gguf_tensor w = q8(3072, 512), w2 = q4(1024, 1536);
+		char path[64], cut[80];
+		unsigned m = 45;
+		float *X = malloc((size_t)m * 3072 * 4), *Y = malloc((size_t)m * 512 * 4);
+		float *Y2 = malloc((size_t)m * 1536 * 4), *Z = malloc((size_t)m * 1536 * 4);
+		long size = 0;
+
+		snprintf(w.name, sizeof(w.name), "blk.0.a");
+		snprintf(w2.name, sizeof(w2.name), "blk.0.b");
+		snprintf(path, sizeof(path), "build/npu356x_pf.%ld.wq", (long)getpid());
+		for (size_t i = 0; i < (size_t)m * 3072; i++)
+			X[i] = (float)((int)(rnd() % 2001) - 1000) / 500.0f;
+		setenv("CHARSIU_NPU356X_I8_TOP", "2", 1);
+		unsetenv("CHARSIU_NPU_CACHE");
+		for (unsigned pass = 0; pass < 6; pass++) {
+			/* 0 no file, 1 writes, 2 reads, 3 another stamp, 4 a cut file, 5 reads */
+			struct npu356x *r;
+			struct stat sb;
+
+			if (pass) {
+				setenv("CHARSIU_NPU_CACHE", path, 1);
+				setenv("CHARSIU_NPU_CACHE_STAMP", pass == 3 ? "9:9" : "1:2", 1);
+			}
+			if (pass == 4) {
+				check(!truncate(path, size - 4096), "%s %u%u%u", "truncate", 0, 0, 0);
+			}
+			r = open_arm(&v, 1);
+			for (unsigned again = 0; again < 2; again++) {
+				check(!npu356x_matmul(r, &w, X, m, pass ? Z : Y), "%s refused, pass %u (%u %u)",
+				      "pack file", pass, again, 0);
+				check(!pass || !memcmp(Z, Y, (size_t)m * 512 * 4), "%s differs, pass %u (%u %u)",
+				      "pack file", pass, again, 0);
+				check(!npu356x_matmul(r, &w2, X, m, pass ? Z : Y2), "%s refused, pass %u (%u %u)",
+				      "pack file", pass, again, 1);
+				check(!pass || !memcmp(Z, Y2, (size_t)m * 1536 * 4), "%s differs, pass %u (%u %u)",
+				      "pack file", pass, again, 1);
+			}
+			/* 1.5 MB each, at most 1 MB a chunk: 2 + 2, twice */
+			check(npu356x_file_hits(r) == (pass == 2 || pass == 5 ? 8ul : 0ul),
+			      "%s: %u chunks from it, pass %u (%u)", "pack file",
+			      (unsigned)npu356x_file_hits(r), pass, 0);
+			npu356x_close(r);
+			if (pass) {
+				check(!stat(path, &sb), "%s not written, pass %u (%u %u)", "pack file", pass, 0, 0);
+				size = pass == 1 ? (long)sb.st_size : size;
+				check(size == (long)sb.st_size, "%s: another size, pass %u (%u %u)", "pack file",
+				      pass, 0, 0);
+			}
+			/* pass 3 left a file with the other stamp: write ours back */
+			if (pass == 3) {
+				setenv("CHARSIU_NPU_CACHE_STAMP", "1:2", 1);
+				r = open_arm(&v, 1);
+				npu356x_matmul(r, &w, X, m, Z);
+				npu356x_matmul(r, &w2, X, m, Z);
+				npu356x_close(r);
+			}
+		}
+		snprintf(cut, sizeof(cut), "%s.tmp.%ld", path, (long)getpid());
+		check(access(cut, F_OK) != 0, "%s: a temporary file left (%u %u %u)", "pack file", 0, 0, 0);
+		remove(path);
+		unsetenv("CHARSIU_NPU_CACHE");
+		free((void *)w.data); free((void *)w2.data);
+		free(X); free(Y); free(Y2); free(Z);
 	}
 	unsetenv("CHARSIU_NPU356X_I8_TOP");
 	/* an overflowing fp16 row is reported, and the backend stays on */
