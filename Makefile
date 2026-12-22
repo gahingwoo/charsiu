@@ -63,7 +63,7 @@ CROSS  ?= $(if $(wildcard $(BRCROSS)gcc),$(BRCROSS),)
 SRC    := src/regcmd.c src/device.c src/job.c
 LLM    := src/gguf.c src/tokenizer.c src/llama.c src/npuquant.c src/aclipcal.c \
           src/npudev.c src/npupool.c src/npufp16.c src/device.c src/job.c src/regcmd.c \
-          src/npu3588.c src/job_rk3588.c src/npu356x.c src/membudget.c
+          src/npu3588.c src/job_rk3588.c src/npu356x.c src/membudget.c src/cpukern.c
 # THE SAME LIST WITHOUT llama.c, for one test that IS a llama.c translation
 # unit. tests/attn_two_thresholds.c includes src/llama.c so it can reach the
 # two static threshold functions and the gate that composes them, so llama.c
@@ -72,7 +72,7 @@ LLM    := src/gguf.c src/tokenizer.c src/llama.c src/npuquant.c src/aclipcal.c \
 # it tests would not rebuild it.
 LLMNOLL := src/gguf.c src/tokenizer.c src/npuquant.c src/aclipcal.c \
           src/npudev.c src/npupool.c src/npufp16.c src/device.c src/job.c src/regcmd.c \
-          src/npu3588.c src/job_rk3588.c src/npu356x.c src/membudget.c
+          src/npu3588.c src/job_rk3588.c src/npu356x.c src/membudget.c src/cpukern.c
 
 all: $(BUILD)/emit_dump $(BUILD)/emit_job $(BUILD)/charsiu_run \
      $(BUILD)/charsiu_check $(BUILD)/charsiu_serve $(BUILD)/bench_batch \
@@ -558,6 +558,23 @@ rk3588-decode4b2-kit: $(BUILD)/charsiu_run.aarch64
 	chmod 755 $(D4B2KIT)/run-decode4b2.sh
 	cd $(D4B2KIT) && sha256sum charsiu_run run-decode4b2.sh > SHA256SUMS
 
+# THE ACCURACY KIT: tests/eval_suite.sh, its corpora and a static
+# charsiu_ppl, for either board. The reference is made on the desk
+# (tests/eval_suite.sh ref ...) and REFDIR is copied in beside them, so the
+# board scores itself against the same files; the model is not copied.
+EVALKIT ?= $(HOME)/Desktop/charsiu-eval-kit
+REFDIR ?=
+eval-kit: $(BUILD)/charsiu_ppl.aarch64
+	rm -rf $(EVALKIT) && mkdir -p $(EVALKIT)/build $(EVALKIT)/tests/corpus
+	cp $(BUILD)/charsiu_ppl.aarch64 $(EVALKIT)/build/charsiu_ppl
+	cp tests/eval_suite.sh $(EVALKIT)/tests/
+	cp tests/corpus/long.txt tests/corpus/long2.txt tests/corpus/eval-manual.txt \
+		tests/corpus/eval-code.txt tests/corpus/eval-zh.txt tests/corpus/eval-qa.txt \
+		$(EVALKIT)/tests/corpus/
+	if [ -n "$(REFDIR)" ]; then mkdir -p $(EVALKIT)/ref && \
+		cp $(REFDIR)/MANIFEST $(REFDIR)/*.ref $(REFDIR)/qa.txt $(EVALKIT)/ref/; fi
+	cd $(EVALKIT) && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS
+
 # The RK3588 stream as text, one write a line, for diffing against another
 # encoder (tools/rk3588_rku_diff.sh). Links no device.
 $(BUILD)/rk3588_emit_dump: tools/rk3588_emit_dump.c src/job_rk3588.c | $(BUILD)
@@ -631,6 +648,19 @@ $(BUILD)/sdot_exact: tests/sdot_exact.c $(LLM) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ -lm -lpthread
 
 $(BUILD)/sdot_exact.aarch64: tests/sdot_exact.c $(LLM) | $(BUILD)
+	$(CROSS)gcc $(CFLAGS) -static -o $@ $^ -lm -lpthread
+
+# THE REPACKED CPU KERNELS (src/cpukern.c) against the scalar reference, both
+# layouts, odd row counts, ragged ranges and widths of a partial header.
+$(BUILD)/cpukern_exact: tests/cpukern_exact.c $(LLM) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ -lm -lpthread
+
+$(BUILD)/cpukern_exact.aarch64: tests/cpukern_exact.c $(LLM) | $(BUILD)
+	$(CROSS)gcc $(CFLAGS) -static -o $@ $^ -lm -lpthread
+
+# ...and their speed, one thread, in the cache and out of it. -DBENCH_GGML adds
+# llama.cpp's gemv kernels beside them (tools/cpu_ci_bench.sh links that).
+$(BUILD)/cpukern_bench.aarch64: tools/cpukern_bench.c $(LLM) | $(BUILD)
 	$(CROSS)gcc $(CFLAGS) -static -o $@ $^ -lm -lpthread
 
 # THE RK3588 BACKEND ON THE DESK. Both are built with CHARSIU_RK3588_SIM, which
@@ -729,7 +759,7 @@ $(BUILD)/tokenizer_roundtrip: tools/tokenizer_roundtrip.c $(LLM) | $(BUILD)
 $(BUILD)/charsiu_serve.aarch64: tools/charsiu_serve.c $(LLM) | $(BUILD)
 	$(CROSS)gcc $(CFLAGS) -static -o $@ $^ -lm -lpthread
 
-test: $(BUILD)/charsiu_classify $(BUILD)/vision_shim.so $(BUILD)/vision_sha $(BUILD)/pack_int4 $(BUILD)/reuse_key $(BUILD)/argmax_fused $(BUILD)/sample_fast $(BUILD)/spec_sample $(BUILD)/overlap_guard $(BUILD)/cpu_hold $(BUILD)/pack_stride $(BUILD)/even_ks $(BUILD)/pack_f16w $(BUILD)/pack_w8 $(BUILD)/patch_waddr $(BUILD)/softmax_half $(BUILD)/pack_f16run $(BUILD)/sentinel $(BUILD)/coef_scales $(BUILD)/fp16_plan $(BUILD)/fp16_regrow $(BUILD)/fp16_regrow_fuzz $(BUILD)/pack_groups $(BUILD)/pack2 $(BUILD)/axpy8 $(BUILD)/attn_two_thresholds $(BUILD)/dattn_exact $(BUILD)/attn_tile $(BUILD)/acc_index_check $(BUILD)/vattn_bench $(BUILD)/charsiu_run_scalar $(BUILD)/soc_guard $(BUILD)/rk3588_i32_host $(BUILD)/rk3588_int8_host $(BUILD)/rk3588_pack_group $(BUILD)/rk3588_f16_host $(BUILD)/npu3588_host $(BUILD)/lattn_host $(BUILD)/npu3588_w4_host $(BUILD)/r88_w4_pick $(BUILD)/rk3588_gemm_bench_sim $(BUILD)/rk3588_w4_probe_sim $(BUILD)/act_q1_neon $(BUILD)/quant8_neon $(BUILD)/row_f32_neon $(BUILD)/gguf_bounds $(BUILD)/llama_shapes $(BUILD)/sdot_exact $(BUILD)/act_blocks_neon $(BUILD)/lineedit_drive $(BUILD)/charsiu_run $(BUILD)/peer_gone $(BUILD)/npu_lock $(BUILD)/aclip_selfcal $(BUILD)/charsiu_calibrate $(BUILD)/mem_budget $(BUILD)/osplit_release $(BUILD)/cpu_rows_pool $(BUILD)/cache_prune $(BUILD)/wcache_remap $(BUILD)/sched_unit $(BUILD)/sched_pool $(BUILD)/sched_r88
+test: $(BUILD)/charsiu_classify $(BUILD)/vision_shim.so $(BUILD)/vision_sha $(BUILD)/pack_int4 $(BUILD)/reuse_key $(BUILD)/argmax_fused $(BUILD)/sample_fast $(BUILD)/spec_sample $(BUILD)/overlap_guard $(BUILD)/cpu_hold $(BUILD)/pack_stride $(BUILD)/even_ks $(BUILD)/pack_f16w $(BUILD)/pack_w8 $(BUILD)/patch_waddr $(BUILD)/softmax_half $(BUILD)/pack_f16run $(BUILD)/sentinel $(BUILD)/coef_scales $(BUILD)/fp16_plan $(BUILD)/fp16_regrow $(BUILD)/fp16_regrow_fuzz $(BUILD)/pack_groups $(BUILD)/pack2 $(BUILD)/axpy8 $(BUILD)/attn_two_thresholds $(BUILD)/dattn_exact $(BUILD)/attn_tile $(BUILD)/acc_index_check $(BUILD)/vattn_bench $(BUILD)/charsiu_run_scalar $(BUILD)/soc_guard $(BUILD)/rk3588_i32_host $(BUILD)/rk3588_int8_host $(BUILD)/rk3588_pack_group $(BUILD)/rk3588_f16_host $(BUILD)/npu3588_host $(BUILD)/lattn_host $(BUILD)/npu3588_w4_host $(BUILD)/r88_w4_pick $(BUILD)/rk3588_gemm_bench_sim $(BUILD)/rk3588_w4_probe_sim $(BUILD)/act_q1_neon $(BUILD)/quant8_neon $(BUILD)/row_f32_neon $(BUILD)/gguf_bounds $(BUILD)/llama_shapes $(BUILD)/sdot_exact $(BUILD)/act_blocks_neon $(BUILD)/lineedit_drive $(BUILD)/charsiu_run $(BUILD)/peer_gone $(BUILD)/npu_lock $(BUILD)/aclip_selfcal $(BUILD)/charsiu_calibrate $(BUILD)/mem_budget $(BUILD)/osplit_release $(BUILD)/cpu_rows_pool $(BUILD)/cache_prune $(BUILD)/wcache_remap $(BUILD)/sched_unit $(BUILD)/sched_pool $(BUILD)/sched_r88 $(BUILD)/exact8_tiles $(BUILD)/npu356x_host $(BUILD)/cpukern_exact
 #
 # THE WIDTH LAW, WHICH NOTHING RAN. tools/acc_index_check.c says of itself
 # that it ASSERTS the law rather than only printing it, and that it is the
@@ -763,6 +793,10 @@ test: $(BUILD)/charsiu_classify $(BUILD)/vision_shim.so $(BUILD)/vision_sha $(BU
 	./$(BUILD)/fp16_regrow
 	./$(BUILD)/fp16_regrow_fuzz
 	./$(BUILD)/pack_groups
+	./$(BUILD)/exact8_tiles
+	CHARSIU_NPU_MTILE=1 ./$(BUILD)/exact8_tiles
+	CHARSIU_NPU_NSPLIT=0 ./$(BUILD)/exact8_tiles
+	CHARSIU_NPU_ASPLIT=0 ./$(BUILD)/exact8_tiles
 	./$(BUILD)/pack2
 	./$(BUILD)/axpy8
 	./$(BUILD)/attn_two_thresholds
@@ -804,7 +838,11 @@ test: $(BUILD)/charsiu_classify $(BUILD)/vision_shim.so $(BUILD)/vision_sha $(BU
 	./$(BUILD)/act_blocks_neon
 	./$(BUILD)/sdot_exact
 	CHARSIU_CPU_SDOT=0 ./$(BUILD)/sdot_exact
+	./$(BUILD)/cpukern_exact
+	CHARSIU_CPU_SDOT=0 ./$(BUILD)/cpukern_exact
+	CHARSIU_CPU_INORDER=1 ./$(BUILD)/cpukern_exact
 	./$(BUILD)/npu3588_host
+	./$(BUILD)/npu356x_host 2>/dev/null
 	CHARSIU_NPU3588_NEON=0 ./$(BUILD)/npu3588_host
 	./$(BUILD)/lattn_host
 	CHARSIU_NPU3588_FUSE_DEQ=0 ./$(BUILD)/npu3588_host
@@ -873,6 +911,15 @@ test: $(BUILD)/charsiu_classify $(BUILD)/vision_shim.so $(BUILD)/vision_sha $(BU
 $(BUILD)/pack_int4: tests/pack_int4.c src/regcmd.c src/job.c | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ -lm
 
+# an odd batch width on the RK3576's int8 device (npudev.c over no device)
+$(BUILD)/exact8_odd: tests/exact8_odd.c src/npudev.c $(filter-out src/npudev.c,$(LLM)) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $(filter-out src/npudev.c,$^) -lm -lpthread
+
+.PHONY: test-exact8-odd
+test-exact8-odd: $(BUILD)/exact8_odd
+	./$(BUILD)/exact8_odd
+test: test-exact8-odd
+
 $(BUILD)/pack_stride: tests/pack_stride.c src/regcmd.c src/job.c | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ -lm
 
@@ -938,6 +985,11 @@ $(BUILD)/coef_scales: tests/coef_scales.c src/job.c src/regcmd.c | $(BUILD)
 # wrong here is a slightly wrong sentence and not a fault
 $(BUILD)/axpy8: tests/axpy8.c | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^
+
+# npudev.c's batched calls on the eight bit device against the row loop, the
+# device replaced by a loop inside the test (r528, r533)
+$(BUILD)/exact8_tiles: tests/exact8_tiles.c src/npudev.c $(filter-out src/npudev.c,$(LLM)) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $(filter-out src/npudev.c,$^) -lm -lpthread
 
 $(BUILD)/pack_groups: tests/pack_groups.c src/regcmd.c src/job.c | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ -lm
@@ -1044,12 +1096,17 @@ clean:
 .PHONY: all board test clean rk3588-kit rk3588-w4-kit rk3588-w4ab-kit zoo-kit rk3588-q4b-kit \
 	rk3588-decode4b-kit rk3588-decode4b2-kit rk3588-prompt4b-kit \
 	rk3588-dattnkb-kit rk3588-dattngate-kit rk3588-promptsplit-kit \
-	rk3588-dattnconfirm-kit
+	rk3588-dattnconfirm-kit eval-kit
 
 # THE POOL'S OWN PRICE, a dispatch with nothing in it. Named charsiu_run_pool*
 # on the board so the shared board's lock check sees it.
 $(BUILD)/pool_bench.aarch64: tools/pool_bench.c src/vision.c src/image.c $(LLM) | $(BUILD)
 	$(CROSS)gcc $(CFLAGS) -Ithird_party -static -o $@ $^ -lm -lpthread
+
+# The RK356x prompt backend with src/npu356x_sim.c in place of the device: the
+# per-tensor proof, in `make test`.
+$(BUILD)/npu356x_host: tests/npu356x_host.c src/npu356x_sim.c $(LLM) | $(BUILD)
+	$(CC) $(CFLAGS) -DCHARSIU_RK356X_SIM -o $@ $^ -lm -lpthread
 
 # The RK356x prompt backend against the CPU, one tensor at a time, on the
 # board (tools/npu356x_check.c).

@@ -4,7 +4,7 @@
  * The RK3588 stream as text, one 64-bit word a line, for diffing it against
  * another encoder's (tools/rk3588_rku_diff.sh does rocket-userspace's).
  *
- *   rk3588_emit_dump [--i32] [--slack S] [--w W] [--stream] [--f16] [--w4|--w4-out32] [--rk356x] M K N
+ *   rk3588_emit_dump [--i32] [--slack S] [--w W] [--stream] [--f16] [--w4|--w4-out32] [--rk356x [--i8f16]] M K N
  *
  * --rk356x is the RK3566/RK3568 program (rk3588_mm.rk356x).
  *
@@ -55,6 +55,8 @@ int main(int argc, char **argv)
 			mm.w4 = 1;
 		else if (!strcmp(argv[a], "--w4-out32"))
 			mm.w4 = mm.w4_out32 = 1;
+		else if (!strcmp(argv[a], "--i8f16"))
+			mm.rk356x_out_f16 = 1;
 		else if (!strcmp(argv[a], "--rk356x"))
 			mm.rk356x = 1;
 		else if (!strcmp(argv[a], "--w") && a + 1 < argc)
@@ -63,7 +65,7 @@ int main(int argc, char **argv)
 			break;
 	}
 	if (argc - a != 3 || !w) {
-		fprintf(stderr, "usage: rk3588_emit_dump [--i32] [--slack S] [--w W] [--stream] [--f16] [--w4|--w4-out32] [--rk356x] M K N\n");
+		fprintf(stderr, "usage: rk3588_emit_dump [--i32] [--slack S] [--w W] [--stream] [--f16] [--w4|--w4-out32] [--rk356x [--i8f16]] M K N\n");
 		return 2;
 	}
 	m = (unsigned)atoi(argv[a]);
