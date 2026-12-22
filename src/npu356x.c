@@ -156,6 +156,7 @@ struct npu356x {
 	unsigned long ucols;
 	unsigned long in_reused, wtasks;
 	int badrows;             /* CHARSIU_NPU356X_BADROWS */
+	int lean;                /* CHARSIU_NPU356X_LEAN */
 	unsigned top;            /* CHARSIU_NPU356X_I8_TOP */
 	struct topx *tx;         /* top of them a (row, slice) */
 	size_t txcap;
@@ -992,6 +993,12 @@ out:
  *                           next one's. int8 has one scale for 1024 inputs, and
  *                           a few outliers set it. The weights stay the pack's
  *                           int8 codes and scales
+ *   CHARSIU_NPU356X_LEAN    1 (default 0): no PREP_BO before the CPU fills a
+ *                           buffer whole and no FINI_BO after it has only read
+ *                           one. Each walks every cache line of the buffer on
+ *                           one core. PREP_BO waits for writers only, so it
+ *                           never held back the packing of a buffer a job
+ *                           still reads; the order of this file does that
  *   CHARSIU_NPU356X_CACHE=1 keeps the packs, here too; _CACHE_MB caps them
  *                           (0: no cap), and what does not fit is packed a call
  *
@@ -1090,6 +1097,7 @@ static int pipe_open(struct npu356x *r)
 	r->cache_max = (size_t)env_tile("CHARSIU_NPU356X_CACHE_MB", 0, 0, 65536, 1) << 20;
 	r->wreuse = charsiu_env_flag("CHARSIU_NPU356X_WREUSE", 0);
 	r->badrows = charsiu_env_flag("CHARSIU_NPU356X_BADROWS", 1);
+	r->lean = charsiu_env_flag("CHARSIU_NPU356X_LEAN", 0);
 	r->top = r->i8 ? env_tile("CHARSIU_NPU356X_I8_TOP", 0, 0, 8, 1) : 0;
 	for (r->nt = nt; r->nt >= 16; r->nt -= 16) {
 		struct rk3588_mm mm = pipe_mm(r, r->mt, r->nt, r->ks);
@@ -1634,6 +1642,12 @@ static void osum_rows(void *ctx, uint64_t b0, uint64_t nb)
 	}
 }
 
+/* the CPU is about to fill bo, which no job writes and none still reads */
+static int pipe_fill(struct npu356x *r, struct charsiu_bo *bo)
+{
+	return r->lean ? 0 : charsiu_bo_prep(r->dev, bo, WAIT_NS);
+}
+
 /* the weights of chunk [n0, n0 + nch), cached or packed into the slot */
 static struct charsiu_bo *pipe_weights(struct npu356x *r, struct pipe_slot *sl,
 				       const struct gguf_tensor *w, unsigned n0, unsigned nch)
@@ -1695,7 +1709,7 @@ static struct charsiu_bo *pipe_weights(struct npu356x *r, struct pipe_slot *sl,
 		}
 		j.ws = sl->ws;
 	}
-	if (charsiu_bo_prep(r->dev, bo, WAIT_NS))
+	if (pipe_fill(r, bo))
 		goto fail;
 	j.dst = bo->map;
 	if (r->nu) {
@@ -1737,7 +1751,8 @@ static int pipe_finish(struct npu356x *r, struct pipe_slot *sl, const struct ggu
 	r->ms_dev += now_ms() - t0;
 	t0 = now_ms();
 	charsiu_parallel_for(osum_rows, &j, (m + ROWBLK - 1) / ROWBLK);
-	charsiu_bo_fini(r->dev, &sl->out);
+	if (!r->lean)            /* nothing here writes it */
+		charsiu_bo_fini(r->dev, &sl->out);
 	r->ms_out += now_ms() - t0;
 	return 0;
 }
@@ -1824,7 +1839,7 @@ static int pipe_matmul(struct npu356x *r, const struct gguf_tensor *w,
 			if (!r->tx)
 				goto off;
 		}
-		if (charsiu_bo_prep(r->dev, &r->in, WAIT_NS))
+		if (pipe_fill(r, &r->in))
 			goto off;
 		j.dst = r->in.map;
 		j.as = r->as;
@@ -1875,7 +1890,7 @@ static int pipe_matmul(struct npu356x *r, const struct gguf_tensor *w,
 			if (!sl->tasks)
 				goto off;
 		}
-		if (charsiu_bo_prep(r->dev, &sl->reg, WAIT_NS))
+		if (pipe_fill(r, &sl->reg))
 			goto off;
 		/* the row tiles of one weight tile back to back */
 		for (unsigned t = 0; t < nts; t++) {

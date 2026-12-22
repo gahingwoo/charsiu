@@ -93,11 +93,11 @@ static struct gguf_tensor q4(unsigned k, unsigned n)
 
 static const char *const names[] = { "CHARSIU_NPU356X_PIPE", "CHARSIU_NPU356X_MTILE",
 	"CHARSIU_NPU356X_NTILE", "CHARSIU_NPU356X_WREUSE", "CHARSIU_NPU356X_CACHE",
-	"CHARSIU_NPU356X_CACHE_MB", "CHARSIU_NPU356X_CHUNK_KB" };
+	"CHARSIU_NPU356X_CACHE_MB", "CHARSIU_NPU356X_CHUNK_KB", "CHARSIU_NPU356X_LEAN" };
 
 struct arm {
 	const char *what;
-	const char *v[7];
+	const char *v[8];
 	int reuses;
 };
 
@@ -105,6 +105,7 @@ static const struct arm arms[] = {
 	{ "pipeline",             { "1" }, 0 },
 	{ "one tile a chunk",     { "1", 0, 0, 0, 0, 0, "64" }, 0 },
 	{ "cache",                { "1", 0, 0, 0, "1" }, 0 },
+	{ "lean",                 { "1", 0, 0, 0, 0, 0, "128", "1" }, 0 },
 	{ "cache of 1 MB",        { "1", 0, 0, 0, "1", "1", "256" }, 0 },
 	{ "weight reuse",         { "1", 0, 0, "1" }, 1 },
 	{ "64 rows",              { "1", "64" }, 0 },
@@ -118,7 +119,7 @@ static const struct arm arms[] = {
 
 static struct npu356x *open_arm(const struct arm *a, int i8)
 {
-	for (unsigned i = 0; i < 7; i++)
+	for (unsigned i = 0; i < 8; i++)
 		if (a && a->v[i])
 			setenv(names[i], a->v[i], 1);
 		else
