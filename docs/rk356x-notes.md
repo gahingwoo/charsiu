@@ -56,3 +56,67 @@ given back when a filling context needs the room (cpukern_room).
 THE BOARD HAS NO FAN. Arms run back to back took it to 92 C, and it reset
 (the critical trip is 95 C). tools/cpu_kit.sh cools before every arm and stops
 at 78 C.
+
+## The prompt backend on a stock setup (2026-12-23)
+
+TaishanPi 1M (RK3566), Armbian 7.3.9, CPU governor performance, the NPU's
+devfreq left alone (`simple_ondemand`, 200-700 MHz; r536 and r545 pinned it at
+700). Qwen3-0.6B Q8_0, a 141-token prompt, `tests/board_r356x.sh speed`: a
+fresh process a run, so packing the weights is in the time. The board throttled
+in every arm, to a lowest CPU clock of 1.1-1.4 GHz.
+
+| | prompt, seconds | runs |
+|---|---:|---:|
+| dev 315aa75: q, o, gate and down on the NPU, scalar packing | 14.1 - 15.0 | 7 |
+| `CHARSIU_NPU356X_PIPE=1`: packing on the pool, while the NPU works | 9.8 - 10.1 | 5 |
+| and `CHARSIU_NPU356X_KVUP=1`: all seven projections | 4.8 - 4.9 | 11 |
+| and int8 (`CHARSIU_NPU356X_INT8=1`) | 2.7 | 6 |
+| and int8's four largest inputs a slice on the CPU (`_I8_TOP=4`) | 3.0 - 3.2 | 3 |
+
+PIPE is exact: the logits hash of long.txt and long2.txt is dev's. The others
+change the numbers.
+
+Why the old one was slow:
+
+- **k, v and up never reached the NPU.** Their entry, `matmul_rows_same_x`, did
+  not ask this backend, and a third of a layer's weights ran on the CPU a row
+  at a time. Every log said so: 112 calls for a 28-layer prompt is four a
+  layer. A count that is not the one expected is worth a minute.
+- **The scalar pack cost the same for 28 rows as for 141**, so a 28-token
+  prompt took 5.4 s on the NPU and 3.0 s on the CPU. It is 1.6 s in fp16 now.
+- r545's "GB/s of weights" is twice the real figure: `rk3588_weight_bytes` is
+  Mesa's allocation, twice what the CNA reads.
+
+The devfreq governor polls every 50 ms and lowers the rate below 50% load, and
+the NPU waits for the CPU part of the time: at 700 MHz in 14 of 17 samples of
+the fp16 arm and 8 of 10 of the int8 arm. What a pinned clock is worth has not
+been measured on this code.
+
+## int8 needs its outliers taken out
+
+int8 has one scale for the 1024 inputs of a (row, K slice). With all seven
+projections in int8, perplexity over a text rose by up to 6%. Taking the four
+largest inputs of each slice out of the codes and multiplying them on the CPU
+(`CHARSIU_NPU356X_I8_TOP=4`) leaves it within 1% of the CPU's. Four was picked
+on excerpts of a book that no evaluation uses; these are other texts, 512
+tokens, every row on the NPU, on `src/npu356x_sim.c` (`tests/ci_r356x_ppl.sh`):
+
+| | CPU | fp16 | int8 | int8, 4 out |
+|---|---:|---:|---:|---:|
+| Qwen3-0.6B, long | 34.28 | 34.38 | 35.80 | 34.49 |
+| Qwen3-0.6B, long2 | 50.78 | 50.62 | 52.76 | 50.96 |
+| Llama-3.2-1B, long | 20.09 | 19.99 | 20.29 | 20.03 |
+| Llama-3.2-1B, long2 | 30.94 | 30.85 | 31.20 | 30.87 |
+| SmolLM2-360M, long | 22.30 | 22.26 | 23.62 | 22.21 |
+| SmolLM2-360M, long2 | 29.46 | 29.29 | 31.19 | 29.63 |
+
+The simulator is close to the board: long.txt on Qwen3-0.6B is 34.3798 in fp16
+and 35.7951 in int8 there, and 34.3753 and 35.7712 on the TaishanPi 1M.
+
+## Heat
+
+The TaishanPi 1M throttles from 70 C, idles at about 59 C under the performance
+governor, and one 14-second CPU run takes it from 61 to 73 C. One round run
+without pauses reached 92 C before the board reset; heat is the likely cause,
+not a proven one. Cool before every run, compare only arms that kept the same
+clock, and hold long decodes: `tests/board_r356x.sh` does all three.
