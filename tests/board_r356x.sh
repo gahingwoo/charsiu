@@ -31,7 +31,7 @@ gate() {
 	[ "$(temp)" -gt "$HOT" ] && { echo "STOP: $(temp) in $1"; exit 1; }
 	return 0
 }
-cool() { i=0; while [ "$(temp)" -gt "$COOL" ] && [ $i -lt 200 ]; do sleep 3; i=$((i + 1)); done; }
+cool() { w=0; while [ "$(temp)" -gt "$COOL" ] && [ $w -lt 200 ]; do sleep 3; w=$((w + 1)); done; }
 if [ -n "$PIN" ] && [ -w "$DF/min_freq" ]; then
 	OLD=$(cat "$DF/min_freq"); trap 'echo $OLD > $DF/min_freq' EXIT INT TERM
 	cat "$DF/max_freq" > "$DF/min_freq"
@@ -99,9 +99,9 @@ exact)
 	# shellcheck disable=SC2086
 	for a in ${ARMS:-npu pipe i8 i8p}; do echo "-- $a"; chk "$a" $LAYER --m 80 --tol 1e-2; done;;
 speed)
-	for i in $(seq "$REPS"); do for a in ${ARMS:-cpu npu pk i8 i8pk i8pkc}; do
-		run "$a" -f "$PROMPT" -n "$N" --spec 0 ${REPEAT:+--repeat $REPEAT}
-	done; echo "   round $i, temp $(temp), npu $(cat "$DF/cur_freq")"; done;;
+	for round in $(seq "$REPS"); do for arm in ${ARMS:-cpu npu pk i8 i8pk i8pkc}; do
+		run "$arm" -f "$PROMPT" -n "$N" --spec 0 ${REPEAT:+--repeat $REPEAT}
+	done; echo "   round $round, temp $(temp), npu $(cat "$DF/cur_freq")"; done;;
 tiles)
 	for t in "32 128" "32 64" "32 160" "16 128"; do
 		export CHARSIU_NPU356X_MTILE=${t% *} CHARSIU_NPU356X_NTILE=${t#* }
