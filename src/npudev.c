@@ -9579,6 +9579,19 @@ static int batch_refused(struct charsiu_npu *g, int id, unsigned m)
 	 * on this board -- so it is an experiment with a switch, not a default.
 	 * llama_batch_probe checks every row before it times anything.
 	 */
+	/*
+	 * THE INT8 DEVICE OF A WIDTH MIX HAS THE SAME SURFACE, IN PAIRS OF
+	 * ROWS, and was never asked: a last chunk of 33 rows read ppl 42.23 on
+	 * Qwen3-0.6B's default mix against 31.12 at 32. Only the width law is
+	 * shared; the rest of w4_batch_why_not is the four bit format's own.
+	 * An eight bit device opened on its own is left as it was, unmeasured.
+	 */
+	if (g->exact8 && !charsiu_acc_width_ok(m) &&
+	    !charsiu_env_flag("CHARSIU_NPU_W4_ANYM", 0)) {
+		whine(g, "an odd batch width, which the int8 device's surface "
+			 "of row pairs cannot hold", (unsigned)e->t->k, m);
+		return -1;
+	}
 	if (w4_for(g, e->t)) {
 		const char *why = w4_batch_why_not(m);
 

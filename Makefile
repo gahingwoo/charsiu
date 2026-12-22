@@ -867,6 +867,15 @@ test: $(BUILD)/charsiu_classify $(BUILD)/vision_shim.so $(BUILD)/vision_sha $(BU
 $(BUILD)/pack_int4: tests/pack_int4.c src/regcmd.c src/job.c | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ -lm
 
+# an odd batch width on the RK3576's int8 device (npudev.c over no device)
+$(BUILD)/exact8_odd: tests/exact8_odd.c src/npudev.c $(filter-out src/npudev.c,$(LLM)) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $(filter-out src/npudev.c,$^) -lm -lpthread
+
+.PHONY: test-exact8-odd
+test-exact8-odd: $(BUILD)/exact8_odd
+	./$(BUILD)/exact8_odd
+test: test-exact8-odd
+
 $(BUILD)/pack_stride: tests/pack_stride.c src/regcmd.c src/job.c | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ -lm
 
