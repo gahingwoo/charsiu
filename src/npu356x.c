@@ -108,7 +108,7 @@ struct pipe_slot {
 	struct charsiu_task *tasks;
 	unsigned taskcap;
 	const float *use_ws;
-	float *wc;               /* CHARSIU_NPU356X_I8_TOP: [column][channel] weights */
+	int8_t *wc;              /* CHARSIU_NPU356X_I8_TOP: [column][channel] codes */
 	size_t wccap;
 	int wc_done;
 	unsigned n0, n1;         /* the channels it computes */
@@ -990,7 +990,8 @@ out:
  *                           every (row, K slice) leave the int8 code and are
  *                           multiplied on the CPU in fp32, so the scale is the
  *                           next one's. int8 has one scale for 1024 inputs, and
- *                           a few outliers set it
+ *                           a few outliers set it. The weights stay the pack's
+ *                           int8 codes and scales
  *   CHARSIU_NPU356X_CACHE=1 keeps the packs, here too; _CACHE_MB caps them
  *                           (0: no cap), and what does not fit is packed a call
  *
@@ -1284,26 +1285,30 @@ struct wpack_job {
 	unsigned n0, nch, k, kss, grp;
 	uint8_t *dst;
 	float *ws;               /* [slice][channel of the chunk] */
-	float *wc;               /* the split-off columns too, or NULL */
+	int8_t *wc;              /* the split-off columns too, or NULL */
 	int fail;
 };
 
 /*
- * The split-off columns of channel c of a chunk of nch, as gguf_row_f32 has
- * them: from the row it filled, or from a Q8_0 row's blocks.
+ * The split-off columns of channel c of a chunk of nch, read back from the
+ * int8 pack (rk3588_pack_weights' rk356x order: 16 kernels by 32 channels).
  */
-static void row_cols(const struct npu356x *r, float *wc, unsigned nch, unsigned c,
-		     const float *row, const uint8_t *blk)
+static void row_cols(const struct npu356x *r, int8_t *wc, const uint8_t *pack,
+		     unsigned k, unsigned nch, unsigned c)
 {
-	for (unsigned u = 0; u < r->nu; u++) {
-		unsigned col = r->ucol[u];
-		const uint8_t *b = row ? NULL : blk + (size_t)(col / 32) * 34;
-		uint16_t h;
+	unsigned t = c / r->nt, o = c % r->nt, s0 = ~0u, kw = 0;
+	const int8_t *d = NULL;
 
-		if (b)
-			memcpy(&h, b, 2);
-		wc[(size_t)u * nch + c] = row ? row[col]
-					      : h2f(h) * (float)(int8_t)b[2 + col % 32];
+	for (unsigned u = 0; u < r->nu; u++) {
+		unsigned s = r->ucol[u] / r->ks, i = r->ucol[u] % r->ks;
+
+		if (s != s0) {
+			s0 = s;
+			kw = pipe_kw(r, k, s);
+			d = (const int8_t *)pack + pipe_woff(r, k, nch, t, s) +
+			    (size_t)(o / 16) * 16 * kw + (size_t)(o % 16) * 32;
+		}
+		wc[(size_t)u * nch + c] = d[(size_t)(i / 32) * 512 + i % 32];
 	}
 }
 
@@ -1342,13 +1347,11 @@ static void wpack_rows(void *ctx, uint64_t g0, uint64_t ng)
 					q8_pack_f16(d, (size_t)grp * cg * es, b, kw / 32);
 			}
 			if (j->wc)              /* while the row is in the cache */
-				row_cols(r, j->wc, j->nch, c, NULL, blk);
+				row_cols(r, j->wc, j->dst, j->k, j->nch, c);
 			continue;
 		}
 #endif
 		gguf_row_f32(j->w, (uint64_t)j->n0 + c, row);
-		if (j->wc)
-			row_cols(r, j->wc, j->nch, c, row, NULL);
 		for (unsigned s = 0; s < j->kss; s++) {
 			unsigned kw = pipe_kw(r, j->k, s);
 			uint8_t *d = j->dst + pipe_woff(r, j->k, j->nch, t, s) +
@@ -1363,6 +1366,8 @@ static void wpack_rows(void *ctx, uint64_t g0, uint64_t ng)
 			for (unsigned b = 0; b < kw / cg; b++)
 				memcpy(d + (size_t)b * grp * cg * es, code + (size_t)b * cg * es, cg * es);
 		}
+		if (j->wc)
+			row_cols(r, j->wc, j->dst, j->k, j->nch, c);
 	}
 out:
 	free(row);
@@ -1372,32 +1377,17 @@ out:
 /* the same alone, for a chunk whose pack was cached: channels c0 .. c0 + nc */
 struct wcol_job {
 	const struct npu356x *r;
-	const struct gguf_tensor *w;
-	unsigned n0, nch;
-	float *wc;
-	int fail;
+	const uint8_t *pack;     /* the job reads it too, nobody writes it */
+	unsigned k, nch;
+	int8_t *wc;
 };
 
 static void wcol_rows(void *ctx, uint64_t c0, uint64_t nc)
 {
 	struct wcol_job *j = ctx;
-	const struct npu356x *r = j->r;
-	unsigned k = (unsigned)j->w->ne[0];
-	float *row = NULL;
 
-	if (j->w->type != GGML_Q8_0 && !(row = malloc((size_t)k * sizeof(float)))) {
-		__atomic_store_n(&j->fail, 1, __ATOMIC_RELAXED);
-		return;
-	}
-	for (uint64_t c = c0; c < c0 + nc; c++) {
-		const uint8_t *blk = (const uint8_t *)j->w->data +
-				     (size_t)(j->n0 + c) * (k / 32) * 34;
-
-		if (row)
-			gguf_row_f32(j->w, j->n0 + c, row);
-		row_cols(r, j->wc, j->nch, (unsigned)c, row, blk);
-	}
-	free(row);
+	for (uint64_t c = c0; c < c0 + nc; c++)
+		row_cols(j->r, j->wc, j->pack, j->k, j->nch, (unsigned)c);
 }
 
 struct ipack_job {
@@ -1413,26 +1403,46 @@ struct ipack_job {
 /* the n largest |x| of a slice, out of x (zeroed there) and into t */
 static void row_top(float *x, unsigned kw, unsigned c0, unsigned n, struct topx *t)
 {
-	for (unsigned e = 0; e < n; e++) {
-		float amax = 0;
-		unsigned i = 0;
-#ifdef P356_NEON
-		float32x4_t mx = vdupq_n_f32(0);
+	/* the largest of each 32: after the first pass only one block changes */
+	float bm[1024 / 32];
+	unsigned nb = kw / 32;
 
-		for (; i + 4 <= kw; i += 4)
-			mx = vmaxnmq_f32(mx, vabsq_f32(vld1q_f32(x + i)));
-		amax = vmaxnmvq_f32(mx);
+	for (unsigned e = 0; e <= n; e++) {
+		float amax = 0;
+		unsigned at = 0, i;
+
+		for (unsigned b = e ? t[e - 1].c / 32 : 0; b < (e ? t[e - 1].c / 32 + 1 : nb); b++) {
+			const float *v = x + (size_t)b * 32;
+			float m = 0;
+#ifdef P356_NEON
+			float32x4_t mx = vdupq_n_f32(0);
+
+			for (i = 0; i < 32; i += 4)
+				mx = vmaxnmq_f32(mx, vabsq_f32(vld1q_f32(v + i)));
+			m = vmaxnmvq_f32(mx);
+#else
+			for (i = 0; i < 32; i++)
+				m = fabsf(v[i]) > m ? fabsf(v[i]) : m;
 #endif
-		for (; i < kw; i++)
-			amax = fabsf(x[i]) > amax ? fabsf(x[i]) : amax;
+			bm[b] = m;
+		}
+		if (e == n)
+			break;
+		for (unsigned b = 0; b < nb; b++)
+			if (bm[b] > amax) {
+				amax = bm[b];
+				at = b * 32;
+			}
 		t[e] = (struct topx){ 0, 0 };
 		if (!(amax > 0) || isinf(amax))
 			continue;
-		for (i = 0; fabsf(x[i]) != amax; i++)
+		for (i = at; fabsf(x[i]) != amax; i++)
 			;
-		t[e] = (struct topx){ x[i], c0 + i };
+		t[e] = (struct topx){ x[i], i };
 		x[i] = 0;
 	}
+	for (unsigned e = 0; e < n; e++)
+		t[e].c += c0;
 }
 
 /* row blocks b0 .. b0 + nb; a tile's last block writes its padding pixels */
@@ -1553,35 +1563,45 @@ static void osum_rows(void *ctx, uint64_t b0, uint64_t nb)
 			const struct topx *t = r->tx + (size_t)(r0 + y) * j->kss * r->top;
 			float *o = j->Y + (size_t)(r0 + y) * j->n + sl->n0;
 
-			const float *wc[8 * 8];
-			float tx[8 * 8];
-			unsigned ne = 0, c = 0;
 
-			for (unsigned e = 0; e < j->kss * r->top; e++) {
-				if (t[e].x != 0) {
-					wc[ne] = sl->wc + (size_t)t[e].c * nch;
-					tx[ne++] = t[e].x;
-				}
-				/* all of them in one walk of the row, in order */
-				if (ne < 64 && e + 1 < j->kss * r->top)
+			for (unsigned s = 0; s < j->kss; s++, t += r->top) {
+				const float *ws = sl->use_ws + (size_t)s * nch;
+				const int8_t *wc[8];
+				float tx[8];
+				unsigned ne = 0, c = 0;
+
+				for (unsigned e = 0; e < r->top; e++)
+					if (t[e].x != 0) {
+						wc[ne] = sl->wc + (size_t)t[e].c * nch;
+						tx[ne++] = t[e].x;
+					}
+				if (!ne)
 					continue;
-				c = 0;
 #ifdef P356_NEON
 				for (; c + 8 <= nch; c += 8) {
-					float32x4_t a = vld1q_f32(o + c), b = vld1q_f32(o + c + 4);
+					float32x4_t a = vdupq_n_f32(0), b = a;
 
 					for (unsigned i = 0; i < ne; i++) {
-						a = vaddq_f32(a, vmulq_n_f32(vld1q_f32(wc[i] + c), tx[i]));
-						b = vaddq_f32(b, vmulq_n_f32(vld1q_f32(wc[i] + c + 4), tx[i]));
+						int16x8_t v = vmovl_s8(vld1_s8(wc[i] + c));
+
+						a = vaddq_f32(a, vmulq_n_f32(vcvtq_f32_s32(
+							vmovl_s16(vget_low_s16(v))), tx[i]));
+						b = vaddq_f32(b, vmulq_n_f32(vcvtq_f32_s32(
+							vmovl_high_s16(v)), tx[i]));
 					}
-					vst1q_f32(o + c, a);
-					vst1q_f32(o + c + 4, b);
+					vst1q_f32(o + c, vaddq_f32(vld1q_f32(o + c),
+								   vmulq_f32(a, vld1q_f32(ws + c))));
+					vst1q_f32(o + c + 4, vaddq_f32(vld1q_f32(o + c + 4),
+								   vmulq_f32(b, vld1q_f32(ws + c + 4))));
 				}
 #endif
-				for (; c < nch; c++)
+				for (; c < nch; c++) {
+					float a = 0;
+
 					for (unsigned i = 0; i < ne; i++)
-						o[c] = o[c] + wc[i][c] * tx[i];
-				ne = 0;
+						a = a + (float)wc[i][c] * tx[i];
+					o[c] = o[c] + a * ws[c];
+				}
 			}
 		}
 		for (unsigned y = 0; y < nr; y++)       /* a row is one worker's */
@@ -1815,7 +1835,7 @@ static int pipe_matmul(struct npu356x *r, const struct gguf_tensor *w,
 		sl->wc_done = 0;
 		if (r->nu && sl->wccap < (size_t)r->nu * nch) {
 			free(sl->wc);
-			sl->wc = malloc((size_t)r->nu * nch * sizeof(float));
+			sl->wc = malloc((size_t)r->nu * nch);
 			sl->wccap = sl->wc ? (size_t)r->nu * nch : 0;
 			if (!sl->wc)
 				goto off;
@@ -1906,13 +1926,11 @@ static int pipe_matmul(struct npu356x *r, const struct gguf_tensor *w,
 			free(jl);
 		sl->busy = 1;
 		if (r->nu && !sl->wc_done) {     /* cached: while the job runs */
-			struct wcol_job j = { .r = r, .w = w, .n0 = n0, .nch = nch,
+			struct wcol_job j = { .r = r, .pack = wbo->map, .k = k, .nch = nch,
 					      .wc = sl->wc };
 
 			t0 = now_ms();
 			charsiu_parallel_for(wcol_rows, &j, nch);
-			if (j.fail)
-				goto off;
 			r->ms_top += now_ms() - t0;
 		}
 		r->ucols += r->nu;
