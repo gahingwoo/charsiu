@@ -2057,3 +2057,8 @@ unsigned npu356x_bad_rows(const struct npu356x *r, const unsigned **rows)
 	*rows = r ? r->badlist : NULL;
 	return r ? r->nbad : 0;
 }
+
+int npu356x_wide(const struct npu356x *r)
+{
+	return r && !r->dead && r->pipe && r->i8;
+}

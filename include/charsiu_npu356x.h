@@ -23,6 +23,8 @@ void npu356x_close(struct npu356x *r);
  */
 int npu356x_matmul(struct npu356x *r, const struct gguf_tensor *w,
 		   const float *X, unsigned m, float *Y);
+/* 1 when a chunk of any number of rows is one call here: the int8 pipeline */
+int npu356x_wide(const struct npu356x *r);
 /*
  * The same, for a call whose X is the previous npu356x_matmul's X, not
  * written since (k and v after q, up after gate). Refused with

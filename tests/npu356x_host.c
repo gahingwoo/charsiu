@@ -150,7 +150,7 @@ int main(void)
 		{ 1024, 2048, 1024 }, { 1024, 3072, 3072 }, { 3072, 1024, 16 }, { 576, 1536, 192 },
 		{ 1600, 208, 80 }, { 32, 16, 16 },
 	};
-	static const unsigned ms[] = { 8, 13, 32, 80, 144, 161 };
+	static const unsigned ms[] = { 8, 13, 32, 80, 144, 517 };
 
 	setenv("CHARSIU_SOC", "rk356x", 1);
 	setenv("CHARSIU_NPU356X_MIN", "8", 1);
@@ -225,7 +225,7 @@ int main(void)
 			/* 160 rows of 1024 halves are more than the whole CBUF */
 			int fits = i8 || !arms[a].v[1] || atoi(arms[a].v[1]) < 128;
 			struct npu356x *r = open_arm(&arms[a], i8);
-			float *got = malloc((size_t)161 * 3072 * 4);
+			float *got = malloc((size_t)517 * 3072 * 4);
 
 			check((r != NULL) == fits, "%s opens or not (k %u, %u %u)", arms[a].what, k, 0, 0);
 			if (!r) {

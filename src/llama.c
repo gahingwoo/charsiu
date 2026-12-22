@@ -14934,6 +14934,14 @@ int llama_prefill_chunk_cap(const struct llama_model *m)
  * the old 80 stays: SmolLM2-135M (576) lost badly at 160 (the note in
  * tools/charsiu_run.c) and nothing since has measured a small model.
  */
+#define R356_CHUNK 512   /* about 35 MB of rows on Qwen3-0.6B, 70 on Llama-3.2-1B */
+
+int llama_prefill_chunk_max(const struct llama_state *s, const struct llama_model *m)
+{
+	/* the ceiling below is the RK3576's surface; this backend tiles rows */
+	return s && npu356x_wide(s->r356) ? R356_CHUNK : llama_prefill_chunk_cap(m);
+}
+
 int llama_prefill_chunk_default(const struct llama_state *s,
 				const struct llama_model *m, int *even)
 {
@@ -14946,6 +14954,16 @@ int llama_prefill_chunk_default(const struct llama_state *s,
 		if (even)
 			*even = charsiu_env_flag("CHARSIU_PREFILL_EVEN", 1);
 		return 160;
+	}
+	/*
+	 * THE RK356x PACKS EVERY WEIGHT ONCE A CHUNK, so a chunk is as long as
+	 * its buffers may be. 564 tokens in chunks of 80 packed Qwen3-0.6B
+	 * eight times, 1.1 s each, and int8 only drew level with the CPU.
+	 */
+	if (s && npu356x_wide(s->r356)) {
+		if (even)
+			*even = charsiu_env_flag("CHARSIU_PREFILL_EVEN", 0);
+		return R356_CHUNK;
 	}
 	if (even)
 		*even = charsiu_env_flag("CHARSIU_PREFILL_EVEN", 0);

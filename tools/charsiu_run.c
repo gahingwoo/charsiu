@@ -1436,7 +1436,7 @@ int main(int argc, char **argv)
 		int even = 0;
 		int cdef = llama_prefill_chunk_default(st, &m, &even);
 		int chunk = ec ? atoi(ec) : cdef;
-		int cap = llama_prefill_chunk_cap(&m);
+		int cap = llama_prefill_chunk_max(st, &m);
 
 		/* the cliff, not a preference: above this the projection is
 		 * refused and every row of the prompt takes the token loop */
