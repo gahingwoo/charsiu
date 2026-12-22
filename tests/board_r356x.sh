@@ -19,8 +19,8 @@
 # ARMS="a b c" picks speed and ppl arms by name. PIN=1 holds the NPU at its top
 # devfreq rate and puts min_freq back at exit; without it nothing outside this
 # process is changed. The script stops at the first new NPU timeout in dmesg
-# and above HOT (80000) millidegrees.
-BIN=${BIN:-.}; M=${M:?the model}; REPS=${REPS:-3}; N=${N:-32}; HOT=${HOT:-80000}
+# and above HOT (74000) millidegrees.
+BIN=${BIN:-.}; M=${M:?the model}; REPS=${REPS:-3}; N=${N:-32}; HOT=${HOT:-74000}
 COOL=${COOL:-58000}; CORPUS=${CORPUS:-corpus}; PROMPT=${PROMPT:-p128.txt}; PPLN=${PPLN:-512}
 DF=$(ls -d /sys/class/devfreq/*.npu 2>/dev/null | head -1)
 timeouts() { dmesg 2>/dev/null | grep -c "timed out"; }
@@ -31,7 +31,7 @@ gate() {
 	[ "$(temp)" -gt "$HOT" ] && { echo "STOP: $(temp) in $1"; exit 1; }
 	return 0
 }
-cool() { i=0; while [ "$(temp)" -gt "$COOL" ] && [ $i -lt 60 ]; do sleep 3; i=$((i + 1)); done; }
+cool() { i=0; while [ "$(temp)" -gt "$COOL" ] && [ $i -lt 200 ]; do sleep 3; i=$((i + 1)); done; }
 if [ -n "$PIN" ] && [ -w "$DF/min_freq" ]; then
 	OLD=$(cat "$DF/min_freq"); trap 'echo $OLD > $DF/min_freq' EXIT INT TERM
 	cat "$DF/max_freq" > "$DF/min_freq"
@@ -61,7 +61,7 @@ arm() {
 	esac
 }
 run() {   # arm, extra charsiu_run arguments
-	a=$1; shift; r=$BIN/charsiu_run; [ "$a" = base ] && r=$BASE
+	cool; a=$1; shift; r=$BIN/charsiu_run; [ "$a" = base ] && r=$BASE
 	# shellcheck disable=SC2046
 	env $(arm "$a") "$r" "$M" "$@" > /tmp/r356.$$ 2>&1
 	h=$(grep -av '^\[load\|^\[first\|^charsiu' /tmp/r356.$$ | sed 's/charsiu: .*//;s/\[load .*//' | md5sum | cut -c1-12)
@@ -71,7 +71,7 @@ run() {   # arm, extra charsiu_run arguments
 	gate "$a"
 }
 chk() {   # arm, npu356x_check arguments
-	a=$1; shift
+	cool; a=$1; shift
 	# shellcheck disable=SC2046
 	env $(arm "$a") "$BIN/npu356x_check" "$M" "$@" 2>&1 | grep -a 'blk\|output\|refus\|charsiu: rk356x NPU p'
 	gate "$a"
@@ -86,7 +86,7 @@ exact)
 	for a in ${ARMS:-npu pipe i8 i8p}; do echo "-- $a"; chk "$a" $LAYER --m 80 --tol 1e-2; done;;
 speed)
 	for i in $(seq "$REPS"); do for a in ${ARMS:-cpu npu pk i8 i8pk i8pkc}; do
-		cool; run "$a" -f "$PROMPT" -n "$N" --spec 0 ${REPEAT:+--repeat $REPEAT}
+		run "$a" -f "$PROMPT" -n "$N" --spec 0 ${REPEAT:+--repeat $REPEAT}
 	done; echo "   round $i, temp $(temp), npu $(cat "$DF/cur_freq")"; done;;
 tiles)
 	for t in "32 128" "32 64" "32 160" "16 128"; do
@@ -105,6 +105,7 @@ new)
 	done; unset CHARSIU_NPU356X_MTILE CHARSIU_NPU356X_NTILE CHARSIU_NPU356X_WREUSE;;
 ppl)
 	for f in long long2; do for a in ${ARMS:-cpu npu pk i8pk}; do
+		cool
 		# shellcheck disable=SC2046
 		echo "$a $f $(env $(arm "$a") "$BIN/charsiu_ppl" "$M" "$CORPUS/$f.txt" --batch -n "$PPLN" 2>&1 | grep -aE '^ppl|fnv|rk356x NPU p' | tr '\n' ' ')"
 		gate "$a"
