@@ -22,6 +22,7 @@
 # and above HOT (74000) millidegrees.
 BIN=${BIN:-.}; M=${M:?the model}; REPS=${REPS:-3}; N=${N:-32}; HOT=${HOT:-74000}
 COOL=${COOL:-61000}; CORPUS=${CORPUS:-corpus}; PROMPT=${PROMPT:-p128.txt}; PPLN=${PPLN:-512}
+TMP=${TMPDIR:-$PWD}
 DF=$(ls -d /sys/class/devfreq/*.npu 2>/dev/null | head -1)
 timeouts() { dmesg 2>/dev/null | grep -c "timed out"; }
 temp() { cat /sys/class/thermal/thermal_zone0/temp; }
@@ -76,12 +77,12 @@ watch() {
 run() {   # arm, extra charsiu_run arguments
 	cool; a=$1; shift; r=$BIN/charsiu_run; [ "$a" = base ] && r=$BASE
 	# shellcheck disable=SC2046
-	env $(arm "$a") "$r" "$M" "$@" > /tmp/r356.$$ 2>&1 &
+	env $(arm "$a") "$r" "$M" "$@" > $TMP/r356.$$ 2>&1 &
 	watch $!
-	h=$(grep -av '^\[load\|^\[first\|^charsiu' /tmp/r356.$$ | sed 's/charsiu: .*//;s/\[load .*//' | md5sum | cut -c1-12)
-	grep -ao '\[load .*' /tmp/r356.$$ | while read -r l; do echo "$a | $l | text $h | $CLK"; done
-	[ -n "$SAY" ] && grep -a 'rk356x\|stage\|ms a row' /tmp/r356.$$
-	rm -f /tmp/r356.$$
+	h=$(grep -av '^\[load\|^\[first\|^charsiu' $TMP/r356.$$ | sed 's/charsiu: .*//;s/\[load .*//' | md5sum | cut -c1-12)
+	grep -ao '\[load .*' $TMP/r356.$$ | while read -r l; do echo "$a | $l | text $h | $CLK"; done
+	[ -n "$SAY" ] && grep -a 'rk356x\|stage\|ms a row' $TMP/r356.$$
+	rm -f $TMP/r356.$$
 	gate "$a"
 }
 chk() {   # arm, npu356x_check arguments
@@ -126,7 +127,7 @@ ppl)
 	done; done;;
 chat)
 	# thirty replies of steady decode overheat the board: cool before each
-	W=$(mktemp); chmod +x "$W"
+	W=$TMP/cooled.$$; : > "$W"; chmod +x "$W"
 	cat > "$W" <<EOW
 #!/bin/sh
 w=0; while [ "\$(cat /sys/class/thermal/thermal_zone0/temp)" -gt $COOL ] && [ \$w -lt 100 ]; do sleep 2; w=\$((w + 1)); done
