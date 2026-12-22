@@ -7,6 +7,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 ./build/w4_rows --bench
+[ ! -x build/mode_unit ] || ./build/mode_unit
 sum() { grep -c BIT-IDENTICAL "$1" || true; }
 ./build/npu3588_w4_host > build/w4h.txt || { grep FAIL build/w4h.txt; exit 1; }
 echo "npu3588_w4_host: $(sum build/w4h.txt) comparisons bit identical, $(grep -c FAIL build/w4h.txt || true) failed"
@@ -15,13 +16,14 @@ for e in "CHARSIU_NPU3588_CPU_EARLY=1" "CHARSIU_NPU3588_CPU_EARLY=1 CHARSIU_NPU3
 	env $e ./build/npu3588_host > build/h.txt || { grep FAIL build/h.txt; exit 1; }
 	echo "npu3588_host $e: ok"
 done
+K=$(mktemp)
 mutant() { # NAME SED TARGET
-	cp src/npu3588.c build/keep.c
+	cp src/npu3588.c "$K"
 	sed -i "$2" src/npu3588.c
-	cmp -s src/npu3588.c build/keep.c && { echo "mutant $1 changed nothing"; cp build/keep.c src/npu3588.c; exit 1; }
+	cmp -s src/npu3588.c "$K" && { echo "mutant $1 changed nothing"; cp "$K" src/npu3588.c; exit 1; }
 	make -s "build/$3" > /dev/null
 	if "./build/$3" > build/m.txt 2>&1; then r=MISSED; else r=caught; fi
-	cp build/keep.c src/npu3588.c
+	cp "$K" src/npu3588.c
 	echo "mutant $1: $r"
 	[ $r = caught ]
 }
