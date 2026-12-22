@@ -60,12 +60,26 @@ arm() {
 	*)         echo "unknown arm $1" >&2; exit 2;;
 	esac
 }
+# the clocks while a process runs: passive throttling starts at 70 C, and arms
+# that did not keep the same CPU clock are not comparable
+watch() {
+	lo=9999999; hi=0; nl=0; nn=0
+	while kill -0 "$1" 2>/dev/null; do
+		c=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq); t=$(temp)
+		[ "$c" -lt $lo ] && lo=$c; [ "$t" -gt $hi ] && hi=$t
+		nn=$((nn + 1)); [ "$(cat "$DF/cur_freq")" -ge 700000000 ] && nl=$((nl + 1))
+		[ "$t" -gt "$HOT" ] && { kill "$1"; echo "STOP: $t"; }
+		sleep 0.3
+	done
+	CLK="cpu min $((lo / 1000)) MHz, max $((hi / 1000)) C, npu at 700 in $nl of $nn"
+}
 run() {   # arm, extra charsiu_run arguments
 	cool; a=$1; shift; r=$BIN/charsiu_run; [ "$a" = base ] && r=$BASE
 	# shellcheck disable=SC2046
-	env $(arm "$a") "$r" "$M" "$@" > /tmp/r356.$$ 2>&1
+	env $(arm "$a") "$r" "$M" "$@" > /tmp/r356.$$ 2>&1 &
+	watch $!
 	h=$(grep -av '^\[load\|^\[first\|^charsiu' /tmp/r356.$$ | sed 's/charsiu: .*//;s/\[load .*//' | md5sum | cut -c1-12)
-	grep -ao '\[load .*' /tmp/r356.$$ | while read -r l; do echo "$a | $l | text $h"; done
+	grep -ao '\[load .*' /tmp/r356.$$ | while read -r l; do echo "$a | $l | text $h | $CLK"; done
 	[ -n "$SAY" ] && grep -a 'rk356x\|stage\|ms a row' /tmp/r356.$$
 	rm -f /tmp/r356.$$
 	gate "$a"
