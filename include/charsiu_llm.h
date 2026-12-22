@@ -1567,10 +1567,12 @@ void charsiu_r88_w4_pick(int table, const char *md5, int src4,
 /*
  * The RK3576's CHARSIU_NPU_INT8_LAYERS default: a validated model's own mix
  * (llama.c, model_defaults; NULL when it was validated all int4), k and v in
- * every layer for any other gguf or a NULL md5 (*ours 1: a rule, which the
- * memory plan may drop). NULL when the caller set the variable.
+ * every layer for another gguf (or a NULL md5) of an architecture that was
+ * measured (*ours 1: a rule, which the memory plan may drop), else NULL. NULL
+ * when the caller set the variable. arch is the gguf's general.architecture.
  */
-const char *charsiu_r76_int8_default(const char *md5, int *ours);
+const char *charsiu_r76_int8_default(const char *md5, const char *arch,
+				     int *ours);
 /*
  * 0 when the same table's entry for this gguf runs its int8 mix without the
  * activation outlier split (CHARSIU_NPU_ASPLIT=0). 1 leaves it alone: another

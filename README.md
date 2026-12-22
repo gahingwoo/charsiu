@@ -138,7 +138,7 @@ v0.2.0 predates the channel). An install from the installer switches with `chars
 | `CHARSIU_NPU3588_DATTN=0` | RK3588: decode attention on the CPU at any length (default: on the NPU from 3072 positions, `CHARSIU_NPU3588_DATTN_MIN`) |
 | `CHARSIU_NPU356X=0` | RK3566/RK3568: the prompt on the CPU too |
 | `CHARSIU_CPU_HOLD=0` | leave the CPU clock to the governor (default: held at max while the NPU is open) |
-| `CHARSIU_NPU_INT8_LAYERS=` | all int4 (default on Qwen3-0.6B Q8_0 with its table: eight bits in `ffn_down` 0-6 and attention 14-27) |
+| `CHARSIU_NPU_INT8_LAYERS=` | all int4 (default: eight bits in `attn_k` and `attn_v`; on Qwen3-0.6B Q8_0 with its table, `ffn_down` 0-6 and attention 14-27; on Qwen3-1.7B Q8_0 with its table, all int4) |
 
 Defaults that changed the numbers, each measured on a board before it was
 turned on (2026-12-12): the fp16 KV cache gives the same text on the RK3576 at
@@ -440,9 +440,13 @@ register stream and the vision runtime's libteflon-rk356x. Notes: [docs/rk356x-n
 ## Quality (RK3576)
 
 Perplexity on long.txt (300 tokens in the logged runs, r461 and r473). The NPU's int4 costs quality against llama.cpp's q4_0
-on the CPU; almost half of the loss is in the first two layers, which
-`CHARSIU_NPU_INT8_LAYERS=0-1` keeps in int8 for 1-6% more prompt time and
-4-10% less decode. It is off by default because it changes the text.
+on the CPU. By default the k and v projections of every layer stay in int8, which
+lowers perplexity on SmolLM2-1.7B, gemma-3-1b and Llama-3.2-1B for up to 11%
+less decode
+([measurements](docs/rk3576-port-notes.md#which-projections-stay-at-eight-bits));
+`CHARSIU_NPU_INT8_LAYERS=` (empty) runs everything in int4. Qwen3-0.6B and
+Qwen3-1.7B Q8_0 with their published step tables keep their own validated
+settings. The table below predates this default.
 
 | Model | llama.cpp q4_0, CPU | charsiu NPU | charsiu NPU, `INT8_LAYERS=0-1` |
 |---|---:|---:|---:|

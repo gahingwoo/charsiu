@@ -4452,15 +4452,14 @@ static int r76_int8_ours;
 static const char *r76_int8_auto(const struct llama_model *m, const char *md5)
 {
 	const char *mix;
+	char arch[64] = "";
 	int ours = 0;
 
 	if (!charsiu_env_flag("CHARSIU_NPU", 0) ||
 	    charsiu_soc(NULL, 0) != CHARSIU_SOC_RK3576)
 		return NULL;
-	mix = charsiu_r76_int8_default(md5, &ours);
-	/* phi3 stacks q, k and v in one matrix: nothing for the rule to name */
-	if (ours && !gguf_tensor(&m->gguf, "blk.0.attn_k.weight"))
-		mix = NULL;
+	gguf_get_str(&m->gguf, "general.architecture", arch, sizeof(arch));
+	mix = charsiu_r76_int8_default(md5, arch, &ours);
 	if (mix)
 		setenv("CHARSIU_NPU_INT8_LAYERS", mix, 1);
 	r76_int8_ours = mix && ours;
@@ -4558,7 +4557,7 @@ static void aclip_auto(struct llama_model *m, const char *path)
  *                               chat 30/30, table alone
  * r76_int8: the RK3576 (int4 already) takes this mix by default. r487,
  * TaishanPi 3M, Qwen3-0.6B Q8_0 + table: ppl -7..-14%, chat 30/30 against
- * 26/30, decode -10%. A model that is not in this table takes R76_INT8_KV.
+ * 26/30, decode -10%. A model that is not in this table: see R76_INT8_KV.
  *
  * r88_asplit: the int8 activation's outlier split (charsiu_act's osplit) on
  * the RK3588. Both Qwen3 entries were validated without it (r486-r488) and
@@ -4630,7 +4629,13 @@ static int model_defaults_find(const char *md5)
 }
 
 /*
- * EVERY OTHER MODEL ON THE RK3576 KEEPS K AND V AT EIGHT BITS, IN EVERY LAYER.
+ * K AND V AT EIGHT BITS IN EVERY LAYER ON THE RK3576, FOR THE ARCHITECTURES IT
+ * WAS MEASURED ON: llama and gemma3. That is the scope of the measurements and
+ * not a property of the architectures. qwen3 is out because it does not hold
+ * there: Qwen3-1.7B Q8_0's ppl goes 21.9 26.8 20.3 -> 24.0 26.0 20.6 on the
+ * texts below, and Qwen3-0.6B's validated mix beats it on all three. qwen2,
+ * phi3 (one matrix for q, k and v), smollm3 and gemma4 were not measured and
+ * stay all int4. Another goes in with its own ppl, KL and chat runs.
  *
  * An int4 step covers 1024 inputs, and k and v pay for it out of proportion to
  * their size: with grouped heads they are a few percent of the weights. KL to
@@ -4642,17 +4647,18 @@ static int model_defaults_find(const char *md5)
  *   SmolLM2-1.7B Q4_0    0.464 -> 0.334   23.2 16.3 19.2 -> 17.3 13.5 15.6
  *   Llama-3.2-1B Q8_0    0.347 -> 0.240   22.7 22.2 20.2 -> 22.2 21.0 17.9
  *
- * Decode pays 5% on Llama and 10% on SmolLM2, whose heads are not grouped.
+ * Decode pays 5% on Llama and 11% on SmolLM2, whose heads are not grouped.
  * No other fixed set held on every model: layers 0-1 and ffn_down make SmolLM2
- * worse (KL 0.496, 0.512), and attn_output with k and v makes gemma worse than
- * k and v alone. Llama's ffn_down in layers 0-1 is worth another 0.10 there
- * and nothing elsewhere; that needs a measurement per model.
+ * worse (KL 0.496, 0.512), and attn_output with k and v makes gemma's ppl
+ * worse than k and v alone. ffn_down in layers 0-1 on top of k and v is worth
+ * another 0.10 on Llama, nothing on gemma, and costs SmolLM2 0.03.
  *
  * The int8 device needs the activation's outlier split for this (SmolLM2).
  */
 #define R76_INT8_KV "0-999:attn_k+attn_v"
 
-const char *charsiu_r76_int8_default(const char *md5, int *ours)
+const char *charsiu_r76_int8_default(const char *md5, const char *arch,
+				     int *ours)
 {
 	int i = model_defaults_find(md5);
 
@@ -4661,6 +4667,8 @@ const char *charsiu_r76_int8_default(const char *md5, int *ours)
 		return NULL;
 	if (i >= 0)
 		return model_defaults[i].r76_int8;
+	if (!arch || (strcmp(arch, "llama") && strcmp(arch, "gemma3")))
+		return NULL;
 	*ours = 1;
 	return R76_INT8_KV;
 }

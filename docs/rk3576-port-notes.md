@@ -293,3 +293,43 @@ against 11-15 s with no cache, which also reads the 1.8 GB gguf.
 
 Board: the same tests/board_startup_3576.sh (format 1 files are rebuilt on
 the cold arm).
+
+## Which projections stay at eight bits
+
+Default for a gguf with no validated entry (src/llama.c, R76_INT8_KV): attn_k
+and attn_v at int8 in every layer, the rest int4. TaishanPi 3M, 2026-12-23.
+KL is to the gguf's own logits on the CPU, 1024 tokens of calibration text,
+which is all that chose anything; ppl is on long / heldout3 / wiki, 300, 300
+and 400 tokens, token loop.
+
+| model | KL int4 | KL k+v | ppl int4 | ppl k+v | weight bytes | decode |
+|---|---|---|---|---|---|---|
+| SmolLM2-1.7B Q4_0 | 0.464 | 0.334 | 23.2 / 16.3 / 19.2 | 17.3 / 13.5 / 15.6 | +12% | 14.77 -> 13.19 tok/s |
+| gemma-3-1b Q4_0 | 0.410 | 0.371 | 54.6 / 51.1 / 51.8 | 52.9 / 48.7 / 50.0 | +1.5% | @@GSPD@@ |
+| Llama-3.2-1B Q8_0 | 0.347 | 0.240 | 22.7 / 22.2 / 20.2 | 22.2 / 21.0 / 17.9 | +2.7% | 22.10 -> 21.04 tok/s |
+| Qwen3-0.6B Q8_0 | 0.315 | 0.222 | @@Q06@@ | +9.9% | not the default there |
+| Qwen3-1.7B Q8_0 | 0.226 | 0.189 | @@Q17@@ | not the default there |
+
+Chat (tests/chat_quality.sh, 30 replies): gemma 26 -> 28 and SmolLM2 26 -> 28,
+from FAIL to PASS; @@LCHAT@@. No broken reply in any arm.
+
+What was tried and lost, same protocol:
+
+- Layers 0-1: worse than int4 on SmolLM2 (KL 0.496), almost nothing on gemma
+  (0.398); 0.174 on Llama, where layer 1 alone gives back 0.142.
+- ffn_down everywhere: worse than int4 on SmolLM2 (0.512).
+- k, v and attn_output: KL 0.321 on gemma, but its ppl is worse than k+v's on
+  all three texts.
+- k, v and ffn_down in layers 0-1: 0.142 on Llama, 0.368 against 0.371 on
+  gemma, and worse on SmolLM2 (0.368 against 0.334).
+- attn_q: nothing on gemma or Llama.
+- Ranking matrices by activation-weighted output error from the calibration
+  statistics, best error a byte first: does not find the damage. Its
+  correlation with the measured gain of each layer is -0.22 on Llama and 0.48
+  on gemma. Only measuring each call on the NPU would; not built.
+
+SmolLM2 can buy more with more bytes: attention whole 16.0 / 13.1 / 14.8 for
+about 15% less decode, every layer 15.1 / 12.7 / 12.1 (speed not measured).
+
+Not measured: Phi-3.5 (its q, k and v are one matrix, so the rule leaves it at
+int4) and any model above 1.7B.
