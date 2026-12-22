@@ -899,6 +899,7 @@ struct charsiu_npu {
 	 * returned -1 and left the members to the per-tensor path */
 	unsigned long bgroup_n, bgroup_members, bgroup_fell;
 	unsigned long bgroup_mixed;   /* refused by CHARSIU_NPU_GROUP_MIX */
+	unsigned long split_n, bsplit_n;   /* groups run as one per device */
 	double balloc_us;	/* the output BO allocation, inside prep */
 	unsigned balloc_n;
 	double bprewarm_us;	/* the same, done at staging by charsiu_npu_prewarm */
@@ -1957,6 +1958,43 @@ static int alt_ids(const struct charsiu_npu *g, const int *ids, unsigned n)
 	return k == 0 ? 0 : k == n ? 1 : -1;    /* -1: a group across both */
 }
 
+/*
+ * A GROUP ACROSS THE TWO WIDTHS, AS A GROUP PER DEVICE.
+ *
+ * A group used to be refused whole when its members sat on both devices (an
+ * eight bit attn_q beside four bit k and v), and the caller then paid one
+ * submit and one fence per tensor. The members of one device still share an
+ * input and still go as one call, so q | k v is two calls and not three. One
+ * against one (gate | up) has nothing to join and keeps the caller's per
+ * tensor calls, whose batched form also overlaps their reads.
+ *
+ * ONE DEVICE AFTER THE OTHER, never both in flight: each opens two files, so
+ * two jobs with the SAME CBUF window could land on the two cores together,
+ * which is the pair round 363 saw corrupt each other.
+ *
+ * Fills ord with the int4 members first, returns how many they are, or 0
+ * when there is nothing to join. CHARSIU_NPU_GROUP_SPLIT=0 is the control.
+ */
+static unsigned alt_split(const struct charsiu_npu *g, const int *ids,
+			  unsigned n, unsigned *ord)
+{
+	static int on = -1;
+	unsigned na = 0, w = 0;
+
+	if (on < 0)
+		on = charsiu_env_flag("CHARSIU_NPU_GROUP_SPLIT", 1);
+	if (!on || n < 3)
+		return 0;
+	for (unsigned i = 0; i < n; i++)
+		if (!alt_id(g, ids[i]))
+			ord[w++] = i;
+	na = w;
+	for (unsigned i = 0; i < n; i++)
+		if (alt_id(g, ids[i]))
+			ord[w++] = i;
+	return na;
+}
+
 struct charsiu_npu *charsiu_npu_open_mode(unsigned max_k, unsigned max_n,
 					  unsigned max_tensors, int want_w4)
 {
@@ -2836,6 +2874,11 @@ void charsiu_npu_close(struct charsiu_npu *g)
 	if (g->bgroup_mixed)
 		fprintf(stderr, "charsiu NPU: %lu grouped batches refused "
 			"(CHARSIU_NPU_GROUP_MIX)\n", g->bgroup_mixed);
+	if (g->split_n || g->bsplit_n)
+		fprintf(stderr, "charsiu NPU: %lu decode groups and %lu "
+			"batched ones held both widths and ran as one call a "
+			"width (CHARSIU_NPU_GROUP_SPLIT)\n", g->split_n,
+			g->bsplit_n);
 	/* THE POSITIVE TELL for the small-m bank, under the stage clock only:
 	 * zero swaps on a run that verified means every call shared one bank */
 	if (charsiu_env_flag("CHARSIU_STAGES", 0) && small_m())
@@ -11413,8 +11456,29 @@ int charsiu_npu_matmul_group(struct charsiu_npu *g, const int *ids,
 	if (where) {
 		int aids[NPU_GROUP_MAX];
 
-		if (where < 0 || n > NPU_GROUP_MAX || npu_flush_pending(g))
+		if (n > NPU_GROUP_MAX || npu_flush_pending(g))
 			return -1;
+		if (where < 0) {
+			unsigned ord[NPU_GROUP_MAX];
+			unsigned na = alt_split(g, ids, n, ord);
+
+			if (!na)
+				return -1;
+			for (unsigned at = 0; at < n; at = at ? n : na) {
+				unsigned c = at ? n - na : na;
+				float *py[NPU_GROUP_MAX];
+
+				for (unsigned i = 0; i < c; i++) {
+					aids[i] = ids[ord[at + i]];
+					py[i] = Ys[ord[at + i]];
+				}
+				if (c == 1 ? charsiu_npu_matmul(g, aids[0], X, m, py[0])
+					   : charsiu_npu_matmul_group(g, aids, c, X, m, py))
+					return -1;
+			}
+			g->bsplit_n++;
+			return 0;
+		}
 		for (unsigned i = 0; i < n; i++)
 			aids[i] = ids[i] - NPU_ALT_ID;
 		return charsiu_npu_matmul_group(g->alt, aids, n, X, m, Ys);
@@ -11604,8 +11668,28 @@ int charsiu_npu_matvec_group(struct charsiu_npu *g, const int *ids, unsigned n,
 	if (alt_ids(g, ids, n)) {
 		int aids[8];
 
-		if (alt_ids(g, ids, n) < 0 || n > 8)
+		if (n > 8)
 			return -1;
+		if (alt_ids(g, ids, n) < 0) {
+			unsigned ord[8], na = alt_split(g, ids, n, ord);
+
+			if (!na)
+				return -1;
+			for (unsigned at = 0; at < n; at = at ? n : na) {
+				unsigned c = at ? n - na : na;
+				float *py[8];
+
+				for (i = 0; i < c; i++) {
+					aids[i] = ids[ord[at + i]];
+					py[i] = ys[ord[at + i]];
+				}
+				if (c == 1 ? charsiu_npu_matvec(g, aids[0], a, py[0])
+					   : charsiu_npu_matvec_group(g, aids, c, a, py))
+					return -1;
+			}
+			g->split_n++;
+			return 0;
+		}
 		for (i = 0; i < n; i++)
 			aids[i] = ids[i] - NPU_ALT_ID;
 		return charsiu_npu_matvec_group(g->alt, aids, n, a, ys);

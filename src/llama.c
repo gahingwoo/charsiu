@@ -3508,10 +3508,14 @@ static void matvec_pair(struct llama_state *s, const float *x,
 				break;
 		}
 		/* int8 takes q1; int4 takes the float and never looks. Asked
-		 * of the group's first id: a group across the two widths is
-		 * refused, and the fallback below asks per tensor. */
-		if (i == n && charsiu_npu_needs_q1_id(s->pool.dev, ids[0]))
-			act_q1_timed(&s->act);
+		 * of every id: a group across the two widths runs as one
+		 * call a width (npudev.c alt_split). */
+		if (i == n)
+			for (unsigned j = 0; j < n; j++)
+				if (charsiu_npu_needs_q1_id(s->pool.dev, ids[j])) {
+					act_q1_timed(&s->act);
+					break;
+				}
 		if (i == n &&
 		    !charsiu_npu_matvec_group(s->pool.dev, ids, n, &s->act, y))
 			return;
