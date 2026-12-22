@@ -37,6 +37,7 @@
 #include "samplerow.h"
 #include "fp16plan.h"
 #include "sched.h"
+#include "cpukern.h"
 
 #if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
 #include <arm_neon.h>
@@ -392,6 +393,7 @@ struct pool {
 
 	const struct gguf_tensor *w;
 	const struct npu_tensor *nt;      /* set instead of w in NPU quant mode */
+	const struct cpukern *ck;         /* w repacked for the CPU, or NULL */
 	const struct charsiu_act *a;
 	float *y;
 	uint64_t nrows;
@@ -794,6 +796,8 @@ static void pool_do(uint64_t r0, uint64_t n)
 		g_pool.fn(g_pool.ctx, r0, n);
 	else if (g_pool.nt)
 		npu_matvec(g_pool.nt, g_pool.a, g_pool.y, r0, n);
+	else if (g_pool.ck)
+		cpukern_rows(g_pool.ck, g_pool.a, g_pool.y, r0, n);
 	else
 		gguf_matvec(g_pool.w, g_pool.a, g_pool.y, r0, n);
 }
@@ -3574,6 +3578,7 @@ static void matvec_again(struct llama_state *s, const struct gguf_tensor *w,
 {
 	struct charsiu_act *a = &s->act;
 	const struct npu_tensor *nt = NULL;
+	const struct cpukern *ck = NULL;
 
 	/* f32 and f16 stay where they are: the NPU takes int8 operands */
 	if (npu_mode() && a->npu_ok && w->type != GGML_F32 &&
@@ -3644,6 +3649,9 @@ static void matvec_again(struct llama_state *s, const struct gguf_tensor *w,
 		act_q1_timed(a);
 		npu_outlier_prepare((struct npu_tensor *)nt, (unsigned)a->no, a->oi);
 	} else {
+		/* the repacked weights, made here the first time (cpukern.h):
+		 * the same bits as gguf_matvec's */
+		ck = cpukern_get(w);
 		act_blocks_timed(a);
 	}
 
@@ -3653,6 +3661,8 @@ static void matvec_again(struct llama_state *s, const struct gguf_tensor *w,
 			npu_quantise_output((struct npu_tensor *)nt, y, nt->n,
 					    npu_out8_mode(),
 					    a->q1_valid ? a->d1 : 0.0f);
+		} else if (ck) {
+			cpukern_rows(ck, a, y, 0, w->ne[1]);
 		} else {
 			gguf_matvec(w, a, y, 0, w->ne[1]);
 		}
@@ -3662,9 +3672,10 @@ static void matvec_again(struct llama_state *s, const struct gguf_tensor *w,
 	g_pool.fn = NULL;
 	g_pool.w = w;
 	g_pool.nt = nt;
+	g_pool.ck = ck;
 	g_pool.a = a;
 	g_pool.y = y;
-	pool_arm(w->ne[1], 1);
+	pool_arm(w->ne[1], ck ? CPUKERN_ROWS : 1);
 	pool_go();
 
 	/* after the fan in, because the scale is a property of the whole vector */
@@ -5544,6 +5555,7 @@ void llama_free(struct llama_model *m)
 		return;
 	free(m->layers);
 	tokenizer_free(m->tk);
+	cpukern_forget(m->gguf.map, m->gguf.map_size);
 	gguf_close(&m->gguf);
 	memset(m, 0, sizeof(*m));
 }
@@ -6387,6 +6399,11 @@ struct llama_state *llama_state_new(const struct llama_model *m, int n_ctx)
 	}
 
 	pool_start(0);
+	/* the KV cache is calloc'd and untouched: it is spoken for, though
+	 * MemAvailable does not say so (cpukern_get asks before it repacks) */
+	s->kv_reserved = (long long)m->n_layer * s->n_ctx * m->n_head_kv *
+			 m->head_dim * (s->kc16 ? 12 : 8);
+	cpukern_reserve(s->kv_reserved);
 	/* after the pool has started: the quantising fans out over it */
 	if (s->r88 && charsiu_env_flag("CHARSIU_NPU3588_EAGER", 1))
 		r88_stage_all(s);
@@ -6398,6 +6415,7 @@ void llama_state_free(struct llama_state *s)
 {
 	if (!s)
 		return;
+	cpukern_reserve(-s->kv_reserved);
 	charsiu_mem_report("at the end");
 	free(s->kcache); free(s->vcache);
 	free(s->kc16); free(s->vc16);

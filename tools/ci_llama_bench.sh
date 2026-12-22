@@ -10,6 +10,7 @@
 # LLAMA_SHA pins the commit; build/llama-commit.txt records it.
 set -euo pipefail
 SHA=${LLAMA_SHA:-de66854b32405bd7a174e32a4b7f6782cc960ed9}
+GOMP=$(gcc -print-file-name=libgomp.a)
 OUT=$PWD/build; SRC=${LLAMA_SRC:-/tmp/llama.cpp}; mkdir -p "$OUT"
 if [ ! -d "$SRC/.git" ]; then
 	git init -q "$SRC"
@@ -24,7 +25,8 @@ one() { # name arch extra...
 		-DGGML_NATIVE=OFF -DGGML_CPU_ARM_ARCH="$a" -DGGML_LLAMAFILE=ON \
 		-DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=OFF \
 		-DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
-		-DCMAKE_EXE_LINKER_FLAGS=-static "$@" > "/tmp/lb-$n.log" 2>&1 || { tail -30 "/tmp/lb-$n.log"; return 1; }
+		-DCMAKE_EXE_LINKER_FLAGS=-static \
+		-DOpenMP_gomp_LIBRARY="$GOMP" "$@" > "/tmp/lb-$n.log" 2>&1 || { tail -30 "/tmp/lb-$n.log"; return 1; }
 	cmake --build "/tmp/lb-$n" -j "$(nproc)" --target llama-bench ${EXTRA_TARGETS:-} >> "/tmp/lb-$n.log" 2>&1 || { grep -iE "error|undefined" "/tmp/lb-$n.log" | head; tail -30 "/tmp/lb-$n.log"; return 1; }
 	cp "/tmp/lb-$n/bin/llama-bench" "$OUT/llama-bench.$n"; strip "$OUT/llama-bench.$n"
 	echo "$n: $a $* $(objdump -d "$OUT/llama-bench.$n" | grep -cE '\s[su]dot\s') dot, $(objdump -d "$OUT/llama-bench.$n" | grep -cE '\s(smmla|usmmla|whilelo|ptrue)\s') i8mm/SVE instructions" | tee -a "$OUT/llama-commit.txt"

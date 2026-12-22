@@ -1,0 +1,114 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* Copyright (c) 2026 Jiaxing Hu <gahing@gahingwoo.com> */
+#ifndef CHARSIU_CPUKERN_H
+#define CHARSIU_CPUKERN_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "charsiu_llm.h"
+
+/*
+ * THE CPU'S MATVEC ON REPACKED q4_0, q8_0 AND q6_K WEIGHTS.
+ *
+ * WHAT A CALLER NEEDS (the NPU backend that wants the CPU to take part of a
+ * matrix, and llama.c's decode, which gives it all of one):
+ *
+ *	const struct cpukern *k = cpukern_get(w);    // calling thread, once
+ *	charsiu_act_blocks(a);                       // calling thread
+ *	if (k)
+ *		cpukern_rows(k, a, y, r0, n);        // any thread, any range
+ *	else
+ *		gguf_matvec(w, a, y, r0, n);         // the same bits, slower
+ *
+ * cpukern_rows writes y[r0] .. y[r0 + n - 1] and nothing else; y is indexed by
+ * the tensor's own row, as gguf_matvec's is. r0 = 0, n = w->ne[1] is the whole
+ * matrix. Ranges may be cut anywhere and run on different threads at once: a
+ * row's bits depend on nothing outside that row. Cut on multiples of
+ * CPUKERN_ROWS for speed (charsiu_parallel_for_grain with that grain does), a
+ * range that starts or ends inside a group of four computes the whole group
+ * and keeps what was asked for.
+ *
+ * It takes the activation in blocks of 32 (a->q, a->d), NOT the single scale
+ * q1 the NPU's int8 path takes, so rows computed here are the gguf path's
+ * rows, not the NPU's: a matrix shared between the two has rows of two
+ * roundings and its text is neither arm's.
+ *
+ * THE BITS ARE gguf_matvec's. The integer sum of a block is exact in every
+ * form, and the float step is the same expression in the same order, one lane
+ * a row (tests/cpukern_exact.c).
+ *
+ * THE LAYOUT. Four rows are interleaved so that one vector holds four (SDOT)
+ * or eight (no SDOT) consecutive weights of several rows, which removes the
+ * sum across lanes a row at a time and makes the weights one sequential
+ * stream instead of four. That much is llama.cpp's q4_0 4x4 / 4x8 idea
+ * (ggml-cpu/repack.cpp). Here eight blocks share a header of their 32 half
+ * scales, exactly one 64-byte line, so the codes after it stay aligned to 64
+ * where llama.cpp's 72-byte block does not. The size is the gguf's, rounded
+ * up to a line a header.
+ *
+ *   q4_0  [64: 8 blocks x 4 rows of half] [8 x 64 of nibbles]
+ *   q8_0  [64: the same]                  [8 x 128 of codes]
+ *   q6_K  [64: 16 runs x 4 rows of int8 scale] [16 x 48 of 6-bit codes], and
+ *         the super blocks' half scales in front of the four rows
+ *
+ * Rows past the last multiple of four are not repacked: cpukern_rows reads
+ * them from the gguf.
+ */
+#define CPUKERN_ROWS 4
+
+enum cpukern_layout {
+	CPUKERN_NONE,
+	CPUKERN_DOT,            /* 4 x 4, SDOT by lane: Cortex-A55, A76 */
+	CPUKERN_MULL,           /* 4 x 8, SMULL/SMLAL: Cortex-A53, A72 */
+};
+
+struct cpukern {
+	uint32_t type;          /* GGML_Q4_0, Q8_0 or Q6_K */
+	enum cpukern_layout layout;
+	uint64_t nc, nr;
+	size_t panel;           /* bytes of one group of four rows */
+	uint8_t *data;          /* nr / 4 panels, 64-byte aligned */
+	struct gguf_tensor w;   /* what it was made from (its last rows) */
+};
+
+/* the layout this CPU wants; CHARSIU_CPU_SDOT=0 asks for the one without */
+enum cpukern_layout cpukern_cpu_layout(void);
+
+/*
+ * The bytes the repacked form of w takes, 0 when there is none (another type,
+ * under four rows, a width that is not whole blocks or is over 32768).
+ */
+size_t cpukern_size(const struct gguf_tensor *w);
+
+/* describe w's repacked form in buf (cpukern_size bytes, 64-byte aligned) */
+int cpukern_init(struct cpukern *k, const struct gguf_tensor *w,
+		 enum cpukern_layout layout, void *buf);
+/* repack groups g0 .. g0 + ng - 1 of nr / 4; any cut, any thread */
+void cpukern_pack(const struct cpukern *k, uint64_t g0, uint64_t ng);
+
+void cpukern_rows(const struct cpukern *k, const struct charsiu_act *a,
+		  float *y, uint64_t r0, uint64_t n);
+
+/*
+ * The repacked form of w, made on the first call (on the thread pool) and
+ * kept until cpukern_forget. NULL when there is none: a type without a
+ * kernel, CHARSIU_CPU_REPACK=0, or not enough memory. The calling thread only,
+ * and never from inside a pool job. A tensor that never decodes on the CPU is
+ * never asked for and costs nothing.
+ *
+ * The copy is anonymous memory of the tensor's size. The mapping's pages of
+ * the original are given back, so the resident size stays about where it was,
+ * but those pages the kernel could drop under pressure and these it cannot:
+ * a tensor is only repacked while MemAvailable covers it, what
+ * cpukern_reserve asked for and a margin (CHARSIU_MEM_MARGIN_MB, default 256).
+ */
+const struct cpukern *cpukern_get(const struct gguf_tensor *w);
+/* memory promised to somebody who has not touched it yet (the KV cache) */
+void cpukern_reserve(long long delta);
+/* the mapping [lo, lo + n) goes away: drop what was made from it */
+void cpukern_forget(const void *lo, size_t n);
+/* what cpukern_get has made so far */
+void cpukern_stats(size_t *bytes, unsigned *tensors, double *ms);
+
+#endif

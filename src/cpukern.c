@@ -1,0 +1,912 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Jiaxing Hu <gahing@gahingwoo.com>
+/*
+ * The CPU's matvec on repacked weights. src/cpukern.h says what it is for,
+ * how to call it and what the layout is.
+ *
+ * WHY THE FLOAT STEP IS NOT FUSED. llama.cpp accumulates with FMLA; this
+ * keeps s = s + ((d_w * d_a) * sum) as three operations, because that is what
+ * gguf.c's kernels compute and the text must not move with the kernel.
+ */
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "charsiu.h"
+#include "cpukern.h"
+
+#define Q4_0 2
+#define Q8_0 8
+#define Q6_K 14
+
+#define K_MAX 32768u            /* the block sums live on the stack */
+
+enum cpukern_layout cpukern_cpu_layout(void)
+{
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
+	return charsiu_cpu_sdot() ? CPUKERN_DOT : CPUKERN_MULL;
+#else
+	return CPUKERN_NONE;
+#endif
+}
+
+static size_t panel_bytes(uint32_t type, uint64_t nc)
+{
+	uint64_t nb = nc / 32;
+
+	switch (type) {
+	case Q4_0:
+		return (nb + 7) / 8 * 64 + nb * 64;
+	case Q8_0:
+		return (nb + 7) / 8 * 64 + nb * 128;
+	case Q6_K:
+		nb = nc / 256;
+		return (nb * 8 + 63) / 64 * 64 + nb * (64 + 768);
+	}
+	return 0;
+}
+
+size_t cpukern_size(const struct gguf_tensor *w)
+{
+	uint64_t nc = w->ne[0];
+
+	if (cpukern_cpu_layout() == CPUKERN_NONE)
+		return 0;
+	if (w->type != Q4_0 && w->type != Q8_0 && w->type != Q6_K)
+		return 0;
+	if (!nc || nc > K_MAX || nc % (w->type == Q6_K ? 256 : 32) ||
+	    w->ne[1] < CPUKERN_ROWS)
+		return 0;
+	return (size_t)(w->ne[1] / CPUKERN_ROWS) * panel_bytes(w->type, nc);
+}
+
+int cpukern_init(struct cpukern *k, const struct gguf_tensor *w,
+		 enum cpukern_layout layout, void *buf)
+{
+	if (!cpukern_size(w) || layout == CPUKERN_NONE)
+		return -1;
+	k->type = w->type;
+	k->layout = layout;
+	k->nc = w->ne[0];
+	k->nr = w->ne[1];
+	k->panel = panel_bytes(w->type, w->ne[0]);
+	k->data = buf;
+	k->w = *w;
+	return 0;
+}
+
+/* ---- the packing --------------------------------------------------------- */
+
+/*
+ * Weight c (0 .. 31, or 0 .. 15 of a q6_K run) of row r sits in vector v,
+ * byte p. DOT: v = c / 4, p = 4 r + c % 4. MULL: rows in pairs, eight
+ * weights of each a vector. Both within the 16 weights a group of four
+ * vectors holds.
+ */
+static inline unsigned slot(enum cpukern_layout l, unsigned r, unsigned c)
+{
+	if (l == CPUKERN_DOT)
+		return c / 4 * 16 + r * 4 + c % 4;
+	return c / 8 * 32 + r / 2 * 16 + r % 2 * 8 + c % 8;
+}
+
+static void slots(enum cpukern_layout l, uint8_t t[4][16])
+{
+	for (unsigned r = 0; r < 4; r++)
+		for (unsigned c = 0; c < 16; c++)
+			t[r][c] = (uint8_t)slot(l, r, c);
+}
+
+static void pack_q4_0(const struct cpukern *k, uint64_t g, uint8_t *p,
+		      uint8_t sl[4][16])
+{
+	uint64_t nb = k->nc / 32, rs = nb * 18;
+	const uint8_t *src = (const uint8_t *)k->w.data + g * 4 * rs;
+	/* DOT wants signed nibbles; MULL keeps q + 8, which SMLAL sums as is */
+	uint8_t flip = k->layout == CPUKERN_DOT ? 0x88 : 0;
+
+	for (uint64_t i = 0; i < nb; i += 8) {
+		uint64_t m = nb - i < 8 ? nb - i : 8;
+
+		if (m < 8)
+			memset(p, 0, 64);
+		for (uint64_t b = 0; b < m; b++)
+			for (unsigned r = 0; r < 4; r++) {
+				const uint8_t *s = src + r * rs + (i + b) * 18;
+				uint8_t *q = p + 64 + b * 64;
+
+				memcpy(p + (b * 4 + r) * 2, s, 2);
+				for (unsigned c = 0; c < 16; c++)
+					q[sl[r][c]] = s[2 + c] ^ flip;
+			}
+		p += 64 + m * 64;
+	}
+}
+
+static void pack_q8_0(const struct cpukern *k, uint64_t g, uint8_t *p,
+		      uint8_t sl[4][16])
+{
+	uint64_t nb = k->nc / 32, rs = nb * 34;
+	const uint8_t *src = (const uint8_t *)k->w.data + g * 4 * rs;
+
+	for (uint64_t i = 0; i < nb; i += 8) {
+		uint64_t m = nb - i < 8 ? nb - i : 8;
+
+		if (m < 8)
+			memset(p, 0, 64);
+		for (uint64_t b = 0; b < m; b++)
+			for (unsigned r = 0; r < 4; r++) {
+				const uint8_t *s = src + r * rs + (i + b) * 34;
+				uint8_t *q = p + 64 + b * 128;
+
+				memcpy(p + (b * 4 + r) * 2, s, 2);
+				for (unsigned c = 0; c < 16; c++) {
+					q[sl[r][c]] = s[2 + c];
+					q[64 + sl[r][c]] = s[18 + c];
+				}
+			}
+		p += 64 + m * 128;
+	}
+}
+
+/*
+ * q6_K. The sixteen runs of sixteen weights are stored in the order the
+ * reference adds them (half n, then g, then t), each run's 64 codes of four
+ * rows in 48 bytes: vectors 0..2 in the low six bits, vector 3 in pieces of
+ * two bits on top of them. The codes stay q + 32.
+ */
+static void pack_q6_K(const struct cpukern *k, uint64_t g, uint8_t *p,
+		      uint8_t sl[4][16])
+{
+	uint64_t nb = k->nc / 256, rs = nb * 210;
+	const uint8_t *src = (const uint8_t *)k->w.data + g * 4 * rs;
+	size_t head = (size_t)(nb * 8 + 63) / 64 * 64;
+	uint8_t *h = p;
+
+	memset(h, 0, head);
+	p += head;
+	for (uint64_t i = 0; i < nb; i++, p += 64 + 768)
+		for (unsigned r = 0; r < 4; r++) {
+			const uint8_t *s = src + r * rs + i * 210;
+
+			memcpy(h + i * 8 + r * 2, s + 208, 2);
+			for (unsigned run = 0; run < 16; run++) {
+				unsigned n = run / 8, gg = run / 4 % 2, t = run % 4;
+				const uint8_t *ql = s + n * 64 + (t & 1) * 32 + gg * 16;
+				const uint8_t *qh = s + 128 + n * 32 + gg * 16;
+				uint8_t *q = p + 64 + run * 48;
+
+				p[run * 4 + r] = s[192 + n * 8 + gg + 2 * t];
+				for (unsigned c = 0; c < 16; c++) {
+					unsigned v = t < 2 ? ql[c] & 0xf : ql[c] >> 4;
+					unsigned at = sl[r][c];
+
+					v |= (qh[c] >> (2 * t) & 3u) << 4;
+					if (at < 48) {
+						q[at] = (uint8_t)((q[at] & 0xc0) | v);
+						continue;
+					}
+					at -= 48;
+					for (unsigned j = 0; j < 3; j++)
+						q[j * 16 + at] = (uint8_t)
+							((q[j * 16 + at] & 0x3f) |
+							 (v >> (2 * j) & 3u) << 6);
+				}
+			}
+		}
+}
+
+void cpukern_pack(const struct cpukern *k, uint64_t g0, uint64_t ng)
+{
+	uint8_t sl[4][16];
+
+	slots(k->layout, sl);
+	for (uint64_t g = g0; g < g0 + ng; g++) {
+		uint8_t *p = k->data + g * k->panel;
+
+		if (k->type == Q4_0)
+			pack_q4_0(k, g, p, sl);
+		else if (k->type == Q8_0)
+			pack_q8_0(k, g, p, sl);
+		else
+			pack_q6_K(k, g, p, sl);
+	}
+}
+
+/* ---- the kernels: one group of four rows, all of K ------------------------ */
+
+/*
+ * CHARSIU_CPU_PRFM: how many bytes ahead of the codes a line is prefetched,
+ * once a line. 0 asks for the line being read, which is nothing.
+ */
+static size_t prfm_ahead(void)
+{
+	static long v = -1;
+
+	if (v < 0) {
+		const char *e = getenv("CHARSIU_CPU_PRFM");
+
+		v = e && *e ? strtol(e, NULL, 0) : 0;
+		if (v < 0 || v > 65536)
+			v = 0;
+	}
+	return (size_t)v;
+}
+
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
+#include <arm_neon.h>
+
+#ifdef CPUKERN_MCA              /* tools/cpu_ci_bench.sh: llvm-mca's regions */
+#define MCA_BEGIN(n) __asm__ volatile("// LLVM-MCA-BEGIN " n ::: "memory")
+#define MCA_END()    __asm__ volatile("// LLVM-MCA-END" ::: "memory")
+#else
+#define MCA_BEGIN(n) (void)0
+#define MCA_END()    (void)0
+#endif
+
+#define DOT_FN __attribute__((target("arch=armv8.2-a+dotprod")))
+
+static inline float32x4_t half4(const uint8_t *p)
+{
+	return vcvt_f32_f16(vreinterpret_f16_u8(vld1_u8(p)));
+}
+
+/* s + ((d_w * d_a) * sum), the sum of a block in 1/2^F units */
+#define STEP(s, h, da, t) \
+	vaddq_f32(s, vmulq_f32(vmulq_n_f32(half4(h), da), t))
+
+DOT_FN static void dot_q4_0(const uint8_t *p, uint64_t nb,
+			    const struct charsiu_act *a, size_t ahead, float *y)
+{
+	const uint8x16_t hi = vdupq_n_u8(0xf0);
+	const int8_t *x = a->q;
+	const float *da = a->d;
+	float32x4_t s = vdupq_n_f32(0.0f);
+
+	while (nb) {
+		uint64_t m = nb < 8 ? nb : 8;
+		const uint8_t *h = p;
+
+		p += 64;
+		nb -= m;
+		for (; m; m--) {
+			int8x16_t x0, x1;
+			uint8x16_t b0, b1, b2, b3;
+			int32x4_t t0, t1;
+
+			MCA_BEGIN("dot_q4_0");
+			x0 = vld1q_s8(x);
+			x1 = vld1q_s8(x + 16);
+			b0 = vld1q_u8(p);
+			b1 = vld1q_u8(p + 16);
+			b2 = vld1q_u8(p + 32);
+			b3 = vld1q_u8(p + 48);
+			__builtin_prefetch(p + ahead);
+#define LO(v) vreinterpretq_s8_u8(vshlq_n_u8(v, 4))
+#define HI(v) vreinterpretq_s8_u8(vandq_u8(v, hi))
+			/* two chains: the low halves' weights and the high's */
+			t0 = vdotq_laneq_s32(vdupq_n_s32(0), LO(b0), x0, 0);
+			t1 = vdotq_laneq_s32(vdupq_n_s32(0), HI(b0), x1, 0);
+			t0 = vdotq_laneq_s32(t0, LO(b1), x0, 1);
+			t1 = vdotq_laneq_s32(t1, HI(b1), x1, 1);
+			t0 = vdotq_laneq_s32(t0, LO(b2), x0, 2);
+			t1 = vdotq_laneq_s32(t1, HI(b2), x1, 2);
+			t0 = vdotq_laneq_s32(t0, LO(b3), x0, 3);
+			t1 = vdotq_laneq_s32(t1, HI(b3), x1, 3);
+#undef LO
+#undef HI
+			/* 16 times the sum, under 2^20: the fixed point
+			 * conversion divides by 16 and is exact */
+			s = STEP(s, h, *da,
+				 vcvtq_n_f32_s32(vaddq_s32(t0, t1), 4));
+			x += 32;
+			da++;
+			p += 64;
+			h += 8;
+			MCA_END();
+		}
+	}
+	vst1q_f32(y, s);
+}
+
+DOT_FN static void dot_q8_0(const uint8_t *p, uint64_t nb,
+			    const struct charsiu_act *a, size_t ahead, float *y)
+{
+	const int8_t *x = a->q;
+	const float *da = a->d;
+	float32x4_t s = vdupq_n_f32(0.0f);
+
+	while (nb) {
+		uint64_t m = nb < 8 ? nb : 8;
+		const uint8_t *h = p;
+
+		p += 64;
+		nb -= m;
+		for (; m; m--) {
+			const int8_t *q = (const int8_t *)p;
+			int8x16_t x0, x1;
+			int32x4_t t0, t1;
+
+			MCA_BEGIN("dot_q8_0");
+			x0 = vld1q_s8(x);
+			x1 = vld1q_s8(x + 16);
+			__builtin_prefetch(p + ahead);
+			__builtin_prefetch(p + ahead + 64);
+			t0 = vdotq_laneq_s32(vdupq_n_s32(0), vld1q_s8(q), x0, 0);
+			t1 = vdotq_laneq_s32(vdupq_n_s32(0), vld1q_s8(q + 64), x1, 0);
+			t0 = vdotq_laneq_s32(t0, vld1q_s8(q + 16), x0, 1);
+			t1 = vdotq_laneq_s32(t1, vld1q_s8(q + 80), x1, 1);
+			t0 = vdotq_laneq_s32(t0, vld1q_s8(q + 32), x0, 2);
+			t1 = vdotq_laneq_s32(t1, vld1q_s8(q + 96), x1, 2);
+			t0 = vdotq_laneq_s32(t0, vld1q_s8(q + 48), x0, 3);
+			t1 = vdotq_laneq_s32(t1, vld1q_s8(q + 112), x1, 3);
+			s = STEP(s, h, *da, vcvtq_f32_s32(vaddq_s32(t0, t1)));
+			x += 32;
+			da++;
+			p += 128;
+			h += 8;
+			MCA_END();
+		}
+	}
+	vst1q_f32(y, s);
+}
+
+/* a run's 48 bytes back into four vectors of codes 0 .. 63 */
+#define SIX(p, b0, b1, b2, b3) do {					\
+	const uint8x16_t _m = vdupq_n_u8(0x3f);				\
+	uint8x16_t _0 = vld1q_u8(p), _1 = vld1q_u8((p) + 16);		\
+	uint8x16_t _2 = vld1q_u8((p) + 32);				\
+									\
+	b0 = vreinterpretq_s8_u8(vandq_u8(_0, _m));			\
+	b1 = vreinterpretq_s8_u8(vandq_u8(_1, _m));			\
+	b2 = vreinterpretq_s8_u8(vandq_u8(_2, _m));			\
+	b3 = vreinterpretq_s8_u8(vshrq_n_u8(				\
+		vsriq_n_u8(vsriq_n_u8(_2, _1, 2), _0, 4), 2));		\
+} while (0)
+
+/* run's place in the 256 weights, and its activation scale's in the eight */
+static const uint8_t q6_at[16] = { 0, 2, 4, 6, 1, 3, 5, 7,
+				   8, 10, 12, 14, 9, 11, 13, 15 };
+
+/* the four rows' int8 scales of a run, as float, times their half scales */
+static inline float32x4_t q6_scale(const uint8_t *p, float32x4_t d)
+{
+	uint32_t v;
+
+	memcpy(&v, p, 4);
+	return vmulq_f32(d, vcvtq_f32_s32(vmovl_s16(vget_low_s16(vmovl_s8(
+			 vreinterpret_s8_u32(vdup_n_u32(v)))))));
+}
+
+DOT_FN static void dot_q6_K(const uint8_t *p, uint64_t nb,
+			    const struct charsiu_act *a, const int32_t *xs,
+			    size_t ahead, float *y)
+{
+	const uint8_t *h = p;
+	const int8_t *x = a->q;
+	const float *da = a->d;
+	float32x4_t s = vdupq_n_f32(0.0f);
+
+	p += (nb * 8 + 63) / 64 * 64;
+	for (; nb; nb--) {
+		float32x4_t d = half4(h);
+		const uint8_t *sc = p;
+
+		p += 64;
+		for (unsigned run = 0; run < 16; run++) {
+			unsigned at = q6_at[run];
+			int8x16_t x0, b0, b1, b2, b3;
+			int32x4_t t;
+
+			MCA_BEGIN("dot_q6_K");
+			x0 = vld1q_s8(x + at * 16);
+			SIX(p, b0, b1, b2, b3);
+			__builtin_prefetch(p + ahead);
+			t = vdotq_laneq_s32(vdupq_n_s32(-32 * xs[at]), b0, x0, 0);
+			t = vdotq_laneq_s32(t, b1, x0, 1);
+			t = vdotq_laneq_s32(t, b2, x0, 2);
+			t = vdotq_laneq_s32(t, b3, x0, 3);
+			s = vaddq_f32(s, vmulq_f32(vmulq_n_f32(q6_scale(sc, d),
+							       da[at / 2]),
+						   vcvtq_f32_s32(t)));
+			sc += 4;
+			p += 48;
+			MCA_END();
+		}
+		h += 8;
+		x += 256;
+		da += 8;
+		xs += 16;
+	}
+	vst1q_f32(y, s);
+}
+
+/*
+ * WITHOUT SDOT. A SMLAL of eight bytes a row into int16 lanes: the A72 has
+ * one multiply pipe and takes one a cycle, whatever it accumulates into, so
+ * the kernel is as fast as its count of long multiplies, 16 for 128 weights.
+ * The codes are 0 .. 15 (q + 8): four products a lane are at most 4 * 15 *
+ * 127, two pairwise adds make that 16 * 15 * 127 = 30480, still an int16, and
+ * only the last add widens. What the + 8 added is eight times the block's sum
+ * of the activation, one number for all rows (xs).
+ *
+ * Activation codes are -127 .. 127 (charsiu_act_blocks), which both bounds
+ * here need.
+ */
+static inline int32x4_t sum4_s16(int16x8_t a0, int16x8_t a1, int16x8_t a2,
+				 int16x8_t a3)
+{
+	return vpaddlq_s16(vpaddq_s16(vpaddq_s16(a0, a1), vpaddq_s16(a2, a3)));
+}
+
+static inline int8x16_t dup8(const int8_t *x)
+{
+	return vreinterpretq_s8_s64(vld1q_dup_s64((const int64_t *)(const void *)x));
+}
+
+static void mull_q4_0(const uint8_t *p, uint64_t nb, const struct charsiu_act *a,
+		      const int32_t *xs, size_t ahead, float *y)
+{
+	const uint8x16_t m4 = vdupq_n_u8(0x0f);
+	const int8_t *x = a->q;
+	const float *da = a->d;
+	float32x4_t s = vdupq_n_f32(0.0f);
+
+	while (nb) {
+		uint64_t m = nb < 8 ? nb : 8;
+		const uint8_t *h = p;
+
+		p += 64;
+		nb -= m;
+		for (; m; m--) {
+			int16x8_t t0, t1, t2, t3;
+			int8x16_t x0, x1, x2, x3, w;
+			uint8x16_t b0, b1, b2, b3;
+
+			MCA_BEGIN("mull_q4_0");
+			x0 = dup8(x);
+			x1 = dup8(x + 8);
+			x2 = dup8(x + 16);
+			x3 = dup8(x + 24);
+			b0 = vld1q_u8(p);
+			b1 = vld1q_u8(p + 16);
+			b2 = vld1q_u8(p + 32);
+			b3 = vld1q_u8(p + 48);
+			__builtin_prefetch(p + ahead);
+#define LO(v) vreinterpretq_s8_u8(vandq_u8(v, m4))
+#define HI(v) vreinterpretq_s8_u8(vshrq_n_u8(v, 4))
+			w = LO(b0);
+			t0 = vmull_s8(vget_low_s8(w), vget_low_s8(x0));
+			t1 = vmull_high_s8(w, x0);
+			w = LO(b1);
+			t2 = vmull_s8(vget_low_s8(w), vget_low_s8(x0));
+			t3 = vmull_high_s8(w, x0);
+#define MLA2(ta, tb, v, xx) do { w = v;					\
+	ta = vmlal_s8(ta, vget_low_s8(w), vget_low_s8(xx));		\
+	tb = vmlal_high_s8(tb, w, xx); } while (0)
+			MLA2(t0, t1, LO(b2), x1);
+			MLA2(t2, t3, LO(b3), x1);
+			MLA2(t0, t1, HI(b0), x2);
+			MLA2(t2, t3, HI(b1), x2);
+			MLA2(t0, t1, HI(b2), x3);
+			MLA2(t2, t3, HI(b3), x3);
+#undef LO
+#undef HI
+			s = STEP(s, h, *da, vcvtq_f32_s32(vsubq_s32(
+				 sum4_s16(t0, t1, t2, t3),
+				 vdupq_n_s32(8 * *xs))));
+			x += 32;
+			da++;
+			xs++;
+			p += 64;
+			h += 8;
+			MCA_END();
+		}
+	}
+	vst1q_f32(y, s);
+}
+
+/* q8_0: two products a lane are at most 2 * 128 * 127, so SADALP every two */
+static void mull_q8_0(const uint8_t *p, uint64_t nb, const struct charsiu_act *a,
+		      size_t ahead, float *y)
+{
+	const int8_t *x = a->q;
+	const float *da = a->d;
+	float32x4_t s = vdupq_n_f32(0.0f);
+
+	while (nb) {
+		uint64_t m = nb < 8 ? nb : 8;
+		const uint8_t *h = p;
+
+		p += 64;
+		nb -= m;
+		for (; m; m--) {
+			const int8_t *q = (const int8_t *)p;
+			int16x8_t t0, t1, t2, t3;
+			int32x4_t r0, r1, r2, r3;
+			int8x16_t x0, x1, w;
+
+			MCA_BEGIN("mull_q8_0");
+			__builtin_prefetch(p + ahead);
+			__builtin_prefetch(p + ahead + 64);
+#define TWO(q, xa, xb) do {						\
+	x0 = dup8(xa);							\
+	x1 = dup8(xb);							\
+	w = vld1q_s8(q);						\
+	t0 = vmull_s8(vget_low_s8(w), vget_low_s8(x0));			\
+	t1 = vmull_high_s8(w, x0);					\
+	w = vld1q_s8((q) + 16);						\
+	t2 = vmull_s8(vget_low_s8(w), vget_low_s8(x0));			\
+	t3 = vmull_high_s8(w, x0);					\
+	MLA2(t0, t1, vld1q_s8((q) + 32), x1);				\
+	MLA2(t2, t3, vld1q_s8((q) + 48), x1);				\
+} while (0)
+			TWO(q, x, x + 8);
+			r0 = vpaddlq_s16(t0);
+			r1 = vpaddlq_s16(t1);
+			r2 = vpaddlq_s16(t2);
+			r3 = vpaddlq_s16(t3);
+			TWO(q + 64, x + 16, x + 24);
+			r0 = vpadalq_s16(r0, t0);
+			r1 = vpadalq_s16(r1, t1);
+			r2 = vpadalq_s16(r2, t2);
+			r3 = vpadalq_s16(r3, t3);
+#undef TWO
+			s = STEP(s, h, *da, vcvtq_f32_s32(
+				 vpaddq_s32(vpaddq_s32(r0, r1),
+					    vpaddq_s32(r2, r3))));
+			x += 32;
+			da++;
+			p += 128;
+			h += 8;
+			MCA_END();
+		}
+	}
+	vst1q_f32(y, s);
+}
+
+/* q6_K: codes 0 .. 63, four products a lane after one pairwise add, 32004 */
+static void mull_q6_K(const uint8_t *p, uint64_t nb, const struct charsiu_act *a,
+		      const int32_t *xs, size_t ahead, float *y)
+{
+	const uint8_t *h = p;
+	const int8_t *x = a->q;
+	const float *da = a->d;
+	float32x4_t s = vdupq_n_f32(0.0f);
+
+	p += (nb * 8 + 63) / 64 * 64;
+	for (; nb; nb--) {
+		float32x4_t d = half4(h);
+		const uint8_t *sc = p;
+
+		p += 64;
+		for (unsigned run = 0; run < 16; run++) {
+			unsigned at = q6_at[run];
+			int8x16_t x0, x1, b0, b1, b2, b3, w;
+			int16x8_t t0, t1, t2, t3;
+			int32x4_t t;
+
+			MCA_BEGIN("mull_q6_K");
+			x0 = dup8(x + at * 16);
+			x1 = dup8(x + at * 16 + 8);
+			SIX(p, b0, b1, b2, b3);
+			__builtin_prefetch(p + ahead);
+			t0 = vmull_s8(vget_low_s8(b0), vget_low_s8(x0));
+			t1 = vmull_high_s8(b0, x0);
+			t2 = vmull_s8(vget_low_s8(b1), vget_low_s8(x0));
+			t3 = vmull_high_s8(b1, x0);
+			MLA2(t0, t1, b2, x1);
+			MLA2(t2, t3, b3, x1);
+			/* the second add would reach 8 * 63 * 127: widen */
+			t = vpaddq_s32(vpaddlq_s16(vpaddq_s16(t0, t1)),
+				       vpaddlq_s16(vpaddq_s16(t2, t3)));
+			t = vsubq_s32(t, vdupq_n_s32(32 * xs[at]));
+			s = vaddq_f32(s, vmulq_f32(vmulq_n_f32(q6_scale(sc, d),
+							       da[at / 2]),
+						   vcvtq_f32_s32(t)));
+			sc += 4;
+			p += 48;
+			MCA_END();
+		}
+		h += 8;
+		x += 256;
+		da += 8;
+		xs += 16;
+	}
+	vst1q_f32(y, s);
+}
+
+static void group(const struct cpukern *k, const struct charsiu_act *a,
+		  const int32_t *xs, size_t ahead, uint64_t g, float *y)
+{
+	const uint8_t *p = k->data + g * k->panel;
+	int dot = k->layout == CPUKERN_DOT;
+
+	switch (k->type) {
+	case Q4_0:
+		if (dot)
+			dot_q4_0(p, k->nc / 32, a, ahead, y);
+		else
+			mull_q4_0(p, k->nc / 32, a, xs, ahead, y);
+		break;
+	case Q8_0:
+		if (dot)
+			dot_q8_0(p, k->nc / 32, a, ahead, y);
+		else
+			mull_q8_0(p, k->nc / 32, a, ahead, y);
+		break;
+	default:
+		if (dot)
+			dot_q6_K(p, k->nc / 256, a, xs, ahead, y);
+		else
+			mull_q6_K(p, k->nc / 256, a, xs, ahead, y);
+	}
+}
+
+/* the activation's sums over 32 or 16 codes, for the kernels with an offset */
+static void code_sums(const struct cpukern *k, const struct charsiu_act *a,
+		      int32_t *xs)
+{
+	if (k->type == Q6_K)
+		for (uint64_t i = 0; i < k->nc / 16; i++)
+			xs[i] = vaddlvq_s8(vld1q_s8(a->q + i * 16));
+	else if (k->type == Q4_0 && k->layout == CPUKERN_MULL)
+		for (uint64_t i = 0; i < k->nc / 32; i++)
+			xs[i] = vaddlvq_s8(vld1q_s8(a->q + i * 32)) +
+				vaddlvq_s8(vld1q_s8(a->q + i * 32 + 16));
+}
+#else
+static void group(const struct cpukern *k, const struct charsiu_act *a,
+		  const int32_t *xs, size_t ahead, uint64_t g, float *y)
+{
+	(void)xs;
+	(void)ahead;
+	gguf_matvec(&k->w, a, y - g * 4, g * 4, 4);
+}
+
+static void code_sums(const struct cpukern *k, const struct charsiu_act *a,
+		      int32_t *xs)
+{
+	(void)k;
+	(void)a;
+	(void)xs;
+}
+#endif
+
+void cpukern_rows(const struct cpukern *k, const struct charsiu_act *a,
+		  float *y, uint64_t r0, uint64_t n)
+{
+	uint64_t r = r0, end = r0 + n, body = k->nr / 4 * 4;
+	int32_t xs[K_MAX / 16];
+	size_t ahead = prfm_ahead();
+
+	/* CHARSIU_NO_QACT: there are no blocks to multiply */
+	if (!a->quantised) {
+		gguf_matvec(&k->w, a, y, r0, n);
+		return;
+	}
+	if (r < end && r < body)
+		code_sums(k, a, xs);
+	while (r < end && r < body) {
+		uint64_t g = r / 4, lo = r % 4, hi = end - g * 4 < 4 ? end - g * 4 : 4;
+
+		if (!lo && hi == 4) {
+			group(k, a, xs, ahead, g, y + r);
+		} else {
+			float t[4];
+
+			group(k, a, xs, ahead, g, t);
+			memcpy(y + r, t + lo, (hi - lo) * sizeof(float));
+		}
+		r = g * 4 + hi;
+	}
+	if (r < end)
+		gguf_matvec(&k->w, a, y, r, end - r);
+}
+
+/* ---- the repacked tensors of the models that are open --------------------- */
+
+/*
+ * One bump arena of large chunks, not an allocation a tensor: transparent
+ * huge pages need 2 MB aligned runs, and a decode token reads every byte of
+ * it in order.
+ */
+#define CHUNK (64ull << 20)
+#define HUGE  (2ull << 20)
+
+struct chunk {
+	struct chunk *next;
+	void *map;
+	size_t map_len;
+	uint8_t *at, *end;
+};
+
+struct entry {
+	const void *src;
+	uint64_t ne0, ne1;
+	uint32_t type;
+	struct cpukern *k;
+};
+
+static struct chunk *g_chunks;
+static struct entry *g_ent;
+static unsigned g_nent, g_cap;
+static size_t g_bytes;
+static unsigned g_packed;
+static double g_ms;
+static long long g_reserve;
+
+static double now_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec / 1e6;
+}
+
+static void *arena(size_t n)
+{
+	struct chunk *c = g_chunks;
+	void *p;
+
+	n = (n + 63) / 64 * 64;
+	if (!c || (size_t)(c->end - c->at) < n) {
+		size_t len = (n > CHUNK ? (n + HUGE - 1) / HUGE * HUGE : CHUNK);
+
+		c = calloc(1, sizeof(*c));
+		if (!c)
+			return NULL;
+		c->map_len = len + HUGE;
+		c->map = mmap(NULL, c->map_len, PROT_READ | PROT_WRITE,
+			      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+		if (c->map == MAP_FAILED) {
+			free(c);
+			return NULL;
+		}
+		c->at = (uint8_t *)(((uintptr_t)c->map + HUGE - 1) / HUGE * HUGE);
+		c->end = c->at + len;
+#ifdef MADV_HUGEPAGE
+		if (charsiu_env_flag("CHARSIU_CPU_HUGE", 1))
+			madvise(c->at, len, MADV_HUGEPAGE);
+#endif
+		c->next = g_chunks;
+		g_chunks = c;
+	}
+	p = c->at;
+	c->at += n;
+	return p;
+}
+
+void cpukern_reserve(long long delta)
+{
+	g_reserve += delta;
+}
+
+static int fits(size_t n)
+{
+	const char *e = getenv("CHARSIU_MEM_MARGIN_MB");
+	uint64_t avail = charsiu_mem_available();
+	uint64_t want = n + (e && *e ? strtoull(e, NULL, 0) : 256) * 1048576ull +
+			(g_reserve > 0 ? (uint64_t)g_reserve : 0);
+	static int said;
+
+	/* no /proc/meminfo: nothing to go by, and nothing to refuse on */
+	if (!avail || want <= avail)
+		return 1;
+	if (!said++)
+		fprintf(stderr, "charsiu: memory is short, so some weights stay as "
+			"the file has them; the CPU reads those more slowly\n");
+	return 0;
+}
+
+static void pack_groups(void *ctx, uint64_t g0, uint64_t ng)
+{
+	cpukern_pack(ctx, g0, ng);
+}
+
+static void say(void)
+{
+	fprintf(stderr, "charsiu: %u tensors repacked for the CPU, %.0f MB in %.0f ms "
+		"(CHARSIU_CPU_REPACK=0 reads the file's layout)\n", g_packed,
+		(double)g_bytes / 1048576.0, g_ms);
+}
+
+const struct cpukern *cpukern_get(const struct gguf_tensor *w)
+{
+	static int on = -1;
+	struct entry *e;
+	size_t n;
+
+	if (on < 0)
+		on = charsiu_env_flag("CHARSIU_CPU_REPACK", 1);
+	if (!on)
+		return NULL;
+	if (!g_ent && charsiu_diag())
+		atexit(say);
+	for (unsigned i = 0; i < g_nent; i++)
+		if (g_ent[i].src == w->data && g_ent[i].ne0 == w->ne[0] &&
+		    g_ent[i].ne1 == w->ne[1] && g_ent[i].type == w->type)
+			return g_ent[i].k;
+	n = cpukern_size(w);
+	if (g_nent == g_cap) {
+		unsigned cap = g_cap ? g_cap * 2 : 256;
+
+		e = realloc(g_ent, cap * sizeof(*e));
+		if (!e)
+			return NULL;
+		g_ent = e;
+		g_cap = cap;
+	}
+	/* remembered either way, so a refusal is decided once */
+	e = &g_ent[g_nent++];
+	memset(e, 0, sizeof(*e));
+	e->src = w->data;
+	e->ne0 = w->ne[0];
+	e->ne1 = w->ne[1];
+	e->type = w->type;
+	if (n && fits(n)) {
+		struct cpukern *k = malloc(sizeof(*k));
+		void *buf = k ? arena(n) : NULL;
+		double t0 = now_ms();
+
+		if (!buf || cpukern_init(k, w, cpukern_cpu_layout(), buf)) {
+			free(k);
+			return NULL;
+		}
+		charsiu_parallel_for(pack_groups, k, k->nr / CPUKERN_ROWS);
+		e->k = k;
+		g_bytes += n;
+		g_packed++;
+		{
+			/* whole pages of the original only */
+			uintptr_t pg = (uintptr_t)sysconf(_SC_PAGESIZE);
+			uintptr_t lo = ((uintptr_t)w->data + pg - 1) / pg * pg;
+			uintptr_t hi = ((uintptr_t)w->data + w->nbytes) / pg * pg;
+
+			if (hi > lo && charsiu_env_flag("CHARSIU_CPU_REPACK_DROP", 1))
+				madvise((void *)lo, hi - lo, MADV_DONTNEED);
+		}
+		g_ms += now_ms() - t0;
+	}
+	return e->k;
+}
+
+void cpukern_forget(const void *lo, size_t n)
+{
+	unsigned j = 0, left = 0;
+
+	for (unsigned i = 0; i < g_nent; i++) {
+		const uint8_t *s = g_ent[i].src;
+
+		if (s >= (const uint8_t *)lo && s < (const uint8_t *)lo + n) {
+			if (g_ent[i].k) {
+				g_bytes -= cpukern_size(&g_ent[i].k->w);
+				g_packed--;
+			}
+			free(g_ent[i].k);
+			continue;
+		}
+		left += g_ent[i].k != NULL;
+		g_ent[j++] = g_ent[i];
+	}
+	g_nent = j;
+	/* the arena goes when the last tensor in it does */
+	while (!left && g_chunks) {
+		struct chunk *c = g_chunks;
+
+		g_chunks = c->next;
+		munmap(c->map, c->map_len);
+		free(c);
+	}
+}
+
+void cpukern_stats(size_t *bytes, unsigned *tensors, double *ms)
+{
+	*bytes = g_bytes;
+	*tensors = g_packed;
+	*ms = g_ms;
+}
