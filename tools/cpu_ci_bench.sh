@@ -41,9 +41,13 @@ if sudo apt-get install -y -qq llvm >/dev/null 2>&1; then
 	# shellcheck disable=SC2086
 	gcc $INC -DCPUKERN_MCA -S -o - src/cpukern.c | sed -E 's/(movi\s+v[0-9]+\.16b, )0xf{14}([0-9a-f]{2})/\10x\2/; s/(movi\s+v[0-9]+\.16b, )-16/\1240/' > /tmp/k.s
 	cp /tmp/k.s "$O/cpukern_mca.s"
-	for c in cortex-a55 cortex-a76 cortex-a72 cortex-a53; do
-		echo "# $c"; llvm-mca -mtriple=aarch64-linux-gnu -mcpu=$c -mattr=+dotprod -iterations=100 -summary-view /tmp/k.s 2>&1 |
-			grep -E "Code Region|Total Cycles|uOps|Block RThr|error" || true
+	# each region on its own, the first of the two copies (no prefetch last)
+	for n in dot_q4_0 dot_q8_0 dot_q6_K mull_q4_0 mull_q8_0 mull_q6_K; do
+		awk -v n=$n '/LLVM-MCA-BEGIN/ && $3 == n {on = 1; t = ""; next} /LLVM-MCA-END/ {if (on) {k = split(t, a, "\n"); if (!best || k < best) {best = k; keep = t}} on = 0} on && !/^#|^\/\// {t = t $0 "\n"} END {printf "%s", keep}' /tmp/k.s > /tmp/r.s
+		for c in cortex-a55 cortex-a76 cortex-a72 cortex-a53; do
+			case $n$c in dot*a72|dot*a53|mull*a55|mull*a76) continue ;; esac
+			echo "$n $c: $(llvm-mca -mtriple=aarch64-linux-gnu -mcpu=$c -mattr=+dotprod -iterations=100 /tmp/r.s 2>&1 | grep -E "^Total Cycles|^Instructions|^Block RThr|error" | tr -s ' ' | tr '\n' ' ')"
+		done
 	done
 fi
 [ -z "${KERN_ONLY:-}" ] || exit 0
