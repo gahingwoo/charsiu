@@ -605,10 +605,11 @@ $(BUILD)/rk3588_f16_host: tests/rk3588_f16_host.c src/job_rk3588.c src/npu3588_s
 $(BUILD)/act_q1_neon: tests/act_q1_neon.c $(LLM) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ -lm -lpthread
 
-# gguf_row_f32's NEON Q8_0 / Q4_0 rows against the scalar arithmetic
+# gguf_open refuses shapes and offsets whose sizes wrap 64 bits
 $(BUILD)/gguf_bounds: tests/gguf_bounds.c $(LLM) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ -lm -lpthread
 
+# gguf_row_f32's NEON Q8_0 / Q4_0 rows against the scalar arithmetic
 $(BUILD)/row_f32_neon: tests/row_f32_neon.c $(LLM) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ -lm -lpthread
 
