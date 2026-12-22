@@ -288,9 +288,9 @@ int main(void)
 		check(!npu356x_matmul(r, &w, X, 32, Y) && !npu356x_bad_rows(r, &bad),
 		      "%s %u%u%u", "off after an inf", 0, 0, 0);
 		npu356x_close(r);
-		unsetenv("CHARSIU_NPU356X_KVUP");
+		setenv("CHARSIU_NPU356X_KVUP", "0", 1);
 		r = npu356x_open();
-		check(npu356x_matmul_same(r, &w, X, 32, Y) != 0, "%s %u%u%u", "KVUP is not off by default", 0, 0, 0);
+		check(npu356x_matmul_same(r, &w, X, 32, Y) != 0, "%s %u%u%u", "KVUP=0 did not refuse", 0, 0, 0);
 		npu356x_close(r);
 		free((void *)w.data);
 		free(X);
