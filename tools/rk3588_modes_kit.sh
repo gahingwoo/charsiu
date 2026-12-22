@@ -109,6 +109,8 @@ llama() { # MODEL REP FILE
 	echo "$2 $1 llama: ${v:-FAILED} tok/s (llama-bench Q4_0 tg128, 4 threads on the A76), $(($(hot) / 1000)) C, $(clocks)"
 }
 
+# a CI artifact and some copies lose the mode bits
+chmod +x "$HERE"/charsiu_* "$HERE"/rk3588_gemm_bench 2>/dev/null
 for f in "$RUN" "$HERE/charsiu_ppl" "$HERE/charsiu_membw" "$HERE/rk3588_gemm_bench" "$HERE/long.txt"; do
 	[ -e "$f" ] || { echo "missing $f"; exit 2; }
 done
