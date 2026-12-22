@@ -41,6 +41,9 @@ pad_identity.sh:takes a binary, a model and a text
 prefill_control.sh:needs a board directory of models
 spec_identity.sh:takes a binary and a board directory
 spec_sample.sh:takes a model file (tests/spec_sample.c is the model-free half)
+ci_r88.sh:for a CI host, runs the next two and builds the kit
+ci_r88_cpu.sh:for a CI host, rebuilds with mistakes in a copy
+ci_r88_model.sh:downloads a model on a CI host
 vattn_sweep.sh:a timing sweep, not a pass or fail
 vendor_quality.sh:needs the vendor .rkllm and an f16 gguf
 whisper_transcribe.sh:takes a tool, a model and a .wav"
