@@ -381,6 +381,15 @@ struct npu3588 {
 	int w4_eo;
 	int8_t *eo;
 	size_t eocap;
+	/*
+	 * CHARSIU_NPU3588_CPU_EARLY=1 (default 0, no board has run it): a decode
+	 * round with a CPU share hands its submits to the pool as the first
+	 * item of the CPU's rows, so the other threads start their rows while
+	 * one of them is in the submit ioctls. r491 has the submits at 7.6 us a
+	 * tensor-call, 13 us a round, with three A76s waiting through them.
+	 */
+	int cpu_early;
+	unsigned long early_rounds;
 	unsigned long cpu_rows_done, cpu_calls;
 	double cpu_ms;
 	/* PROF: the out prep that ends every wait, by out size (<64 KiB, <1 MiB, more) */
@@ -1302,6 +1311,7 @@ struct npu3588 *npu3588_open(void)
 	r->cpu_frac_head = env_frac("CHARSIU_NPU3588_CPU_FRAC_HEAD", 0.0);
 	r->hyb_dot = cpu_has_dot();
 	r->w4_eo = charsiu_env_flag("CHARSIU_NPU3588_W4_EO", 0);
+	r->cpu_early = charsiu_env_flag("CHARSIU_NPU3588_CPU_EARLY", 0);
 	{
 		const char *e = getenv("CHARSIU_NPU_SPIN_US");
 
@@ -1632,11 +1642,12 @@ void npu3588_report(const struct npu3588 *r)
 	if (r->cpu_frac > 0.0 || r->cpu_frac_head > 0.0)
 		fprintf(stderr, "charsiu: rk3588 CPU share of decode calls (CHARSIU_NPU3588_CPU_FRAC "
 			"%g, head %g, %s): %lu calls, %lu rows, %.1f ms, %.1f us a call; "
-			"int4 rows by %s\n",
+			"int4 rows by %s, %lu rounds submitted beside them\n",
 			r->cpu_frac, r->cpu_frac_head, r->hyb_dot ? "SDOT" : "no SDOT",
 			r->cpu_calls, r->cpu_rows_done, r->cpu_ms,
 			r->cpu_calls ? r->cpu_ms * 1e3 / r->cpu_calls : 0.0,
-			r->w4_eo && r->hyb_dot ? "even/odd columns" : "zipped columns");
+			r->w4_eo && r->hyb_dot ? "even/odd columns" : "zipped columns",
+			r->early_rounds);
 	if (r->sched && r->nscls) {
 		char buf[2048];
 		size_t o = 0;
@@ -3551,7 +3562,13 @@ struct cpu_ctx {
 	float d1;                /* int4: the token's activation scale */
 	/* CHARSIU_NPU3588_W4_EO: q1's even and odd columns, or NULL */
 	const int8_t *xe, *xo;
+	/* CHARSIU_NPU3588_CPU_EARLY: item 0 is this round's submits */
+	struct npu3588 *r;
+	struct r88_pend *sub;
 };
+
+struct r88_pend;
+static void jobs_submit(struct npu3588 *r, struct r88_pend *p);
 
 /* channels a pool item: a few rows, so a 1024-row share is ~40 items */
 #define CPU_ITEM 8u
@@ -3777,6 +3794,10 @@ static void cpu_items(void *v, uint64_t i0, uint64_t n)
 		const struct r88_ent *e;
 		unsigned o, nr;
 
+		if (x->sub && !it) {
+			jobs_submit(x->r, x->sub);
+			continue;
+		}
 		while (sg + 1 < x->nseg && it >= x->seg[sg + 1].first)
 			sg++;
 		g = &x->seg[sg];
@@ -3798,12 +3819,16 @@ static void cpu_items(void *v, uint64_t i0, uint64_t n)
 	}
 }
 
-/* every member's CPU channels of a decode call, on the pool; how many rows */
+/*
+ * every member's CPU channels of a decode call, on the pool; how many rows.
+ * sub (CHARSIU_NPU3588_CPU_EARLY): the round's submits are still to be made,
+ * and are item 0 here, or are made right away when there are no rows.
+ */
 static unsigned long cpu_rows(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
-			      const int8_t *q1)
+			      const int8_t *q1, struct r88_pend *sub)
 {
 	struct cpu_ctx cc;
-	uint64_t items = 0;
+	uint64_t items = sub != NULL;
 	unsigned long rows = 0;
 	int w4 = 0;
 
@@ -3812,6 +3837,8 @@ static unsigned long cpu_rows(struct npu3588 *r, struct r88_ent *const *es, unsi
 	cc.dot = r->hyb_dot;
 	cc.d1 = r->dec_d1;
 	cc.xe = cc.xo = NULL;
+	cc.r = r;
+	cc.sub = sub;
 	for (unsigned c = 0; c < r->ncores; c++)
 		for (unsigned i = 0; i < ne; i++) {
 			const struct r88_ent *e = es[i];
@@ -3835,8 +3862,10 @@ static unsigned long cpu_rows(struct npu3588 *r, struct r88_ent *const *es, unsi
 		}
 	if (w4 && r->w4_eo && r->hyb_dot)
 		eo_split(r, &cc, es[0]->k);
-	if (items)
+	if (rows)
 		charsiu_parallel_for(cpu_items, &cc, items);
+	else if (sub)
+		jobs_submit(r, sub);
 	return rows;
 }
 
@@ -3879,6 +3908,8 @@ struct r88_pend {
 	unsigned mtask[NPU3588_GROUP_MAX];
 	size_t ooff[NPU3588_CORES_MAX][NPU3588_GROUP_MAX];
 	int failed, diag, batched, hyb;
+	int early;                              /* the submits are finish's to make */
+	struct charsiu_task *jt[NPU3588_CORES_MAX];     /* each core's tasks */
 	const int8_t *q1;
 	size_t stride;
 	const char *why;
@@ -3936,13 +3967,72 @@ static void sched_say(const struct npu3588 *r, const struct r88_scls *x)
 		s->npu_bytes[1] / n1 / 1024);
 }
 
+/*
+ * Every busy core's job of a started round, submitted: at the end of
+ * run_job_start, or under CHARSIU_NPU3588_CPU_EARLY from whichever pool
+ * thread takes the CPU rows' first item. One thread runs it, once a round,
+ * and p's nsub, failed, failcore and why are read after the pool's barrier.
+ */
+static void jobs_submit(struct npu3588 *r, struct r88_pend *p)
+{
+	int hyb = p->hyb;
+	double t0 = r->prof ? now_ms() : 0;
+
+	for (unsigned c = 0; c < r->ncores && !p->failed; c++) {
+		struct r88_core *k = &r->core[c];
+		unsigned nin = 1;
+
+		if (!(p->busy & (1u << c)))
+			continue;
+		k->ins[0] = k->in.handle;
+		for (unsigned i = 0; i < p->ne; i++) {
+			const struct r88_ent *e = p->es[i];
+			int seen = 0;
+
+			if (!CN(e, c))
+				continue;
+			/* a slab the CPU wrote goes to the device before its first job */
+			if (e->sub[c] && k->slab[e->slab[c]].dirty) {
+				hw_fini(r, k, &k->slab[e->slab[c]].bo);
+				k->slab[e->slab[c]].dirty = 0;
+				r->slab_fini_submit++;
+			}
+			/* members in one slab share a handle, and a job lists it once */
+			for (unsigned j = 1; j < nin; j++)
+				seen |= k->ins[j] == e->w[c].handle;
+			if (!seen)
+				k->ins[nin++] = e->w[c].handle;
+		}
+		k->outs[0] = k->out.handle;
+		k->outs[1] = k->flag.handle;
+		k->job.tasks = p->jt[c];
+		k->job.task_count = k->ntask;
+		k->job.in_handles = k->ins;
+		k->job.in_count = nin;
+		k->job.out_handles = k->outs;
+		k->job.out_count = r->flagwait ? 2 : 1;
+		if (hw_submit(r, k, &k->job, &p->why)) {
+			p->failed = 1;
+			p->failcore = c;
+			break;
+		}
+		p->nsub = c + 1;
+	}
+	if (r->prof) {
+		double t = now_ms() - t0;
+
+		r->pt[3] += t;
+		if (p->batched)
+			r->bpt[3] += t;
+	}
+}
+
 static int run_job_start(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 			 const int8_t *q1, size_t stride, unsigned m, int batched,
 			 struct r88_pend *p)
 {
 	const struct r88_ent *e0;
 	unsigned w, h, mp, first = r->ncores, busy = 0;
-	unsigned nsub = 0, failcore = 0;
 	unsigned mtask[NPU3588_GROUP_MAX];
 	unsigned stream = streams_m(r, batched, m);
 	int diag = diag_ok(r, es, ne, batched) && (m == 1 || !es[0]->w4);
@@ -3971,8 +4061,6 @@ static int run_job_start(struct npu3588 *r, struct r88_ent *const *es, unsigned 
 	struct charsiu_task *jt[NPU3588_CORES_MAX];
 	struct r88_rc *hit[NPU3588_CORES_MAX], *fresh[NPU3588_CORES_MAX];
 	unsigned nkc[NPU3588_CORES_MAX];
-	const char *why = NULL;
-	int failed = 0;
 	double t0, tq = now_ms();
 
 	if (!ne || ne > NPU3588_GROUP_MAX)
@@ -4126,8 +4214,11 @@ static int run_job_start(struct npu3588 *r, struct r88_ent *const *es, unsigned 
 			r->bpt[0] += t - tq;
 		tq = t;
 	}
-	/* the input, every slice, into every busy core's in at that core's IOVA */
-	{
+	/*
+	 * The input, every slice, into every busy core's in at that core's IOVA.
+	 * Not when the CPU has every channel (a share of 1): no core reads it.
+	 */
+	if (busy) {
 		struct pack_ctx pc = {
 			.e = e0, .q1 = q1, .stride = stride, .m = m, .mp = mp,
 			.inoff = inoff,
@@ -4278,7 +4369,7 @@ static int run_job_start(struct npu3588 *r, struct r88_ent *const *es, unsigned 
 	if (hyb && acc_room(r, es, ne, m))
 		return -1;
 
-	/* every job submitted, then every job waited on */
+	/* every job submitted (jobs_submit, below), then every job waited on */
 	t0 = now_ms();
 	if (r->prof) {
 		r->pt[2] += t0 - tq;
@@ -4286,75 +4377,33 @@ static int run_job_start(struct npu3588 *r, struct r88_ent *const *es, unsigned 
 			r->bpt[2] += t0 - tq;
 		tq = t0;
 	}
-	for (unsigned c = 0; c < r->ncores && !failed; c++) {
-		struct r88_core *k = &r->core[c];
-		unsigned nin = 1;
-
-		if (!(busy & (1u << c)))
-			continue;
-		k->ins[0] = k->in.handle;
-		for (unsigned i = 0; i < ne; i++) {
-			const struct r88_ent *e = es[i];
-			int seen = 0;
-
-			if (!CN(e, c))
-				continue;
-			/* a slab the CPU wrote goes to the device before its first job */
-			if (e->sub[c] && k->slab[e->slab[c]].dirty) {
-				hw_fini(r, k, &k->slab[e->slab[c]].bo);
-				k->slab[e->slab[c]].dirty = 0;
-				r->slab_fini_submit++;
-			}
-			/* members in one slab share a handle, and a job lists it once */
-			for (unsigned j = 1; j < nin; j++)
-				seen |= k->ins[j] == e->w[c].handle;
-			if (!seen)
-				k->ins[nin++] = e->w[c].handle;
-		}
-		k->outs[0] = k->out.handle;
-		k->outs[1] = k->flag.handle;
-		k->job.tasks = jt[c];
-		k->job.task_count = k->ntask;
-		k->job.in_handles = k->ins;
-		k->job.in_count = nin;
-		k->job.out_handles = k->outs;
-		k->job.out_count = r->flagwait ? 2 : 1;
-		if (hw_submit(r, k, &k->job, &why)) {
-			failed = 1;
-			failcore = c;
-			break;
-		}
-		nsub = c + 1;
-	}
-	if (r->prof) {
-		double t = now_ms();
-		r->pt[3] += t - tq;
-		if (batched)
-			r->bpt[3] += t - tq;
-		tq = t;
-	}
 	for (unsigned i = 0; i < ne; i++) {
 		p->es[i] = es[i];
 		p->mtask[i] = mtask[i];
 		for (unsigned c = 0; c < r->ncores; c++)
 			p->ooff[c][i] = ooff[c][i];
 	}
+	for (unsigned c = 0; c < r->ncores; c++)
+		p->jt[c] = jt[c];
 	p->e0 = e0;
 	p->ne = ne;
 	p->m = m;
 	p->mp = mp;
 	p->busy = busy;
-	p->nsub = nsub;
-	p->failcore = failcore;
-	p->failed = failed;
+	p->nsub = p->failcore = 0;
+	p->failed = 0;
 	p->diag = diag;
 	p->batched = batched;
 	p->hyb = hyb;
 	p->q1 = q1;
 	p->stride = stride;
-	p->why = why;
+	p->why = NULL;
 	p->t0 = t0;
-	p->tq = tq;
+	/* the share's controller times the CPU from the end of the submits */
+	p->early = hyb && busy && r->cpu_early && !r->sched;
+	if (!p->early)
+		jobs_submit(r, p);
+	p->tq = r->prof ? now_ms() : tq;
 	p->scl = scl;
 	p->sarm = sarm;
 	p->nbytes = p->cbytes = 0;
@@ -4397,7 +4446,15 @@ static int run_job_finish(struct npu3588 *r, struct r88_pend *p)
 	 */
 	if (hyb && !failed) {
 		double tc = now_ms();
-		unsigned long rows = cpu_rows(r, es, ne, q1);
+		unsigned long rows = cpu_rows(r, es, ne, q1, p->early ? p : NULL);
+
+		if (p->early) {
+			nsub = p->nsub;
+			failed = p->failed;
+			failcore = p->failcore;
+			why = p->why;
+			r->early_rounds++;
+		}
 
 		if (rows) {
 			r->cpu_rows_done += rows;

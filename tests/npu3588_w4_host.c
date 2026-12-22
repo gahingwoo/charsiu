@@ -437,15 +437,18 @@ int main(void)
 		}
 
 	/*
-	 * CHARSIU_NPU3588_W4_EO: the CPU's int4 rows by the even/odd kernel, at
-	 * shares up to 1, where no core has a channel and nothing is submitted.
-	 * Every slice length the kernel's loops end on is here: 1024, 704 and a
-	 * short 512; tests/w4_rows.c does the odd ones.
+	 * CHARSIU_NPU3588_W4_EO and _CPU_EARLY: the CPU's int4 rows by the
+	 * even/odd kernel, and the submits as the pool's first item, one knob at
+	 * a time and both, at shares up to 1, where no core has a channel and
+	 * nothing is submitted. Every slice length the kernel's loops end on is
+	 * here: 1024, 704 and a short 512; tests/w4_rows.c does the odd ones.
 	 */
 	{
-		static const struct { const char *eo, *f, *cores; } kn[] = {
-			{ "1", "0.35", "1" }, { "1", "0.6", "3" },
-			{ "0", "1", "3" },    { "1", "1", "3" },
+		static const struct { const char *eo, *early, *f, *cores; } kn[] = {
+			{ "1", "0", "0.35", "3" }, { "0", "1", "0.35", "3" },
+			{ "1", "1", "0.35", "1" }, { "1", "1", "0.15", "3" },
+			{ "1", "1", "0.6", "3" },  { "0", "0", "1", "3" },
+			{ "1", "1", "1", "3" },
 		};
 
 		for (unsigned q = 0; q < sizeof(kn) / sizeof(kn[0]); q++) {
@@ -455,10 +458,11 @@ int main(void)
 			const struct npu_tensor *gb[2] = { &fewbad, &gu[0] };
 
 			setenv("CHARSIU_NPU3588_W4_EO", kn[q].eo, 1);
+			setenv("CHARSIU_NPU3588_CPU_EARLY", kn[q].early, 1);
 			setenv("CHARSIU_NPU3588_CPU_FRAC", kn[q].f, 1);
 			setenv("CHARSIU_NPU3588_CORES", kn[q].cores, 1);
-			printf("W4_EO %s, CPU share %s, cores %s\n",
-			       kn[q].eo, kn[q].f, kn[q].cores);
+			printf("W4_EO %s, CPU_EARLY %s, CPU share %s, cores %s\n",
+			       kn[q].eo, kn[q].early, kn[q].f, kn[q].cores);
 			r = npu3588_open();
 			if (!r) {
 				printf("  the backend would not open  FAIL\n");
@@ -480,6 +484,7 @@ int main(void)
 			npu3588_close(r);
 		}
 		unsetenv("CHARSIU_NPU3588_W4_EO");
+		unsetenv("CHARSIU_NPU3588_CPU_EARLY");
 		unsetenv("CHARSIU_NPU3588_CPU_FRAC");
 	}
 
