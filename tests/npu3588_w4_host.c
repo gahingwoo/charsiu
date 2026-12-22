@@ -437,6 +437,53 @@ int main(void)
 		}
 
 	/*
+	 * CHARSIU_NPU3588_W4_EO: the CPU's int4 rows by the even/odd kernel, at
+	 * shares up to 1, where no core has a channel and nothing is submitted.
+	 * Every slice length the kernel's loops end on is here: 1024, 704 and a
+	 * short 512; tests/w4_rows.c does the odd ones.
+	 */
+	{
+		static const struct { const char *eo, *f, *cores; } kn[] = {
+			{ "1", "0.35", "1" }, { "1", "0.6", "3" },
+			{ "0", "1", "3" },    { "1", "1", "3" },
+		};
+
+		for (unsigned q = 0; q < sizeof(kn) / sizeof(kn[0]); q++) {
+			const struct npu_tensor *g3[3] = { &qkv[0], &qkv[1], &qkv[2] };
+			const struct npu_tensor *g2[2] = { &gu[0], &gu[1] };
+			const struct npu_tensor *gm[2] = { &mixed[0], &mixed[1] };
+			const struct npu_tensor *gb[2] = { &fewbad, &gu[0] };
+
+			setenv("CHARSIU_NPU3588_W4_EO", kn[q].eo, 1);
+			setenv("CHARSIU_NPU3588_CPU_FRAC", kn[q].f, 1);
+			setenv("CHARSIU_NPU3588_CORES", kn[q].cores, 1);
+			printf("W4_EO %s, CPU share %s, cores %s\n",
+			       kn[q].eo, kn[q].f, kn[q].cores);
+			r = npu3588_open();
+			if (!r) {
+				printf("  the backend would not open  FAIL\n");
+				return 1;
+			}
+			for (unsigned s = 0; s < sizeof(shapes) / sizeof(shapes[0]); s++)
+				one(r, &ts[s], 3, 1, 0);
+			for (unsigned i = 0; i < 4; i++)
+				one(r, &tail[i], 3, 1, 0);
+			one(r, &fewbad2, 2, 1, 0);
+			grp(r, g3, 3, 2, 1, 7, "q,k,v");
+			grp(r, g2, 2, 2, 1, 3, "gate,up");
+			grp(r, gm, 2, 2, 1, 3, "int4+int8");
+			grp(r, gb, 2, 2, 1, 3, "fewbad,up");
+			/* a speculation pass between decode calls stays the NPU's */
+			grp(r, g2, 2, 4, 0, 3, "gate,up");
+			one(r, &ts[0], 1, 1, 0);
+			npu3588_report(r);
+			npu3588_close(r);
+		}
+		unsetenv("CHARSIU_NPU3588_W4_EO");
+		unsetenv("CHARSIU_NPU3588_CPU_FRAC");
+	}
+
+	/*
 	 * CHARSIU_NPU3588_W4DIAG: the decode rows of every whole-sliced tensor
 	 * (two slices, three, ten with a zero-padded last one) through the K
 	 * diagonal, alone and as a group, and the same packs at m > 1 (sliced,
