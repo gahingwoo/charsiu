@@ -349,3 +349,18 @@ from 0.1 to 0.75-1.0 s with Q8_0, which is why it waits until it pays. Peak
 memory with everything repacked 366 -> 445 MB and 650 -> 802 MB.
 The tables here were taken with everything repacked from the start
 (CHARSIU_CPU_REPACK=2 is that).
+
+Short prompts, dev 315aa75 against c02f68a, medians of three interleaved
+repeats, prompt ms (Qwen3-0.6B on the CPU, 4 threads, the same text in every
+pair):
+
+| prompt | 3M Q4_0 | 3M Q8_0 | 1M Q4_0 | 1M Q8_0 |
+|---|---:|---:|---:|---:|
+| 1 token | 74 -> 73 | 107 -> 106 | 146 -> 146 | 191 -> 192 |
+| 21 tokens | 1014 -> 627 | 1578 -> 1096 | 1933 -> 1003 | 2497 -> 1453 |
+| 127 tokens | 5535 -> 2529 | 8439 -> 3454 | | |
+
+Two larger files on the 3M's A72, the same text as dev: Llama-3.2-1B Q4_0, a
+128-token prompt 11.8 -> 5.5 s and decode 8.14 -> 9.01 tok/s (three pairs);
+Phi-3.5-mini Q4_0 on the 4 GB board, one pair, a 136-token prompt 62.6 -> 26.0
+s with 1.89 GB repacked in 4.5 s and never less than 1.5 GB available.
