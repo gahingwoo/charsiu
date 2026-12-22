@@ -131,3 +131,29 @@ What was tried and lost. Chosen on KL over 1024 tokens of calibration text
 
 SmolLM2 can buy more with more bytes: all attention 16.0 / 13.1 / 14.8 for
 about 15% less decode, every layer 15.1 / 12.7 / 12.1 (speed not measured).
+
+## Int4 codes by error feedback on the ACLIP step: works, not enough to ship
+
+A solver (branch int4/quant, tools/w4_solve.c, not merged) keeps ACLIP's step and chooses the codes against calibration
+rows (CHARSIU_CALIB_ROWS): one Cholesky factor per 1024 inputs, each code
+cancelling the error already made, then coordinate descent, with the covariance
+shrunk halfway to ACLIP's own model (diagonal plus means; --rho 0.5). Same
+bytes, same jobs. SmolLM2-1.7B Q4_0, TaishanPi 3M, about 3800 calibration
+tokens from three texts, `charsiu_ppl --batch`. Default is k and v at eight
+bits with the self-made step table; "new rows" is ACLIP's own rounding with
+steps from the same 3800 tokens.
+
+| text | default | new rows | solved codes |
+|---|---|---|---|
+| cal-c, KL to the CPU | 0.296 | 0.240 | 0.149 |
+| cal-c | 22.54 | 22.33 | 20.74 |
+| long | 17.27 | 17.20 | 16.64 |
+| heldout3 | 13.61 | 14.75 | 13.91 |
+| wiki | 16.79 | 16.64 | 16.33 |
+
+The rule set before the first run was a geometric mean of 0.93 or less on the
+three evaluation texts with none worse. It is 0.986 with heldout3 2% worse, so
+it stops here. Against rounding on the same rows the codes win on every text
+(0.964). cal-c was not fitted, but it and cal-b are by one author, so its gain
+overstates what other text gets. The solve took 847 s on the board. Not
+measured: other models, chat, speed, more or broader calibration text.
