@@ -125,11 +125,18 @@ ppl)
 		gate "$a"
 	done; done;;
 chat)
+	# thirty replies of steady decode overheat the board: cool before each
+	W=$(mktemp); chmod +x "$W"
+	cat > "$W" <<EOW
+#!/bin/sh
+w=0; while [ "\$(cat /sys/class/thermal/thermal_zone0/temp)" -gt $COOL ] && [ \$w -lt 100 ]; do sleep 2; w=\$((w + 1)); done
+exec $(readlink -f "$BIN/charsiu_run") "\$@"
+EOW
 	for a in ${CHAT:-i8pk}; do
 		# shellcheck disable=SC2046
-		(cd "${CQ:-cq}" && CHARSIU_RUN=$(readlink -f "$BIN/charsiu_run") sh chat_quality.sh "$M" $(arm "$a") 2>&1 | tail -${CQTAIL:-32})
+		(cd "${CQ:-cq}" && CHARSIU_RUN=$W sh chat_quality.sh "$M" $(arm "$a") 2>&1 | tail -${CQTAIL:-32})
 		gate "$a"
-	done;;
+	done; rm -f "$W";;
 bench)
 	if [ -x "$LLAMA_BENCH" ]; then
 		cool; for q in "$M" $LM; do "$LLAMA_BENCH" -m "$q" -t 4 -p 141 -n "$N" -r "$REPS" 2>/dev/null | grep -E 'pp|tg'; done
