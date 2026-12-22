@@ -287,6 +287,7 @@ int charsiu_whisper_open(struct charsiu_whisper *w, const char *path)
 		int32_t nd, nl, ft, d;
 		uint64_t nel = 1;
 		size_t nb;
+		int wraps = 0;
 
 		nd = ci32(&c);
 		nl = ci32(&c);
@@ -297,18 +298,19 @@ int charsiu_whisper_open(struct charsiu_whisper *w, const char *path)
 		t.n_dims = (unsigned)nd;
 		for (d = 0; d < nd; d++) {
 			t.ne[d] = (uint64_t)(uint32_t)ci32(&c);
-			nel *= t.ne[d];
+			wraps |= __builtin_mul_overflow(nel, t.ne[d], &nel);
 		}
 		for (d = nd; d < 4; d++)
 			t.ne[d] = 1;
-		if (c.p + nl > c.end)
+		if (nl > c.end - c.p)
 			break;
 		memcpy(t.name, c.p, (size_t)nl);
 		t.name[nl] = 0;
 		c.p += nl;
 		t.type = (uint32_t)ft;
-		nb = (size_t)nel * (ft == 0 ? 4 : 2);
-		if (c.p + nb > c.end)
+		/* the dims are the file's: a size that wraps would pass */
+		wraps |= __builtin_mul_overflow(nel, ft == 0 ? 4 : 2, &nb);
+		if (wraps || nb > (size_t)(c.end - c.p))
 			break;
 		t.data = c.p;
 		t.nbytes = nb;

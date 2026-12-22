@@ -421,8 +421,18 @@ int gguf_open(struct gguf *g, const char *path)
 		if (c.bad)
 			goto fail;
 
-		for (unsigned d = 0; d < 4; d++)
-			ne *= t->ne[d];
+		/*
+		 * The dims come out of the file. A product that wraps makes a
+		 * huge tensor look small, and the end-of-file check below
+		 * would pass it.
+		 */
+		for (unsigned d = 0; d < 4; d++) {
+			if (__builtin_mul_overflow(ne, t->ne[d], &ne)) {
+				fprintf(stderr, "gguf: %s: its shape does not fit in 64 bits\n",
+					t->name);
+				goto fail;
+			}
+		}
 		tt = traits_of(t->type);
 		if (!tt) {
 			/*
@@ -433,12 +443,18 @@ int gguf_open(struct gguf *g, const char *path)
 			t->nbytes = 0;
 			continue;
 		}
-		if (ne % tt->blck) {
-			fprintf(stderr, "gguf: %s: %llu elements is not a multiple of the %s block\n",
-				t->name, (unsigned long long)ne, tt->name);
+		/* rows are read whole, so a row is whole blocks */
+		if (t->ne[0] % tt->blck) {
+			fprintf(stderr, "gguf: %s: a row of %llu elements is not a multiple of the %s block\n",
+				t->name, (unsigned long long)t->ne[0], tt->name);
 			goto fail;
 		}
-		t->nbytes = ne / tt->blck * tt->size;
+		if (__builtin_mul_overflow(ne / tt->blck, (uint64_t)tt->size,
+					   &t->nbytes)) {
+			fprintf(stderr, "gguf: %s: its size does not fit in 64 bits\n",
+				t->name);
+			goto fail;
+		}
 	}
 
 	/* the tensor data begins at the next alignment boundary */
@@ -455,7 +471,9 @@ int gguf_open(struct gguf *g, const char *path)
 	for (uint64_t i = 0; i < g->n_tensors; i++) {
 		struct gguf_tensor *t = &g->t[i];
 
-		if (t->offset + t->nbytes > g->map_size - off) {
+		/* two comparisons, not a sum: the offset is the file's too */
+		if (t->offset > g->map_size - off ||
+		    t->nbytes > g->map_size - off - t->offset) {
 			fprintf(stderr, "gguf: %s runs past the end of %s -- the "
 				"file is cut short, most likely an interrupted "
 				"download; fetch it again\n", t->name, path);
