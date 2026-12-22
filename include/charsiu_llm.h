@@ -210,6 +210,12 @@ void charsiu_act_set(struct charsiu_act *a, const float *x, int n);
  */
 void charsiu_act_blocks(struct charsiu_act *a);
 void charsiu_act_q1(struct charsiu_act *a);
+/*
+ * charsiu_act_q1's scale for a->f[0..n) and, with a->osplit, the channels it
+ * takes out (a->no, oi, ov), without the codes: for a caller that packs its
+ * own. Reads f, n and osplit only.
+ */
+float charsiu_act_d1(struct charsiu_act *a);
 /* the outlier split's threshold, and how often it fired (process totals) */
 float charsiu_act_split_t(void);
 void charsiu_act_split_stats(unsigned long *acts, unsigned long *asked,
@@ -408,8 +414,7 @@ void npu_outlier_prepare(struct npu_tensor *t, unsigned no, const int *oi);
 int npu_outlier_recomputable(const struct npu_tensor *t);
 /*
  * Whether an activation multiplied in the NPU's int8 format splits its
- * outliers out (charsiu_act's osplit). CHARSIU_NPU_ASPLIT=0/1; unset, on
- * except on an RK3576, whose int8 device does not add the float half back.
+ * outliers out (charsiu_act's osplit). CHARSIU_NPU_ASPLIT=0/1; unset, on.
  */
 int npu_osplit_on(void);
 /*
@@ -481,6 +486,8 @@ extern unsigned charsiu_pool_prewarm_m;
 /* int4 takes the float activation; int8 needs q1 realised first */
 int  charsiu_npu_needs_q1(const struct charsiu_npu *g);
 int  charsiu_npu_needs_q1_id(const struct charsiu_npu *g, int id);
+/* whether its int8 device adds a split activation's float half (osplit) */
+int  charsiu_npu_splits(const struct charsiu_npu *g);
 int  charsiu_npu_matvec(struct charsiu_npu *g, int id,
 			const struct charsiu_act *a, float *y);
 /*
@@ -546,6 +553,9 @@ int  charsiu_npu_matmul_same_defer(struct charsiu_npu *g, int id,
 				   const float *X, unsigned m, float *Y);
 int  charsiu_npu_flush(struct charsiu_npu *g);
 
+/* the next _same call's input is not what any earlier call packed: for a
+ * leading tensor the caller computes without the device */
+void charsiu_npu_new_input(struct charsiu_npu *g);
 int  charsiu_npu_matmul_same(struct charsiu_npu *g, int id, const float *X,
 			     unsigned m, float *Y);
 /*

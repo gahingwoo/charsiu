@@ -1678,14 +1678,11 @@ static float act_split(struct charsiu_act *a, const float *x, int n, float amax)
 	return j ? mag[j] : amax;
 }
 
-void charsiu_act_q1(struct charsiu_act *a)
+float charsiu_act_d1(struct charsiu_act *a)
 {
 	const float *x = a->f;
-	int n = a->n, done = 0;
-
-	if (a->q1_valid || !a->npu_ok)
-		return;
-	float amax = 0.0f, d, id;
+	int n = a->n;
+	float amax = 0.0f;
 
 #if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
 	amax = act_amax(x, n);
@@ -1702,7 +1699,18 @@ void charsiu_act_q1(struct charsiu_act *a)
 		__atomic_add_fetch(&as_acts, 1, __ATOMIC_RELAXED);
 		amax = act_split(a, x, n, amax);
 	}
-	d = amax / 127.0f;
+	return amax / 127.0f;
+}
+
+void charsiu_act_q1(struct charsiu_act *a)
+{
+	const float *x = a->f;
+	int n = a->n, done = 0;
+	float d, id;
+
+	if (a->q1_valid || !a->npu_ok)
+		return;
+	d = charsiu_act_d1(a);
 	id = d != 0.0f ? 1.0f / d : 0.0f;
 	a->d1 = d;
 #if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)

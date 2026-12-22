@@ -3508,10 +3508,14 @@ static void matvec_pair(struct llama_state *s, const float *x,
 				break;
 		}
 		/* int8 takes q1; int4 takes the float and never looks. Asked
-		 * of the group's first id: a group across the two widths is
-		 * refused, and the fallback below asks per tensor. */
-		if (i == n && charsiu_npu_needs_q1_id(s->pool.dev, ids[0]))
-			act_q1_timed(&s->act);
+		 * of every id: a group across the two widths runs as one
+		 * call a width (npudev.c alt_split). */
+		if (i == n)
+			for (unsigned j = 0; j < n; j++)
+				if (charsiu_npu_needs_q1_id(s->pool.dev, ids[j])) {
+					act_q1_timed(&s->act);
+					break;
+				}
 		if (i == n &&
 		    !charsiu_npu_matvec_group(s->pool.dev, ids, n, &s->act, y))
 			return;
@@ -6384,11 +6388,13 @@ struct llama_state *llama_state_new(const struct llama_model *m, int n_ctx)
 
 	/*
 	 * The int8 activation's outliers go to a float half (charsiu_act's
-	 * osplit) wherever that half is added back: the CPU reference and the
-	 * RK3588 backend. Never with the RK3576 device open, whose int8 paths
-	 * multiply q1 and nothing else.
+	 * osplit) wherever that half is added back: the CPU reference, the
+	 * RK3588 backend, and the RK3576's int8 device under a width mix. Not
+	 * with an RK3576 device opened for eight bits throughout, which
+	 * multiplies q1 and nothing else.
 	 */
-	s->act.osplit = npu_osplit_on() && !s->pool.dev;
+	s->act.osplit = npu_osplit_on() &&
+			(!s->pool.dev || charsiu_npu_splits(s->pool.dev));
 
 	if (!s->kcache || !s->vcache || !s->x || !s->xb || !s->xb2 || !s->hb ||
 	    !s->hb2 || !s->q || !s->k || !s->v || !s->att || !s->logits) {
@@ -12695,6 +12701,8 @@ static int matmul_rows_x(struct llama_state *s, const struct gguf_tensor *w,
 	int id = npu_id_for(s, w);   /* stages the tensor on first use */
 
 	bmm_calls++;
+	if (id < 0)     /* the _same calls after this one must repack */
+		charsiu_npu_new_input(s->pool.dev);
 	if (id >= 0) {
 		w0 = stage_on > 0 ? charsiu_npu_batch_wall(s->pool.dev, 0) : 0.0;
 		if (!(defer ? charsiu_npu_matmul_defer(s->pool.dev, id, X,

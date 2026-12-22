@@ -144,6 +144,8 @@ struct npu_entry {
 	unsigned out_stride;
 	unsigned first, count;     /* slots, n fastest */
 	unsigned n_slices, k_slices;
+	unsigned nw;               /* channels a slice of N holds, the last one
+				    * the rest: g->nmax, or less (split_nw) */
 	double weight_mb;
 	/*
 	 * THE ROWS THE CPU KEEPS, IF ANY.
@@ -453,6 +455,15 @@ struct charsiu_npu {
 	unsigned in_ks;            /* K slices g->in has room for */
 	float *bd1x;               /* exact8: each row's whole-K d1 */
 	unsigned bd1x_n;
+	unsigned bd1x_r0;          /* the row of that array this call's row 0
+				    * is: a row tile's first row, else 0 */
+	/* and each row's outlier channels, taken out of that scale and added
+	 * back in float (charsiu_act's osplit); as many rows as bd1x */
+	struct ex8_out {
+		unsigned no;
+		int oi[CHARSIU_ACT_OMAX];
+		float ov[CHARSIU_ACT_OMAX];
+	} *bout8;
 	/*
 	 * CHARSIU_NPU_W4_MIDRISE: the vendor's grid, w = (s + 0.5) * d, with no
 	 * code for zero. The hardware still computes sum(s * a), so the half
@@ -896,7 +907,8 @@ struct charsiu_npu {
 	/* charsiu_npu_matmul_group: calls taken, their members, calls that
 	 * returned -1 and left the members to the per-tensor path */
 	unsigned long bgroup_n, bgroup_members, bgroup_fell;
-	unsigned long bgroup_mixed;   /* refused: on the int8 device (r533) */
+	unsigned long bgroup_mixed;   /* refused by CHARSIU_NPU_GROUP_MIX */
+	unsigned long split_n, bsplit_n;   /* groups run as one per device */
 	double balloc_us;	/* the output BO allocation, inside prep */
 	unsigned balloc_n;
 	double bprewarm_us;	/* the same, done at staging by charsiu_npu_prewarm */
@@ -1946,6 +1958,28 @@ static inline float exact8_y(int32_t acc, float scale, float d1)
 	return (float)(v * d1);
 }
 
+/*
+ * THE FLOAT HALF OF A SPLIT ACTIVATION (charsiu_act's osplit). The int8 device
+ * was packed zeros for the row's outlier channels, so y still owes
+ * W[:, oi] * ov. npu_matvec adds it after its own dequantise, and so does
+ * every path here, which keeps the token loop, the batch and the CPU
+ * reference one arithmetic. SmolLM2-1.7B in eight bits does not talk without
+ * it: one channel at the first token is a hundred times the vector's RMS.
+ */
+static void ex8_outliers(const struct charsiu_npu *g, const struct npu_entry *e,
+			 const struct charsiu_act *a, float *y)
+{
+	if (!g->exact8 || !a->no)
+		return;
+	npu_outlier_prepare((struct npu_tensor *)e->t, (unsigned)a->no, a->oi);
+	npu_outlier_add(e->t, (unsigned)a->no, a->oi, a->ov, y, 0, e->t->n);
+}
+
+int charsiu_npu_splits(const struct charsiu_npu *g)
+{
+	return g && (g->exact8 || g->alt);
+}
+
 static int alt_ids(const struct charsiu_npu *g, const int *ids, unsigned n)
 {
 	unsigned i, k = 0;
@@ -1953,6 +1987,43 @@ static int alt_ids(const struct charsiu_npu *g, const int *ids, unsigned n)
 	for (i = 0; i < n; i++)
 		k += alt_id(g, ids[i]) ? 1u : 0u;
 	return k == 0 ? 0 : k == n ? 1 : -1;    /* -1: a group across both */
+}
+
+/*
+ * A GROUP ACROSS THE TWO WIDTHS, AS A GROUP PER DEVICE.
+ *
+ * A group used to be refused whole when its members sat on both devices (an
+ * eight bit attn_q beside four bit k and v), and the caller then paid one
+ * submit and one fence per tensor. The members of one device still share an
+ * input and still go as one call, so q | k v is two calls and not three. One
+ * against one (gate | up) has nothing to join and keeps the caller's per
+ * tensor calls, whose batched form also overlaps their reads.
+ *
+ * ONE DEVICE AFTER THE OTHER, never both in flight: each opens two files, so
+ * two jobs with the SAME CBUF window could land on the two cores together,
+ * which is the pair round 363 saw corrupt each other.
+ *
+ * Fills ord with the int4 members first, returns how many they are, or 0
+ * when there is nothing to join. CHARSIU_NPU_GROUP_SPLIT=0 is the control.
+ */
+static unsigned alt_split(const struct charsiu_npu *g, const int *ids,
+			  unsigned n, unsigned *ord)
+{
+	static int on = -1;
+	unsigned na = 0, w = 0;
+
+	if (on < 0)
+		on = charsiu_env_flag("CHARSIU_NPU_GROUP_SPLIT", 1);
+	if (!on || n < 3)
+		return 0;
+	for (unsigned i = 0; i < n; i++)
+		if (!alt_id(g, ids[i]))
+			ord[w++] = i;
+	na = w;
+	for (unsigned i = 0; i < n; i++)
+		if (alt_id(g, ids[i]))
+			ord[w++] = i;
+	return na;
 }
 
 struct charsiu_npu *charsiu_npu_open_mode(unsigned max_k, unsigned max_n,
@@ -2832,9 +2903,13 @@ void charsiu_npu_close(struct charsiu_npu *g)
 			" members, %lu fell back to one tensor a call\n",
 			g->bgroup_n, g->bgroup_members, g->bgroup_fell);
 	if (g->bgroup_mixed)
-		fprintf(stderr, "charsiu: %lu grouped batches ran as one tensor a "
-			"call on the int8 device "
-			"(CHARSIU_NPU_GROUP_MIX, r528/r533)\n", g->bgroup_mixed);
+		fprintf(stderr, "charsiu NPU: %lu grouped batches refused "
+			"(CHARSIU_NPU_GROUP_MIX)\n", g->bgroup_mixed);
+	if (g->split_n || g->bsplit_n)
+		fprintf(stderr, "charsiu NPU: %lu decode groups and %lu "
+			"batched ones held both widths and ran as one call a "
+			"width (CHARSIU_NPU_GROUP_SPLIT)\n", g->split_n,
+			g->bsplit_n);
 	/* THE POSITIVE TELL for the small-m bank, under the stage clock only:
 	 * zero swaps on a run that verified means every call shared one bank */
 	if (charsiu_env_flag("CHARSIU_STAGES", 0) && small_m())
@@ -2921,6 +2996,7 @@ void charsiu_npu_close(struct charsiu_npu *g)
 	free(g->tasks);
 	free(g->handles);
 	free(g->bd1x);
+	free(g->bout8);
 	free(g);
 }
 
@@ -3588,11 +3664,81 @@ static unsigned slice_k(const struct charsiu_npu *g,
 	return charsiu_slice_kw(k, ks, ki, eff_kmax(g, t), g->even_ks, g->kfit);
 }
 
-static unsigned slice_n(const struct charsiu_npu *g, unsigned n_npu, unsigned ni)
+/* output range ni of n_npu cut every nw channels (npu_entry.nw) */
+static unsigned slice_n(unsigned nw, unsigned n_npu, unsigned ni)
 {
-	unsigned n0 = ni * g->nmax;
+	unsigned n0 = ni * nw;
 
-	return (n_npu - n0) < g->nmax ? (n_npu - n0) : g->nmax;
+	return (n_npu - n0) < nw ? (n_npu - n0) : nw;
+}
+
+/*
+ * A TENSOR THAT IS A CALL OF ITS OWN SHOULD NOT SIT ON ONE CORE.
+ *
+ * The deal balances a call's slices over the two cores, and q against k + v,
+ * or gate against up, comes out even. A width mix breaks those groups up:
+ * attn_q alone in eight bits is ONE 2 MB slice, 286 us on one core with the
+ * other idle, and an eight bit ffn_down of K 3072 is three slices, two to one
+ * (TaishanPi 3M, Qwen3-0.6B). So a tensor with no partner of its own width,
+ * whose K slices cannot be shared out evenly, is cut in two along N as well.
+ *
+ * WHERE IT IS EXACT ONLY. The eight bit device sums its slices as integers, so
+ * their order cannot matter; at four bits the K slices are added in float in
+ * the order the cores hold them, which one or two slices cannot change and
+ * three can. So there: every tensor of the eight bit device, and a four bit
+ * one of at most two K slices, in a mixed model, that lost its group. A model
+ * with no mix is dealt as before.
+ *
+ * CHARSIU_NPU_NSPLIT=0 is the control.
+ */
+static int lone_width(const char *name)
+{
+	static const char *const grp[2][3] = {
+		{ ".attn_q.", ".attn_k.", ".attn_v." },
+		{ ".ffn_gate.", ".ffn_up.", NULL },
+	};
+	unsigned bits = npu_weight_bits(name);
+
+	for (unsigned a = 0; a < 2; a++)
+		for (unsigned i = 0; i < 3 && grp[a][i]; i++) {
+			const char *at = strstr(name, grp[a][i]);
+
+			if (!at)
+				continue;
+			for (unsigned j = 0; j < 3 && grp[a][j]; j++) {
+				char sib[96];
+
+				if (j == i)
+					continue;
+				snprintf(sib, sizeof(sib), "%.*s%s%s",
+					 (int)(at - name), name, grp[a][j],
+					 at + strlen(grp[a][i]));
+				if (npu_weight_bits(sib) == bits)
+					return 0;
+			}
+			return 1;
+		}
+	return 1;       /* attn_output, ffn_down: always a call each */
+}
+
+static unsigned split_nw(const struct charsiu_npu *g,
+			 const struct npu_tensor *t, unsigned n_npu, unsigned ks)
+{
+	double load[2] = { 0.0, 0.0 }, all;
+
+	if (g->ndev < 2 || n_npu > g->nmax || n_npu < 128 ||
+	    !charsiu_env_flag("CHARSIU_NPU_NSPLIT", 1))
+		return g->nmax;
+	if (!(g->exact8 || (g->alt && w4_for(g, t) && ks <= 2)))
+		return g->nmax;
+	if (!lone_width(t->name))
+		return g->nmax;
+	for (unsigned ki = 0; ki < ks; ki++)
+		load[load[0] <= load[1] ? 0 : 1] += slice_k(g, t, t->k, ks, ki);
+	all = load[0] + load[1];
+	if (2.0 * (load[0] > load[1] ? load[0] : load[1]) <= 1.15 * all)
+		return g->nmax;
+	return (n_npu / 2 + 31) & ~31u;    /* the read order's group of 32 */
 }
 
 /*
@@ -3650,13 +3796,14 @@ static unsigned slice_n(const struct charsiu_npu *g, unsigned n_npu, unsigned ni
  * and called it a matmul before. That is an open attribution, not an
  * explanation, and the knob is what a round would use to close it.
  */
-static unsigned out_fit_stride(const struct charsiu_npu *g, unsigned n_npu)
+static unsigned out_fit_stride(const struct charsiu_npu *g, unsigned n_npu,
+			       unsigned nw)
 {
 	unsigned w;
 
 	if (!charsiu_env_flag("CHARSIU_NPU_OUT_FIT", 1))
 		return g->out_stride;
-	w = n_npu < g->nmax ? n_npu : g->nmax;
+	w = n_npu < nw ? n_npu : nw;
 	/* the slots of one entry index by a single stride, so it is the widest
 	 * slice's width; slice_n only ever returns less for the last one */
 	return w * 4u;
@@ -4336,7 +4483,7 @@ int charsiu_npu_add(struct charsiu_npu *g, const struct npu_tensor *t)
 {
 	double t_add = now_us();
 	struct npu_entry *e;
-	unsigned e_n_npu;
+	unsigned e_n_npu, nw;
 
 	/* start the clock on the FIRST tensor, not the first heartbeat, or
 	 * the first sixteen are free and round 353's log said "0 ms". */
@@ -4521,7 +4668,6 @@ int charsiu_npu_add(struct charsiu_npu *g, const struct npu_tensor *t)
 			e_n_npu = keep;
 	}
 
-	ns = (unsigned)((e_n_npu + g->nmax - 1) / g->nmax);
 	ks = (unsigned)((t->k + eff_kmax(g, t) - 1) / eff_kmax(g, t));
 	/* the last slice absorbs the remainder rather than being it */
 	if (g->kfit) {
@@ -4531,6 +4677,10 @@ int charsiu_npu_add(struct charsiu_npu *g, const struct npu_tensor *t)
 			g->kfit_hits++;
 		}
 	}
+	nw = split_nw(g, t, e_n_npu, ks);
+	ns = (e_n_npu + nw - 1) / nw;
+	if (ns * ks > g->max_slices)       /* no room to split: whole again */
+		ns = 1 + (e_n_npu - 1) / (nw = g->nmax);
 	if (ns * ks > g->max_slices || first + ns * ks > g->slot_cap) {
 		whine(g, "no slice slots left", (unsigned)t->k, (unsigned)t->n);
 		return -1;
@@ -4583,7 +4733,7 @@ int charsiu_npu_add(struct charsiu_npu *g, const struct npu_tensor *t)
 
 			for (unsigned ni = 0; ni < ns; ni++)
 				nslot[deal_pick(g, probe, w4_for(g, t), ki, ni, ns, kw,
-						slice_n(g, e_n_npu, ni))]++;
+						slice_n(nw, e_n_npu, ni))]++;
 		}
 	}
 
@@ -4616,7 +4766,7 @@ int charsiu_npu_add(struct charsiu_npu *g, const struct npu_tensor *t)
 	 * also SMALLER wherever the deal is uneven, which is the same cache
 	 * maintenance argument running the other way.
 	 */
-	e->out_stride = out_fit_stride(g, e_n_npu);
+	e->out_stride = out_fit_stride(g, e_n_npu, nw);
 	for (unsigned d = 0; d < g->ndev; d++) {
 		size_t slots = (size_t)nslot[d] + 1;
 
@@ -4648,8 +4798,8 @@ int charsiu_npu_add(struct charsiu_npu *g, const struct npu_tensor *t)
 		unsigned k = slice_k(g, t, t->k, ks, ki);
 
 		for (unsigned ni = 0; ni < ns; ni++, si++) {
-			unsigned n0 = ni * g->nmax;
-			unsigned n = slice_n(g, e_n_npu, ni);
+			unsigned n0 = ni * nw;
+			unsigned n = slice_n(nw, e_n_npu, ni);
 			unsigned d = deal_pick(g, g->deal_load, w4_for(g, t),
 					       ki, ni, ns,
 					       k, n);
@@ -4669,6 +4819,7 @@ int charsiu_npu_add(struct charsiu_npu *g, const struct npu_tensor *t)
 	e->first = first;
 	e->count = ns * ks;
 	e->n_slices = ns;
+	e->nw = nw;
 	e->k_slices = ks;
 	e->n_npu = e_n_npu;
 	/*
@@ -5943,8 +6094,7 @@ int charsiu_npu_matvec(struct charsiu_npu *g, int id,
 			const struct npu_slot *s_ = &g->slot[e->first + i];
 
 			if (sent & (1u << s_->di))
-				g->outneed_b += (uint64_t)slice_n(g, e->n_npu,
-						 s_->n0 / g->nmax) * 4u;
+				g->outneed_b += (uint64_t)s_->job.mm.n * 4u;
 		}
 		}
 		g->fence_us += now_us() - t1;
@@ -6134,6 +6284,7 @@ gathered:
 			for (i = 0; i < (unsigned)e->t->n; i++)
 				y[i] = exact8_y(g->acc[i], e->t->scale[i],
 						a->d1);
+			ex8_outliers(g, e, a, y);
 		} else
 		for (i = 0; i < (unsigned)e->t->n; i++)
 			y[i] = w4_for(g, e->t)
@@ -7970,6 +8121,7 @@ struct qpack_job {
 struct exact8_job {
 	const float *X;
 	float *d1;
+	struct ex8_out *out;       /* NULL with the outlier split off */
 	unsigned k;
 };
 
@@ -7981,6 +8133,19 @@ static void exact8_rows_w(void *ctx, uint64_t r0, uint64_t nr)
 		const float *x = j->X + (size_t)r * j->k;
 		float amax = 0.0f;
 
+		if (j->out) {
+			struct charsiu_act a;
+
+			memset(&a, 0, sizeof(a));
+			a.f = x;
+			a.n = (int)j->k;
+			a.osplit = 1;
+			j->d1[r] = charsiu_act_d1(&a);
+			j->out[r].no = (unsigned)a.no;
+			memcpy(j->out[r].oi, a.oi, sizeof(a.oi));
+			memcpy(j->out[r].ov, a.ov, sizeof(a.ov));
+			continue;
+		}
 		for (unsigned i = 0; i < j->k; i++) {
 			float av = x[i] < 0.0f ? -x[i] : x[i];
 
@@ -7998,14 +8163,20 @@ static int exact8_rows(struct charsiu_npu *g, const float *X, unsigned m,
 
 	if (g->bd1x_n < m) {
 		float *t = realloc(g->bd1x, (size_t)m * sizeof(*t));
+		struct ex8_out *o;
 
 		if (!t)
 			return -1;
 		g->bd1x = t;
+		o = realloc(g->bout8, (size_t)m * sizeof(*o));
+		if (!o)
+			return -1;
+		g->bout8 = o;
 		g->bd1x_n = m;
 	}
 	j.X = X;
 	j.d1 = g->bd1x;
+	j.out = npu_osplit_on() ? g->bout8 : NULL;
 	j.k = k;
 	if (g->packpool && (size_t)m * k >= 65536)
 		charsiu_parallel_for(exact8_rows_w, &j, m);
@@ -8736,13 +8907,13 @@ static int batch_read_device(struct charsiu_npu *g,
 				c.ns = cnt;
 				c.sn = c.s0->job.mm.n;
 				c.grp = tensor_grouped(g, e->t);
-				c.firstw = !g->bseen[c.s0->n0 / g->nmax];
+				c.firstw = !g->bseen[c.s0->n0 / e->nw];
 				g->bread_passes += cnt;
 				if (!((g->bseen_dev >> (d * 16))
-				      & (1u << (c.s0->n0 / g->nmax))))
+				      & (1u << (c.s0->n0 / e->nw))))
 					g->bread_ranges++;
 				g->bseen_dev |= (uint64_t)1
-					<< (d * 16 + c.s0->n0 / g->nmax);
+					<< (d * 16 + c.s0->n0 / e->nw);
 				if (g->poolread == 1 ||
 				    (g->poolread == 2 &&
 				     (size_t)m * c.sn >= poolread_min(g)))
@@ -8750,7 +8921,7 @@ static int batch_read_device(struct charsiu_npu *g,
 							     &c, m);
 				else
 					read_fused_rows(&c, 0, m);
-				g->bseen[c.s0->n0 / g->nmax] += cnt;
+				g->bseen[c.s0->n0 / e->nw] += cnt;
 				g->bfused_groups++;
 				g->bfused_slices += cnt;
 				fused_ni |= 1u << ni;
@@ -8788,7 +8959,7 @@ static int batch_read_device(struct charsiu_npu *g,
 			 * 3616.
 			 */
 			{
-				unsigned ni = s->n0 / g->nmax;
+				unsigned ni = s->n0 / e->nw;
 				struct read_rows rr = {
 					g, e, s, fo, io, Y, m, sn, ki,
 					grp, !g->bseen[ni],
@@ -8851,7 +9022,7 @@ static int batch_read_device(struct charsiu_npu *g,
 			 * make row 0 assign and rows 1.. accumulate onto
 			 * whatever was in the caller's buffer. A COUNT,
 			 * so the last slice can be told from the rest. */
-			g->bseen[s->n0 / g->nmax]++;
+			g->bseen[s->n0 / e->nw]++;
 			ntd[s->di]++;
 		}
 	}
@@ -8889,6 +9060,8 @@ struct exact8_tail_job {
 	float *Y;
 	const float *scale, *d1;
 	unsigned n;
+	const struct npu_tensor *t;
+	const struct ex8_out *out;  /* NULL when no row has an outlier */
 };
 
 static void exact8_tail_rows(void *ctx, uint64_t r0, uint64_t nr)
@@ -8905,6 +9078,9 @@ static void exact8_tail_rows(void *ctx, uint64_t r0, uint64_t nr)
 			memcpy(&v, y + i, sizeof(v));
 			y[i] = exact8_y(v, j->scale[i], d1);
 		}
+		if (j->out && j->out[r].no)
+			npu_outlier_add(j->t, j->out[r].no, j->out[r].oi,
+					j->out[r].ov, y, 0, j->n);
 	}
 }
 
@@ -8913,9 +9089,21 @@ static void tail_scale_apply(struct charsiu_npu *g,
 			     int fused)
 {
 	if (g->exact8) {
-		struct exact8_tail_job tj = { Y, e->t->scale, g->bd1x,
-					      (unsigned)e->t->n };
+		struct exact8_tail_job tj = { Y, e->t->scale,
+					      g->bd1x + g->bd1x_r0,
+					      (unsigned)e->t->n, e->t, NULL };
 		double ts = now_us();
+
+		/* the columns copied out here, not on the pool: it writes t */
+		for (unsigned r = 0; npu_osplit_on() && r < m; r++) {
+			const struct ex8_out *o = g->bout8 + g->bd1x_r0 + r;
+
+			if (!o->no)
+				continue;
+			npu_outlier_prepare((struct npu_tensor *)e->t, o->no,
+					    o->oi);
+			tj.out = g->bout8 + g->bd1x_r0;
+		}
 
 		if (g->poolread == 1 ||
 		    (g->poolread == 2 &&
@@ -9225,15 +9413,28 @@ static void batch_pack_slice(struct charsiu_npu *g, const struct npu_entry *e,
 		if (g->exact8) {
 			/* d1 is the row's, from exact8_rows; the read back
 			 * does not take it from bd1 at all */
-			struct qpack_job qj = { g->bscr, g->bq, g->bd1x, sk };
+			struct qpack_job qj = { g->bscr, g->bq,
+						g->bd1x + g->bd1x_r0, sk };
 
-			memcpy(g->bd1 + (size_t)ki * m, g->bd1x,
+			memcpy(g->bd1 + (size_t)ki * m, g->bd1x + g->bd1x_r0,
 			       (size_t)m * sizeof(*g->bd1));
 			if (g->packpool == 1 ||
 			    (g->packpool == 2 && m > 1))
 				charsiu_parallel_for(exact8_qpack_w, &qj, m);
 			else
 				exact8_qpack_w(&qj, 0, m);
+			/* an outlier is the float half's: a zero here */
+			for (unsigned r = 0; npu_osplit_on() && r < m; r++) {
+				const struct ex8_out *o =
+					g->bout8 + g->bd1x_r0 + r;
+
+				for (unsigned j = 0; j < o->no; j++)
+					if ((unsigned)o->oi[j] >= s->k0 &&
+					    (unsigned)o->oi[j] < s->k0 + sk)
+						g->bq[(size_t)r * sk
+						      + (unsigned)o->oi[j]
+						      - s->k0] = 128;
+			}
 		} else if (qpack_plain()) {
 			for (unsigned r = 0; r < m; r++) {
 				float mx = 0.0f, d1, id1;
@@ -9378,6 +9579,19 @@ static int batch_refused(struct charsiu_npu *g, int id, unsigned m)
 	 * on this board -- so it is an experiment with a switch, not a default.
 	 * llama_batch_probe checks every row before it times anything.
 	 */
+	/*
+	 * THE INT8 DEVICE OF A WIDTH MIX HAS THE SAME SURFACE, IN PAIRS OF
+	 * ROWS, and was never asked: a last chunk of 33 rows read ppl 42.23 on
+	 * Qwen3-0.6B's default mix against 31.12 at 32. Only the width law is
+	 * shared; the rest of w4_batch_why_not is the four bit format's own.
+	 * An eight bit device opened on its own is left as it was, unmeasured.
+	 */
+	if (g->exact8 && !charsiu_acc_width_ok(m) &&
+	    !charsiu_env_flag("CHARSIU_NPU_W4_ANYM", 0)) {
+		whine(g, "an odd batch width, which the int8 device's surface "
+			 "of row pairs cannot hold", (unsigned)e->t->k, m);
+		return -1;
+	}
 	if (w4_for(g, e->t)) {
 		const char *why = w4_batch_why_not(m);
 
@@ -9637,18 +9851,18 @@ static int npu_matmul_inner(struct charsiu_npu *g, int id, const float *X,
 	if (g->exact8) {
 		defer = 0;
 		g->reuse_ask = 0;
-		if (exact8_rows(g, X, m, (unsigned)e->t->k))
-			return -1;
 	}
 	/* ROW TILES, when asked and when this call can take them; 1 is a
 	 * decline with nothing done. A deferred read keeps the untiled call:
 	 * the deferral machinery is one tensor's one buffer. */
-	if (!defer && !g->exact8) {
+	if (!defer) {
 		int tr = npu_mtile_try(g, &id, 1, X, m, &Y);
 
 		if (tr <= 0)
 			return tr;
 	}
+	if (g->exact8 && exact8_rows(g, X, m, (unsigned)e->t->k))
+		return -1;
 	/*
 	 * AN int8 TENSOR MAY NOT DEFER ITS GATHER, and this cost two
 	 * board rounds to find.
@@ -10220,15 +10434,43 @@ static int npu_matmul_inner(struct charsiu_npu *g, int id, const float *X,
 	return 0;
 }
 
+/*
+ * A LEADER THAT THIS DEVICE NEVER SEES IS STILL A LEADER (reusekey.h). The
+ * caller's next "same input as the call before" is about ITS last call, and
+ * under a width mix that one may have gone to the int8 device, or to the CPU.
+ * The keys here then still described an older X at the same address. It takes
+ * a leader whose buffer and K are also those of this device's LAST call: with
+ * attn_q in eight bits that is layer 0 after an all-rows output head (both
+ * read s->bxb), so gemma-3-1b multiplied layer 0's k and v by the previous
+ * chunk's final hidden states, ppl 2.9e8. gate after attn_output, and q after
+ * ffn_down, met another buffer and repacked. So a leader drops the keys
+ * wherever it runs: every leading entry below, and llama.c for a tensor that
+ * has no id at all.
+ */
+void charsiu_npu_new_input(struct charsiu_npu *g)
+{
+	if (g)
+		reuse_keys_drop(g->bin_key, 2);
+}
+
+/* a batched call on the int8 device, which neither defers nor reuses; the
+ * main device's deferred gather goes out first */
+static int alt_matmul(struct charsiu_npu *g, int id, const float *X,
+		      unsigned m, float *Y)
+{
+	return npu_flush_pending(g) ? -1
+	     : charsiu_npu_matmul(g->alt, id - NPU_ALT_ID, X, m, Y);
+}
+
 int charsiu_npu_matmul(struct charsiu_npu *g, int id, const float *X,
 		       unsigned m, float *Y)
 {
 	double t0 = now_us();
 	int rc;
 
+	charsiu_npu_new_input(g);
 	if (alt_id(g, id))
-		return npu_flush_pending(g) ? -1
-		     : charsiu_npu_matmul(g->alt, id - NPU_ALT_ID, X, m, Y);
+		return alt_matmul(g, id, X, m, Y);
 	g->reuse_ask = 0;
 	rc = npu_matmul_inner(g, id, X, m, Y, 0);
 	g->bwall_us += now_us() - t0;
@@ -10390,8 +10632,9 @@ int charsiu_npu_matmul_defer(struct charsiu_npu *g, int id, const float *X,
 	int rc;
 
 	/* exact8 neither defers nor reuses: the plain call */
+	charsiu_npu_new_input(g);
 	if (alt_id(g, id))
-		return charsiu_npu_matmul(g, id, X, m, Y);
+		return alt_matmul(g, id, X, m, Y);
 	g->reuse_ask = 0;
 	rc = npu_matmul_inner(g, id, X, m, Y, defer_read_on());
 	g->bwall_us += now_us() - t0;
@@ -10404,9 +10647,10 @@ int charsiu_npu_matmul_same_defer(struct charsiu_npu *g, int id,
 	double t0 = now_us();
 	int rc;
 
-	/* exact8 neither defers nor reuses: the plain call */
+	/* exact8 neither defers nor reuses: the plain call. NOT a leader:
+	 * what the main device holds is still this X */
 	if (alt_id(g, id))
-		return charsiu_npu_matmul(g, id, X, m, Y);
+		return alt_matmul(g, id, X, m, Y);
 	g->reuse_ask = reuse_enabled();
 	rc = npu_matmul_inner(g, id, X, m, Y, defer_read_on());
 	g->bwall_us += now_us() - t0;
@@ -10427,9 +10671,10 @@ int charsiu_npu_matmul_same(struct charsiu_npu *g, int id, const float *X,
 	double t0 = now_us();
 	int rc;
 
-	/* exact8 neither defers nor reuses: the plain call */
+	/* exact8 neither defers nor reuses: the plain call. NOT a leader:
+	 * what the main device holds is still this X */
 	if (alt_id(g, id))
-		return charsiu_npu_matmul(g, id, X, m, Y);
+		return alt_matmul(g, id, X, m, Y);
 	g->reuse_ask = reuse_enabled();
 	rc = npu_matmul_inner(g, id, X, m, Y, 0);
 	g->reuse_ask = 0;
@@ -10652,6 +10897,7 @@ static int mtile_issue(struct mtile_call *c, struct mtile_blk *B)
 	unsigned i, j;
 
 	mtile_bank_in(c, B->bank);
+	g->bd1x_r0 = B->r0;
 	for (i = 0; i < c->n; i++) {
 		unsigned mo = c->nsl[i][0] > c->nsl[i][1] ? c->nsl[i][0]
 							  : c->nsl[i][1];
@@ -10787,13 +11033,14 @@ static int mtile_issue(struct mtile_call *c, struct mtile_blk *B)
 
 /* fence and read one block, device by device in ascending order, then its
  * scale; the bank goes back in first because an int8 read takes its row
- * scales out of the bank's d1 */
+ * scales out of the bank's d1 (exact8's come from bd1x, at the block's row) */
 static int mtile_complete(struct mtile_call *c, struct mtile_blk *B)
 {
 	struct charsiu_npu *g = c->g;
 	unsigned i;
 
 	mtile_bank_in(c, B->bank);
+	g->bd1x_r0 = B->r0;
 	for (unsigned d = 0; d < g->ndev; d++)
 		for (i = 0; i < c->n; i++) {
 			struct npu_outbuf *ob = &g->obuf[B->obi[i]];
@@ -10883,6 +11130,17 @@ static int npu_mtile_try(struct charsiu_npu *g, const int *ids, unsigned n,
 	/* from here nothing declines */
 	if (npu_flush_pending(g))
 		return -1;
+	/*
+	 * THE EIGHT BIT DEVICE'S ROW SCALES, for every row of the call, and
+	 * then each block reads its own (g->bd1x_r0). The tiles shipped
+	 * without this: a group tiled before exact8_rows had run, so it packed
+	 * and dequantised with the scales the PREVIOUS untiled call had left,
+	 * and blocks past the first with rows 0.. of those -- ppl 1766.78 for
+	 * 36.44 on Qwen3-0.6B (r528). It looked like "past one chunk" because
+	 * a tile needs an even width of 76 rows: r514's one chunk was 255.
+	 */
+	if (g->exact8 && exact8_rows(g, X, m, (unsigned)es[0]->t->k))
+		return -1;
 	/* the large bank live, so neither swap below crosses the small one */
 	if (bank_select(g, m))
 		return -1;
@@ -10944,6 +11202,7 @@ static int npu_mtile_try(struct charsiu_npu *g, const int *ids, unsigned n,
 	g->btile_blocks += T;
 	rc = 0;
 out:
+	g->bd1x_r0 = 0;
 	mtile_bank_out(&c);
 	for (unsigned b = 0; b < T; b++) {
 		for (i = 0; i < blk[b].claimed; i++) {
@@ -11354,29 +11613,17 @@ out:
 }
 
 /*
- * NOT A GROUP ON THE INT8 DEVICE (r528, r533).
+ * THE INT8 DEVICE'S GROUP (r528, r533), refused for a while and now fixed.
  *
  * TaishanPi 3M, Qwen3-0.6B Q8_0 with its default int8 mix (0-6:ffn_down,
- * 14-27:attn on the int8 device g->alt): with the group call, a prompt
- * past one chunk came out wrong -- charsiu_ppl --batch over 320 tokens in
- * chunks of 160 read ppl 1766.78 (fnv64 d8ec692263cc8f6d) against 36.44
- * (213fcf0dc5e4418c) with CHARSIU_NPU_BATCH_GROUP=0, and the greedy text of a
- * 520-token prompt differed. Qwen3-1.7B and SmolLM2, which have no int8
- * device, were identical either way. One chunk (r514's 255 tokens, short
- * chats) never reached it.
+ * 14-27:attn on the int8 device g->alt): charsiu_ppl --batch over 320 tokens
+ * in chunks of 160 read ppl 1766.78 against 36.44 with
+ * CHARSIU_NPU_BATCH_GROUP=0. The cause was the row tiles, which ran before
+ * exact8_rows: see npu_mtile_try. tests/exact8_tiles.c holds it.
  *
- * r533 localised it to the int8 device's OWN group: refusing only the
- * groups whose members are on g->alt (the int4 device keeps its groups)
- * equals BATCH_GROUP=0 on every check -- ppl 36.4403 at 320 tokens, 38.9231
- * (f38dcd5f17f84adb) at 1000, greedy texts at ~520 and ~1500 tokens --
- * and is the fastest correct arm: 0.6B p520 2431-2489 ms against 2658-2675
- * refusing every group on a mixed model, p1500 8178-8181 against
- * 8816-8923. The cause inside that group call is not found yet; those q,
- * k and v run as the per tensor calls the int8 device has always made.
- *
- * CHARSIU_NPU_GROUP_MIX: "alt" (the default) as above; "off" refuses every
- * group on a model with an int8 device (r533's def, correct, slower); "on"
- * is the old behaviour, wrong, for reproducing it (r533: 1766.78 / 1312.80).
+ * CHARSIU_NPU_GROUP_MIX: "on" (the default) groups on either device; "alt"
+ * refuses the int8 device's groups, "off" every group on a model with an
+ * int8 device. Both remain as the controls.
  */
 static int group_mix(void)
 {
@@ -11386,7 +11633,7 @@ static int group_mix(void)
 		const char *e = getenv("CHARSIU_NPU_GROUP_MIX");
 
 		v = e && !strcmp(e, "off") ? 0
-		  : e && !strcmp(e, "on") ? 2 : 1;
+		  : e && !strcmp(e, "alt") ? 1 : 2;
 	}
 	return v;
 }
@@ -11396,21 +11643,42 @@ int charsiu_npu_matmul_group(struct charsiu_npu *g, const int *ids,
 			     float *const *Ys)
 {
 	double t0 = now_us();
-	int rc;
+	int rc, where;
 
 	if (!g)
 		return -1;
-	if (g->alt && (group_mix() == 0 ||
-		       (group_mix() == 1 && alt_ids(g, ids, n)))) {
+	where = alt_ids(g, ids, n);
+	if (g->alt && (group_mix() == 0 || (group_mix() == 1 && where))) {
 		g->bgroup_mixed++;
 		return -1;
 	}
-	if (alt_ids(g, ids, n)) {
+	if (where) {
 		int aids[NPU_GROUP_MAX];
 
-		if (alt_ids(g, ids, n) < 0 || n > NPU_GROUP_MAX ||
-		    npu_flush_pending(g))
+		if (n > NPU_GROUP_MAX || npu_flush_pending(g))
 			return -1;
+		charsiu_npu_new_input(g);
+		if (where < 0) {
+			unsigned ord[NPU_GROUP_MAX];
+			unsigned na = alt_split(g, ids, n, ord);
+
+			if (!na)
+				return -1;
+			for (unsigned at = 0; at < n; at = at ? n : na) {
+				unsigned c = at ? n - na : na;
+				float *py[NPU_GROUP_MAX];
+
+				for (unsigned i = 0; i < c; i++) {
+					aids[i] = ids[ord[at + i]];
+					py[i] = Ys[ord[at + i]];
+				}
+				if (c == 1 ? charsiu_npu_matmul(g, aids[0], X, m, py[0])
+					   : charsiu_npu_matmul_group(g, aids, c, X, m, py))
+					return -1;
+			}
+			g->bsplit_n++;
+			return 0;
+		}
 		for (unsigned i = 0; i < n; i++)
 			aids[i] = ids[i] - NPU_ALT_ID;
 		return charsiu_npu_matmul_group(g->alt, aids, n, X, m, Ys);
@@ -11600,8 +11868,28 @@ int charsiu_npu_matvec_group(struct charsiu_npu *g, const int *ids, unsigned n,
 	if (alt_ids(g, ids, n)) {
 		int aids[8];
 
-		if (alt_ids(g, ids, n) < 0 || n > 8)
+		if (n > 8)
 			return -1;
+		if (alt_ids(g, ids, n) < 0) {
+			unsigned ord[8], na = alt_split(g, ids, n, ord);
+
+			if (!na)
+				return -1;
+			for (unsigned at = 0; at < n; at = at ? n : na) {
+				unsigned c = at ? n - na : na;
+				float *py[8];
+
+				for (i = 0; i < c; i++) {
+					aids[i] = ids[ord[at + i]];
+					py[i] = ys[ord[at + i]];
+				}
+				if (c == 1 ? charsiu_npu_matvec(g, aids[0], a, py[0])
+					   : charsiu_npu_matvec_group(g, aids, c, a, py))
+					return -1;
+			}
+			g->split_n++;
+			return 0;
+		}
 		for (i = 0; i < n; i++)
 			aids[i] = ids[i] - NPU_ALT_ID;
 		return charsiu_npu_matvec_group(g->alt, aids, n, a, ys);
@@ -12062,12 +12350,13 @@ int charsiu_npu_matvec_group(struct charsiu_npu *g, const int *ids, unsigned n,
 			 * the control a wrong answer, which is worse than
 			 * having no control.
 			 */
-			if (g->exact8)
+			if (g->exact8) {
 				for (unsigned q = 0; q < (unsigned)e->t->n; q++)
 					ys[i][q] = exact8_y(g->acc[q],
 							    e->t->scale[q],
 							    a->d1);
-			else
+				ex8_outliers(g, e, a, ys[i]);
+			} else
 			for (unsigned q = 0; q < (unsigned)e->t->n; q++)
 				ys[i][q] = w4_for(g, e->t)
 					 ? (grp ? g->accf[q]

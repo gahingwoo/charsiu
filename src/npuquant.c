@@ -2828,8 +2828,10 @@ void npu_tensor_release_q(struct npu_tensor *t)
 		return;
 	/* the outlier split's float half reads the codes: keep them where
 	 * they cannot be recomputed from the gguf (llama.c turns the split off
-	 * for an int4 plan before it gets here) */
-	if (npu_osplit_on() && !npu_outlier_recomputable(t))
+	 * for an int4 plan before it gets here). The RK3576's four bit
+	 * device takes the activation in fp16 and has no float half */
+	if (npu_osplit_on() && !npu_outlier_recomputable(t) &&
+	    charsiu_soc(NULL, 0) != CHARSIU_SOC_RK3576)
 		return;
 	if (t->q_mapped) {
 		/* page cache, not ours: nothing to count or free */
@@ -3130,7 +3132,7 @@ int npu_osplit_on(void)
 		if (e && *e)
 			v = *e != '0';
 		else
-			v = charsiu_soc(NULL, 0) != CHARSIU_SOC_RK3576;
+			v = 1;
 		/* the output step's statistics would see the half-sum */
 		if (npu_out8_mode() > 0)
 			v = 0;
