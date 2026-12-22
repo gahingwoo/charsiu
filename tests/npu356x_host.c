@@ -72,6 +72,25 @@ static struct gguf_tensor q8(unsigned k, unsigned n)
 	return t;
 }
 
+static struct gguf_tensor q4(unsigned k, unsigned n)
+{
+	struct gguf_tensor t = { .n_dims = 2, .ne = { k, n, 1, 1 }, .type = GGML_Q4_0 };
+	size_t blocks = (size_t)k / 32 * n;
+	uint8_t *d = malloc(blocks * 18);
+
+	for (size_t b = 0; b < blocks; b++) {
+		/* about 1e-2, and ggml's scale may be negative */
+		uint16_t s = (uint16_t)(0x2000 + rnd() % 0x400 + (rnd() & 1) * 0x8000);
+
+		memcpy(d + b * 18, &s, 2);
+		for (unsigned i = 0; i < 16; i++)
+			d[b * 18 + 2 + i] = (uint8_t)rnd();
+	}
+	t.data = d;
+	t.nbytes = blocks * 18;
+	return t;
+}
+
 static const char *const names[] = { "CHARSIU_NPU356X_PIPE", "CHARSIU_NPU356X_MTILE",
 	"CHARSIU_NPU356X_NTILE", "CHARSIU_NPU356X_WREUSE", "CHARSIU_NPU356X_CACHE",
 	"CHARSIU_NPU356X_CACHE_MB", "CHARSIU_NPU356X_CHUNK_KB" };
@@ -144,7 +163,11 @@ int main(void)
 			continue;
 		struct gguf_tensor w[2] = { q8(k, sh[q].n), q8(k, sh[q].n2) };
 
-		if (q % 2) {                     /* the second matrix as F16 */
+		if (q == 0 || q == 2 || q == 4) { /* the second one Q4_0 */
+			free((void *)w[1].data);
+			w[1] = q4(k, sh[q].n2);
+		}
+		if (q % 2) {                     /* or F16 */
 			struct gguf_tensor f = as_f16(&w[1]);
 
 			free((void *)w[1].data);
