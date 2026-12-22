@@ -57,3 +57,25 @@ given back when a filling context needs the room (cpukern_room).
 THE BOARD HAS NO FAN. Arms run back to back took it to 92 C, and it reset
 (the critical trip is 95 C). tools/cpu_kit.sh cools before every arm and stops
 at 78 C.
+
+### The prompt on the A55s
+
+The prompt kernel multiplies four activations at once. Written in C it ran at
+4.40 GB/s (q4_0) and 8.56 GB/s (q8_0) of weights times activations on one A55,
+llama.cpp's hand-written gemm at 6.23 and 9.32. By hand, every vector loaded
+as two 64-bit halves beside other work and joined with INS (XNNPACK's
+Cortex-A55 kernels do this), it runs at 6.08 and 12.63, llama.cpp's at 6.23
+and 9.30 beside it. Interleaving the four activations beforehand, to load them
+with one LD1, lost 7-24% on both and was dropped.
+
+Qwen3-0.6B, a 127-token prompt on the CPU, 4 threads, 57 C starts, three
+turned repeats, medians; charsiu's includes repacking the weights (0.49 s and
+0.94 s), llama.cpp's does it at load:
+
+| | Q4_0 tok/s | Q8_0 tok/s |
+|---|---:|---:|
+| in C | 36.1 | 27.4 |
+| by hand | 42.8 | 32.0 |
+| llama.cpp | 49.1 | 36.3 |
+
+Mean clocks: by hand 1590-1614 MHz, in C 1645-1745, llama.cpp 1645-1682.
