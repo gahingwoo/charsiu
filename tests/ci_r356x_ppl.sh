@@ -32,14 +32,14 @@ score() {  # arm, model, text, arguments: the ppl line's number, and nll
 }
 curl -sSL --retry 3 -o /tmp/pg.txt https://www.gutenberg.org/cache/epub/2009/pg2009.txt
 for i in 1 2 3 4; do tail -c +$((i * 200000)) /tmp/pg.txt | head -c 4000 | tail -n +2 > /tmp/pick$i.txt; done
-for m in $Q3 $L1 $S3; do
+for m in ${MODELS:-$Q3 $L1 $S3}; do
 	f=/tmp/$(basename $m); curl -sSL --retry 3 -o "$f" "$m"
 	echo "== $(basename $m) $(sha256sum "$f" | cut -c1-16)"
-	for a in cpu fp16 i8 i8top1 i8top2 i8top4 i8top8; do
+	for a in ${PICK-cpu fp16 i8top2 i8top4}; do
 		L=""; for i in 1 2 3 4; do score $a "$f" /tmp/pick$i.txt --batch -n 512; L="$L $V"; done
 		echo "pick $a $(echo "$L" | awk '{for(i=1;i<=NF;i++)s+=log($i); printf "geomean ppl %.4f of%s", exp(s/NF), $0}')"
 	done
-	for t in long long2; do for a in ${EVAL:-cpu fp16 i8 i8top4}; do
+	for t in long long2; do for a in ${EVAL:-i8top4}; do
 		score $a "$f" tests/corpus/$t.txt --batch -n 512; b="$V ($G)"
 		score $a "$f" tests/corpus/$t.txt --prefix 257 -n 512
 		echo "eval $t $a: all rows $b, prompt then CPU decode $V"
