@@ -23,6 +23,9 @@
 #                whole kit; COOL defaults to 52000 on the RK356x (and N to 40),
 #                to 68000 on the others.
 #   SHORT=1      leaves out the 127-token prompt
+#   DEEP=1       leaves out the runs from an empty context
+#   ARMS="new dot old"  which arms, in which order (ROT=1 starts one later);
+#                a board that needs minutes to cool takes a repeat a job
 #   N=128        tokens to decode               COOL=52000 waits before every arm
 #                until the board is under that many millidegrees, so that a
 #                board that throttles (the RK3566 does from 70 C) compares the
@@ -107,7 +110,7 @@ arm() { # name model
 		[ -x ./charsiu_run.$1 ] || return
 		E="CHARSIU_NPU=0 ${XENV:-}"
 		[ -n "${SHORT:-}" ] || ch "charsiu-$1-cpu p127" charsiu_run.$1 $2 -p "$P"
-		ch "charsiu-$1-cpu p1" charsiu_run.$1 $2 -p Hello ;;
+		[ -n "${DEEP:-}" ] || ch "charsiu-$1-cpu p1" charsiu_run.$1 $2 -p Hello ;;
 	npu)
 		[ -n "${NPU:-}" ] || return
 		E="CHARSIU_NPU=1 ${NPUENV:-}"; b=charsiu_run.new; [ -x ./$b ] || b=charsiu_run.old
@@ -116,10 +119,12 @@ arm() { # name model
 		[ -x ./llama-bench.$1 ] || return
 		[ -n "${SHORT:-}" ] || lb1 "llama-$1" llama-bench.$1 $2 -p 127 -n 0
 		[ -n "${SHORT:-}" ] || lb1 "llama-$1" llama-bench.$1 $2 -p 0 -n $N -d 127
-		lb1 "llama-$1" llama-bench.$1 $2 -p 0 -n $N ;;
+		[ -n "${DEEP:-}" ] || lb1 "llama-$1" llama-bench.$1 $2 -p 0 -n $N ;;
 	esac
 }
-r=0; set -- new $V old $V-kai npu
+r=0; IFS=' ' ; set -- ${ARMS:-new $V old $V-kai npu}
+while [ $r -lt "${ROT:-0}" ]; do r=$((r + 1)); x=$1; shift; set -- "$@" $x; done
+r=0
 while [ $r -lt "$REPS" ]; do
 	r=$((r + 1)); echo "== repeat $r: $*"
 	for m in $MODELS; do
