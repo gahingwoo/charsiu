@@ -439,7 +439,7 @@ MB at 23.2 GB/s against 17.2 now. The options, as ceilings, not results:
 |---|---|---|
 | all of it int4 (300 MB a token) | 3.2 ms at today's rate | a quality change: 1.26 of w8a8's ppl against 1.12; not taken |
 | fewer or cheaper submits | 2.4 ms if the whole 21 us went | the rounds are data dependences, q k v and gate + up are already one each; r491's levers gave 1% |
-| another core split | nothing seen | the three cores have equal shares; r438's uneven one lost |
+| another core split | nothing seen | the three cores have equal shares already; whole tiles a core were 22% fewer tasks and slower (charsiu 87ff426) |
 | the head on the CPU | nothing | 78 MB at 26 GB/s is the NPU's 3 ms |
 | speculation | 0-7% in chat (r477) | on already; its passes go to the NPU whatever decodes |
 | the CPU's rows by a faster kernel, any share | down to 11 ms for the layers at the CPU's read rate, about 56 tok/s | `CHARSIU_NPU3588_W4_EO`, `_CPU_EARLY` |
