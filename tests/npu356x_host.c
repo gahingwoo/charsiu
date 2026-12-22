@@ -263,6 +263,68 @@ int main(void)
 		free((void *)w[0].data);
 		free((void *)w[1].data);
 	}
+	/*
+	 * CHARSIU_NPU356X_I8_TOP: with outliers planted, the split has to bring
+	 * the answer closer to the float dot, by a lot, and give the same bits
+	 * whatever the chunk, the tile and the pack cache.
+	 */
+	for (unsigned k = 1024; k <= 3072; k += 2048) {
+		static const struct arm v[] = {
+			{ "top, pipeline", { "1" }, 0 }, { "top, chunks", { "1", 0, 0, 0, 0, 0, "64" }, 0 },
+			{ "top, 96 rows, reuse, cache", { "1", "96", 0, "1", "1" }, 1 },
+		};
+		struct gguf_tensor w = q8(k, 512);
+		unsigned m = 141, n = 512;
+		float *X = malloc((size_t)m * k * 4), *Y[2], *Z = malloc((size_t)m * n * 4);
+		float *row = malloc(k * 4);
+		double err[2] = { 0, 0 };
+
+		for (size_t i = 0; i < (size_t)m * k; i++)
+			X[i] = (float)((int)(rnd() % 2001) - 1000) / 1000.0f;
+		for (unsigned y = 0; y < m; y++) {       /* two shared columns and one of its own */
+			X[(size_t)y * k + 7] = 60;
+			X[(size_t)y * k + k - 3] = -45;
+			X[(size_t)y * k + rnd() % k] = 30;
+		}
+		for (unsigned t = 0; t < 2; t++) {
+			struct npu356x *r;
+
+			setenv("CHARSIU_NPU356X_I8_TOP", t ? "3" : "0", 1);
+			r = open_arm(&v[0], 1);
+			Y[t] = malloc((size_t)m * n * 4);
+			check(!npu356x_matmul(r, &w, X, m, Y[t]), "%s refused k %u (%u %u)", "top", k, t, 0);
+			npu356x_close(r);
+			for (unsigned o = 0; o < n; o += 3) {
+				gguf_row_f32(&w, o, row);
+				for (unsigned y = 0; y < m; y += 5) {
+					double sum = 0;
+
+					for (unsigned c = 0; c < k; c++)
+						sum += (double)row[c] * X[(size_t)y * k + c];
+					sum -= Y[t][(size_t)y * n + o];
+					err[t] += sum * sum;
+				}
+			}
+		}
+		printf("int8 K %4u, outliers: squared error %.3g, with the 3 largest on the CPU %.3g\n",
+		       k, err[0], err[1]);
+		check(err[1] * 20 < err[0], "%s: no gain at k %u (%u %u)", "top", k, 0, 0);
+		for (unsigned a = 0; a < 3; a++) {
+			struct npu356x *r = open_arm(&v[a], 1);
+
+			for (unsigned p = 0; p < 2; p++) {
+				check(!npu356x_matmul(r, &w, X, m, Z), "%s refused k %u (%u %u)", v[a].what, k, p, 0);
+				check(!memcmp(Z, Y[1], (size_t)m * n * 4), "%s differs k %u (%u %u)", v[a].what, k, p, 0);
+				memset(Z, 0, (size_t)m * n * 4);
+				check(!npu356x_matmul_same(r, &w, X, m, Z), "%s refused k %u (%u %u)", v[a].what, k, p, 1);
+				check(!memcmp(Z, Y[1], (size_t)m * n * 4), "%s differs k %u (%u %u)", v[a].what, k, p, 1);
+			}
+			npu356x_close(r);
+		}
+		free((void *)w.data);
+		free(X); free(Y[0]); free(Y[1]); free(Z); free(row);
+	}
+	unsetenv("CHARSIU_NPU356X_I8_TOP");
 	/* an overflowing fp16 row is reported, and the backend stays on */
 	{
 		struct npu356x *r = open_arm(&arms[0], 0);
