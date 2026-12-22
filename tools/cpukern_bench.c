@@ -10,7 +10,8 @@
  *
  * MB is the size of the matrix: a fraction of a MB for the caches, several
  * times the last level for memory. The arms alternate and the median is
- * printed with the spread. Pin it to one core with taskset.
+ * printed with the spread. The last two arms multiply four activations and
+ * count the weights four times, so a prompt's rate reads on the same scale. Pin it to one core with taskset.
  */
 #define _GNU_SOURCE
 #include <stdint.h>
@@ -26,6 +27,10 @@ void ggml_gemv_q4_0_4x4_q8_0(int, float *, size_t, const void *, const void *, i
 void ggml_gemv_q8_0_4x4_q8_0(int, float *, size_t, const void *, const void *, int, int);
 void ggml_gemv_q4_0_4x8_q8_0(int, float *, size_t, const void *, const void *, int, int);
 void ggml_gemv_q8_0_4x8_q8_0(int, float *, size_t, const void *, const void *, int, int);
+void ggml_gemm_q4_0_4x4_q8_0(int, float *, size_t, const void *, const void *, int, int);
+void ggml_gemm_q8_0_4x4_q8_0(int, float *, size_t, const void *, const void *, int, int);
+void ggml_gemm_q4_0_4x8_q8_0(int, float *, size_t, const void *, const void *, int, int);
+void ggml_gemm_q8_0_4x8_q8_0(int, float *, size_t, const void *, const void *, int, int);
 #endif
 
 static double now(void)
@@ -43,9 +48,11 @@ static int cmp(const void *a, const void *b)
 	return x < y ? -1 : x > y;
 }
 
-enum { ROWS, PACK, GGML, NARM };
+enum { ROWS, PACK, GGML, PACK4, GGML4, NARM };
 static const char *const arm_name[NARM] = { "charsiu, file layout", "charsiu, repacked",
-					    "llama.cpp gemv" };
+					    "llama.cpp gemv",
+					    "charsiu, four at once",
+					    "llama.cpp gemm" };
 
 int main(int argc, char **argv)
 {
@@ -57,18 +64,18 @@ int main(int argc, char **argv)
 	uint64_t rs = type == 2 ? k / 32 * 18 : type == 8 ? k / 32 * 34 : k / 256 * 210;
 	uint64_t rows = (uint64_t)(mb * 1e6 / (double)rs) / 16 * 16, inner;
 	struct gguf_tensor t;
-	struct charsiu_act a;
+	struct charsiu_act a, a4[4];
 	struct cpukern ck;
 	double *res[NARM], bytes, t0;
 	float *x = malloc(k * sizeof(float)), *y;
-	uint8_t *w, *act8 = malloc(k / 32 * 34);
+	uint8_t *w, *act8 = malloc(4 * (k / 32 * 34));
 	void *buf = NULL;
 
 	if (rows < 16)
 		rows = 16;
 	if (reps < 3)
 		reps = 3;
-	y = calloc(rows, sizeof(float));
+	y = calloc(rows * 4, sizeof(float));
 	w = malloc(rows * rs + 64);
 	for (uint64_t i = 0; i < rows * rs; i++)
 		w[i] = (uint8_t)(i * 2654435761u >> 13);
@@ -95,7 +102,12 @@ int main(int argc, char **argv)
 	printf("%s %llu x %llu, %.2f MB, layout %s, packed at %.2f GB/s\n", tn,
 	       (unsigned long long)rows, (unsigned long long)k, bytes / 1e6,
 	       ck.layout == CPUKERN_DOT ? "4x4 sdot" : "4x8 smlal", bytes / t0 / 1e9);
-	memset(act8, 1, k / 32 * 34);
+	memset(act8, 1, 4 * (k / 32 * 34));
+	for (int i = 0; i < 4; i++) {
+		charsiu_act_alloc(&a4[i], (int)k);
+		charsiu_act_set(&a4[i], x, (int)k);
+		charsiu_act_blocks(&a4[i]);
+	}
 	inner = (uint64_t)(2e7 / bytes) + 1;    /* 20 MB a reading at least */
 	for (int i = 0; i < NARM; i++)
 		res[i] = calloc((size_t)reps, sizeof(double));
@@ -107,8 +119,18 @@ int main(int argc, char **argv)
 					gguf_matvec(&t, &a, y, 0, rows);
 				} else if (arm == PACK) {
 					cpukern_rows(&ck, &a, y, 0, rows);
+				} else if (arm == PACK4) {
+					cpukern_rows_m(&ck, a4, 4, y, rows, 0, rows);
 				} else {
 #ifdef BENCH_GGML
+					if (arm == GGML4) {
+						int d = ck.layout == CPUKERN_DOT;
+
+						(type == 2 ? d ? ggml_gemm_q4_0_4x4_q8_0 : ggml_gemm_q4_0_4x8_q8_0 :
+						 d ? ggml_gemm_q8_0_4x4_q8_0 : ggml_gemm_q8_0_4x8_q8_0)
+							((int)k, y, rows, w, act8, 4, (int)rows);
+						continue;
+					}
 					int dot = ck.layout == CPUKERN_DOT;
 
 					if (type == 2 && dot)
@@ -122,14 +144,15 @@ int main(int argc, char **argv)
 #endif
 				}
 			}
-			res[arm][r] = bytes * (double)inner / (now() - t0) / 1e9;
+			res[arm][r] = bytes * (double)inner * (arm >= PACK4 ? 4 : 1) /
+				(now() - t0) / 1e9;
 		}
 	for (int arm = 0; arm < NARM; arm++) {
 #ifndef BENCH_GGML
-		if (arm == GGML)
+		if (arm == GGML || arm == GGML4)
 			continue;
 #endif
-		if (arm == GGML && type == 14)
+		if ((arm == GGML || arm == GGML4) && type == 14)
 			continue;
 		qsort(res[arm], (size_t)reps, sizeof(double), cmp);
 		printf("  %-22s %7.2f GB/s  (%.2f - %.2f, %d readings)\n", arm_name[arm],
