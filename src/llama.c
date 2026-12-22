@@ -12599,6 +12599,7 @@ static int matmul_rows_x(struct llama_state *s, const struct gguf_tensor *w,
 	int id = npu_id_for(s, w);   /* stages the tensor on first use */
 
 	bmm_calls++;
+	npu_calib_rows(w->name, X, k, (unsigned)n);
 	if (id >= 0) {
 		w0 = stage_on > 0 ? charsiu_npu_batch_wall(s->pool.dev, 0) : 0.0;
 		if (!(defer ? charsiu_npu_matmul_defer(s->pool.dev, id, X,
@@ -12760,6 +12761,7 @@ static int matmul_rows_same_x(struct llama_state *s,
 	double t0 = stage_on > 0 ? now_ms() : 0.0, w0;
 	/* id was taken above, before t0: the staging on first use is not in this
 	 * wrapper's column, and the stage clock subtracts it on its own */
+	npu_calib_rows(w->name, X, k, (unsigned)n);
 
 	bmm_calls++;
 	if (id >= 0) {
@@ -12957,6 +12959,7 @@ static int matmul_rows_group(struct llama_state *s,
 	w0 = stage_on > 0 ? charsiu_npu_batch_wall(s->pool.dev, 0) : 0.0;
 	if (charsiu_npu_matmul_group(s->pool.dev, ids, nt, X, (unsigned)n, Ys))
 		return 0;
+	npu_calib_rows(ws[0]->name, X, ws[0]->ne[0], (unsigned)n);
 	/* ONE ENTRY, so one call: the count is what this is meant to cut */
 	bmm_calls++;
 	if (stage_on > 0) {

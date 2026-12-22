@@ -324,6 +324,8 @@ void npu_tensor_release_q(struct npu_tensor *t);
 unsigned npu_weight_bits(const char *name);
 /* bytes of host codes (npu_tensor q) held, live and at the most */
 extern size_t charsiu_hostq_bytes_live, charsiu_hostq_bytes_peak;
+/* CHARSIU_CALIB_ROWS=<file>: append m input rows of a projection, fp16 */
+void npu_calib_rows(const char *name, const float *X, uint64_t k, unsigned m);
 void charsiu_hostq_count(long long delta);
 
 /*

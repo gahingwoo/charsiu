@@ -261,6 +261,10 @@ $(BUILD)/npu_fp16_test.aarch64: tools/npu_fp16_test.c $(LLM) | $(BUILD)
 $(BUILD)/charsiu_ppl.aarch64: tools/charsiu_ppl.c $(LLM) | $(BUILD)
 	$(CROSS)gcc $(CFLAGS) -Ithird_party -static -o $@ $^ -lm -lpthread
 
+# The int4 code search (tools/w4_solve.c), run on the board; OpenMP, static.
+$(BUILD)/w4_solve.aarch64: tools/w4_solve.c src/gguf.c | $(BUILD)
+	$(CROSS)gcc -O3 -ffast-math -fopenmp -std=gnu11 -Wall -Iinclude -static -o $@ $^ -lm
+
 # The control: same code with the NEON kernels compiled out, and slower.
 #
 # SINCE ROUND 372 IT NO LONGER MATCHES THE DEFAULT BUILD, and the invariant

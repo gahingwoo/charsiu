@@ -2890,6 +2890,55 @@ void npu_calib_note(struct npu_tensor *t, const struct charsiu_act *a)
 	free(rx);
 }
 
+/*
+ * CHARSIU_CALIB_ROWS=<file>: THE INPUT ROWS THEMSELVES, FROM THE BATCHED
+ * PROMPT, so a calibration text costs a prompt on the NPU and not a token
+ * loop on the CPU reference. Records, appended as they come:
+ *
+ *     char name[80]; u64 k, m; fp16 x[m * k]
+ *
+ * q, k and v multiply one buffer, and so do gate and up, so attn_k, attn_v
+ * and ffn_up are not written: their rows are attn_q's and ffn_gate's.
+ */
+void npu_calib_rows(const char *name, const float *X, uint64_t k, unsigned m)
+{
+	static const char *skip[] = { "attn_k.", "attn_v.", "ffn_up." };
+	static FILE *f;
+	static int off = -1;
+	char nm[80] = { 0 };
+	uint64_t hd[2] = { k, m };
+	uint16_t *h;
+
+	if (off < 0) {
+		const char *p = getenv("CHARSIU_CALIB_ROWS");
+
+		off = !(p && *p && (f = fopen(p, "wb")));
+	}
+	if (off)
+		return;
+	for (size_t i = 0; i < sizeof(skip) / sizeof(skip[0]); i++)
+		if (strstr(name, skip[i]))
+			return;
+	h = malloc((size_t)k * sizeof(*h));
+	if (!h)
+		return;
+	snprintf(nm, sizeof(nm), "%s", name);
+	fwrite(nm, 1, sizeof(nm), f);
+	fwrite(hd, sizeof(hd[0]), 2, f);
+	for (unsigned r = 0; r < m; r++) {
+		const float *x = X + (size_t)r * k;
+
+		for (uint64_t i = 0; i < k; i++) {
+			_Float16 v = (_Float16)x[i];
+
+			memcpy(h + i, &v, 2);
+		}
+		fwrite(h, sizeof(*h), k, f);
+	}
+	free(h);
+	fflush(f);
+}
+
 static int osplit_v = -1;
 
 /*
