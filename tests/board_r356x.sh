@@ -91,6 +91,26 @@ chk() {   # arm, npu356x_check arguments
 	env $(arm "$a") "$BIN/npu356x_check" "$M" "$@" 2>&1 | grep -a 'blk\|output\|refus\|charsiu: rk356x NPU p'
 	gate "$a"
 }
+# Long steady work overheats the board. $W runs a binary and holds it (SIGSTOP)
+# at 71 C until 63 C, which changes its time and not its output.
+held() {
+	W=$TMP/held.$$; cat > "$W" <<EOW
+#!/bin/sh
+t=/sys/class/thermal/thermal_zone0/temp
+$(readlink -f "$BIN/$1") "\$@" & p=\$!
+trap 'kill -CONT \$p; kill \$p' TERM INT
+while kill -0 \$p 2>/dev/null; do
+	if [ "\$(cat \$t)" -gt 71000 ]; then
+		kill -STOP \$p
+		while [ "\$(cat \$t)" -gt 63000 ]; do sleep 1; done
+		kill -CONT \$p
+	fi
+	sleep 0.3
+done
+wait \$p
+EOW
+	chmod +x "$W"
+}
 LAYER="blk.0.attn_q.weight blk.0.attn_k.weight blk.0.attn_v.weight blk.0.attn_output.weight blk.0.ffn_gate.weight blk.0.ffn_up.weight blk.0.ffn_down.weight"
 echo "$("$BIN/charsiu_run" --version 2>&1 | head -1) | $(uname -r) | gov $(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor) | npu $(cat "$DF/governor") min $(cat "$DF/min_freq") max $(cat "$DF/max_freq") | temp $(temp) | timeouts $T0"
 for sec in ${*:-exact speed tiles bench}; do
@@ -119,31 +139,15 @@ new)
 		echo "-- $t, weight reuse"; chk i8pkc $LAYER --m 144 --tol 1e-2 --reps 30
 	done; unset CHARSIU_NPU356X_MTILE CHARSIU_NPU356X_NTILE CHARSIU_NPU356X_WREUSE;;
 ppl)
+	held charsiu_ppl
 	for f in long long2; do for a in ${ARMS:-cpu npu pk i8pk}; do
 		cool
 		# shellcheck disable=SC2046
-		echo "$a $f $(env $(arm "$a") "$BIN/charsiu_ppl" "$M" "$CORPUS/$f.txt" --batch -n "$PPLN" 2>&1 | grep -aE '^ppl|fnv|rk356x NPU p' | tr '\n' ' ')"
+		echo "$a $f $(env $(arm "$a") "$W" "$M" "$CORPUS/$f.txt" --batch -n "$PPLN" 2>&1 | grep -aE '^ppl|fnv|rk356x NPU p' | tr '\n' ' ')"
 		gate "$a"
-	done; done;;
+	done; done; rm -f "$W";;
 chat)
-	# thirty replies of steady decode overheat the board: this holds a run
-	# (SIGSTOP) at 71 C until 63 C, which changes its time and not its text
-	W=$TMP/cooled.$$; cat > "$W" <<EOW
-#!/bin/sh
-t=/sys/class/thermal/thermal_zone0/temp
-$(readlink -f "$BIN/charsiu_run") "\$@" & p=\$!
-trap 'kill -CONT \$p; kill \$p' TERM INT
-while kill -0 \$p 2>/dev/null; do
-	if [ "\$(cat \$t)" -gt 71000 ]; then
-		kill -STOP \$p
-		while [ "\$(cat \$t)" -gt 63000 ]; do sleep 1; done
-		kill -CONT \$p
-	fi
-	sleep 0.3
-done
-wait \$p
-EOW
-	chmod +x "$W"
+	held charsiu_run
 	for a in ${CHAT:-i8pk}; do
 		# shellcheck disable=SC2046
 		(cd "${CQ:-cq}" && CHARSIU_RUN=$W sh chat_quality.sh "$M" $(arm "$a") 2>&1)
