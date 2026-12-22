@@ -228,6 +228,17 @@ for fp16, int8 and four out, where the board has 34.38, 35.77 and 34.71.
 Same logits hash, and 1 to 2% of the prompt over three interleaved rounds,
 where the pack takes 1.1 s of 3.0. The syncs are not what the pack costs. Off.
 
+## Tried: the packs on disk
+
+A file of the packed int8 weights (442 MB for Qwen3-0.6B), read back only where
+it is in the page cache: the eMMC reads 182 MB/s, 2.4 s for what packing does
+in 1.1. All 448 chunks came from memory and the prompt was no faster: 127
+tokens in 2.6 and 3.5 s against 2.7, 3.4 and 3.4 without it on Q4_0, 3.6 and
+3.6 against 2.8, 3.6 and 3.6 on Q8_0. Copying 442 MB into the device's buffers
+took 0.6 to 1.1 s by itself, so the pack costs memory traffic, not arithmetic.
+Dropped. Packs left on the device (`CHARSIU_NPU356X_CACHE=1`) take the second
+prompt of a process to 2.3 s and cost 0.9 s and 440 MB on the first.
+
 ## Heat
 
 The TaishanPi 1M throttles from 70 C, idles at about 59 C under the performance
