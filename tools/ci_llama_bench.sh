@@ -27,11 +27,14 @@ one() { # name arch extra...
 		-DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
 		-DCMAKE_EXE_LINKER_FLAGS=-static \
 		-DOpenMP_gomp_LIBRARY="$GOMP" "$@" > "/tmp/lb-$n.log" 2>&1 || { tail -30 "/tmp/lb-$n.log"; return 1; }
+	if [ -n "${LIBS_ONLY:-}" ]; then
+		cmake --build "/tmp/lb-$n" -j "$(nproc)" --target ggml-cpu ggml-base > "/tmp/lb-$n.log" 2>&1; return
+	fi
 	cmake --build "/tmp/lb-$n" -j "$(nproc)" --target llama-bench ${EXTRA_TARGETS:-} >> "/tmp/lb-$n.log" 2>&1 || { grep -iE "error|undefined" "/tmp/lb-$n.log" | head; tail -30 "/tmp/lb-$n.log"; return 1; }
 	cp "/tmp/lb-$n/bin/llama-bench" "$OUT/llama-bench.$n"; strip "$OUT/llama-bench.$n"
 	echo "$n: $a $* $(objdump -d "$OUT/llama-bench.$n" | grep -cE '\s[su]dot\s') dot, $(objdump -d "$OUT/llama-bench.$n" | grep -cE '\s(smmla|usmmla|whilelo|ptrue)\s') i8mm/SVE instructions" | tee -a "$OUT/llama-commit.txt"
 }
 one dot armv8.2-a+dotprod+fp16
 one v8 armv8-a
-[ -n "${NOKAI:-}" ] || one dot-kai armv8.2-a+dotprod+fp16 -DGGML_CPU_KLEIDIAI=ON
-ls -la "$OUT"/llama-bench.*
+[ -n "${LIBS_ONLY:-}" ] || one dot-kai armv8.2-a+dotprod+fp16 -DGGML_CPU_KLEIDIAI=ON
+[ -n "${LIBS_ONLY:-}" ] || ls -la "$OUT"/llama-bench.*

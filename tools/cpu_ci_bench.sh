@@ -16,7 +16,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 O=$PWD/build; REPS=${REPS:-5}; T=$(nproc)
 echo "## runner"; lscpu | grep -E "Model name|^CPU\(s\)|L[123]|Vendor" || true
-EXTRA_TARGETS=llama-quantize bash tools/ci_llama_bench.sh
+LIBS_ONLY=${KERN_ONLY:-} EXTRA_TARGETS=llama-quantize bash tools/ci_llama_bench.sh
 make -s build/cpukern_exact.aarch64 build/charsiu_run.aarch64 build/charsiu_ppl.aarch64 build/charsiu_membw.aarch64
 "$O/cpukern_exact.aarch64"; CHARSIU_CPU_SDOT=0 "$O/cpukern_exact.aarch64"
 
@@ -28,7 +28,7 @@ for v in dot v8; do
 	# shellcheck disable=SC2086
 	gcc $INC -DBENCH_GGML -c tools/cpukern_bench.c -o "/tmp/kb-$v.o"
 	# shellcheck disable=SC2086
-	gcc $INC -static -o "$O/cpukern_bench_ggml.$v" "/tmp/kb-$v.o" ${SRCS#tools/cpukern_bench.c} \
+	gcc $INC -static -Wl,--allow-multiple-definition -o "$O/cpukern_bench_ggml.$v" "/tmp/kb-$v.o" ${SRCS#tools/cpukern_bench.c} \
 		-Wl,--start-group $L -Wl,--end-group -lstdc++ -lgomp -lm -lpthread -ldl
 done
 for t in q4_0 q8_0 q6_K; do for mb in 0.1 400; do
