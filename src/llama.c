@@ -4449,7 +4449,7 @@ static int r76_int8_ours;
  * the desk's CPU reference keeps measuring what it is told to. Returns what
  * was set, or NULL.
  */
-static const char *r76_int8_auto(const char *md5)
+static const char *r76_int8_auto(const struct llama_model *m, const char *md5)
 {
 	const char *mix;
 	int ours = 0;
@@ -4458,9 +4458,17 @@ static const char *r76_int8_auto(const char *md5)
 	    charsiu_soc(NULL, 0) != CHARSIU_SOC_RK3576)
 		return NULL;
 	mix = charsiu_r76_int8_default(md5, &ours);
+	/* phi3 stacks q, k and v in one matrix: nothing for the rule to name */
+	if (ours && !gguf_tensor(&m->gguf, "blk.0.attn_k.weight"))
+		mix = NULL;
 	if (mix)
 		setenv("CHARSIU_NPU_INT8_LAYERS", mix, 1);
 	r76_int8_ours = mix && ours;
+	if (r76_int8_ours)
+		charsiu_details_say("charsiu: k and v projections at eight bits "
+			"in every layer, int4 on the rest: int4 costs them the "
+			"most for their size; CHARSIU_NPU_INT8_LAYERS= (empty) "
+			"for all int4\n");
 	return mix;
 }
 
@@ -4503,10 +4511,7 @@ static void aclip_auto(struct llama_model *m, const char *path)
 		 * switch below take from the published table alone. Recorded
 		 * here and run by llama_state_new, after the memory budget. */
 		snprintf(m->selfcal, sizeof(m->selfcal), "%s", path);
-		if (r76_int8_auto(NULL))
-			charsiu_details_say("charsiu: eight bits on the k and "
-				"v projections, int4 on the rest; "
-				"CHARSIU_NPU_INT8_LAYERS= for all int4\n");
+		r76_int8_auto(m, NULL);
 		return;
 	case CHARSIU_ACLIP_TABLE_BAD:
 		fprintf(stderr, "charsiu: %s is not a charsiu calibration "
@@ -4519,9 +4524,9 @@ static void aclip_auto(struct llama_model *m, const char *path)
 	}
 	setenv("CHARSIU_NPU_W4_ACLIP", sib, 1);
 	{
-		const char *mix = r76_int8_auto(md5);
+		const char *mix = r76_int8_auto(m, md5);
 
-		if (mix) {
+		if (mix && !r76_int8_ours) {
 			charsiu_details_say("charsiu: int4 steps chosen by "
 				"calibration (%s), eight bits on %s; "
 				"CHARSIU_NPU_INT8_LAYERS= for all int4, "
