@@ -144,6 +144,8 @@ struct npu_entry {
 	unsigned out_stride;
 	unsigned first, count;     /* slots, n fastest */
 	unsigned n_slices, k_slices;
+	unsigned nw;               /* channels a slice of N holds, the last one
+				    * the rest: g->nmax, or less (split_nw) */
 	double weight_mb;
 	/*
 	 * THE ROWS THE CPU KEEPS, IF ANY.
@@ -3632,11 +3634,81 @@ static unsigned slice_k(const struct charsiu_npu *g,
 	return charsiu_slice_kw(k, ks, ki, eff_kmax(g, t), g->even_ks, g->kfit);
 }
 
-static unsigned slice_n(const struct charsiu_npu *g, unsigned n_npu, unsigned ni)
+/* output range ni of n_npu cut every nw channels (npu_entry.nw) */
+static unsigned slice_n(unsigned nw, unsigned n_npu, unsigned ni)
 {
-	unsigned n0 = ni * g->nmax;
+	unsigned n0 = ni * nw;
 
-	return (n_npu - n0) < g->nmax ? (n_npu - n0) : g->nmax;
+	return (n_npu - n0) < nw ? (n_npu - n0) : nw;
+}
+
+/*
+ * A TENSOR THAT IS A CALL OF ITS OWN SHOULD NOT SIT ON ONE CORE.
+ *
+ * The deal balances a call's slices over the two cores, and q against k + v,
+ * or gate against up, comes out even. A width mix breaks those groups up:
+ * attn_q alone in eight bits is ONE 2 MB slice, 286 us on one core with the
+ * other idle, and an eight bit ffn_down of K 3072 is three slices, two to one
+ * (TaishanPi 3M, Qwen3-0.6B). So a tensor with no partner of its own width,
+ * whose K slices cannot be shared out evenly, is cut in two along N as well.
+ *
+ * WHERE IT IS EXACT ONLY. The eight bit device sums its slices as integers, so
+ * their order cannot matter; at four bits the K slices are added in float in
+ * the order the cores hold them, which one or two slices cannot change and
+ * three can. So there: every tensor of the eight bit device, and a four bit
+ * one of at most two K slices, in a mixed model, that lost its group. A model
+ * with no mix is dealt as before.
+ *
+ * CHARSIU_NPU_NSPLIT=0 is the control.
+ */
+static int lone_width(const char *name)
+{
+	static const char *const grp[2][3] = {
+		{ ".attn_q.", ".attn_k.", ".attn_v." },
+		{ ".ffn_gate.", ".ffn_up.", NULL },
+	};
+	unsigned bits = npu_weight_bits(name);
+
+	for (unsigned a = 0; a < 2; a++)
+		for (unsigned i = 0; i < 3 && grp[a][i]; i++) {
+			const char *at = strstr(name, grp[a][i]);
+
+			if (!at)
+				continue;
+			for (unsigned j = 0; j < 3 && grp[a][j]; j++) {
+				char sib[96];
+
+				if (j == i)
+					continue;
+				snprintf(sib, sizeof(sib), "%.*s%s%s",
+					 (int)(at - name), name, grp[a][j],
+					 at + strlen(grp[a][i]));
+				if (npu_weight_bits(sib) == bits)
+					return 0;
+			}
+			return 1;
+		}
+	return 1;       /* attn_output, ffn_down: always a call each */
+}
+
+static unsigned split_nw(const struct charsiu_npu *g,
+			 const struct npu_tensor *t, unsigned n_npu, unsigned ks)
+{
+	double load[2] = { 0.0, 0.0 }, all;
+
+	if (g->ndev < 2 || n_npu > g->nmax || n_npu < 128 ||
+	    !charsiu_env_flag("CHARSIU_NPU_NSPLIT", 1))
+		return g->nmax;
+	if (!(g->exact8 || (g->alt && w4_for(g, t) && ks <= 2)))
+		return g->nmax;
+	if (!lone_width(t->name))
+		return g->nmax;
+	for (unsigned ki = 0; ki < ks; ki++)
+		load[load[0] <= load[1] ? 0 : 1] += slice_k(g, t, t->k, ks, ki);
+	all = load[0] + load[1];
+	if (2.0 * (load[0] > load[1] ? load[0] : load[1]) <= 1.15 * all)
+		return g->nmax;
+	return (n_npu / 2 + 31) & ~31u;    /* the read order's group of 32 */
 }
 
 /*
@@ -3694,13 +3766,14 @@ static unsigned slice_n(const struct charsiu_npu *g, unsigned n_npu, unsigned ni
  * and called it a matmul before. That is an open attribution, not an
  * explanation, and the knob is what a round would use to close it.
  */
-static unsigned out_fit_stride(const struct charsiu_npu *g, unsigned n_npu)
+static unsigned out_fit_stride(const struct charsiu_npu *g, unsigned n_npu,
+			       unsigned nw)
 {
 	unsigned w;
 
 	if (!charsiu_env_flag("CHARSIU_NPU_OUT_FIT", 1))
 		return g->out_stride;
-	w = n_npu < g->nmax ? n_npu : g->nmax;
+	w = n_npu < nw ? n_npu : nw;
 	/* the slots of one entry index by a single stride, so it is the widest
 	 * slice's width; slice_n only ever returns less for the last one */
 	return w * 4u;
@@ -4380,7 +4453,7 @@ int charsiu_npu_add(struct charsiu_npu *g, const struct npu_tensor *t)
 {
 	double t_add = now_us();
 	struct npu_entry *e;
-	unsigned e_n_npu;
+	unsigned e_n_npu, nw;
 
 	/* start the clock on the FIRST tensor, not the first heartbeat, or
 	 * the first sixteen are free and round 353's log said "0 ms". */
@@ -4565,7 +4638,6 @@ int charsiu_npu_add(struct charsiu_npu *g, const struct npu_tensor *t)
 			e_n_npu = keep;
 	}
 
-	ns = (unsigned)((e_n_npu + g->nmax - 1) / g->nmax);
 	ks = (unsigned)((t->k + eff_kmax(g, t) - 1) / eff_kmax(g, t));
 	/* the last slice absorbs the remainder rather than being it */
 	if (g->kfit) {
@@ -4575,6 +4647,10 @@ int charsiu_npu_add(struct charsiu_npu *g, const struct npu_tensor *t)
 			g->kfit_hits++;
 		}
 	}
+	nw = split_nw(g, t, e_n_npu, ks);
+	ns = (e_n_npu + nw - 1) / nw;
+	if (ns * ks > g->max_slices)       /* no room to split: whole again */
+		ns = 1 + (e_n_npu - 1) / (nw = g->nmax);
 	if (ns * ks > g->max_slices || first + ns * ks > g->slot_cap) {
 		whine(g, "no slice slots left", (unsigned)t->k, (unsigned)t->n);
 		return -1;
@@ -4627,7 +4703,7 @@ int charsiu_npu_add(struct charsiu_npu *g, const struct npu_tensor *t)
 
 			for (unsigned ni = 0; ni < ns; ni++)
 				nslot[deal_pick(g, probe, w4_for(g, t), ki, ni, ns, kw,
-						slice_n(g, e_n_npu, ni))]++;
+						slice_n(nw, e_n_npu, ni))]++;
 		}
 	}
 
@@ -4660,7 +4736,7 @@ int charsiu_npu_add(struct charsiu_npu *g, const struct npu_tensor *t)
 	 * also SMALLER wherever the deal is uneven, which is the same cache
 	 * maintenance argument running the other way.
 	 */
-	e->out_stride = out_fit_stride(g, e_n_npu);
+	e->out_stride = out_fit_stride(g, e_n_npu, nw);
 	for (unsigned d = 0; d < g->ndev; d++) {
 		size_t slots = (size_t)nslot[d] + 1;
 
@@ -4692,8 +4768,8 @@ int charsiu_npu_add(struct charsiu_npu *g, const struct npu_tensor *t)
 		unsigned k = slice_k(g, t, t->k, ks, ki);
 
 		for (unsigned ni = 0; ni < ns; ni++, si++) {
-			unsigned n0 = ni * g->nmax;
-			unsigned n = slice_n(g, e_n_npu, ni);
+			unsigned n0 = ni * nw;
+			unsigned n = slice_n(nw, e_n_npu, ni);
 			unsigned d = deal_pick(g, g->deal_load, w4_for(g, t),
 					       ki, ni, ns,
 					       k, n);
@@ -4713,6 +4789,7 @@ int charsiu_npu_add(struct charsiu_npu *g, const struct npu_tensor *t)
 	e->first = first;
 	e->count = ns * ks;
 	e->n_slices = ns;
+	e->nw = nw;
 	e->k_slices = ks;
 	e->n_npu = e_n_npu;
 	/*
@@ -5987,8 +6064,7 @@ int charsiu_npu_matvec(struct charsiu_npu *g, int id,
 			const struct npu_slot *s_ = &g->slot[e->first + i];
 
 			if (sent & (1u << s_->di))
-				g->outneed_b += (uint64_t)slice_n(g, e->n_npu,
-						 s_->n0 / g->nmax) * 4u;
+				g->outneed_b += (uint64_t)s_->job.mm.n * 4u;
 		}
 		}
 		g->fence_us += now_us() - t1;
@@ -8780,13 +8856,13 @@ static int batch_read_device(struct charsiu_npu *g,
 				c.ns = cnt;
 				c.sn = c.s0->job.mm.n;
 				c.grp = tensor_grouped(g, e->t);
-				c.firstw = !g->bseen[c.s0->n0 / g->nmax];
+				c.firstw = !g->bseen[c.s0->n0 / e->nw];
 				g->bread_passes += cnt;
 				if (!((g->bseen_dev >> (d * 16))
-				      & (1u << (c.s0->n0 / g->nmax))))
+				      & (1u << (c.s0->n0 / e->nw))))
 					g->bread_ranges++;
 				g->bseen_dev |= (uint64_t)1
-					<< (d * 16 + c.s0->n0 / g->nmax);
+					<< (d * 16 + c.s0->n0 / e->nw);
 				if (g->poolread == 1 ||
 				    (g->poolread == 2 &&
 				     (size_t)m * c.sn >= poolread_min(g)))
@@ -8794,7 +8870,7 @@ static int batch_read_device(struct charsiu_npu *g,
 							     &c, m);
 				else
 					read_fused_rows(&c, 0, m);
-				g->bseen[c.s0->n0 / g->nmax] += cnt;
+				g->bseen[c.s0->n0 / e->nw] += cnt;
 				g->bfused_groups++;
 				g->bfused_slices += cnt;
 				fused_ni |= 1u << ni;
@@ -8832,7 +8908,7 @@ static int batch_read_device(struct charsiu_npu *g,
 			 * 3616.
 			 */
 			{
-				unsigned ni = s->n0 / g->nmax;
+				unsigned ni = s->n0 / e->nw;
 				struct read_rows rr = {
 					g, e, s, fo, io, Y, m, sn, ki,
 					grp, !g->bseen[ni],
@@ -8895,7 +8971,7 @@ static int batch_read_device(struct charsiu_npu *g,
 			 * make row 0 assign and rows 1.. accumulate onto
 			 * whatever was in the caller's buffer. A COUNT,
 			 * so the last slice can be told from the rest. */
-			g->bseen[s->n0 / g->nmax]++;
+			g->bseen[s->n0 / e->nw]++;
 			ntd[s->di]++;
 		}
 	}
