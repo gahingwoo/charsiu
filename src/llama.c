@@ -4479,7 +4479,6 @@ static void aclip_auto(struct llama_model *m, const char *path)
 		 * below take from the published table alone. Recorded here
 		 * and run by llama_state_new, after the memory budget. */
 		snprintf(m->selfcal, sizeof(m->selfcal), "%s", path);
-		snprintf(m->mixcal, sizeof(m->mixcal), "%s", path);
 		return;
 	case CHARSIU_ACLIP_TABLE_BAD:
 		fprintf(stderr, "charsiu: %s is not a charsiu calibration "
@@ -5833,63 +5832,6 @@ static void selfcal_once(const struct llama_model *m)
 }
 
 /*
- * THE RK3576's INT8 LAYERS FOR A MODEL NOBODY VALIDATED BY HAND, chosen from
- * the record its own calibration left beside the step table (src/int8mix.c).
- * Only with a table that has one: the models of model_defaults run on their
- * published tables and keep the mix they were validated with. Off with
- * CHARSIU_NPU_INT8_MIX=0, and a caller's CHARSIU_NPU_INT8_LAYERS (even empty)
- * wins; CHARSIU_NPU_INT8_MIX_PCT is the budget, in percent more weight bytes.
- */
-#define INT8_MIX_PCT 10.0
-
-static int r76_mix_set;         /* CHARSIU_NPU_INT8_LAYERS is ours */
-
-static int r76_mix(const struct llama_model *m)
-{
-	const char *ac = getenv("CHARSIU_NPU_W4_ACLIP");
-	const char *pe = getenv("CHARSIU_NPU_INT8_MIX_PCT");
-	double pct = pe && *pe ? atof(pe) : INT8_MIX_PCT, used;
-	char path[1200], md5[33], spec[4096];
-	struct stat sb;
-	FILE *f;
-	int n;
-
-	if (!ac || !*ac || !m->mixcal[0] || !(pct > 0.0) ||
-	    getenv("CHARSIU_NPU_INT8_LAYERS") ||
-	    !charsiu_env_flag("CHARSIU_NPU", 0) ||
-	    !charsiu_env_flag("CHARSIU_NPU_INT8_MIX", 1) ||
-	    charsiu_soc(NULL, 0) != CHARSIU_SOC_RK3576 ||
-	    snprintf(path, sizeof(path), "%s.mix", ac) >= (int)sizeof(path))
-		return 0;
-	f = fopen(path, "r");
-	if (!f)
-		return 0;
-	if (stat(m->mixcal, &sb) || charsiu_model_md5(m->mixcal, md5)) {
-		fclose(f);
-		return 0;
-	}
-	n = charsiu_int8mix_pick(f, md5, (unsigned long long)sb.st_size, pct,
-				 npu_osplit_on(), spec, sizeof(spec), &used);
-	fclose(f);
-	if (n <= 0)
-		return 0;
-	setenv("CHARSIU_NPU_INT8_LAYERS", spec, 1);
-	r76_mix_set = 1;
-	charsiu_details_say("charsiu: eight bits on %s, chosen by this model's "
-		"calibration (+%.1f%% weight bytes); CHARSIU_NPU_INT8_MIX=0 for "
-		"all int4\n", spec, used);
-	return 1;
-}
-
-static void r76_mix_drop(struct llama_model *m, const char *why)
-{
-	unsetenv("CHARSIU_NPU_INT8_LAYERS");
-	r76_mix_set = 0;
-	m->mixcal[0] = '\0';
-	charsiu_details_say("charsiu: every layer int4 after all: %s\n", why);
-}
-
-/*
  * THE PLAIN SENTENCE (src/membudget.c), for whoever does not see the technical
  * lines: a conversation, a question through the front door. The context that
  * would fit the whole model is offered only when the weights moved; the
@@ -5979,8 +5921,6 @@ static int mem_budget(struct llama_state *s)
 		 m->n_layer ? m->n_layer - 1 : 0);
 	if (!charsiu_mem_budget_on()) {
 		selfcal_once(m);
-		if (!r88)
-			r76_mix(m);
 		return 0;
 	}
 	/* the RK3576 path's K slice is chosen by the model; choose it now */
@@ -6000,8 +5940,6 @@ again:
 	if (!in.avail) {
 		free(u);
 		selfcal_once(m);
-		if (!r88)
-			r76_mix(m);
 		return 0;          /* no /proc/meminfo: nothing to judge by */
 	}
 	/*
@@ -6022,19 +5960,6 @@ again:
 		s->pool.release = 1;
 	}
 	charsiu_mem_plan(&in, &p);
-	/*
-	 * THE INT8 LAYERS ARE THE FIRST THING TO GO. They are chosen after the
-	 * plan without them, so a model calibrates only when it runs on the
-	 * NPU, and the plan is made again with them; when they would push a
-	 * layer to the CPU or shorten the context, every layer is int4 again.
-	 */
-	if (!r88 && r76_mix_set && m->mixcal[0] &&
-	    (p.mode == CHARSIU_MEM_LAYERS || p.mode == CHARSIU_MEM_CPU)) {
-		r76_mix_drop((struct llama_model *)m, "with eight bits it does "
-			     "not fit on the NPU");
-		host_dropped = 0;
-		goto again;
-	}
 	/*
 	 * A CONTEXT NOBODY CHOSE DOES NOT PUSH THE MODEL OFF THE NPU. With no
 	 * -c the context is the model's (at most CHARSIU_DEFAULT_CTX), and its
@@ -6068,14 +5993,6 @@ again:
 	if (r88 && r88_w4_selfcal && m->selfcal[0] && p.mode != CHARSIU_MEM_CPU) {
 		selfcal_once(m);
 		if (!r88_w4_selfcal) {
-			host_dropped = 0;
-			goto again;
-		}
-	}
-	if (!r88 && !r76_mix_set && m->mixcal[0] && p.mode != CHARSIU_MEM_CPU &&
-	    p.mode != CHARSIU_MEM_LAYERS) {
-		selfcal_once(m);
-		if (r76_mix(m)) {
 			host_dropped = 0;
 			goto again;
 		}
@@ -6471,7 +6388,7 @@ void llama_state_free(struct llama_state *s)
 				char sp[256];
 				FILE *sf;
 
-				for (uint64_t j = 0; j < 4 * t->k; j++)
+				for (uint64_t j = 0; j < 2 * t->k; j++)
 					t->asq[j] /= (double)t->acalls;
 				snprintf(sp, sizeof(sp), "%s.sq",
 					 getenv("CHARSIU_CALIB"));
@@ -6481,19 +6398,6 @@ void llama_state_free(struct llama_state *s)
 					fwrite(&t->k, sizeof(t->k), 1, sf);
 					fwrite(t->asq, sizeof(double),
 					       2 * t->k, sf);
-					fclose(sf);
-				}
-				/* <file>.sq.ae: the mean squared error of an
-				 * int8 activation, plain and then with the
-				 * outlier split (npuquant.c, act8_read) */
-				snprintf(sp, sizeof(sp), "%s.sq.ae",
-					 getenv("CHARSIU_CALIB"));
-				sf = fopen(sp, wrote > 1 ? "ab" : "wb");
-				if (sf) {
-					fwrite(t->name, 1, sizeof(t->name), sf);
-					fwrite(&t->k, sizeof(t->k), 1, sf);
-					fwrite(t->asq + 2 * t->k,
-					       sizeof(double), 2 * t->k, sf);
 					fclose(sf);
 				}
 			}
