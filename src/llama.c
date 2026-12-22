@@ -3508,10 +3508,14 @@ static void matvec_pair(struct llama_state *s, const float *x,
 				break;
 		}
 		/* int8 takes q1; int4 takes the float and never looks. Asked
-		 * of the group's first id: a group across the two widths is
-		 * refused, and the fallback below asks per tensor. */
-		if (i == n && charsiu_npu_needs_q1_id(s->pool.dev, ids[0]))
-			act_q1_timed(&s->act);
+		 * of every id: a group across the two widths runs as one
+		 * call a width (npudev.c alt_split). */
+		if (i == n)
+			for (unsigned j = 0; j < n; j++)
+				if (charsiu_npu_needs_q1_id(s->pool.dev, ids[j])) {
+					act_q1_timed(&s->act);
+					break;
+				}
 		if (i == n &&
 		    !charsiu_npu_matvec_group(s->pool.dev, ids, n, &s->act, y))
 			return;
@@ -4539,6 +4543,10 @@ static void aclip_auto(struct llama_model *m, const char *path)
 				  charsiu_soc(NULL, 0) == CHARSIU_SOC_RK3576
 				  ? charsiu_r76_int8_default(md5) : NULL;
 
+		if (charsiu_env_flag("CHARSIU_NPU", 0) &&
+		    charsiu_soc(NULL, 0) == CHARSIU_SOC_RK3576 &&
+		    !charsiu_r76_asplit_default(md5))
+			setenv("CHARSIU_NPU_ASPLIT", "0", 1);
 		if (mix) {
 			setenv("CHARSIU_NPU_INT8_LAYERS", mix, 1);
 			charsiu_details_say("charsiu: int4 steps chosen by "
@@ -4575,6 +4583,9 @@ static void aclip_auto(struct llama_model *m, const char *path)
  * r505 measured what it costs them there (-8% and -17% decode); with it off
  * they run exactly the arithmetic their chat checks passed on. Every other
  * model takes the split (SmolLM2-1.7B does not talk without it).
+ * r76_asplit: the same on the RK3576's int8 device. The 0.6B's mix was
+ * validated without the split, and with it ppl on three calibration texts
+ * moved -3.2, -0.5 and +1.1%, so it keeps the output its chat check passed on.
  *
  * A model goes in only after a board ppl hash and a chat check on its own
  * file; plain RTN int4 without a table is 1.68x ppl on 0.6B
@@ -4616,11 +4627,12 @@ static const struct {
 	int r88_w4;
 	const char *r88_int8, *r76_int8;
 	int r88_asplit;     /* CHARSIU_NPU_ASPLIT's default on the RK3588 */
+	int r76_asplit;     /* and on the RK3576, for the r76_int8 mix */
 } model_defaults[] = {
 	{ "18cb0a3651e57aba6743882c7bfd09b0", "Qwen3-0.6B Q8_0", 1,
-	  MIX_Q06, MIX_Q06, 0 },
+	  MIX_Q06, MIX_Q06, 0, 0 },
 	{ "92c73a7fca33bef2890a40a45f703f8c", "Qwen3-1.7B Q8_0", 1,
-	  NULL, NULL, 0 },
+	  NULL, NULL, 0, 1 },
 };
 #undef MIX_Q06
 
@@ -4641,6 +4653,14 @@ const char *charsiu_r76_int8_default(const char *md5)
 
 	return i < 0 || getenv("CHARSIU_NPU_INT8_LAYERS") ? NULL
 						       : model_defaults[i].r76_int8;
+}
+
+int charsiu_r76_asplit_default(const char *md5)
+{
+	int i = model_defaults_find(md5);
+
+	return i < 0 || getenv("CHARSIU_NPU_ASPLIT") ? 1
+						  : model_defaults[i].r76_asplit;
 }
 
 /*
@@ -6374,11 +6394,13 @@ struct llama_state *llama_state_new(const struct llama_model *m, int n_ctx)
 
 	/*
 	 * The int8 activation's outliers go to a float half (charsiu_act's
-	 * osplit) wherever that half is added back: the CPU reference and the
-	 * RK3588 backend. Never with the RK3576 device open, whose int8 paths
-	 * multiply q1 and nothing else.
+	 * osplit) wherever that half is added back: the CPU reference, the
+	 * RK3588 backend, and the RK3576's int8 device under a width mix. Not
+	 * with an RK3576 device opened for eight bits throughout, which
+	 * multiplies q1 and nothing else.
 	 */
-	s->act.osplit = npu_osplit_on() && !s->pool.dev;
+	s->act.osplit = npu_osplit_on() &&
+			(!s->pool.dev || charsiu_npu_splits(s->pool.dev));
 
 	if (!s->kcache || !s->vcache || !s->x || !s->xb || !s->xb2 || !s->hb ||
 	    !s->hb2 || !s->q || !s->k || !s->v || !s->att || !s->logits) {
@@ -12691,6 +12713,8 @@ static int matmul_rows_x(struct llama_state *s, const struct gguf_tensor *w,
 	int id = npu_id_for(s, w);   /* stages the tensor on first use */
 
 	bmm_calls++;
+	if (id < 0)     /* the _same calls after this one must repack */
+		charsiu_npu_new_input(s->pool.dev);
 	if (id >= 0) {
 		w0 = stage_on > 0 ? charsiu_npu_batch_wall(s->pool.dev, 0) : 0.0;
 		if (!(defer ? charsiu_npu_matmul_defer(s->pool.dev, id, X,
