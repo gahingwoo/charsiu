@@ -1601,9 +1601,14 @@ static struct entry *find(const struct gguf_tensor *w)
 /* an empty copy of w: described, allocated, not filled */
 static struct cpukern *blank(const struct gguf_tensor *w)
 {
+	static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 	struct cpukern *k = malloc(sizeof(*k));
-	void *buf = k ? arena(cpukern_size(w)) : NULL;
+	void *buf;
 
+	/* the background thread and the calling one share the arena */
+	pthread_mutex_lock(&mu);
+	buf = k ? arena(cpukern_size(w)) : NULL;
+	pthread_mutex_unlock(&mu);
 	if (!buf || cpukern_init(k, w, cpukern_cpu_layout(), buf)) {
 		free(k);
 		return NULL;
@@ -1636,11 +1641,14 @@ static void book(const struct cpukern *k)
 enum { BG_TODO, BG_BUSY, BG_READY, BG_TAKEN };
 
 /*
- * One tensor of the thread's list. k is made by the calling thread before the
- * thread starts; whoever moves state from TODO to BUSY or TAKEN fills it, and
- * READY publishes it. A tensor the thread was stopped in goes back to TODO.
+ * One tensor of the thread's list. Whoever moves state from TODO to BUSY or
+ * TAKEN makes and fills k, and READY publishes it. A tensor the thread was
+ * stopped in goes back to TODO with its k. k is not made ahead: a copy each
+ * laid out for the whole model put the few tensors a prompt needs on huge
+ * pages of their own, and zeroing those made the first token 2% later.
  */
 struct bg_job {
+	struct gguf_tensor w;
 	struct cpukern *k;
 	int state;
 };
@@ -1659,7 +1667,7 @@ static void *bg_main(void *arg)
 	pthread_setschedparam(pthread_self(), SCHED_IDLE, &sp);
 	for (unsigned i = 0; i < g_nbg; i++) {
 		struct bg_job *j = &g_bg[i];
-		uint64_t ng = j->k->nr / CPUKERN_ROWS, g = 0;
+		uint64_t ng = j->w.ne[1] / CPUKERN_ROWS, g = 0;
 		int want = BG_TODO;
 
 		if (__atomic_load_n(&g_bg_stop, __ATOMIC_RELAXED))
@@ -1667,6 +1675,12 @@ static void *bg_main(void *arg)
 		if (!__atomic_compare_exchange_n(&j->state, &want, BG_BUSY, 0,
 						 __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
 			continue;
+		if (!j->k)
+			j->k = blank(&j->w);
+		if (!j->k) {
+			__atomic_store_n(&j->state, BG_TODO, __ATOMIC_RELEASE);
+			break;
+		}
 		for (; g < ng && !__atomic_load_n(&g_bg_stop, __ATOMIC_RELAXED); g += 16)
 			cpukern_pack(j->k, g, ng - g < 16 ? ng - g : 16);
 		__atomic_store_n(&j->state, g < ng ? BG_TODO : BG_READY, __ATOMIC_RELEASE);
@@ -1686,7 +1700,7 @@ void cpukern_settle(void)
 static struct bg_job *bg_find(const struct gguf_tensor *w)
 {
 	for (unsigned i = 0; i < g_nbg; i++) {
-		const struct gguf_tensor *t = &g_bg[i].k->w;
+		const struct gguf_tensor *t = &g_bg[i].w;
 
 		if (t->data == w->data && t->ne[0] == w->ne[0] &&
 		    t->ne[1] == w->ne[1] && t->type == w->type)
@@ -1734,7 +1748,7 @@ static struct cpukern *repack(const struct gguf_tensor *w)
 {
 	struct bg_job *j = g_nbg ? bg_find(w) : NULL;
 	double t0 = now_ms();
-	struct cpukern *k;
+	struct cpukern *k = NULL;
 
 	if (j) {
 		int want = BG_TODO;
@@ -1744,11 +1758,11 @@ static struct cpukern *repack(const struct gguf_tensor *w)
 						 __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
 			return NULL;
 		k = j->k;
-	} else {
-		k = fits(cpukern_size(w)) ? blank(w) : NULL;
-		if (!k)
-			return NULL;
 	}
+	if (!k)
+		k = fits(cpukern_size(w)) ? blank(w) : NULL;
+	if (!k)
+		return NULL;
 	charsiu_parallel_for(pack_groups, k, k->nr / CPUKERN_ROWS);
 	book(k);
 	g_ms += now_ms() - t0;
@@ -1885,10 +1899,7 @@ void cpukern_background(const struct gguf_tensor *const *w, unsigned n)
 		/* a tied head is in the list twice at most; once is enough */
 		if (!cpukern_size(w[i]) || cpukern_have(w[i]) || bg_find(w[i]))
 			continue;
-		g_bg[g_nbg].k = blank(w[i]);
-		if (!g_bg[g_nbg].k)
-			break;
-		g_nbg++;
+		g_bg[g_nbg++].w = *w[i];
 	}
 	g_bg_stop = 0;
 	if (g_nbg && !pthread_create(&g_bg_th, NULL, bg_main, NULL))
