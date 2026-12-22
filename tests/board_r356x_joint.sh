@@ -14,12 +14,14 @@
 # time, and the line under it says how much. The NPU arms decode on the CPU with
 # whatever kernels their build has. ARMS and REPS choose; ROT=1 starts one arm later; N tokens decoded.
 #
+# PROMPTS="a.txt b.txt" runs every arm on each (then PN is only llama's).
 # Before every arm it cools to COOL millidegrees; it kills an arm at HOT. The mean and
 # the lowest CPU clock and the highest temperature of an arm end its line: only
 # arms that kept the same clock compare the code.
 T=/sys/class/thermal/thermal_zone0/temp; F=/sys/devices/system/cpu/cpu0/cpufreq
 COOL=${COOL:-60000}; HOT=${HOT:-77500}; N=${N:-32}; REPS=${REPS:-1}; TMP=${TMPDIR:-$PWD}
-DF=$(ls -d /sys/class/devfreq/*.npu | head -1); T0=$(dmesg | grep -c "timed out")
+DF=$(ls -d /sys/class/devfreq/*.npu | head -1); PROMPTS=${PROMPTS:-$P}
+T0=$(dmesg | grep -c "timed out")
 watch() {  # pid: the clocks and the heat while it runs
 	hi=0; lo=9999999; sum=0; n=0; up=0
 	while kill -0 "$1" 2>/dev/null; do
@@ -50,17 +52,22 @@ arm() {
 	       [ "$N" -lt 8 ] || go "llama d$N" "$2" "$LLAMA" -m "$2" -t 4 -r 1 -p 0 -n "$N" -d "$PN" ;;
 	cpu)   go "cpu" "$2" env CHARSIU_NPU=0 "$CPU" "$2" -t 4 --spec 0 --ignore-eos -n "$N" -f "$P" ;;
 	fp16)  go "fp16" "$2" env CHARSIU_NPU=1 "$NPU" "$2" -t 4 --spec 0 --ignore-eos -n "$N" -f "$P" ;;
+	# one build, the NPU with and without k, v and up (KVUP): the default's question
+	fp16k[01]) go "$1" "$2" env CHARSIU_NPU=1 CHARSIU_NPU356X_INT8=0 CHARSIU_NPU356X_KVUP=${1#fp16k} "$NPU" "$2" -t 4 --spec 0 --ignore-eos -n "$N" -f "$P" ;;
+	int8k[01]) go "$1" "$2" env CHARSIU_NPU=1 CHARSIU_NPU356X_INT8=1 CHARSIU_NPU356X_I8_TOP=4 CHARSIU_NPU356X_KVUP=${1#int8k} "$NPU" "$2" -t 4 --spec 0 --ignore-eos -n "$N" -f "$P" ;;
 	int8)  go "int8" "$2" env CHARSIU_NPU=1 CHARSIU_NPU356X_INT8=1 CHARSIU_NPU356X_I8_TOP=4 "$I8" "$2" -t 4 --spec 0 --ignore-eos -n "$N" -f "$P" ;;
 	esac
 }
 echo "$(uname -r) governor $(cat $F/scaling_governor), NPU $(cat "$DF/governor") $(cat "$DF/min_freq")-$(cat "$DF/max_freq"), start $(cat $T)"
-for b in "$CPU" "$NPU" "$I8"; do echo "$b $($b --version 2>&1 | head -1)"; done
+for b in $CPU $NPU $I8; do echo "$b $($b --version 2>&1 | head -1)"; done
 # shellcheck disable=SC2086
 set -- ${ARMS:-llama cpu fp16 int8}
 k=0; while [ $k -lt "${ROT:-0}" ]; do x=$1; shift; set -- "$@" "$x"; k=$((k + 1)); done
 k=0; while [ $k -lt "$REPS" ]; do
 	echo "== $*"
-	for m in $MODELS; do for a in "$@"; do arm "$a" "$m"; done; done
+	for P in $PROMPTS; do echo "-- $P"
+		for m in $MODELS; do for a in "$@"; do arm "$a" "$m"; done; done
+	done
 	x=$1; shift; set -- "$@" "$x"; k=$((k + 1))
 done
 rm -f "$TMP/j.$$"; echo "== done, $(cat $T)"
