@@ -1565,11 +1565,12 @@ struct charsiu_r88_w4 {
 void charsiu_r88_w4_pick(int table, const char *md5, int src4,
 			 struct charsiu_r88_w4 *p);
 /*
- * The RK3576's CHARSIU_NPU_INT8_LAYERS default for the gguf with this md5
- * (llama.c, model_defaults), NULL when it has none or the caller set the
- * variable. Applied only when the step table validates for that gguf.
+ * The RK3576's CHARSIU_NPU_INT8_LAYERS default: a validated model's own mix
+ * (llama.c, model_defaults; NULL when it was validated all int4), k and v in
+ * every layer for any other gguf or a NULL md5 (*ours 1: a rule, which the
+ * memory plan may drop). NULL when the caller set the variable.
  */
-const char *charsiu_r76_int8_default(const char *md5);
+const char *charsiu_r76_int8_default(const char *md5, int *ours);
 /* 1 when the q4_0, q8_0 and q6_K matvecs take the SDOT kernels: the core has
  * dotprod (HWCAP) and CHARSIU_CPU_SDOT is not 0. Same bits either way. */
 int charsiu_cpu_sdot(void);

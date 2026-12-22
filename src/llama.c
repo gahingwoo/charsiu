@@ -4440,6 +4440,30 @@ int charsiu_model_md5(const char *path, char out[33])
 	return model_md5(path, out);
 }
 
+/* CHARSIU_NPU_INT8_LAYERS is R76_INT8_KV, set by r76_int8_auto: the memory
+ * plan may take it back (mem_budget) */
+static int r76_int8_ours;
+
+/*
+ * The RK3576's eight-bit layers (charsiu_r76_int8_default), on the NPU only:
+ * the desk's CPU reference keeps measuring what it is told to. Returns what
+ * was set, or NULL.
+ */
+static const char *r76_int8_auto(const char *md5)
+{
+	const char *mix;
+	int ours = 0;
+
+	if (!charsiu_env_flag("CHARSIU_NPU", 0) ||
+	    charsiu_soc(NULL, 0) != CHARSIU_SOC_RK3576)
+		return NULL;
+	mix = charsiu_r76_int8_default(md5, &ours);
+	if (mix)
+		setenv("CHARSIU_NPU_INT8_LAYERS", mix, 1);
+	r76_int8_ours = mix && ours;
+	return mix;
+}
+
 /*
  * INT4 STEPS CHOSEN BY CALIBRATION, ON WHEN THE MODEL'S OWN TABLE IS HERE.
  *
@@ -4475,10 +4499,14 @@ static void aclip_auto(struct llama_model *m, const char *path)
 	case CHARSIU_ACLIP_TABLE_NONE:
 		/* no published table: this model's own (src/aclipcal.c). It
 		 * sets only the int4 steps, never the RK3588 W4 decision or
-		 * the per-model mix, which r88_weights_auto and the switch
-		 * below take from the published table alone. Recorded here
-		 * and run by llama_state_new, after the memory budget. */
+		 * a validated per-model mix, which r88_weights_auto and the
+		 * switch below take from the published table alone. Recorded
+		 * here and run by llama_state_new, after the memory budget. */
 		snprintf(m->selfcal, sizeof(m->selfcal), "%s", path);
+		if (r76_int8_auto(NULL))
+			charsiu_details_say("charsiu: eight bits on the k and "
+				"v projections, int4 on the rest; "
+				"CHARSIU_NPU_INT8_LAYERS= for all int4\n");
 		return;
 	case CHARSIU_ACLIP_TABLE_BAD:
 		fprintf(stderr, "charsiu: %s is not a charsiu calibration "
@@ -4490,15 +4518,10 @@ static void aclip_auto(struct llama_model *m, const char *path)
 		return;
 	}
 	setenv("CHARSIU_NPU_W4_ACLIP", sib, 1);
-	/* the RK3576's per-model mix (model_defaults), on the NPU only: the
-	 * desk's CPU reference keeps measuring what it is told to */
 	{
-		const char *mix = charsiu_env_flag("CHARSIU_NPU", 0) &&
-				  charsiu_soc(NULL, 0) == CHARSIU_SOC_RK3576
-				  ? charsiu_r76_int8_default(md5) : NULL;
+		const char *mix = r76_int8_auto(md5);
 
 		if (mix) {
-			setenv("CHARSIU_NPU_INT8_LAYERS", mix, 1);
 			charsiu_details_say("charsiu: int4 steps chosen by "
 				"calibration (%s), eight bits on %s; "
 				"CHARSIU_NPU_INT8_LAYERS= for all int4, "
@@ -4526,7 +4549,7 @@ static void aclip_auto(struct llama_model *m, const char *path)
  *                               chat 30/30, table alone
  * r76_int8: the RK3576 (int4 already) takes this mix by default. r487,
  * TaishanPi 3M, Qwen3-0.6B Q8_0 + table: ppl -7..-14%, chat 30/30 against
- * 26/30, decode -10%.
+ * 26/30, decode -10%. A model that is not in this table takes R76_INT8_KV.
  *
  * r88_asplit: the int8 activation's outlier split (charsiu_act's osplit) on
  * the RK3588. Both Qwen3 entries were validated without it (r486-r488) and
@@ -4593,12 +4616,40 @@ static int model_defaults_find(const char *md5)
 	return -1;
 }
 
-const char *charsiu_r76_int8_default(const char *md5)
+/*
+ * EVERY OTHER MODEL ON THE RK3576 KEEPS K AND V AT EIGHT BITS, IN EVERY LAYER.
+ *
+ * An int4 step covers 1024 inputs, and k and v pay for it out of proportion to
+ * their size: with grouped heads they are a few percent of the weights. KL to
+ * the gguf's own logits (TaishanPi 3M, 1024 tokens of calibration text) and
+ * ppl on three texts that chose nothing (long, heldout3, wiki), all int4 ->
+ * k and v at eight bits:
+ *
+ *   gemma-3-1b Q4_0      0.410 -> 0.371   54.6 51.1 51.8 -> 52.9 48.7 50.0
+ *   SmolLM2-1.7B Q4_0    0.464 -> 0.334   23.2 16.3 19.2 -> 17.3 13.5 15.6
+ *   Llama-3.2-1B Q8_0    0.347 -> 0.240   22.7 22.2 20.2 -> 22.2 21.0 17.9
+ *
+ * Decode pays 5% on Llama and 10% on SmolLM2, whose heads are not grouped.
+ * No other fixed set held on every model: layers 0-1 and ffn_down make SmolLM2
+ * worse (KL 0.496, 0.512), and attn_output with k and v makes gemma worse than
+ * k and v alone. Llama's ffn_down in layers 0-1 is worth another 0.10 there
+ * and nothing elsewhere; that needs a measurement per model.
+ *
+ * The int8 device needs the activation's outlier split for this (SmolLM2).
+ */
+#define R76_INT8_KV "0-999:attn_k+attn_v"
+
+const char *charsiu_r76_int8_default(const char *md5, int *ours)
 {
 	int i = model_defaults_find(md5);
 
-	return i < 0 || getenv("CHARSIU_NPU_INT8_LAYERS") ? NULL
-						       : model_defaults[i].r76_int8;
+	*ours = 0;
+	if (getenv("CHARSIU_NPU_INT8_LAYERS"))
+		return NULL;
+	if (i >= 0)
+		return model_defaults[i].r76_int8;
+	*ours = 1;
+	return R76_INT8_KV;
 }
 
 /*
@@ -5960,6 +6011,20 @@ again:
 		s->pool.release = 1;
 	}
 	charsiu_mem_plan(&in, &p);
+	/*
+	 * THE EIGHT-BIT K AND V GO BEFORE ANYTHING ELSE DOES. Where they are
+	 * what pushes a layer to the CPU or shortens the context, the model
+	 * runs all int4, as it did before they were the default.
+	 */
+	if (!r88 && r76_int8_ours &&
+	    (p.mode == CHARSIU_MEM_LAYERS || p.mode == CHARSIU_MEM_CPU)) {
+		r76_int8_ours = 0;
+		unsetenv("CHARSIU_NPU_INT8_LAYERS");
+		charsiu_mem_tell("charsiu: memory: no room for eight-bit k and v "
+			"projections; every layer is int4\n");
+		host_dropped = 0;
+		goto again;
+	}
 	/*
 	 * A CONTEXT NOBODY CHOSE DOES NOT PUSH THE MODEL OFF THE NPU. With no
 	 * -c the context is the model's (at most CHARSIU_DEFAULT_CTX), and its

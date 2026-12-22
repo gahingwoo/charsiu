@@ -155,21 +155,30 @@ int main(void)
 	want("4-bit 0.6B, validated entry still gets its mix", MATCH, Q06, 1, 0, 1, MIX);
 	src4 = 0;
 
-	/* the RK3576's half of the same table: the 0.6B's mix, nobody else's */
+	/* the RK3576's half of the same table: the 0.6B's mix, all int4 for
+	 * the 1.7B (validated so), k and v at eight bits for any other file */
 	{
-		const char *m = charsiu_r76_int8_default(Q06);
+		static const char *other[] = { L1B, Q06Q4, NULL };
+		int ours, wrong = 0;
+		const char *m = charsiu_r76_int8_default(Q06, &ours);
 
-		if (!m || strcmp(m, MIX) || charsiu_r76_int8_default(Q17) ||
-		    charsiu_r76_int8_default(L1B) ||
-		    charsiu_r76_int8_default(Q06Q4) ||
-		    charsiu_r76_int8_default(NULL)) {
+		wrong |= !m || strcmp(m, MIX) || ours;
+		wrong |= charsiu_r76_int8_default(Q17, &ours) || ours;
+		for (int i = 0; i < 3; i++) {
+			const char *o = charsiu_r76_int8_default(other[i], &ours);
+
+			wrong |= !o || strcmp(o, "0-999:attn_k+attn_v") || !ours;
+		}
+		if (wrong) {
 			printf("  FAIL rk3576 INT8_LAYERS default\n");
 			bad++;
 		} else {
-			printf("  ok   rk3576: 0.6B Q8_0 gets %s, no other file\n", m);
+			printf("  ok   rk3576: 0.6B Q8_0 gets %s, 1.7B Q8_0 none, any "
+			       "other k and v\n", m);
 		}
 		setenv("CHARSIU_NPU_INT8_LAYERS", "", 1);
-		if (charsiu_r76_int8_default(Q06)) {
+		if (charsiu_r76_int8_default(Q06, &ours) ||
+		    charsiu_r76_int8_default(L1B, &ours) || ours) {
 			printf("  FAIL rk3576: the caller's INT8_LAYERS= lost\n");
 			bad++;
 		} else {
