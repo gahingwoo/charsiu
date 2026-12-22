@@ -558,6 +558,23 @@ rk3588-decode4b2-kit: $(BUILD)/charsiu_run.aarch64
 	chmod 755 $(D4B2KIT)/run-decode4b2.sh
 	cd $(D4B2KIT) && sha256sum charsiu_run run-decode4b2.sh > SHA256SUMS
 
+# THE ACCURACY KIT: tests/eval_suite.sh, its corpora and a static
+# charsiu_ppl, for either board. The reference is made on the desk
+# (tests/eval_suite.sh ref ...) and REFDIR is copied in beside them, so the
+# board scores itself against the same files; the model is not copied.
+EVALKIT ?= $(HOME)/Desktop/charsiu-eval-kit
+REFDIR ?=
+eval-kit: $(BUILD)/charsiu_ppl.aarch64
+	rm -rf $(EVALKIT) && mkdir -p $(EVALKIT)/build $(EVALKIT)/tests/corpus
+	cp $(BUILD)/charsiu_ppl.aarch64 $(EVALKIT)/build/charsiu_ppl
+	cp tests/eval_suite.sh $(EVALKIT)/tests/
+	cp tests/corpus/long.txt tests/corpus/long2.txt tests/corpus/eval-manual.txt \
+		tests/corpus/eval-code.txt tests/corpus/eval-zh.txt tests/corpus/eval-qa.txt \
+		$(EVALKIT)/tests/corpus/
+	if [ -n "$(REFDIR)" ]; then mkdir -p $(EVALKIT)/ref && \
+		cp $(REFDIR)/MANIFEST $(REFDIR)/*.ref $(REFDIR)/qa.txt $(EVALKIT)/ref/; fi
+	cd $(EVALKIT) && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS
+
 # The RK3588 stream as text, one write a line, for diffing against another
 # encoder (tools/rk3588_rku_diff.sh). Links no device.
 $(BUILD)/rk3588_emit_dump: tools/rk3588_emit_dump.c src/job_rk3588.c | $(BUILD)
@@ -1034,7 +1051,7 @@ clean:
 .PHONY: all board test clean rk3588-kit rk3588-w4-kit rk3588-w4ab-kit zoo-kit rk3588-q4b-kit \
 	rk3588-decode4b-kit rk3588-decode4b2-kit rk3588-prompt4b-kit \
 	rk3588-dattnkb-kit rk3588-dattngate-kit rk3588-promptsplit-kit \
-	rk3588-dattnconfirm-kit
+	rk3588-dattnconfirm-kit eval-kit
 
 # THE POOL'S OWN PRICE, a dispatch with nothing in it. Named charsiu_run_pool*
 # on the board so the shared board's lock check sees it.
