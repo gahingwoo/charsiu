@@ -1688,13 +1688,16 @@ static void *bg_main(void *arg)
 	return NULL;
 }
 
+/*
+ * Asked, not waited for. The thread is SCHED_IDLE and the pool's threads spin,
+ * so it can take tens of milliseconds to get a core and see the flag; joining
+ * it here put that in front of the first token. The tensor it is in stays
+ * BUSY, and in the file's layout, until it does.
+ */
 void cpukern_settle(void)
 {
-	if (!g_bg_on)
-		return;
-	__atomic_store_n(&g_bg_stop, 1, __ATOMIC_RELAXED);
-	pthread_join(g_bg_th, NULL);
-	g_bg_on = 0;
+	if (g_bg_on)
+		__atomic_store_n(&g_bg_stop, 1, __ATOMIC_RELAXED);
 }
 
 static struct bg_job *bg_find(const struct gguf_tensor *w)
@@ -1734,6 +1737,9 @@ const struct cpukern *cpukern_have(const struct gguf_tensor *w)
 static void bg_drop(void)
 {
 	cpukern_settle();
+	if (g_bg_on)
+		pthread_join(g_bg_th, NULL);
+	g_bg_on = 0;
 	for (unsigned i = 0; i < g_nbg; i++)
 		if (g_bg[i].state != BG_TAKEN)
 			free(g_bg[i].k);

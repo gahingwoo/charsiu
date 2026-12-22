@@ -142,8 +142,8 @@ const struct cpukern *cpukern_have(const struct gguf_tensor *w);
  * All or none: none when memory does not cover every tensor. cpukern_get and
  * cpukern_have hand out what is ready.
  *
- * cpukern_settle stops the thread, at the start of a prompt or a token; it
- * costs a few milliseconds the first time and nothing after. What the thread
+ * cpukern_settle asks the thread to stop, at the start of a prompt or a token,
+ * and does not wait for it. What the thread
  * had not reached stays in the file's layout until decode has earned it.
  * Both on the calling thread, outside any pool job.
  *

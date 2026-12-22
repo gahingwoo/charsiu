@@ -300,7 +300,8 @@ static int check_store(void)
 		/* stopped at once: the tensor is still to be had */
 		cpukern_background(list, 1);
 		cpukern_settle();
-		k = cpukern_get(&t, CPUKERN_NOW);
+		for (int i = 0; i < 2000 && !(k = cpukern_get(&t, CPUKERN_NOW)); i++)
+			usleep(1000);
 		bad += !k;
 		if (k)
 			cpukern_rows(k, &a, y, 0, 16);
