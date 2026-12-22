@@ -109,12 +109,20 @@ void cpukern_rows_m(const struct cpukern *k, const struct charsiu_act *a,
  * The copy is anonymous memory of the tensor's size. The mapping's pages of
  * the original are given back, so the resident size stays about where it was,
  * but those pages the kernel could drop under pressure and these it cannot:
- * a tensor is only repacked while MemAvailable covers it, what
- * cpukern_reserve asked for and a margin (CHARSIU_MEM_MARGIN_MB, default 256).
+ * a tensor is only repacked while MemAvailable covers it and a margin
+ * (CHARSIU_MEM_MARGIN_MB, default 256), and cpukern_room gives it all back
+ * when a filling context needs the memory.
  */
 const struct cpukern *cpukern_get(const struct gguf_tensor *w);
-/* memory promised to somebody who has not touched it yet (the KV cache) */
-void cpukern_reserve(long long delta);
+/*
+ * Called by the decode loop, outside any pool job and with no cpukern pointer
+ * in hand, with the bytes of new memory (the KV cache) the next step touches.
+ * When little is left the copies are freed for good and every matvec is
+ * gguf_matvec again: the same bits, so a long chat slows instead of dying.
+ */
+void cpukern_room(size_t about_to_touch);
+/* a gguf's mapping: whose pages may be given back once repacked */
+void cpukern_file(const void *lo, size_t n);
 /* the mapping [lo, lo + n) goes away: drop what was made from it */
 void cpukern_forget(const void *lo, size_t n);
 /* what cpukern_get has made so far */

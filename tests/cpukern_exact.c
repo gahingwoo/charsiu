@@ -16,6 +16,7 @@
  * THE TEST MUST BE ABLE TO FAIL: it ends by flipping one bit of the repacked
  * copy and requiring a difference.
  */
+#define _GNU_SOURCE
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -251,6 +252,46 @@ static int check(enum cpukern_layout lay, uint32_t type, uint64_t rows, uint64_t
 	return bad;
 }
 
+/*
+ * cpukern_get's own bookkeeping: the same copy for the same tensor, none
+ * while memory is short, and cpukern_room giving all of it back.
+ */
+static int check_store(void)
+{
+	struct gguf_tensor t;
+	const struct cpukern *k;
+	size_t bytes;
+	unsigned n;
+	double ms;
+	int bad = 0;
+
+	memset(&t, 0, sizeof(t));
+	t.type = Q4_0;
+	t.ne[0] = 64;
+	t.ne[1] = 16;
+	t.nbytes = 16 * 36;
+	t.data = weights(Q4_0, 16, 64, 0);
+	setenv("CHARSIU_MEM_AVAIL_MB", "100", 1);
+	bad += cpukern_get(&t) != NULL;
+	cpukern_forget(t.data, t.nbytes);
+	setenv("CHARSIU_MEM_AVAIL_MB", "4000", 1);
+	k = cpukern_get(&t);
+	bad += !k || cpukern_get(&t) != k;
+	cpukern_stats(&bytes, &n, &ms);
+	bad += n != 1 || bytes != cpukern_size(&t);
+	cpukern_room(64u << 20);
+	bad += cpukern_get(&t) != k;
+	setenv("CHARSIU_MEM_AVAIL_MB", "100", 1);
+	cpukern_room(64u << 20);
+	setenv("CHARSIU_MEM_AVAIL_MB", "4000", 1);
+	bad += cpukern_get(&t) != NULL;
+	cpukern_stats(&bytes, &n, &ms);
+	bad += n != 0 || bytes != 0;
+	free((void *)t.data);
+	printf("cpukern_get and cpukern_room: %s\n", bad ? "FAIL" : "ok");
+	return bad;
+}
+
 int main(void)
 {
 	static const uint64_t ks[] = { 32, 64, 224, 256, 288, 480, 512, 1024, 3072 };
@@ -286,6 +327,7 @@ int main(void)
 		bad += here;
 		ran++;
 	}
+	bad += check_store();
 	printf("cpukern: %d layouts, %lu rows compared, %s\n", ran, compared,
 	       bad ? "FAIL" : "ok");
 	return bad || !ran;

@@ -4990,6 +4990,7 @@ int llama_load(struct llama_model *m, const char *path)
 	memset(m, 0, sizeof(*m));
 	if (gguf_open(&m->gguf, path) < 0)
 		return -1;
+	cpukern_file(m->gguf.map, m->gguf.map_size);
 
 	/*
 	 * AWQ NEEDS A FILE AND NOTHING POINTED AT ONE.
@@ -6461,11 +6462,6 @@ struct llama_state *llama_state_new(const struct llama_model *m, int n_ctx)
 	}
 
 	pool_start(0);
-	/* the KV cache is calloc'd and untouched: it is spoken for, though
-	 * MemAvailable does not say so (cpukern_get asks before it repacks) */
-	s->kv_reserved = (long long)m->n_layer * s->n_ctx * m->n_head_kv *
-			 m->head_dim * (s->kc16 ? 12 : 8);
-	cpukern_reserve(s->kv_reserved);
 	/* after the pool has started: the quantising fans out over it */
 	if (s->r88 && charsiu_env_flag("CHARSIU_NPU3588_EAGER", 1))
 		r88_stage_all(s);
@@ -6477,7 +6473,6 @@ void llama_state_free(struct llama_state *s)
 {
 	if (!s)
 		return;
-	cpukern_reserve(-s->kv_reserved);
 	charsiu_mem_report("at the end");
 	free(s->kcache); free(s->vcache);
 	free(s->kc16); free(s->vc16);
@@ -13927,6 +13922,14 @@ static int pipe_layers(struct pipe_ctx *p)
 	return rc;
 }
 
+/* the KV cache a position writes for the first time (cpukern_room) */
+static size_t kv_row_bytes(const struct llama_state *s)
+{
+	const struct llama_model *m = s->m;
+
+	return (size_t)m->n_layer * m->n_head_kv * m->head_dim * (s->kc16 ? 12 : 8);
+}
+
 /*
  * THE LAYERS, AND ONLY THE LAYERS. Everything from the embedding lookup to
  * the last residual add, over n rows at pos0, with the KV cache written for
@@ -13978,6 +13981,7 @@ static int batch_layers(struct llama_state *s, const struct llama_model *m,
 
 	if (n < 2 || !batch_ok(m))
 		return -1;
+	cpukern_room((size_t)n * kv_row_bytes(s));
 	if (s->bx_n < (unsigned)n) {
 		free(s->bx); free(s->bxb); free(s->bhb);
 		free(s->bhb2); free(s->bxo); free(s->bcs); free(s->bcstab); free(s->bcstab_have); free(s->qkgain); free(s->qkgain2);
@@ -15021,6 +15025,7 @@ const float *llama_forward(struct llama_state *s, int32_t token, int pos)
 
 	if (pos >= s->n_ctx)
 		return NULL;
+	cpukern_room(kv_row_bytes(s));
 
 	if (stage_on < 0)
 		stage_on = charsiu_env_flag("CHARSIU_STAGES", 0);

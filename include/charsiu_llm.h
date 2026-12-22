@@ -1358,7 +1358,6 @@ struct llama_state {
 	 * off. Raw IEEE half bits; see kv16_put in src/llama.c.
 	 */
 	uint16_t *kc16, *vc16;
-	long long kv_reserved; /* bytes told to cpukern_reserve (src/cpukern.h) */
 
 	float *x, *xb, *xb2;   /* n_embd */
 	/*

@@ -12,7 +12,7 @@
  * times the last level for memory. The arms alternate and the median is
  * printed with the spread. Pin it to one core with taskset.
  */
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>

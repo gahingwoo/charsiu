@@ -532,99 +532,65 @@ DOT_FN BODY dot_q6_K(const uint8_t *p, uint64_t nb,
 /*
  * ---- the same three for an in-order core ----
  *
- * A Cortex-A55 issues in order and an SDOT's result is not ready for the next
- * one on the same accumulator for some cycles, so the chains above stall it:
- * llvm-mca's A55 model gives 68 cycles a q4_0 block of 64 bytes where its
- * units need 18.5. These take two blocks (two runs of q6_K) at a time in four
- * chains, scheduled for the A55. The blocks are added to the rows' sums one
- * after the other as above, so the bits are the same.
+ * Measured on a Cortex-A55 (RK3566, one core at 1.8 GHz, weights in L1) and
+ * not taken from a model of it: llvm-mca's A55 says an SDOT chain stalls, and
+ * two blocks in four chains lost 4% on q4_0 and 2.5% on q8_0 there, so the
+ * accumulator is forwarded and one chain is right. What the A55 did pay for
+ * is the loads: LD1 of four registers, which llama.cpp's q8_0 kernel uses
+ * (ggml-cpu/arch/arm/repack.cpp), made that one 16% faster than the kernel
+ * above. q6_K, with more to unpack, gains 15% from two runs at a time.
  */
 #define A55_FN __attribute__((target("arch=armv8.2-a+dotprod,tune=cortex-a55")))
-
-#define DOT_4(v0, x0, v1, x1, v2, x2, v3, x3, i) do {			\
-	t0 = vdotq_laneq_s32(t0, v0, x0, i);				\
-	t1 = vdotq_laneq_s32(t1, v1, x1, i);				\
-	u0 = vdotq_laneq_s32(u0, v2, x2, i);				\
-	u1 = vdotq_laneq_s32(u1, v3, x3, i);				\
-} while (0)
 
 A55_FN static void a55_q4_0(const uint8_t *p, uint64_t nb,
 			    const struct charsiu_act *a, size_t ahead, float *y)
 {
 	const uint8x16_t hi = vdupq_n_u8(0xf0);
-	const int32x4_t z = vdupq_n_s32(0);
 	const int8_t *x = a->q;
 	const float *da = a->d;
 	float32x4_t s = vdupq_n_f32(0.0f);
 
-#define LO(v) vreinterpretq_s8_u8(vshlq_n_u8(v, 4))
-#define HI(v) vreinterpretq_s8_u8(vandq_u8(v, hi))
 	while (nb) {
 		uint64_t m = nb < 8 ? nb : 8;
 		const uint8_t *h = p;
 
 		p += 64;
 		nb -= m;
-		for (; m >= 2; m -= 2) {
-			int32x4_t t0 = z, t1 = z, u0 = z, u1 = z;
-			int8x16_t x0, x1, x2, x3;
-			uint8x16_t b, c;
-			float32x4_t d, e;
+		for (; m; m--) {
+			uint8x16x4_t b;
+			int8x16x2_t xx;
+			int32x4_t t;
 
 			MCA_BEGIN("a55_q4_0");
-			x0 = vld1q_s8(x);
-			x1 = vld1q_s8(x + 16);
-			x2 = vld1q_s8(x + 32);
-			x3 = vld1q_s8(x + 48);
-			d = vmulq_n_f32(half4(h), da[0]);
-			e = vmulq_n_f32(half4(h + 8), da[1]);
-			if (ahead) {
-				__builtin_prefetch(p + ahead);
-				__builtin_prefetch(p + ahead + 64);
-			}
-			#define STEP2(i) do {							\
-	b = vld1q_u8(p + 16 * (i));					\
-	c = vld1q_u8(p + 64 + 16 * (i));				\
-	DOT_4(LO(b), x0, HI(b), x1, LO(c), x2, HI(c), x3, i);		\
-} while (0)
-			STEP2(0); STEP2(1); STEP2(2); STEP2(3);
-#undef STEP2
-			d = vmulq_f32(d, vcvtq_n_f32_s32(vaddq_s32(t0, t1), 4));
-			e = vmulq_f32(e, vcvtq_n_f32_s32(vaddq_s32(u0, u1), 4));
-			s = vaddq_f32(vaddq_f32(s, d), e);
-			x += 64;
-			da += 2;
-			p += 128;
-			h += 16;
-			MCA_END();
-		}
-		if (m) {
-			int8x16_t x0 = vld1q_s8(x), x1 = vld1q_s8(x + 16);
-			int32x4_t t0 = z, t1 = z;
-
-#define STEP1(i) do {							\
-	uint8x16_t b = vld1q_u8(p + 16 * (i));				\
-									\
-	t0 = vdotq_laneq_s32(t0, LO(b), x0, i);				\
-	t1 = vdotq_laneq_s32(t1, HI(b), x1, i);				\
-} while (0)
-			STEP1(0); STEP1(1); STEP1(2); STEP1(3);
-#undef STEP1
-			s = STEP(s, h, *da, vcvtq_n_f32_s32(vaddq_s32(t0, t1), 4));
+			b = vld1q_u8_x4(p);
+			xx = vld1q_s8_x2(x);
+			AHEAD(p);
+#define LO(i) vreinterpretq_s8_u8(vshlq_n_u8(b.val[i], 4))
+#define HI(i) vreinterpretq_s8_u8(vandq_u8(b.val[i], hi))
+			t = vdotq_laneq_s32(vdupq_n_s32(0), LO(0), xx.val[0], 0);
+			t = vdotq_laneq_s32(t, LO(1), xx.val[0], 1);
+			t = vdotq_laneq_s32(t, LO(2), xx.val[0], 2);
+			t = vdotq_laneq_s32(t, LO(3), xx.val[0], 3);
+			t = vdotq_laneq_s32(t, HI(0), xx.val[1], 0);
+			t = vdotq_laneq_s32(t, HI(1), xx.val[1], 1);
+			t = vdotq_laneq_s32(t, HI(2), xx.val[1], 2);
+			t = vdotq_laneq_s32(t, HI(3), xx.val[1], 3);
+#undef LO
+#undef HI
+			s = STEP(s, h, *da, vcvtq_n_f32_s32(t, 4));
 			x += 32;
 			da++;
 			p += 64;
+			h += 8;
+			MCA_END();
 		}
 	}
-#undef LO
-#undef HI
 	vst1q_f32(y, s);
 }
 
 A55_FN static void a55_q8_0(const uint8_t *p, uint64_t nb,
 			    const struct charsiu_act *a, size_t ahead, float *y)
 {
-	const int32x4_t z = vdupq_n_s32(0);
 	const int8_t *x = a->q;
 	const float *da = a->d;
 	float32x4_t s = vdupq_n_f32(0.0f);
@@ -635,55 +601,31 @@ A55_FN static void a55_q8_0(const uint8_t *p, uint64_t nb,
 
 		p += 64;
 		nb -= m;
-		for (; m >= 2; m -= 2) {
-			const int8_t *q = (const int8_t *)p;
-			int32x4_t t0 = z, t1 = z, u0 = z, u1 = z;
-			int8x16_t x0, x1, x2, x3;
-			float32x4_t d, e;
+		for (; m; m--) {
+			int8x16x4_t b, c;
+			int8x16x2_t xx;
+			int32x4_t t;
 
 			MCA_BEGIN("a55_q8_0");
-			x0 = vld1q_s8(x);
-			x1 = vld1q_s8(x + 16);
-			x2 = vld1q_s8(x + 32);
-			x3 = vld1q_s8(x + 48);
-			d = vmulq_n_f32(half4(h), da[0]);
-			e = vmulq_n_f32(half4(h + 8), da[1]);
-			if (ahead) {
-				__builtin_prefetch(p + ahead);
-				__builtin_prefetch(p + ahead + 64);
-				__builtin_prefetch(p + ahead + 128);
-				__builtin_prefetch(p + ahead + 192);
-			}
-			#define STEP2(i) DOT_4(vld1q_s8(q + 16 * (i)), x0,			\
-		       vld1q_s8(q + 64 + 16 * (i)), x1,			\
-		       vld1q_s8(q + 128 + 16 * (i)), x2,		\
-		       vld1q_s8(q + 192 + 16 * (i)), x3, i)
-			STEP2(0); STEP2(1); STEP2(2); STEP2(3);
-#undef STEP2
-			d = vmulq_f32(d, vcvtq_f32_s32(vaddq_s32(t0, t1)));
-			e = vmulq_f32(e, vcvtq_f32_s32(vaddq_s32(u0, u1)));
-			s = vaddq_f32(vaddq_f32(s, d), e);
-			x += 64;
-			da += 2;
-			p += 256;
-			h += 16;
-			MCA_END();
-		}
-		if (m) {
-			const int8_t *q = (const int8_t *)p;
-			int8x16_t x0 = vld1q_s8(x), x1 = vld1q_s8(x + 16);
-			int32x4_t t0 = z, t1 = z;
-
-#define STEP1(i) do {							\
-	t0 = vdotq_laneq_s32(t0, vld1q_s8(q + 16 * (i)), x0, i);	\
-	t1 = vdotq_laneq_s32(t1, vld1q_s8(q + 64 + 16 * (i)), x1, i);	\
-} while (0)
-			STEP1(0); STEP1(1); STEP1(2); STEP1(3);
-#undef STEP1
-			s = STEP(s, h, *da, vcvtq_f32_s32(vaddq_s32(t0, t1)));
+			b = vld1q_s8_x4((const int8_t *)p);
+			c = vld1q_s8_x4((const int8_t *)p + 64);
+			xx = vld1q_s8_x2(x);
+			AHEAD(p);
+			AHEAD(p + 64);
+			t = vdotq_laneq_s32(vdupq_n_s32(0), b.val[0], xx.val[0], 0);
+			t = vdotq_laneq_s32(t, b.val[1], xx.val[0], 1);
+			t = vdotq_laneq_s32(t, b.val[2], xx.val[0], 2);
+			t = vdotq_laneq_s32(t, b.val[3], xx.val[0], 3);
+			t = vdotq_laneq_s32(t, c.val[0], xx.val[1], 0);
+			t = vdotq_laneq_s32(t, c.val[1], xx.val[1], 1);
+			t = vdotq_laneq_s32(t, c.val[2], xx.val[1], 2);
+			t = vdotq_laneq_s32(t, c.val[3], xx.val[1], 3);
+			s = STEP(s, h, *da, vcvtq_f32_s32(t));
 			x += 32;
 			da++;
 			p += 128;
+			h += 8;
+			MCA_END();
 		}
 	}
 	vst1q_f32(y, s);
@@ -1224,6 +1166,8 @@ void cpukern_rows_m(const struct cpukern *k, const struct charsiu_act *a,
  */
 #define CHUNK (64ull << 20)
 #define HUGE  (2ull << 20)
+#define ROOM_STEP (16u << 20)   /* new KV cache between two looks */
+#define ROOM_LEFT (160ull << 20)
 
 struct chunk {
 	struct chunk *next;
@@ -1247,7 +1191,7 @@ static unsigned g_packed;
 static double g_ms;
 static size_t g_most;           /* g_bytes at its largest */
 static unsigned g_made;
-static long long g_reserve;
+static int g_gone;              /* given back for want of memory: not again */
 
 static double now_ms(void)
 {
@@ -1290,17 +1234,11 @@ static void *arena(size_t n)
 	return p;
 }
 
-void cpukern_reserve(long long delta)
-{
-	g_reserve += delta;
-}
-
 static int fits(size_t n)
 {
 	const char *e = getenv("CHARSIU_MEM_MARGIN_MB");
 	uint64_t avail = charsiu_mem_available();
-	uint64_t want = n + (e && *e ? strtoull(e, NULL, 0) : 256) * 1048576ull +
-			(g_reserve > 0 ? (uint64_t)g_reserve : 0);
+	uint64_t want = n + (e && *e ? strtoull(e, NULL, 0) : 256) * 1048576ull;
 	static int said;
 
 	/* no /proc/meminfo: nothing to go by, and nothing to refuse on */
@@ -1309,6 +1247,34 @@ static int fits(size_t n)
 	if (!said++)
 		fprintf(stderr, "charsiu: memory is short, so some weights stay as "
 			"the file has them; the CPU reads those more slowly\n");
+	return 0;
+}
+
+/*
+ * The mappings of open gguf files. Only pages of these are given back after a
+ * repack: MADV_DONTNEED on memory that is not a file's loses its contents.
+ */
+#define NFILE 8
+static struct { const uint8_t *lo; size_t n; } g_file[NFILE];
+
+void cpukern_file(const void *lo, size_t n)
+{
+	for (int i = 0; i < NFILE; i++)
+		if (!g_file[i].n) {
+			g_file[i].lo = lo;
+			g_file[i].n = n;
+			return;
+		}
+}
+
+static int in_file(const struct gguf_tensor *w)
+{
+	const uint8_t *p = w->data;
+
+	for (int i = 0; i < NFILE; i++)
+		if (g_file[i].n && p >= g_file[i].lo &&
+		    p + w->nbytes <= g_file[i].lo + g_file[i].n)
+			return 1;
 	return 0;
 }
 
@@ -1332,7 +1298,7 @@ const struct cpukern *cpukern_get(const struct gguf_tensor *w)
 
 	if (on < 0)
 		on = charsiu_env_flag("CHARSIU_CPU_REPACK", 1);
-	if (!on)
+	if (!on || g_gone)
 		return NULL;
 	if (!g_ent && charsiu_diag())
 		atexit(say);
@@ -1357,7 +1323,7 @@ const struct cpukern *cpukern_get(const struct gguf_tensor *w)
 	e->ne0 = w->ne[0];
 	e->ne1 = w->ne[1];
 	e->type = w->type;
-	if (n && fits(n)) {
+	if (n && !g_gone && fits(n)) {
 		struct cpukern *k = malloc(sizeof(*k));
 		void *buf = k ? arena(n) : NULL;
 		double t0 = now_ms();
@@ -1372,7 +1338,7 @@ const struct cpukern *cpukern_get(const struct gguf_tensor *w)
 		g_packed++;
 		g_made++;
 		g_most = g_bytes > g_most ? g_bytes : g_most;
-		{
+		if (in_file(w)) {
 			/* whole pages of the original only */
 			uintptr_t pg = (uintptr_t)sysconf(_SC_PAGESIZE);
 			uintptr_t lo = ((uintptr_t)w->data + pg - 1) / pg * pg;
@@ -1389,6 +1355,10 @@ const struct cpukern *cpukern_get(const struct gguf_tensor *w)
 void cpukern_forget(const void *lo, size_t n)
 {
 	unsigned j = 0, left = 0;
+
+	for (int i = 0; i < NFILE; i++)
+		if (g_file[i].lo == lo)
+			g_file[i].n = 0;
 
 	for (unsigned i = 0; i < g_nent; i++) {
 		const uint8_t *s = g_ent[i].src;
@@ -1413,6 +1383,38 @@ void cpukern_forget(const void *lo, size_t n)
 		munmap(c->map, c->map_len);
 		free(c);
 	}
+}
+
+void cpukern_room(size_t about_to_touch)
+{
+	static size_t since;
+	uint64_t avail;
+
+	if (!g_bytes)
+		return;
+	/* /proc/meminfo is a tenth of a millisecond on a little core */
+	since += about_to_touch;
+	if (since < ROOM_STEP)
+		return;
+	since = 0;
+	avail = charsiu_mem_available();
+	if (!avail || avail > about_to_touch + ROOM_LEFT)
+		return;
+	for (unsigned i = 0; i < g_nent; i++)
+		free(g_ent[i].k);
+	g_nent = 0;
+	g_bytes = 0;
+	g_packed = 0;
+	g_gone = 1;
+	while (g_chunks) {
+		struct chunk *c = g_chunks;
+
+		g_chunks = c->next;
+		munmap(c->map, c->map_len);
+		free(c);
+	}
+	fprintf(stderr, "charsiu: memory is running out, so the CPU's own copy of the "
+		"weights is given back; the text does not change, decode is slower\n");
 }
 
 void cpukern_stats(size_t *bytes, unsigned *tensors, double *ms)
