@@ -4920,6 +4920,7 @@ int llama_load(struct llama_model *m, const char *path)
 	float f;
 
 	memset(m, 0, sizeof(*m));
+	charsiu_mode_apply();
 	if (gguf_open(&m->gguf, path) < 0)
 		return -1;
 
@@ -6391,6 +6392,7 @@ struct llama_state *llama_state_new(const struct llama_model *m, int n_ctx)
 	if (s->r88 && charsiu_env_flag("CHARSIU_NPU3588_EAGER", 1))
 		r88_stage_all(s);
 	charsiu_mem_report("after the load");
+	charsiu_mode_report(s->r88 || s->r356 || s->pool.dev, npu3588_cpu_share(s->r88));
 	return s;
 }
 

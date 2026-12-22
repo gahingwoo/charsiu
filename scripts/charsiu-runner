@@ -176,7 +176,7 @@ fi
 THREADS=$(ini_get run threads);  : "${THREADS:=4}"
 CTX=$(ini_get run context);      : "${CTX:=2048}"
 CPUS=$(ini_get run cpus)
-NPU=$(ini_get npu enable);       : "${NPU:=yes}"
+MODE=$(run_mode); NPU=yes; [ "$MODE" != cpu ] || NPU=no
 KSLICE=$(ini_get npu kslice);    : "${KSLICE:=1024}"
 MAXN=$(ini_get npu maxn);        : "${MAXN:=262144}"
 COEF=$(ini_get npu coef_elems);  : "${COEF:=65536}"
@@ -186,6 +186,8 @@ SELFCAL=$(ini_get npu aclip_selfcal); : "${SELFCAL:=yes}"
 set -- "$@"
 E=""
 INHERITED=""
+# src/mode.c turns it into knobs, after every one set here and below
+[ "$MODE" = auto ] || E=" CHARSIU_MODE=$MODE"
 
 # See env_default in charsiu-lib.sh: the config file is the default and an
 # exported CHARSIU_* is the override, which is why these are not plain
@@ -207,6 +209,7 @@ yes|1|true|on)
 			"(/dev/accel), so this runs on the CPU;" \
 			"\`charsiu doctor\` says why" >&2
 		NPU=no
+		[ "$MODE" = auto ] || E="$E CHARSIU_NPU=0"
 	fi ;;
 esac
 # THE RK3566/RK3568 TAKES CHARSIU_NPU AND NOTHING ELSE. Its backend

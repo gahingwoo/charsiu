@@ -58,13 +58,14 @@ fi
 CTX=$(ini_get run context);      : "${CTX:=2048}"
 THREADS=$(ini_get run threads);  : "${THREADS:=4}"
 CPUS=$(ini_get run cpus)
-NPU=$(ini_get npu enable);       : "${NPU:=yes}"
+MODE=$(run_mode); NPU=yes; [ "$MODE" != cpu ] || NPU=no
 KSLICE=$(ini_get npu kslice);    : "${KSLICE:=1024}"
 MAXN=$(ini_get npu maxn);        : "${MAXN:=262144}"
 COEF=$(ini_get npu coef_elems);  : "${COEF:=65536}"
 
 E=""
 INHERITED=""
+[ "$MODE" = auto ] || E=" CHARSIU_MODE=$MODE"
 # See env_default in charsiu-lib.sh: the config file is the default and an
 # exported CHARSIU_* is the override.
 # the RK3566/RK3568 takes CHARSIU_NPU alone: see charsiu-runner

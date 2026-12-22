@@ -146,6 +146,8 @@ int npu3588_group_end(struct npu3588 *r);
 int npu3588_prepare(struct npu3588 *r, const struct npu_tensor *t);
 /* 1 while the backend still reads t->q after the pack (the CPU share, int4
  * uncertified channels), so the host copy must stay; see src/membudget.c */
+/* the CPU's share of a layer's matrices in decode, 0 .. 1 */
+double npu3588_cpu_share(const struct npu3588 *r);
 int npu3588_host_reads(const struct npu3588 *r, const struct npu_tensor *t);
 /*
  * Give the device every weight slab the CPU has written and not given it yet

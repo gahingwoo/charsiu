@@ -127,6 +127,25 @@ v0.2.0 predates the channel). An install from the installer switches with `chars
 | `charsiu_clip MODEL --image FILE --text "a cat" "a dog"` | match a picture to captions |
 | `charsiu vision FILE [--cpu] [--top N]` | name what is in a picture (MobileNet, 1000 classes) |
 
+Who does the work is one setting, `charsiu --mode MODE`, `CHARSIU_MODE=MODE`
+or `mode = MODE` under `[npu]` in config.ini (also under Settings):
+
+| Mode | RK3588 | RK3576 | RK3566 / RK3568 |
+|---|---|---|---|
+| `auto` (default) | the chip's default, below | the NPU | the prompt on the NPU, decode on the CPU |
+| `npu` | no matrix rows on the CPU, sums on one thread | as `auto` | runs as `both` |
+| `both` | CPU and NPU share each matrix | runs as `npu`: a CPU share was slower (r507) | as `auto` |
+| `cpu` | no NPU | no NPU | no NPU |
+
+`npu` leaves the big cores as free as it can, not idle: attention (up to the
+lengths where it moves to the NPU), norms, sampling, quantising the input and
+the sums after each NPU job stay on the CPU. The option wins over the
+variable, the variable over config.ini, and there `enable = no` over `mode`.
+A `CHARSIU_*` switch set by hand wins over the mode for what it controls.
+When another mode runs than the one asked for, charsiu prints which and why.
+`both` and `npu` have not been timed on an RK3588 board yet; `auto` is what
+every number below was measured with.
+
 | Switch | Effect |
 |---|---|
 | `CHARSIU_NPU=0` | CPU only |

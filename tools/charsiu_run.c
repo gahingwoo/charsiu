@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <signal.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -59,6 +60,17 @@ static double now_ms(void)
 
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+}
+
+/* user and system time of every thread of this process, in ms */
+static double cpu_ms(void)
+{
+	struct rusage u;
+
+	if (getrusage(RUSAGE_SELF, &u))
+		return 0;
+	return (double)(u.ru_utime.tv_sec + u.ru_stime.tv_sec) * 1e3 +
+	       (double)(u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1e3;
 }
 
 /*
@@ -1886,6 +1898,7 @@ int main(int argc, char **argv)
 	if (spec_on && samp)
 		llama_spec_sampling(&spec, samp, temp, top_p, &seed);
 	temp_start = board_temp_c();
+	double cpu0 = cpu_ms();
 	t0 = now_ms();
 	int produced = 0;
 	/*
@@ -2093,6 +2106,7 @@ next:
 
 	{
 		double t_gen = now_ms() - t0;
+		double t_cpu = cpu_ms() - cpu0;
 		double temp_end = board_temp_c();
 		long hwm = 0;
 		/* NOT `st`: that is the llama state, and shadowing it here
@@ -2174,6 +2188,12 @@ next:
 			       produced, t_gen,
 			       produced * 1000.0 / (t_gen ? t_gen : 1),
 			       hwm / 1024);
+			/* the CPU decode kept from everything else: threads that
+			 * poll for the NPU or for work count, because they are busy */
+			if (charsiu_diag() && produced && t_gen > 0)
+				fprintf(stderr, "charsiu: CPU during decode: %.2f cores "
+					"busy, %.1f ms of CPU a token\n", t_cpu / t_gen,
+					t_cpu / produced);
 		}
 		}
 		/*

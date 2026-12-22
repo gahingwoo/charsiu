@@ -371,6 +371,28 @@ small_q4_rk3576() {
 		}'
 }
 
+# run_mode: who does the work, auto | npu | both | cpu, one word on stdout.
+#
+# THE ORDER, nearest to the person first: `charsiu --mode X` (which exports
+# CHARSIU_MODE), an exported CHARSIU_MODE, then config.ini, where [npu]
+# enable = no is the off switch and wins over [npu] mode. What a mode means on
+# each chip is src/mode.c's; it only fills in knobs nobody has set, so an
+# exported CHARSIU_NPU, CHARSIU_NPU3588_CPU_FRAC or an [extra] line wins over
+# any mode for the thing it controls.
+run_mode() {
+	_rm=${CHARSIU_MODE:-}
+	if [ -z "$_rm" ]; then
+		case "$(ini_get npu enable)" in no|0|false|off) echo cpu; return ;; esac
+		_rm=$(ini_get npu mode)
+	fi
+	case "$_rm" in
+	auto|npu|both|cpu) echo "$_rm" ;;
+	"") echo auto ;;
+	*)  echo "charsiu: mode '$_rm' is not auto, npu, both or cpu; using auto" >&2
+	    echo auto ;;
+	esac
+}
+
 env_default() {
 	eval "_set=\${$1+yes}"
 	if [ "${_set:-}" = yes ]; then

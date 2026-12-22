@@ -100,6 +100,19 @@ charsiu $VERSION, an open LLM runtime for the RK3576, RK3588 and RK3566/RK3568 N
   $SELF --details "..."       also print the technical lines behind a short
                               note (memory, weights); /details in a chat
 
+  $SELF --mode MODE ...       who does the work, for a chat, a question, run,
+                              bench or serve:
+                                auto  the default for this chip (what it did
+                                      before there was a choice)
+                                npu   the matrices on the NPU, the big cores as
+                                      free as it can leave them. The CPU is not
+                                      idle: it still does attention, norms,
+                                      sampling and the sums after each NPU job
+                                both  CPU and NPU share the matrices, for speed
+                                cpu   no NPU
+                              A chip that cannot do one says which one runs.
+                              To keep it: $SELF config set npu.mode MODE
+
   $SELF run MODEL [PROMPT]    use a particular model
   $SELF pull [NAME]           fetch one; no NAME opens the picker
   $SELF list                  what is here                        (alias: ls)
@@ -130,6 +143,27 @@ charsiu $VERSION, an open LLM runtime for the RK3576, RK3588 and RK3566/RK3568 N
   config  $CONF
 USAGE
 }
+
+# --mode X, ANYWHERE ON THE LINE, taken out of it and exported: the commands
+# behind this one read CHARSIU_MODE (run_mode in charsiu-lib.sh). The word
+# after -p, -f or --sys is that option's, whatever it looks like.
+_n=$#; _want=
+while [ "$_n" -gt 0 ]; do
+	_a=$1; shift; _n=$((_n - 1))
+	case "$_want$_a" in
+	raw*)     _want=; set -- "$@" "$_a"; continue ;;
+	mode*)    _want=; CHARSIU_MODE=$_a ;;
+	--mode)   _want=mode; continue ;;
+	--mode=*) CHARSIU_MODE=${_a#--mode=} ;;
+	-p|-f|--sys) _want=raw; set -- "$@" "$_a"; continue ;;
+	*)        set -- "$@" "$_a"; continue ;;
+	esac
+	case "$CHARSIU_MODE" in
+	auto|npu|both|cpu) export CHARSIU_MODE ;;
+	*) echo "$SELF: --mode takes auto, npu, both or cpu, not '$CHARSIU_MODE'" >&2; exit 2 ;;
+	esac
+done
+[ "$_want" != mode ] || { echo "$SELF: --mode takes auto, npu, both or cpu" >&2; exit 2; }
 
 case "${1:-}" in
 -h|--help|help)  usage; exit 0 ;;

@@ -192,7 +192,7 @@ chat_models() {
 
 # npu_state: ready | noperm | missing | off
 npu_state() {
-	case "$(ini_get npu enable)" in no|0|false|off) echo off; return ;; esac
+	[ "$(run_mode 2>/dev/null)" != cpu ] || { echo off; return; }
 	_d=${CHARSIU_ACCEL_DEV:-/dev/accel/accel0}
 	if [ -e "$_d" ]; then
 		if [ -r "$_d" ] && [ -w "$_d" ]; then echo ready; else echo noperm; fi
@@ -427,11 +427,11 @@ page_settings() {
 		ctx=$(ini_get run context); : "${ctx:=2048}"
 		st=$(ini_get ui start); : "${st:=menu}"
 		ns=$(npu_state)
-		ne=$(ini_get npu enable); nd=$(onoff "${ne:-yes}")
+		nd=$(mode_words "$(CHARSIU_MODE= run_mode 2>/dev/null)")
 		case "$ns" in missing) nd="$nd (no NPU found here)" ;; noperm) nd="$nd (no permission, see Doctor)" ;; esac
 		sel=$(ui_pick -t "Settings" -d "${s_last:-Model}" -o Change -b Back \
 "Saved as you change them, in $(tilde "$CONF")
-Same from a shell: charsiu config set npu.enable no" \
+Same from a shell: charsiu config set npu.mode npu" \
 			Model    "$( [ -n "$m" ] && stem "$m" || echo "none chosen")" \
 			NPU      "$nd" \
 			Conversation "remembers about $(ctx_words "$ctx") words ($ctx tokens)" \
@@ -450,15 +450,29 @@ Same from a shell: charsiu config set npu.enable no" \
 	done
 }
 
+mode_words() {
+	case "$1" in
+	auto) echo "auto, the default for this chip" ;;
+	npu)  echo "NPU only, big cores left free" ;;
+	both) echo "CPU and NPU together" ;;
+	*)    echo "off, everything on the CPU" ;;
+	esac
+}
+
+# saved as [npu] mode; enable = no would win over it, so a choice of the NPU
+# takes that back
 set_npu() {
-	ne=$(ini_get npu enable); c=$(onoff "${ne:-yes}")
-	v=$(ui_pick -t "NPU" -d "$c" -o Choose -b Back \
-"The NPU is the part of the chip made for this work. On it, replies
-come several times faster than on the CPU. Off is for comparing the
-two, or for working around a problem the Doctor found." \
-		on "use the NPU when it is there (recommended)" \
-		off "always use the CPU") || return 0
-	case "$v" in on) ini_set npu enable yes ;; off) ini_set npu enable no ;; esac
+	v=$(ui_pick -t "NPU" -d "$(CHARSIU_MODE= run_mode 2>/dev/null)" -o Choose -b Back \
+"Who does the work. The NPU is the part of the chip made for it.
+NPU only leaves the big cores as free as possible, not idle: the CPU
+still does attention, sampling and the sums after each NPU step.
+A chip that cannot do one of these says so when it runs." \
+		auto "the default for this chip (recommended)" \
+		npu  "NPU only: the big cores stay free for other work" \
+		both "CPU and NPU together, for speed" \
+		cpu  "no NPU: for comparing, or if the Doctor found a problem") || return 0
+	ini_set npu mode "$v"
+	[ "$v" = cpu ] || case "$(ini_get npu enable)" in no|0|false|off) ini_set npu enable yes ;; esac
 }
 
 set_memory() {

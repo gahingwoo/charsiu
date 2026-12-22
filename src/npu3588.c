@@ -5518,6 +5518,11 @@ void npu3588_flush(struct npu3588 *r)
 	}
 }
 
+double npu3588_cpu_share(const struct npu3588 *r)
+{
+	return r ? r->cpu_frac : 0.0;
+}
+
 unsigned npu3588_rows_a_job(const struct npu3588 *r)
 {
 	return r ? r->mmax : NPU3588_MMAX;

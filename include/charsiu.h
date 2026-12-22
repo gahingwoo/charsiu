@@ -698,6 +698,21 @@ enum charsiu_soc charsiu_soc_detect(const char *root, char *what, size_t n);
 enum charsiu_soc charsiu_soc(char *what, size_t n);
 const char *charsiu_soc_name(enum charsiu_soc soc);
 
+/* CHARSIU_MODE: who does the work (src/mode.c says what each means where) */
+enum charsiu_mode {
+	CHARSIU_MODE_AUTO, CHARSIU_MODE_NPU, CHARSIU_MODE_BOTH, CHARSIU_MODE_CPU,
+};
+struct charsiu_mode_knob { const char *name, *value; };
+const char *charsiu_mode_name(enum charsiu_mode m);
+int charsiu_mode_parse(const char *s);          /* -1: not a mode */
+const struct charsiu_mode_knob *charsiu_mode_plan(enum charsiu_mode m, enum charsiu_soc soc,
+						  int have_npu);
+void charsiu_mode_apply(void);                  /* before the first knob is read */
+enum charsiu_mode charsiu_mode_ran(enum charsiu_soc soc, int npu_open, double share);
+int charsiu_mode_line(char *buf, size_t n, enum charsiu_mode want, enum charsiu_mode ran,
+		      enum charsiu_soc soc);
+void charsiu_mode_report(int npu_open, double share);
+
 struct charsiu_device *charsiu_open(const char *path);
 struct charsiu_device *charsiu_open_rk3588(const char *path);
 struct charsiu_device *charsiu_open_rk356x(const char *path);

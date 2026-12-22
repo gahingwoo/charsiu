@@ -139,9 +139,14 @@ for SH in $SHELLS; do
 	printf '3\n3\n2\nq\nq\n' | run "$SH" charsiu-config >/dev/null 2>&1
 	o=$(run "$SH" charsiu-config get run.context </dev/null)
 	[ "$o" = 1024 ] && ok "a setting chosen on screen is saved" || bad "context is $o, not 1024"
+	printf '3\n2\n4\nq\nq\n' | run "$SH" charsiu-config >/dev/null 2>&1
+	o=$(run "$SH" charsiu-config get npu.mode </dev/null)
+	[ "$o" = cpu ] && ok "NPU off is saved as mode = cpu" || bad "npu.mode is $o"
+	# choosing the NPU again also takes back an enable = no, which would win
+	run "$SH" charsiu-config set npu.enable no >/dev/null </dev/null
 	printf '3\n2\n2\nq\nq\n' | run "$SH" charsiu-config >/dev/null 2>&1
-	o=$(run "$SH" charsiu-config get npu.enable </dev/null)
-	[ "$o" = no ] && ok "NPU off is saved as no" || bad "npu.enable is $o"
+	o="$(run "$SH" charsiu-config get npu.mode </dev/null) $(run "$SH" charsiu-config get npu.enable </dev/null)"
+	[ "$o" = "npu yes" ] && ok "NPU only is saved, and enable = no taken back" || bad "npu.mode and enable are $o"
 	# Settings > Updates: a list of the three channels, one line each
 	o=$(printf '3\n5\nq\nq\nq\n' | run "$SH" charsiu-config 2>&1)
 	case "$o" in *"tagged releases only"*"the stable branch"*"the development branch"*) ok "Updates lists release, stable and dev in plain words" ;;
