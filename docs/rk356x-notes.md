@@ -56,3 +56,55 @@ given back when a filling context needs the room (cpukern_room).
 THE BOARD HAS NO FAN. Arms run back to back took it to 92 C, and it reset
 (the critical trip is 95 C). tools/cpu_kit.sh cools before every arm and stops
 at 78 C.
+
+### The prompt on the A55s
+
+The prompt kernel multiplies four activations at once. Written in C it ran at
+4.40 GB/s (q4_0) and 8.56 GB/s (q8_0) of weights times activations on one A55,
+llama.cpp's hand-written gemm at 6.23 and 9.32. By hand, every vector loaded
+as two 64-bit halves beside other work and joined with INS (XNNPACK's
+Cortex-A55 kernels do this), it runs at 6.08 and 12.63, llama.cpp's at 6.23
+and 9.30 beside it. Interleaving the four activations beforehand, to load them
+with one LD1, lost 7-24% on both and was dropped.
+
+Qwen3-0.6B, a 127-token prompt on the CPU, 4 threads, 57 C starts, three
+turned repeats, medians; charsiu's includes repacking the weights (0.49 s and
+0.94 s), llama.cpp's does it at load:
+
+| | Q4_0 tok/s | Q8_0 tok/s |
+|---|---:|---:|
+| in C | 36.1 | 27.4 |
+| by hand | 42.8 | 32.0 |
+| llama.cpp | 49.1 | 36.3 |
+
+Mean clocks: by hand 1590-1614 MHz, in C 1645-1745, llama.cpp 1645-1682.
+
+### Repacking when the NPU runs the prompt
+
+Then no prompt passes through the CPU's kernels, and decode only earned the
+repack after 32 tokens. A background thread (SCHED_IDLE) now repacks between
+the load and the first prompt, which a chat has while somebody types, and
+stops when the prompt starts. In a single run it has no time, and Q4_0 is
+repacked over the first tokens after the first one, Q8_0 after 128.
+CHARSIU_CPU_REPACK_BG=0 is without both.
+
+TaishanPi 1M, Qwen3-0.6B, a 127-token prompt on the NPU (fp16), 45d677b, three
+turned repeats (six at Q4_0, 24 tokens), medians, the same text with and
+without:
+
+| | first token ms | decode tok/s |
+|---|---:|---:|
+| Q4_0, 24 tokens | 3706 -> 3736 | 8.56 -> 9.00 |
+| Q4_0, 64 | 3799 -> 3699 | 8.48 -> 10.24 |
+| Q4_0, 128 | 3719 -> 3690 | 9.57 -> 10.54 |
+| Q8_0, 24 | 4033 -> 4028 | 6.56 -> 6.52 |
+| Q4_0, chat, prompt after 6 s, 24 tokens | | 8.5 -> 11.3 |
+| Q8_0, the same | | 6.5 -> 6.8 |
+
+The first token is unchanged within the spread (30-700 ms). Tried first and
+dropped: repacking behind the NPU's prompt. It decoded at 11.2 from the start,
+but that prompt keeps the cores and the memory busy, and the first token came
+7% later with Q4_0 and 13% with Q8_0.
+
+In the same runs CHARSIU_NPU=0 had the first Q4_0 token at 3071-3111 ms, before
+the NPU's fp16 prompt, and Q8_0's at 3958, level with it.
