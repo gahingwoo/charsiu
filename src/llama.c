@@ -12699,6 +12699,93 @@ static int r88_rows_group(struct llama_state *s,
 	return 1;
 }
 
+/*
+ * n ROWS THROUGH ONE MATRIX ON THE CPU, the weights read from memory once
+ * (cpukern_rows_m) instead of once a row: every row's activation is quantised
+ * first, over the pool, then the matrix's rows are cut across it. The same
+ * bits as n calls of matvec. Returns nonzero when it does not apply and
+ * nothing was written: the NPU's number format, one row, no repacked weights.
+ * CHARSIU_CPU_BATCH=0 is a row at a time.
+ */
+#define CPU_BATCH 64
+
+struct mmc_job {
+	const struct cpukern *ck;
+	struct charsiu_act *a;
+	const float *x;
+	float *y;
+	uint32_t k, nout;
+	unsigned m;
+	int nosum;
+};
+
+static void mmc_quant(void *ctx, uint64_t j0, uint64_t n)
+{
+	struct mmc_job *g = ctx;
+
+	for (uint64_t j = j0; j < j0 + n; j++) {
+		charsiu_act_set(&g->a[j], g->x + j * g->k, (int)g->k);
+		g->a[j].nosum = g->nosum;
+		charsiu_act_blocks(&g->a[j]);
+	}
+}
+
+static void mmc_rows(void *ctx, uint64_t r0, uint64_t n)
+{
+	struct mmc_job *g = ctx;
+
+	cpukern_rows_m(g->ck, g->a, g->m, g->y, g->nout, r0, n);
+}
+
+static int matmul_cpu(struct llama_state *s, const struct gguf_tensor *w,
+		      const float *X, int n, float *Y, uint32_t k, uint32_t nout)
+{
+	static int on = -1;
+	static struct charsiu_act *acts;
+	static uint32_t wide;
+	struct mmc_job g;
+
+	if (on < 0)
+		on = charsiu_env_flag("CHARSIU_CPU_BATCH", 1);
+	if (!on || n < 2 || npu_mode() || w->ne[0] != k || w->ne[1] != nout)
+		return -1;
+	g.ck = cpukern_get(w);
+	if (!g.ck)
+		return -1;
+	if (wide < k) {
+		struct charsiu_act *na = calloc(CPU_BATCH, sizeof(*na));
+
+		for (int j = 0; na && j < CPU_BATCH; j++)
+			if (charsiu_act_alloc(&na[j], (int)k) < 0) {
+				while (j--)
+					charsiu_act_free(&na[j]);
+				free(na);
+				na = NULL;
+			}
+		if (!na)
+			return -1;
+		for (int j = 0; acts && j < CPU_BATCH; j++)
+			charsiu_act_free(&acts[j]);
+		free(acts);
+		acts = na;
+		wide = k;
+	}
+	/* on this thread first: charsiu_act_set reads its knobs once */
+	charsiu_act_set(&acts[0], X, (int)k);
+	g.a = acts;
+	g.k = k;
+	g.nout = nout;
+	g.nosum = s->act.nosum;
+	for (int r = 0; r < n; r += CPU_BATCH) {
+		g.m = (unsigned)(n - r < CPU_BATCH ? n - r : CPU_BATCH);
+		g.x = X + (size_t)r * k;
+		g.y = Y + (size_t)r * nout;
+		pool_run(mmc_quant, &g, g.m, 1);
+		pool_run(mmc_rows, &g, nout, CPUKERN_ROWS);
+	}
+	return 0;
+}
+
 int llama_npu_is_rk3588(const struct llama_state *s)
 {
 	return s && s->r88;
@@ -12805,8 +12892,10 @@ static int matmul_rows_x(struct llama_state *s, const struct gguf_tensor *w,
 	 * properly means teaching llama's own matvec to take m rows, not
 	 * routing around it.
 	 */
-	for (int r = 0; r < n; r++)
-		matvec(s, w, X + (size_t)r * k, Y + (size_t)r * nout);
+	/* on the gguf's own weights: matvec's bits, every weight read once */
+	if (matmul_cpu(s, w, X, n, Y, k, nout))
+		for (int r = 0; r < n; r++)
+			matvec(s, w, X + (size_t)r * k, Y + (size_t)r * nout);
 	if (stage_on > 0)
 		bmm_fell_ms += now_ms() - t0;
 	return 0;
@@ -12884,8 +12973,10 @@ static int matmul_rows_argmax(struct llama_state *s,
 	}
 	if (stage_on > 0)
 		bmm_fell_rows += (unsigned long)n;
-	for (int r = 0; r < n; r++)
-		matvec(s, w, X + (size_t)r * k, Y + (size_t)r * nout);
+	/* on the gguf's own weights: matvec's bits, every weight read once */
+	if (matmul_cpu(s, w, X, n, Y, k, nout))
+		for (int r = 0; r < n; r++)
+			matvec(s, w, X + (size_t)r * k, Y + (size_t)r * nout);
 	softcap_logits(Y, (size_t)n * nout, cap);
 	for (int r = 0; r < n; r++)
 		best[r] = llama_argmax(Y + (size_t)r * nout, nout);
@@ -12935,8 +13026,10 @@ static int matmul_rows_same_x(struct llama_state *s,
 		return 1;
 	if (stage_on > 0)
 		bmm_fell_rows += (unsigned long)n;
-	for (int r = 0; r < n; r++)
-		matvec(s, w, X + (size_t)r * k, Y + (size_t)r * nout);
+	/* on the gguf's own weights: matvec's bits, every weight read once */
+	if (matmul_cpu(s, w, X, n, Y, k, nout))
+		for (int r = 0; r < n; r++)
+			matvec(s, w, X + (size_t)r * k, Y + (size_t)r * nout);
 	if (stage_on > 0)
 		bmm_fell_ms += now_ms() - t0;
 	return 0;

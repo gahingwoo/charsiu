@@ -91,6 +91,15 @@ void cpukern_rows(const struct cpukern *k, const struct charsiu_act *a,
 		  float *y, uint64_t r0, uint64_t n);
 
 /*
+ * The same for m activations of one matrix, a prompt's rows: activation j's
+ * row r goes to y[j * ystride + r]. The weights are read from memory once for
+ * all of them. The bits are those of m calls of cpukern_rows; every a[j] needs
+ * charsiu_act_blocks first. Any range, any thread, as above.
+ */
+void cpukern_rows_m(const struct cpukern *k, const struct charsiu_act *a,
+		    unsigned m, float *y, uint64_t ystride, uint64_t r0, uint64_t n);
+
+/*
  * The repacked form of w, made on the first call (on the thread pool) and
  * kept until cpukern_forget. NULL when there is none: a type without a
  * kernel, CHARSIU_CPU_REPACK=0, or not enough memory. The calling thread only,

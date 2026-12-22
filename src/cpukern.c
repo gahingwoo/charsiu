@@ -356,6 +356,98 @@ DOT_FN BODY dot_q8_0(const uint8_t *p, uint64_t nb,
 	vst1q_f32(y, s);
 }
 
+/*
+ * ---- four activations at once, for a prompt ----
+ *
+ * The weights of a group are unpacked once and multiplied by four activation
+ * vectors, y[j] being activation j's four rows. Row and activation keep the
+ * expression of the kernels above, so the bits are those of four calls.
+ */
+#define F4(j) s##j = vaddq_f32(s##j, vmulq_f32(vmulq_n_f32(d, a[j].d[i]), CVT(t##j)))
+
+DOT_FN BODY dot4_q4_0(const uint8_t *p, uint64_t nb, const struct charsiu_act *a,
+		      size_t ahead, float *const *y)
+{
+	const uint8x16_t hi = vdupq_n_u8(0xf0);
+	float32x4_t s0 = vdupq_n_f32(0.0f), s1 = s0, s2 = s0, s3 = s0;
+	uint64_t i = 0;
+
+	while (i < nb) {
+		uint64_t e = nb - i < 8 ? nb : i + 8;
+		const uint8_t *h = p;
+
+		p += 64;
+		for (; i < e; i++, p += 64, h += 8) {
+			uint8x16_t b0 = vld1q_u8(p), b1 = vld1q_u8(p + 16);
+			uint8x16_t b2 = vld1q_u8(p + 32), b3 = vld1q_u8(p + 48);
+			int8x16_t l0 = vreinterpretq_s8_u8(vshlq_n_u8(b0, 4));
+			int8x16_t l1 = vreinterpretq_s8_u8(vshlq_n_u8(b1, 4));
+			int8x16_t l2 = vreinterpretq_s8_u8(vshlq_n_u8(b2, 4));
+			int8x16_t l3 = vreinterpretq_s8_u8(vshlq_n_u8(b3, 4));
+			int8x16_t h0 = vreinterpretq_s8_u8(vandq_u8(b0, hi));
+			int8x16_t h1 = vreinterpretq_s8_u8(vandq_u8(b1, hi));
+			int8x16_t h2 = vreinterpretq_s8_u8(vandq_u8(b2, hi));
+			int8x16_t h3 = vreinterpretq_s8_u8(vandq_u8(b3, hi));
+			float32x4_t d = half4(h);
+			int32x4_t t0, t1, t2, t3;
+			int8x16_t x;
+
+			AHEAD(p);
+#define DOTS(j) do {							\
+	x = vld1q_s8(a[j].q + i * 32);					\
+	t##j = vdotq_laneq_s32(vdupq_n_s32(0), l0, x, 0);		\
+	t##j = vdotq_laneq_s32(t##j, l1, x, 1);				\
+	t##j = vdotq_laneq_s32(t##j, l2, x, 2);				\
+	t##j = vdotq_laneq_s32(t##j, l3, x, 3);				\
+	x = vld1q_s8(a[j].q + i * 32 + 16);				\
+	t##j = vdotq_laneq_s32(t##j, h0, x, 0);				\
+	t##j = vdotq_laneq_s32(t##j, h1, x, 1);				\
+	t##j = vdotq_laneq_s32(t##j, h2, x, 2);				\
+	t##j = vdotq_laneq_s32(t##j, h3, x, 3);				\
+} while (0)
+#define CVT(t) vcvtq_n_f32_s32(t, 4)
+			DOTS(0); DOTS(1); DOTS(2); DOTS(3);
+			F4(0); F4(1); F4(2); F4(3);
+#undef CVT
+		}
+	}
+	vst1q_f32(y[0], s0); vst1q_f32(y[1], s1);
+	vst1q_f32(y[2], s2); vst1q_f32(y[3], s3);
+}
+
+DOT_FN BODY dot4_q8_0(const uint8_t *p, uint64_t nb, const struct charsiu_act *a,
+		      size_t ahead, float *const *y)
+{
+	float32x4_t s0 = vdupq_n_f32(0.0f), s1 = s0, s2 = s0, s3 = s0;
+	uint64_t i = 0;
+
+	while (i < nb) {
+		uint64_t e = nb - i < 8 ? nb : i + 8;
+		const uint8_t *h = p;
+
+		p += 64;
+		for (; i < e; i++, p += 128, h += 8) {
+			const int8_t *q = (const int8_t *)p;
+			int8x16_t l0 = vld1q_s8(q), l1 = vld1q_s8(q + 16);
+			int8x16_t l2 = vld1q_s8(q + 32), l3 = vld1q_s8(q + 48);
+			int8x16_t h0 = vld1q_s8(q + 64), h1 = vld1q_s8(q + 80);
+			int8x16_t h2 = vld1q_s8(q + 96), h3 = vld1q_s8(q + 112);
+			float32x4_t d = half4(h);
+			int32x4_t t0, t1, t2, t3;
+			int8x16_t x;
+
+			AHEAD(p);
+			AHEAD(p + 64);
+#define CVT(t) vcvtq_f32_s32(t)
+			DOTS(0); DOTS(1); DOTS(2); DOTS(3);
+			F4(0); F4(1); F4(2); F4(3);
+#undef DOTS
+		}
+	}
+	vst1q_f32(y[0], s0); vst1q_f32(y[1], s1);
+	vst1q_f32(y[2], s2); vst1q_f32(y[3], s3);
+}
+
 /* a run's 48 bytes back into four vectors of codes 0 .. 63 */
 #define SIX(p, b0, b1, b2, b3) do {					\
 	const uint8x16_t _m = vdupq_n_u8(0x3f);				\
@@ -509,6 +601,64 @@ BODY mull_q4_0(const uint8_t *p, uint64_t nb, const struct charsiu_act *a,
 		}
 	}
 	vst1q_f32(y, s);
+}
+
+/* four activations, as dot4_*: the nibbles are unpacked once (xs a row of
+ * K_MAX / 32 sums an activation) */
+BODY mull4_q4_0(const uint8_t *p, uint64_t nb, const struct charsiu_act *a,
+		const int32_t *xs, size_t ahead, float *const *y)
+{
+	const uint8x16_t m4 = vdupq_n_u8(0x0f);
+	float32x4_t s0 = vdupq_n_f32(0.0f), s1 = s0, s2 = s0, s3 = s0;
+	uint64_t i = 0;
+
+	while (i < nb) {
+		uint64_t e = nb - i < 8 ? nb : i + 8;
+		const uint8_t *h = p;
+
+		p += 64;
+		for (; i < e; i++, p += 64, h += 8) {
+			uint8x16_t b0 = vld1q_u8(p), b1 = vld1q_u8(p + 16);
+			uint8x16_t b2 = vld1q_u8(p + 32), b3 = vld1q_u8(p + 48);
+			int8x16_t l0 = vreinterpretq_s8_u8(vandq_u8(b0, m4));
+			int8x16_t l1 = vreinterpretq_s8_u8(vandq_u8(b1, m4));
+			int8x16_t l2 = vreinterpretq_s8_u8(vandq_u8(b2, m4));
+			int8x16_t l3 = vreinterpretq_s8_u8(vandq_u8(b3, m4));
+			int8x16_t h0 = vreinterpretq_s8_u8(vshrq_n_u8(b0, 4));
+			int8x16_t h1 = vreinterpretq_s8_u8(vshrq_n_u8(b1, 4));
+			int8x16_t h2 = vreinterpretq_s8_u8(vshrq_n_u8(b2, 4));
+			int8x16_t h3 = vreinterpretq_s8_u8(vshrq_n_u8(b3, 4));
+			float32x4_t d = half4(h);
+			int32x4_t t0, t1, t2, t3;
+
+			AHEAD(p);
+#define MULS(j) do {							\
+	const int8_t *_x = a[j].q + i * 32;				\
+	int8x16_t x = dup8(_x), w;					\
+	int16x8_t r0 = vmull_s8(vget_low_s8(l0), vget_low_s8(x));	\
+	int16x8_t r1 = vmull_high_s8(l0, x);				\
+	int16x8_t r2 = vmull_s8(vget_low_s8(l1), vget_low_s8(x));	\
+	int16x8_t r3 = vmull_high_s8(l1, x);				\
+									\
+	x = dup8(_x + 8);						\
+	MLA2(r0, r1, l2, x);						\
+	MLA2(r2, r3, l3, x);						\
+	x = dup8(_x + 16);						\
+	MLA2(r0, r1, h0, x);						\
+	MLA2(r2, r3, h1, x);						\
+	x = dup8(_x + 24);						\
+	MLA2(r0, r1, h2, x);						\
+	MLA2(r2, r3, h3, x);						\
+	t##j = vsubq_s32(sum4_s16(r0, r1, r2, r3),			\
+			 vdupq_n_s32(8 * xs[j * (K_MAX / 32) + i]));	\
+} while (0)
+			MULS(0); MULS(1); MULS(2); MULS(3);
+			F4(0); F4(1); F4(2); F4(3);
+#undef MULS
+		}
+	}
+	vst1q_f32(y[0], s0); vst1q_f32(y[1], s1);
+	vst1q_f32(y[2], s2); vst1q_f32(y[3], s3);
 }
 
 /* q8_0: two products a lane are at most 2 * 128 * 127, so SADALP every two */
@@ -731,6 +881,89 @@ void cpukern_rows(const struct cpukern *k, const struct charsiu_act *a,
 	}
 	if (r < end)
 		gguf_matvec(&k->w, a, y, r, end - r);
+}
+
+/*
+ * m activations, four at a time where there is a kernel for four. The groups
+ * of a range are taken in blocks that stay in the second level cache while
+ * every activation passes over them, so the weights come from memory once.
+ */
+#define BLOCK (96u << 10)
+
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
+DOT_FN static void four_dot(const struct cpukern *k, const struct charsiu_act *a,
+			    const uint8_t *p, float *const *y)
+{
+	if (k->type == Q4_0)
+		dot4_q4_0(p, k->nc / 32, a, 0, y);
+	else
+		dot4_q8_0(p, k->nc / 32, a, 0, y);
+}
+
+static void four_mull(const struct cpukern *k, const struct charsiu_act *a,
+		      const int32_t *xs, const uint8_t *p, float *const *y)
+{
+	if (k->type == Q4_0) {
+		mull4_q4_0(p, k->nc / 32, a, xs, 0, y);
+	} else {
+		/* nothing to share: q8_0's codes are read as they lie */
+		for (unsigned j = 0; j < 4; j++)
+			mull_q8_0(p, k->nc / 32, &a[j], 0, y[j]);
+	}
+}
+#endif
+
+void cpukern_rows_m(const struct cpukern *k, const struct charsiu_act *a,
+		    unsigned m, float *y, uint64_t ystride, uint64_t r0, uint64_t n)
+{
+	uint64_t r = r0, end = r0 + n, step = BLOCK / k->panel * 4;
+	int quant = 1;
+
+	if (!step)
+		step = 4;
+	for (unsigned j = 0; j < m; j++)
+		quant &= a[j].quantised != 0;
+	while (r < end) {
+		/* a cut first group on its own, then blocks of whole ones */
+		uint64_t e = r % 4 ? r / 4 * 4 + 4 : r + step, body = k->nr / 4 * 4;
+		unsigned j = 0;
+
+		if (e > end)
+			e = end;
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
+		if (quant && k->type != Q6_K && r % 4 == 0 && r < body) {
+			uint64_t g1 = (e < body ? e : body) / 4;
+			int32_t xs[4 * (K_MAX / 32)];
+
+			for (; j + 4 <= m; j += 4) {
+				if (k->type == Q4_0 && k->layout == CPUKERN_MULL)
+					for (unsigned i = 0; i < 4; i++)
+						code_sums(k, &a[j + i], xs + i * (K_MAX / 32));
+				for (uint64_t g = r / 4; g < g1; g++) {
+					float *yy[4];
+
+					for (unsigned i = 0; i < 4; i++)
+						yy[i] = y + (j + i) * ystride + g * 4;
+					if (k->layout == CPUKERN_DOT)
+						four_dot(k, a + j, k->data + g * k->panel, yy);
+					else
+						four_mull(k, a + j, xs, k->data + g * k->panel, yy);
+				}
+				/* the rows of a cut or missing last group */
+				if (g1 * 4 < e)
+					for (unsigned i = 0; i < 4; i++)
+						cpukern_rows(k, &a[j + i], y + (j + i) * ystride,
+							     g1 * 4, e - g1 * 4);
+			}
+		}
+#else
+		(void)quant;
+		(void)body;
+#endif
+		for (; j < m; j++)
+			cpukern_rows(k, &a[j], y + j * ystride, r, e - r);
+		r = e;
+	}
 }
 
 /* ---- the repacked tensors of the models that are open --------------------- */

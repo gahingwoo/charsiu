@@ -205,6 +205,45 @@ static int check(enum cpukern_layout lay, uint32_t type, uint64_t rows, uint64_t
 				       (unsigned long long)r0, (unsigned long long)m);
 			bad++;
 		}
+	/* m activations at once against one at a time, m past the fours */
+	if (!want_diff) {
+		static const unsigned ms[] = { 1, 3, 4, 5, 8, 11 };
+		struct charsiu_act am[11];
+		float *xm = malloc(11 * k * sizeof(float));
+		float *ym = malloc(12 * (rows + 3) * sizeof(float)), *one = malloc(rows * sizeof(float));
+
+		for (uint64_t i = 0; i < 11 * k; i++)
+			xm[i] = mode ? 3.0f : ((float)(rnd() % 20001) - 10000.0f) / 997.0f;
+		for (unsigned j = 0; j < 11; j++) {
+			charsiu_act_alloc(&am[j], (int)k);
+			charsiu_act_set(&am[j], xm + j * k, (int)k);
+			charsiu_act_blocks(&am[j]);
+		}
+		for (unsigned q = 0; q < sizeof(ms) / sizeof(ms[0]); q++)
+			for (uint64_t r0 = 0; r0 < rows; r0 += 1 + r0 / 2) {
+				uint64_t n = rows - r0 > 9 && q % 2 ? 9 : rows - r0;
+				int wrong = 0;
+
+				memset(ym, 0xa5, 12 * (rows + 3) * sizeof(float));
+				cpukern_rows_m(&ck, am, ms[q], ym, rows + 3, r0, n);
+				for (unsigned j = 0; j < 12; j++) {
+					const float *yj = ym + j * (rows + 3);
+
+					memset(one, 0xa5, rows * sizeof(float));
+					for (uint64_t r = r0; j < ms[q] && r < r0 + n; r++)
+						one[r] = ref_row(type, (const uint8_t *)t.data + r * rs, &am[j], k);
+					wrong |= !same(yj, one, rows);
+				}
+				compared += n * ms[q];
+				if (wrong && bad++ < 5)
+					printf("  layout %d type %u %llux%llu mode %d: %u at once, rows %llu+%llu differ\n",
+					       lay, type, (unsigned long long)rows, (unsigned long long)k,
+					       mode, ms[q], (unsigned long long)r0, (unsigned long long)n);
+			}
+		for (unsigned j = 0; j < 11; j++)
+			charsiu_act_free(&am[j]);
+		free(xm); free(ym); free(one);
+	}
 	charsiu_act_free(&a);
 	free((void *)t.data);
 	free(buf);
