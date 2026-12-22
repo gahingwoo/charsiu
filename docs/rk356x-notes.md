@@ -97,7 +97,7 @@ been measured on this code.
 int8 has one scale for the 1024 inputs of a (row, K slice). With all seven
 projections in int8, perplexity over a text rose by up to 6%. Taking the four
 largest inputs of each slice out of the codes and multiplying them on the CPU
-(`CHARSIU_NPU356X_I8_TOP=4`) leaves it within 1% of the CPU's. Four was picked
+(`CHARSIU_NPU356X_I8_TOP=4`) leaves it within 1% of the CPU's there. Four was picked
 on excerpts of a book that no evaluation uses; these are other texts, 512
 tokens, every row on the NPU, on `src/npu356x_sim.c` (`tests/ci_r356x_ppl.sh`):
 
@@ -110,8 +110,16 @@ tokens, every row on the NPU, on `src/npu356x_sim.c` (`tests/ci_r356x_ppl.sh`):
 | SmolLM2-360M, long | 22.30 | 22.26 | 23.62 | 22.21 |
 | SmolLM2-360M, long2 | 29.46 | 29.29 | 31.19 | 29.63 |
 
-The simulator is close to the board: long.txt on Qwen3-0.6B is 34.3798 in fp16
-and 35.7951 in int8 there, and 34.3753 and 35.7712 on the TaishanPi 1M.
+On the TaishanPi 1M, Qwen3-0.6B Q8_0, long and long2: CPU 34.28 and 50.78, fp16
+34.38 and 50.62, int8 with four out 34.71 and 51.31 (+1.3% and +1.0% on the
+CPU). The simulator is close and not equal: 34.38, 35.80 and 34.49 on long.txt
+for fp16, int8 and four out, where the board has 34.38, 35.77 and 34.71.
+
+## Tried: fewer cache walks
+
+`CHARSIU_NPU356X_LEAN=1` skips the PREP_BO and FINI_BO that have nothing to do.
+Same logits hash, and 1 to 2% of the prompt over three interleaved rounds,
+where the pack takes 1.1 s of 3.0. The syncs are not what the pack costs. Off.
 
 ## Heat
 
