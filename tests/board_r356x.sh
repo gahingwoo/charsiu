@@ -126,16 +126,27 @@ ppl)
 		gate "$a"
 	done; done;;
 chat)
-	# thirty replies of steady decode overheat the board: cool before each
-	W=$TMP/cooled.$$; : > "$W"; chmod +x "$W"
-	cat > "$W" <<EOW
+	# thirty replies of steady decode overheat the board: this holds a run
+	# (SIGSTOP) at 71 C until 63 C, which changes its time and not its text
+	W=$TMP/cooled.$$; cat > "$W" <<EOW
 #!/bin/sh
-w=0; while [ "\$(cat /sys/class/thermal/thermal_zone0/temp)" -gt $COOL ] && [ \$w -lt 100 ]; do sleep 2; w=\$((w + 1)); done
-exec $(readlink -f "$BIN/charsiu_run") "\$@"
+t=/sys/class/thermal/thermal_zone0/temp
+$(readlink -f "$BIN/charsiu_run") "\$@" & p=\$!
+trap 'kill -CONT \$p; kill \$p' TERM INT
+while kill -0 \$p 2>/dev/null; do
+	if [ "\$(cat \$t)" -gt 71000 ]; then
+		kill -STOP \$p
+		while [ "\$(cat \$t)" -gt 63000 ]; do sleep 1; done
+		kill -CONT \$p
+	fi
+	sleep 0.3
+done
+wait \$p
 EOW
+	chmod +x "$W"
 	for a in ${CHAT:-i8pk}; do
 		# shellcheck disable=SC2046
-		(cd "${CQ:-cq}" && CHARSIU_RUN=$W sh chat_quality.sh "$M" $(arm "$a") 2>&1 | tail -${CQTAIL:-32})
+		(cd "${CQ:-cq}" && CHARSIU_RUN=$W sh chat_quality.sh "$M" $(arm "$a") 2>&1)
 		gate "$a"
 	done; rm -f "$W";;
 bench)
