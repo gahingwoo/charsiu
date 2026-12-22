@@ -3,7 +3,7 @@
 /*
  * The RK356x prompt backend with the NPU replaced by src/npu356x_sim.c.
  *
- * THE REFERENCE IS THE SCALAR BACKEND (CHARSIU_NPU356X_PIPE unset), the code
+ * THE REFERENCE IS THE SCALAR BACKEND (CHARSIU_NPU356X_PIPE=0), the code
  * the TaishanPi 1M ran in r536 and r545, on the same simulator; the rule is
  * equality of the float bits. Every arm of CHARSIU_NPU356X_PIPE is held to it:
  * chunks of one and of many channel tiles, taller tasks, weight reuse, the
@@ -104,6 +104,8 @@ static struct npu356x *open_arm(const struct arm *a, int i8)
 			setenv(names[i], a->v[i], 1);
 		else
 			unsetenv(names[i]);
+	if (!a)
+		setenv("CHARSIU_NPU356X_PIPE", "0", 1);
 	setenv("CHARSIU_NPU356X_INT8", i8 ? "1" : "0", 1);
 	setenv("CHARSIU_NPU356X_KVUP", "1", 1);
 	memset(&sim356x_stats, 0, sizeof(sim356x_stats));

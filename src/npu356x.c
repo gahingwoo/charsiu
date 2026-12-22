@@ -57,8 +57,9 @@
  * This sends them here too. It changes the text the way the backend itself
  * does, so it needs its own perplexity and chat run.
  *
- * CHARSIU_NPU356X_PIPE=1 (off by default): the same tasks' arithmetic with
- * the host side rewritten; see THE PIPELINE below. Same bits as without it.
+ * CHARSIU_NPU356X_PIPE=1 (the default; 0 is the code above it): the same
+ * tasks' arithmetic with the host side rewritten; see THE PIPELINE below. Same
+ * bits as without it, but for a row with an inf or a NaN (_BADROWS).
  */
 #define _POSIX_C_SOURCE 200809L
 #include <math.h>
@@ -215,7 +216,7 @@ struct npu356x *npu356x_open(void)
 	if (e && *e && atoi(e) >= 0 && atoi(e) <= 15)
 		r->i8_shift = atoi(e);
 	r->kvup = charsiu_env_flag("CHARSIU_NPU356X_KVUP", 0);
-	if (charsiu_env_flag("CHARSIU_NPU356X_PIPE", 0) && pipe_open(r)) {
+	if (charsiu_env_flag("CHARSIU_NPU356X_PIPE", 1) && pipe_open(r)) {
 		npu356x_close(r);
 		return NULL;
 	}
@@ -938,7 +939,7 @@ out:
 	return rc;
 }
 
-/* ---- THE PIPELINE (CHARSIU_NPU356X_PIPE=1) ------------------------------- */
+/* ---- THE PIPELINE (CHARSIU_NPU356X_PIPE, on by default) ------------------------------- */
 /*
  * The same tasks as above (fp16, or int8 with CHARSIU_NPU356X_INT8=1) and the
  * same sums in the same order, so the same bits when the tile is the same.
