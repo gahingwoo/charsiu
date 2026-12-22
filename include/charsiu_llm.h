@@ -154,6 +154,13 @@ struct charsiu_act {
 	float *d;            /* nb scales */
 	float *bs;           /* nb block sums of f, for the types with an offset */
 	int quantised;
+	/*
+	 * Set by the owner when no tensor of the model has an offset (q4_1):
+	 * bs is then not filled. 32 dependent adds a block, kept in the
+	 * scalar order for q4_1's bits, are the dearest part of the block on
+	 * an A55. 0, the default, fills it.
+	 */
+	int nosum;
 
 	/*
 	 * The SAME vector under ONE scale, which is the shape the NPU takes:
@@ -1580,6 +1587,8 @@ int charsiu_r76_asplit_default(const char *md5);
 /* 1 when the q4_0, q8_0 and q6_K matvecs take the SDOT kernels: the core has
  * dotprod (HWCAP) and CHARSIU_CPU_SDOT is not 0. Same bits either way. */
 int charsiu_cpu_sdot(void);
+/* 1 when every CPU is a Cortex-A53 or A55, which issue in order */
+int charsiu_cpu_inorder(void);
 
 /*
  * How many prompt tokens the caller is about to feed in, before the first

@@ -37,6 +37,7 @@
 #include "samplerow.h"
 #include "fp16plan.h"
 #include "sched.h"
+#include "cpukern.h"
 
 #if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
 #include <arm_neon.h>
@@ -392,6 +393,7 @@ struct pool {
 
 	const struct gguf_tensor *w;
 	const struct npu_tensor *nt;      /* set instead of w in NPU quant mode */
+	const struct cpukern *ck;         /* w repacked for the CPU, or NULL */
 	const struct charsiu_act *a;
 	float *y;
 	uint64_t nrows;
@@ -794,6 +796,8 @@ static void pool_do(uint64_t r0, uint64_t n)
 		g_pool.fn(g_pool.ctx, r0, n);
 	else if (g_pool.nt)
 		npu_matvec(g_pool.nt, g_pool.a, g_pool.y, r0, n);
+	else if (g_pool.ck)
+		cpukern_rows(g_pool.ck, g_pool.a, g_pool.y, r0, n);
 	else
 		gguf_matvec(g_pool.w, g_pool.a, g_pool.y, r0, n);
 }
@@ -3476,6 +3480,62 @@ static void rk3576_stage_all(struct llama_state *s)
 	charsiu_mem_report("after staging");
 }
 
+/*
+ * q, k and v, or gate and up, as ONE pool job when all of them decode on the
+ * CPU from repacked weights: they multiply the same activation, and a job
+ * each is a fan out, a fan in and a tail each. The rows of the tensors laid
+ * end to end; every row is computed as it would be alone, so the bits are
+ * the same. CHARSIU_CPU_GROUP=0 is a job a tensor.
+ */
+struct ck_group {
+	const struct cpukern *k[3];
+	float *y[3];
+	uint64_t at[4];
+	const struct charsiu_act *a;
+	unsigned n;
+};
+
+static void ck_group_rows(void *ctx, uint64_t r0, uint64_t n)
+{
+	const struct ck_group *g = ctx;
+
+	for (unsigned i = 0; i < g->n; i++) {
+		uint64_t lo = r0 > g->at[i] ? r0 : g->at[i];
+		uint64_t hi = r0 + n < g->at[i + 1] ? r0 + n : g->at[i + 1];
+
+		if (lo < hi)
+			cpukern_rows(g->k[i], g->a, g->y[i], lo - g->at[i], hi - lo);
+	}
+}
+
+static int matvec_cpu_group(struct llama_state *s, const struct gguf_tensor **w,
+			    float **y, unsigned n)
+{
+	static int on = -1;
+	struct ck_group g;
+
+	if (on < 0)
+		on = charsiu_env_flag("CHARSIU_CPU_GROUP", 1);
+	/* matvec_again's test for the NPU's number format, the other way up */
+	if (!on || g_pool.n <= 1 ||
+	    (npu_mode() && s->act.npu_ok && !r88_decode_cpu(s)))
+		return -1;
+	g.at[0] = 0;
+	for (unsigned i = 0; i < n; i++) {
+		/* matvec_again asks for the ones that are not there yet */
+		g.k[i] = cpukern_have(w[i]);
+		if (!g.k[i])
+			return -1;
+		g.y[i] = y[i];
+		g.at[i + 1] = g.at[i] + w[i]->ne[1];
+	}
+	g.a = &s->act;
+	g.n = n;
+	act_blocks_timed(&s->act);
+	pool_run(ck_group_rows, &g, g.at[n], CPUKERN_ROWS);
+	return 0;
+}
+
 static void matvec_pair(struct llama_state *s, const float *x,
 			const struct gguf_tensor *wa, float *ya,
 			const struct gguf_tensor *wb, float *yb,
@@ -3569,6 +3629,8 @@ static void matvec_pair(struct llama_state *s, const float *x,
 		}
 	}
 
+	if (!matvec_cpu_group(s, w, y, n))
+		return;
 	for (i = 0; i < n; i++)
 		matvec_again(s, w[i], y[i]);
 }
@@ -3578,6 +3640,7 @@ static void matvec_again(struct llama_state *s, const struct gguf_tensor *w,
 {
 	struct charsiu_act *a = &s->act;
 	const struct npu_tensor *nt = NULL;
+	const struct cpukern *ck = NULL;
 
 	/* f32 and f16 stay where they are: the NPU takes int8 operands */
 	if (npu_mode() && a->npu_ok && w->type != GGML_F32 &&
@@ -3648,6 +3711,9 @@ static void matvec_again(struct llama_state *s, const struct gguf_tensor *w,
 		act_q1_timed(a);
 		npu_outlier_prepare((struct npu_tensor *)nt, (unsigned)a->no, a->oi);
 	} else {
+		/* the repacked weights, made here the first time (cpukern.h):
+		 * the same bits as gguf_matvec's */
+		ck = cpukern_get(w, 1);
 		act_blocks_timed(a);
 	}
 
@@ -3657,6 +3723,8 @@ static void matvec_again(struct llama_state *s, const struct gguf_tensor *w,
 			npu_quantise_output((struct npu_tensor *)nt, y, nt->n,
 					    npu_out8_mode(),
 					    a->q1_valid ? a->d1 : 0.0f);
+		} else if (ck) {
+			cpukern_rows(ck, a, y, 0, w->ne[1]);
 		} else {
 			gguf_matvec(w, a, y, 0, w->ne[1]);
 		}
@@ -3666,9 +3734,10 @@ static void matvec_again(struct llama_state *s, const struct gguf_tensor *w,
 	g_pool.fn = NULL;
 	g_pool.w = w;
 	g_pool.nt = nt;
+	g_pool.ck = ck;
 	g_pool.a = a;
 	g_pool.y = y;
-	pool_arm(w->ne[1], 1);
+	pool_arm(w->ne[1], ck ? CPUKERN_ROWS : 1);
 	pool_go();
 
 	/* after the fan in, because the scale is a property of the whole vector */
@@ -4942,6 +5011,7 @@ int llama_load(struct llama_model *m, const char *path)
 	memset(m, 0, sizeof(*m));
 	if (gguf_open(&m->gguf, path) < 0)
 		return -1;
+	cpukern_file(m->gguf.map, m->gguf.map_size);
 
 	/*
 	 * AWQ NEEDS A FILE AND NOTHING POINTED AT ONE.
@@ -5564,6 +5634,7 @@ void llama_free(struct llama_model *m)
 		return;
 	free(m->layers);
 	tokenizer_free(m->tk);
+	cpukern_forget(m->gguf.map, m->gguf.map_size);
 	gguf_close(&m->gguf);
 	memset(m, 0, sizeof(*m));
 }
@@ -6120,6 +6191,8 @@ again:
 		if (charsiu_env_flag("CHARSIU_MEM_VERBOSE", 0))
 			fputs(line, stderr);
 	}
+	/* short of memory already: the CPU reads the file, whose pages can go */
+	cpukern_never(p.mode != CHARSIU_MEM_FULL);
 	switch (p.mode) {
 	case CHARSIU_MEM_CPU:
 		cpu = 1;
@@ -6266,6 +6339,11 @@ struct llama_state *llama_state_new(const struct llama_model *m, int n_ctx)
 			llama_state_free(s);
 			return NULL;
 		}
+		/* only q4_1 (ggml type 3) reads the activation's block sums */
+		s->act.nosum = 1;
+		for (uint64_t i = 0; i < m->gguf.n_tensors; i++)
+			if (m->gguf.t[i].type == 3)
+				s->act.nosum = 0;
 	}
 
 	/* nine per layer plus the output head */
@@ -12641,6 +12719,93 @@ static int r88_rows_group(struct llama_state *s,
 	return 1;
 }
 
+/*
+ * n ROWS THROUGH ONE MATRIX ON THE CPU, the weights read from memory once
+ * (cpukern_rows_m) instead of once a row: every row's activation is quantised
+ * first, over the pool, then the matrix's rows are cut across it. The same
+ * bits as n calls of matvec. Returns nonzero when it does not apply and
+ * nothing was written: the NPU's number format, one row, no repacked weights.
+ * CHARSIU_CPU_BATCH=0 is a row at a time.
+ */
+#define CPU_BATCH 64
+
+struct mmc_job {
+	const struct cpukern *ck;
+	struct charsiu_act *a;
+	const float *x;
+	float *y;
+	uint32_t k, nout;
+	unsigned m;
+	int nosum;
+};
+
+static void mmc_quant(void *ctx, uint64_t j0, uint64_t n)
+{
+	struct mmc_job *g = ctx;
+
+	for (uint64_t j = j0; j < j0 + n; j++) {
+		charsiu_act_set(&g->a[j], g->x + j * g->k, (int)g->k);
+		g->a[j].nosum = g->nosum;
+		charsiu_act_blocks(&g->a[j]);
+	}
+}
+
+static void mmc_rows(void *ctx, uint64_t r0, uint64_t n)
+{
+	struct mmc_job *g = ctx;
+
+	cpukern_rows_m(g->ck, g->a, g->m, g->y, g->nout, r0, n);
+}
+
+static int matmul_cpu(struct llama_state *s, const struct gguf_tensor *w,
+		      const float *X, int n, float *Y, uint32_t k, uint32_t nout)
+{
+	static int on = -1;
+	static struct charsiu_act *acts;
+	static uint32_t wide;
+	struct mmc_job g;
+
+	if (on < 0)
+		on = charsiu_env_flag("CHARSIU_CPU_BATCH", 1);
+	if (!on || n < 2 || npu_mode() || w->ne[0] != k || w->ne[1] != nout)
+		return -1;
+	g.ck = cpukern_get(w, (unsigned)n);
+	if (!g.ck)
+		return -1;
+	if (wide < k) {
+		struct charsiu_act *na = calloc(CPU_BATCH, sizeof(*na));
+
+		for (int j = 0; na && j < CPU_BATCH; j++)
+			if (charsiu_act_alloc(&na[j], (int)k) < 0) {
+				while (j--)
+					charsiu_act_free(&na[j]);
+				free(na);
+				na = NULL;
+			}
+		if (!na)
+			return -1;
+		for (int j = 0; acts && j < CPU_BATCH; j++)
+			charsiu_act_free(&acts[j]);
+		free(acts);
+		acts = na;
+		wide = k;
+	}
+	/* on this thread first: charsiu_act_set reads its knobs once */
+	charsiu_act_set(&acts[0], X, (int)k);
+	g.a = acts;
+	g.k = k;
+	g.nout = nout;
+	g.nosum = s->act.nosum;
+	for (int r = 0; r < n; r += CPU_BATCH) {
+		g.m = (unsigned)(n - r < CPU_BATCH ? n - r : CPU_BATCH);
+		g.x = X + (size_t)r * k;
+		g.y = Y + (size_t)r * nout;
+		pool_run(mmc_quant, &g, g.m, 1);
+		pool_run(mmc_rows, &g, nout, CPUKERN_ROWS);
+	}
+	return 0;
+}
+
 int llama_npu_is_rk3588(const struct llama_state *s)
 {
 	return s && s->r88;
@@ -12767,8 +12932,10 @@ static int matmul_rows_x(struct llama_state *s, const struct gguf_tensor *w,
 	 * properly means teaching llama's own matvec to take m rows, not
 	 * routing around it.
 	 */
-	for (int r = 0; r < n; r++)
-		matvec(s, w, X + (size_t)r * k, Y + (size_t)r * nout);
+	/* on the gguf's own weights: matvec's bits, every weight read once */
+	if (matmul_cpu(s, w, X, n, Y, k, nout))
+		for (int r = 0; r < n; r++)
+			matvec(s, w, X + (size_t)r * k, Y + (size_t)r * nout);
 	if (stage_on > 0)
 		bmm_fell_ms += now_ms() - t0;
 	return 0;
@@ -12846,8 +13013,10 @@ static int matmul_rows_argmax(struct llama_state *s,
 	}
 	if (stage_on > 0)
 		bmm_fell_rows += (unsigned long)n;
-	for (int r = 0; r < n; r++)
-		matvec(s, w, X + (size_t)r * k, Y + (size_t)r * nout);
+	/* on the gguf's own weights: matvec's bits, every weight read once */
+	if (matmul_cpu(s, w, X, n, Y, k, nout))
+		for (int r = 0; r < n; r++)
+			matvec(s, w, X + (size_t)r * k, Y + (size_t)r * nout);
 	softcap_logits(Y, (size_t)n * nout, cap);
 	for (int r = 0; r < n; r++)
 		best[r] = llama_argmax(Y + (size_t)r * nout, nout);
@@ -12899,8 +13068,10 @@ static int matmul_rows_same_x(struct llama_state *s,
 		return 1;
 	if (stage_on > 0)
 		bmm_fell_rows += (unsigned long)n;
-	for (int r = 0; r < n; r++)
-		matvec(s, w, X + (size_t)r * k, Y + (size_t)r * nout);
+	/* on the gguf's own weights: matvec's bits, every weight read once */
+	if (matmul_cpu(s, w, X, n, Y, k, nout))
+		for (int r = 0; r < n; r++)
+			matvec(s, w, X + (size_t)r * k, Y + (size_t)r * nout);
 	if (stage_on > 0)
 		bmm_fell_ms += now_ms() - t0;
 	return 0;
@@ -13798,6 +13969,14 @@ static int pipe_layers(struct pipe_ctx *p)
 	return rc;
 }
 
+/* the KV cache a position writes for the first time (cpukern_room) */
+static size_t kv_row_bytes(const struct llama_state *s)
+{
+	const struct llama_model *m = s->m;
+
+	return (size_t)m->n_layer * m->n_head_kv * m->head_dim * (s->kc16 ? 12 : 8);
+}
+
 /*
  * THE LAYERS, AND ONLY THE LAYERS. Everything from the embedding lookup to
  * the last residual add, over n rows at pos0, with the KV cache written for
@@ -13849,6 +14028,7 @@ static int batch_layers(struct llama_state *s, const struct llama_model *m,
 
 	if (n < 2 || !batch_ok(m))
 		return -1;
+	cpukern_room((size_t)n * kv_row_bytes(s));
 	if (s->bx_n < (unsigned)n) {
 		free(s->bx); free(s->bxb); free(s->bhb);
 		free(s->bhb2); free(s->bxo); free(s->bcs); free(s->bcstab); free(s->bcstab_have); free(s->qkgain); free(s->qkgain2);
@@ -14892,6 +15072,7 @@ const float *llama_forward(struct llama_state *s, int32_t token, int pos)
 
 	if (pos >= s->n_ctx)
 		return NULL;
+	cpukern_room(kv_row_bytes(s));
 
 	if (stage_on < 0)
 		stage_on = charsiu_env_flag("CHARSIU_STAGES", 0);

@@ -36,7 +36,7 @@ RK3576 path already has the mechanism; read the code named.
 | 6 | DATA_REUSE, CNA_CBUF_CON0 bit 12 (r452: prompt -4..-6%) | not set (job.c) | same CNA block, but the RK3576 deal puts consecutive tasks on different K slices, so few tasks share an input; only same-slice group members would | <= 3% of the prompt | job.c emit + deal ordering; garbage if the bit is not honoured; board only | later |
 | 7 | narrower output (RK3588 int16 out: needed for int4 x int4 exactness, not a read saving) | the RK3576 read stays 4 bytes: the WIDE8 bundle has widths 1 and 4 only, one byte ppl 125 (closed 2026-09-08) | no fp16 out width found | if an fp16 out width existed: read bytes -1/3, about 1 ms a 1.7B row | register sweep; overflow bound per tensor (tools/out16_bound.c) | research only |
 | 8 | (not an RK3588 feature) K slices summed on the NPU (DPU element-wise add of the previous slice) | the CPU sums 6 slices of down, 2 of gate/up | unknown on rocket RK3576 | the read is 59% of the prompt entry; down alone is 6 surfaces | RTL research | research only |
-| 9 | decode on the CPU from the gguf blocks (r464: +29% 0.6B, -12% 1.7B, text changes) | not on the RK3576 | A72 has no SDOT (r464's 2.3x came from SDOT) | likely a loss | run llama-bench Q4_0 on the 3M (performance governor) before any claim | measure only |
+| 9 | decode on the CPU from the gguf blocks (r464: +29% 0.6B, -12% 1.7B, text changes) | not on the RK3576 | A72 has no SDOT (r464's 2.3x came from SDOT) | likely a loss | run llama-bench Q4_0 on the 3M (performance governor) before any claim | measured, see the last section |
 | 10 | STREAM decode (r443: +15..25%) | exists in effect: one task covers up to nmax 8192 channels of a K slice; decode at 18.5 GB/s | - | none | - | exists |
 | 11 | grouped rounds (several tensors a submit) | exists: charsiu_npu_matvec_group, up to 8 | - | none | - | exists |
 | 12 | REGCACHE | exists: one register program per slice, emitted at staging | - | none | - | exists |
@@ -293,3 +293,74 @@ against 11-15 s with no cache, which also reads the 1.8 GB gguf.
 
 Board: the same tests/board_startup_3576.sh (format 1 files are rebuilt on
 the cold arm).
+
+## The CPU path against llama.cpp (2026-12-23)
+
+Row 9 above guessed that decode from the gguf's blocks would lose on the A72
+and asked for a llama-bench first. This is that measurement, and what closed
+the gap. It is the path a run without the NPU takes, and decode on an RK3566.
+
+What was slow: gguf_matvec took one row at a time (four with SDOT on an
+out-of-order core), so every 18-byte block paid a sum across lanes, a scalar
+half conversion and a scalar float step, and four rows were four streams.
+llama.cpp interleaves four rows (ggml-cpu/repack.cpp) and pays those once for
+four. src/cpukern.c does the same with its own layout (src/cpukern.h: eight
+blocks' scales in one line, the codes after them aligned to 64), for q4_0,
+q8_0 and q6_K, with SDOT and without. The text does not move: the float step
+is the old expression in the old order (tests/cpukern_exact.c, memcmp).
+
+- A tensor is repacked on the pool once that pays: at a prompt of 16 tokens
+  (q8_0: 24), or after 32 decoded ones (q8_0: 256), then a few tensors a
+  token. Until then the file's layout and the old kernels run. The counts and
+  the readings behind them are in src/cpukern.c (pay_rows). One the NPU takes
+  is never asked for, and nothing is repacked when the memory plan already
+  left something out.
+- A prompt's rows go through the weights together, four activations a kernel;
+  they went one row at a time and read every weight from memory for each.
+- q, k and v (gate and up) are one pool job.
+- CHARSIU_CPU_REPACK=0, CHARSIU_CPU_BATCH=0 and CHARSIU_CPU_GROUP=0 are the
+  old behaviour of each.
+
+TaishanPi 3M, four A72 (cpu4-7), 4 threads, Qwen3-0.6B, governor performance,
+every arm started under 68 C, medians of 3 interleaved repeats, llama.cpp
+de66854b3 built for armv8-a. Two jobs, separated by a semicolon: 128 tokens
+decoded, the prompt still a row at a time; 64 tokens, the prompt batched.
+
+| | Q4_0 decode at 127 | Q8_0 decode at 127 | Q4_0 prompt of 127 | Q8_0 prompt |
+|---|---:|---:|---:|---:|
+| dev 315aa75 | 15.7 | 10.1 | 23.3 | 15.3 |
+| llama.cpp | 16.7; 17.4 | 9.6; 9.9 | 69.6; 70.4 | 54.7; 54.6 |
+| cpukern | 18.2; 18.7 | 10.3; 10.6 | 28.9; 51.2 | 13.9; 37.8 |
+
+All tok/s. From an empty context Q4_0 ties llama.cpp (18.95 against 18.91) and
+Q8_0 is 2.7% ahead (10.55 against 10.27). The dev arm's mean clock was about 7%
+under the others'. Four A72 read memory at 7.5 GB/s here and one kernel does
+3.8 GB/s of q4_0 and 7.1 of q8_0 (1.7 and 3.6 before), so decode is at the
+memory now and a faster kernel would not show. The prompt still loses.
+
+THE NPU PATH DOES NOT CHANGE. A routed projection never reaches cpukern_get,
+and nothing was repacked in these runs: Qwen3-0.6B Q8_0 at int4 with its step
+table, 127 tokens then 128, four interleaved pairs in one boot, dev 25.7-26.6
+tok/s and 509-528 ms, this branch 25.7-26.5 and 511-524, the same text.
+
+Costs on the A72: repacking Q4_0 takes 0.26-0.31 s and Q8_0 0.63-0.88 s, once
+a run. It was done at first use to begin with, and a one-token prompt went
+from 0.1 to 0.75-1.0 s with Q8_0, which is why it waits until it pays. Peak
+memory with everything repacked 366 -> 445 MB and 650 -> 802 MB.
+The tables here were taken with everything repacked from the start
+(CHARSIU_CPU_REPACK=2 is that).
+
+Short prompts, dev 315aa75 against c02f68a, medians of three interleaved
+repeats, prompt ms (Qwen3-0.6B on the CPU, 4 threads, the same text in every
+pair):
+
+| prompt | 3M Q4_0 | 3M Q8_0 | 1M Q4_0 | 1M Q8_0 |
+|---|---:|---:|---:|---:|
+| 1 token | 74 -> 73 | 107 -> 106 | 146 -> 146 | 191 -> 192 |
+| 21 tokens | 1014 -> 627 | 1578 -> 1096 | 1933 -> 1003 | 2497 -> 1453 |
+| 127 tokens | 5535 -> 2529 | 8439 -> 3454 | | |
+
+Two larger files on the 3M's A72, the same text as dev: Llama-3.2-1B Q4_0, a
+128-token prompt 11.8 -> 5.5 s and decode 8.14 -> 9.01 tok/s (three pairs);
+Phi-3.5-mini Q4_0 on the 4 GB board, one pair, a 136-token prompt 62.6 -> 26.0
+s with 1.89 GB repacked in 4.5 s and never less than 1.5 GB available.
