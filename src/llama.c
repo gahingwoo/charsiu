@@ -6260,6 +6260,48 @@ again:
 	return 0;
 }
 
+/*
+ * THE PROMPT ON THE NPU, EVERY DECODED TOKEN ON THE CPU: the RK356x, and an
+ * RK3588 asked to (CHARSIU_NPU3588_DECODE_CPU). The CPU will multiply all of
+ * the weights, so they are repacked from here on in the background, and the
+ * first prompt or token stops it (cpukern_settle). In a chat that is while
+ * somebody types.
+ *
+ * NOT BEHIND THE NPU'S PROMPT, WHICH WAS TRIED FIRST: on the TaishanPi 1M it
+ * made decode 8.6 -> 11.2 tok/s at 24 tokens and the first token 7% later
+ * (3703 -> 3975 ms, 4356 -> 4665), because that prompt already uses the cores
+ * and the memory. What the background did not reach, decode repacks from its
+ * first token (cpukern_decode_here).
+ */
+static void repack_for_decode(const struct llama_state *s)
+{
+	const struct llama_model *m = s->m;
+	const struct gguf_tensor **w;
+	unsigned c = 0;
+
+	if (!s->r356 &&
+	    !(s->r88 && charsiu_env_flag("CHARSIU_NPU3588_DECODE_CPU", 0)))
+		return;
+	if (!charsiu_env_flag("CHARSIU_CPU_REPACK_BG", 1))
+		return;
+	cpukern_decode_here(1);
+	w = malloc(((size_t)m->n_layer * 7 + 1) * sizeof(*w));
+	if (!w)
+		return;
+	w[c++] = m->output;
+	for (uint32_t l = 0; l < m->n_layer; l++) {
+		const struct llama_layer *L = &m->layers[l];
+		const struct gguf_tensor *t[7] = { L->wq, L->wk, L->wv, L->wo,
+						   L->gate, L->up, L->down };
+
+		for (int i = 0; i < 7; i++)
+			if (t[i])
+				w[c++] = t[i];
+	}
+	cpukern_background(w, c);
+	free(w);
+}
+
 struct llama_state *llama_state_new(const struct llama_model *m, int n_ctx)
 {
 	struct llama_state *s = calloc(1, sizeof(*s));
@@ -6490,6 +6532,7 @@ struct llama_state *llama_state_new(const struct llama_model *m, int n_ctx)
 	/* after the pool has started: the quantising fans out over it */
 	if (s->r88 && charsiu_env_flag("CHARSIU_NPU3588_EAGER", 1))
 		r88_stage_all(s);
+	repack_for_decode(s);
 	charsiu_mem_report("after the load");
 	return s;
 }
@@ -13969,40 +14012,6 @@ static int pipe_layers(struct pipe_ctx *p)
 	return rc;
 }
 
-/*
- * THE PROMPT ON THE NPU, EVERY DECODED TOKEN ON THE CPU: the RK356x, and an
- * RK3588 asked to (CHARSIU_NPU3588_DECODE_CPU). The CPU will multiply all of
- * the weights, and while the NPU has the prompt its cores mostly wait, so
- * they are repacked then, behind it (cpukern_background). A prompt too short
- * to batch is not worth a thread; decode earns the repack as elsewhere.
- */
-static void repack_behind_npu(const struct llama_state *s, int n)
-{
-	const struct llama_model *m = s->m;
-	const struct gguf_tensor **w;
-	unsigned c = 0;
-
-	if (n < 16 || !(s->r356 ||
-	    (s->r88 && charsiu_env_flag("CHARSIU_NPU3588_DECODE_CPU", 0))))
-		return;
-	w = malloc(((size_t)m->n_layer * 7 + 1) * sizeof(*w));
-	if (!w)
-		return;
-	/* the head first: a token needs it whole, and the prompt's end too */
-	w[c++] = m->output;
-	for (uint32_t l = 0; l < m->n_layer; l++) {
-		const struct llama_layer *L = &m->layers[l];
-		const struct gguf_tensor *t[7] = { L->wq, L->wk, L->wv, L->wo,
-						   L->gate, L->up, L->down };
-
-		for (int i = 0; i < 7; i++)
-			if (t[i])
-				w[c++] = t[i];
-	}
-	cpukern_background(w, c);
-	free(w);
-}
-
 /* the KV cache a position writes for the first time (cpukern_room) */
 static size_t kv_row_bytes(const struct llama_state *s)
 {
@@ -14062,8 +14071,8 @@ static int batch_layers(struct llama_state *s, const struct llama_model *m,
 
 	if (n < 2 || !batch_ok(m))
 		return -1;
+	cpukern_settle();
 	cpukern_room((size_t)n * kv_row_bytes(s));
-	repack_behind_npu(s, n);
 	if (s->bx_n < (unsigned)n) {
 		free(s->bx); free(s->bxb); free(s->bhb);
 		free(s->bhb2); free(s->bxo); free(s->bcs); free(s->bcstab); free(s->bcstab_have); free(s->qkgain); free(s->qkgain2);

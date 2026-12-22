@@ -1782,13 +1782,27 @@ static unsigned pay_rows(uint32_t type)
 	return type == Q8_0 ? 24 : 16;
 }
 
+static int g_here;
+
+void cpukern_decode_here(int on)
+{
+	g_here = on;
+}
+
+/*
+ * With g_here a prompt was already answered to by the NPU and decode is all
+ * the CPU will do: q4_0 is repacked over the first eight tokens (18 pay for
+ * it on an A55) and q8_0 after 128 (184).
+ */
 static unsigned pay_tokens(uint32_t type)
 {
+	if (g_here)
+		return type == Q8_0 ? 128 : 1;
 	return type == Q8_0 ? 256 : 32;
 }
 
 /* tokens over which decode spreads the repacking of a model */
-#define SPREAD 32
+#define SPREAD (g_here ? 8u : 32u)
 
 /*
  * Whether this call earns e's repack: a batch of pay_rows on its own, or

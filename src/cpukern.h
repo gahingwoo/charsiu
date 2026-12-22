@@ -136,17 +136,21 @@ void cpukern_never(int on);
 /* the repacked form if it exists already; counts nothing, makes nothing */
 const struct cpukern *cpukern_have(const struct gguf_tensor *w);
 /*
- * Repack these tensors on a thread of their own while the NPU runs a prompt,
- * for a chip whose decode is the CPU's: the cores mostly wait then, and decode
- * starts on the repacked weights without anybody having paid for them. The
- * thread runs under SCHED_IDLE, so any other work goes first. The first call
- * decides; later ones do nothing. All or none: none when memory does not
- * cover every tensor. cpukern_get and cpukern_have hand out what is ready.
+ * Repack these tensors on a thread of their own while nothing else runs, for a
+ * chip whose decode is the CPU's: after the load, before the first prompt. The
+ * thread is under SCHED_IDLE. The first call decides; later ones do nothing.
+ * All or none: none when memory does not cover every tensor. cpukern_get and
+ * cpukern_have hand out what is ready.
  *
- * cpukern_settle stops the thread, before decode wants every core. What it
+ * cpukern_settle stops the thread, at the start of a prompt or a token; it
+ * costs a few milliseconds the first time and nothing after. What the thread
  * had not reached stays in the file's layout until decode has earned it.
  * Both on the calling thread, outside any pool job.
+ *
+ * cpukern_decode_here(1) says every token of this model decodes on the CPU
+ * after a prompt that did not: tokens then earn a repack sooner.
  */
+void cpukern_decode_here(int on);
 void cpukern_background(const struct gguf_tensor *const *w, unsigned n);
 void cpukern_settle(void);
 /*
