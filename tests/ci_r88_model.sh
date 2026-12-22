@@ -20,7 +20,10 @@ done
 curl -fsSL --retry 3 -o "$M.aclip" \
 	https://github.com/gahingwoo/charsiu/releases/download/aclip-1/Qwen3-0.6B-Q8_0.gguf.aclip
 W="CHARSIU_NO_WCACHE=1 CHARSIU_NPU_QUANT=1 CHARSIU_NPU_W4V=1 CHARSIU_NPU_W4_GROUP=1024 CHARSIU_NPU_KMAX=1024
- CHARSIU_NPU_W4_ACLIP=$M.aclip CHARSIU_NPU_INT8_LAYERS=0-6:ffn_down,14-27:attn"
+ CHARSIU_NPU_W4_ACLIP=$M.aclip CHARSIU_NPU_INT8_LAYERS=0-6:ffn_down,14-27:attn
+ CHARSIU_NPU_ASPLIT=0 CHARSIU_KV16=0 CHARSIU_ATTN_PV_FMA=0"
+# the last three are r491's arithmetic; the fp16 cache and the fused values,
+# both defaults since, round differently on their own
 N="CHARSIU_SOC=rk3588 CHARSIU_ACCEL_DEV=/dev/null CHARSIU_NPU3588_W4=1"
 ppl() { # LABEL N ENV...
 	local l=$1 n=$2; shift 2
@@ -28,6 +31,8 @@ ppl() { # LABEL N ENV...
 	H=$(grep -o 'fnv64 [0-9a-f]*' "$D/o" | tail -1 | cut -d' ' -f2)
 	echo "$l -n $n: $H $(grep -o '^ppl [0-9.]*' "$D/o") | $(grep -ho 'charsiu: mode .*' "$D/o") | $(grep -ho '[0-9]* calls, [0-9]* rows, .*' "$D/o" | tail -1)"
 }
+ppl "CPU reference" 300 CHARSIU_NPU=0
+[ "$H" = 9e8fca7176bf8426 ] || { echo "not the board's 9e8fca7176bf8426: this is not r491's arithmetic"; exit 1; }
 ppl "both, all of decode on the CPU" 300 $N CHARSIU_MODE=both CHARSIU_NPU3588_CPU_FRAC=1 CHARSIU_NPU3588_CPU_FRAC_HEAD=1
 [ "$H" = 9e8fca7176bf8426 ] || { echo "not the board's 9e8fca7176bf8426"; exit 1; }
 ppl "CPU reference" 12 CHARSIU_NPU=0; want=$H

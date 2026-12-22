@@ -63,7 +63,8 @@ dead() {
 base_env() { # MODEL FILE
 	local x="CHARSIU_NO_WCACHE=1 CHARSIU_NPU=1 CHARSIU_NPU_QUANT=1 CHARSIU_NPU3588_CORES=3"
 	x="$x CHARSIU_NPU3588_W4=1 CHARSIU_NPU_W4V=1 CHARSIU_NPU_W4_GROUP=1024 CHARSIU_NPU_KMAX=1024"
-	x="$x CHARSIU_NPU_W4_ACLIP=$2.aclip"
+	# ASPLIT=0 is what the front door runs on these two files
+	x="$x CHARSIU_NPU_W4_ACLIP=$2.aclip CHARSIU_NPU_ASPLIT=0"
 	[ "$1" = Qwen3-0.6B ] && x="$x CHARSIU_NPU_INT8_LAYERS=0-6:ffn_down,14-27:attn"
 	echo "$x"
 }
@@ -190,12 +191,12 @@ for m in $models; do
 	done
 done
 
-echo "## 4. logits, long.txt -n 300, decode path; Qwen3-0.6B must be 9e8fca7176bf8426, 1.7B 9d799f392c0b7a8a"
+echo "## 4. logits, long.txt -n 300, decode path, r491's arithmetic (KV16=0, ATTN_PV_FMA=0); Qwen3-0.6B must be 9e8fca7176bf8426, 1.7B 9d799f392c0b7a8a"
 for m in $models; do
 	F=$MD/$m-Q8_0.gguf
 	for a in auto both both100; do
 		# shellcheck disable=SC2046
-		env $(base_env $m "$F") $(arm_env $a) "$HERE/charsiu_ppl" "$F" "$HERE/long.txt" -n 300 > "$OUT/l-$m-$a.txt" 2>&1
+		env $(base_env $m "$F") $(arm_env $a) CHARSIU_KV16=0 CHARSIU_ATTN_PV_FMA=0 "$HERE/charsiu_ppl" "$F" "$HERE/long.txt" -n 300 > "$OUT/l-$m-$a.txt" 2>&1
 		dead "$OUT/l-$m-$a.txt"
 		echo "$m $a $(grep -ho 'fnv64 [0-9a-f]*' "$OUT/l-$m-$a.txt" | tail -1) $(grep -hio 'ppl [0-9.]*' "$OUT/l-$m-$a.txt" | tail -1)"
 	done
