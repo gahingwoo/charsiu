@@ -46,10 +46,10 @@ One A55 at 1.8 GHz, weights in L1: q4_0 1.03 -> 2.97 GB/s (llama.cpp's kernel
 measure on the board. A software prefetch 128-512 bytes ahead never helped
 q4_0 and cost q8_0 up to 45%.
 
-What it costs: the first use of the weights repacks them, 0.6 GB in 1.2-1.3 s
-for the Q8_0 file here (A72: 0.63-0.88 s, Q4_0 0.26-0.31 s), once a run and
-inside the prompt's time, so a one-token prompt with a short Q8_0 answer is
-slower than before. Peak memory goes from 424 to 503 MB for Q4_0 and from 705
+What it costs: repacking the weights, 0.6 GB in 1.2-1.3 s for the Q8_0 file
+here, once a run and only when a prompt or the tokens so far have earned it
+back (rk3576-port-notes.md); the table was taken with everything repacked in
+the prompt. Peak memory goes from 424 to 503 MB for Q4_0 and from 705
 to 857 for Q8_0, and those bytes are anonymous where the file's pages could be
 dropped. A tensor is left as it is when memory is short, and all copies are
 given back when a filling context needs the room (cpukern_room).

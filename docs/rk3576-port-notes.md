@@ -309,8 +309,12 @@ blocks' scales in one line, the codes after them aligned to 64), for q4_0,
 q8_0 and q6_K, with SDOT and without. The text does not move: the float step
 is the old expression in the old order (tests/cpukern_exact.c, memcmp).
 
-- A tensor is repacked the first time the CPU multiplies it, on the pool. One
-  the NPU takes is never asked for.
+- A tensor is repacked on the pool once that pays: at a prompt of 16 tokens
+  (q8_0: 24), or after 32 decoded ones (q8_0: 256), then a few tensors a
+  token. Until then the file's layout and the old kernels run. The counts and
+  the readings behind them are in src/cpukern.c (pay_rows). One the NPU takes
+  is never asked for, and nothing is repacked when the memory plan already
+  left something out.
 - A prompt's rows go through the weights together, four activations a kernel;
   they went one row at a time and read every weight from memory for each.
 - q, k and v (gate and up) are one pool job.
@@ -340,6 +344,8 @@ table, 127 tokens then 128, four interleaved pairs in one boot, dev 25.7-26.6
 tok/s and 509-528 ms, this branch 25.7-26.5 and 511-524, the same text.
 
 Costs on the A72: repacking Q4_0 takes 0.26-0.31 s and Q8_0 0.63-0.88 s, once
-a run, inside the first prompt. Q8_0 decode gains little there, so a short
-prompt with a short answer is slower than dev. Peak memory 366 -> 445 MB and
-650 -> 802 MB.
+a run. It was done at first use to begin with, and a one-token prompt went
+from 0.1 to 0.75-1.0 s with Q8_0, which is why it waits until it pays. Peak
+memory with everything repacked 366 -> 445 MB and 650 -> 802 MB.
+The tables here were taken with everything repacked from the start
+(CHARSIU_CPU_REPACK=2 is that).
