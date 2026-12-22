@@ -45,9 +45,10 @@
  * none). The accumulator goes through OUT_CVT's shift before the fp16
  * conversion (r544: the shift applies first, an integer shift that rounds half
  * to even), so a cell loses up to half of 2^shift of |acc| and overflows past 65504 * 2^shift. The
- * shift is CHARSIU_NPU356X_I8_SHIFT, default log2(kw / 64) for a slice of
- * kw (4 at 1024): |acc| up to about 1M, a loss of 16 against a typical
- * |acc| in the tens of thousands. A call with an inf or a NaN in its output
+ * shift is CHARSIU_NPU356X_I8_SHIFT, default log2(kw / 64) for a slice of kw
+ * plus CHARSIU_NPU356X_I8_GUARD (2): 6 at 1024, |acc| up to about 4M. At 4,
+ * what r545 ran, gemma-3-1b lost some 1300 rows of 512 tokens to overflow and
+ * Qwen3-0.6B 50; at 5 to 8 perplexity is the same and next to none. A call with an inf or a NaN in its output
  * is given back to the CPU (counted, not fatal).
  *
  * CHARSIU_NPU356X_KVUP (default 1 in int8, 0 in fp16): llama.c names k, v and up as calls
@@ -242,7 +243,7 @@ struct npu356x *npu356x_open(void)
 	if (e && *e && atoi(e) >= 32 && atoi(e) % 32 == 0 && atoi(e) <= 1024)
 		r->i8_kslice = (unsigned)atoi(e);
 	r->i8_shift = -1;
-	r->i8_guard = env_tile("CHARSIU_NPU356X_I8_GUARD", 0, 0, 6, 1);
+	r->i8_guard = env_tile("CHARSIU_NPU356X_I8_GUARD", 2, 0, 6, 1);
 	e = getenv("CHARSIU_NPU356X_I8_SHIFT");
 	if (e && *e && atoi(e) >= 0 && atoi(e) <= 15)
 		r->i8_shift = atoi(e);
