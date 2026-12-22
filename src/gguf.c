@@ -2145,16 +2145,13 @@ int charsiu_cpu_sdot(void)
  * overrides. A big.LITTLE board runs on its out-of-order cores and keeps
  * the four rows.
  */
-static int sdot_rows4(void)
+int charsiu_cpu_inorder(void)
 {
 	static int v = -1;
 	char line[256];
 	FILE *f;
 	int seen = 0, inorder = 0;
 
-	if (v >= 0)
-		return v;
-	v = charsiu_env_flag("CHARSIU_CPU_SDOT_ROWS4", -1);
 	if (v >= 0)
 		return v;
 	f = fopen("/proc/cpuinfo", "r");
@@ -2169,7 +2166,19 @@ static int sdot_rows4(void)
 	}
 	if (f)
 		fclose(f);
-	v = !(seen && inorder == seen);
+	v = seen && inorder == seen;
+	return v;
+}
+
+static int sdot_rows4(void)
+{
+	static int v = -1;
+
+	if (v < 0) {
+		v = charsiu_env_flag("CHARSIU_CPU_SDOT_ROWS4", -1);
+		if (v < 0)
+			v = !charsiu_cpu_inorder();
+	}
 	return v;
 }
 
@@ -2343,6 +2352,11 @@ SDOT_FN static float sdot_row_q6_K(const struct block_q6_K *b,
 SDOT_ROWS(q8_0, 34, sdot_q8_0, sdot_row_q8_0)
 
 #else
+int charsiu_cpu_inorder(void)
+{
+	return 0;
+}
+
 int charsiu_cpu_sdot(void)
 {
 	return 0;

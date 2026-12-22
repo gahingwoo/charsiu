@@ -819,6 +819,7 @@ test: $(BUILD)/charsiu_classify $(BUILD)/vision_shim.so $(BUILD)/vision_sha $(BU
 	CHARSIU_CPU_SDOT=0 ./$(BUILD)/sdot_exact
 	./$(BUILD)/cpukern_exact
 	CHARSIU_CPU_SDOT=0 ./$(BUILD)/cpukern_exact
+	CHARSIU_CPU_INORDER=1 ./$(BUILD)/cpukern_exact
 	./$(BUILD)/npu3588_host
 	CHARSIU_NPU3588_NEON=0 ./$(BUILD)/npu3588_host
 	./$(BUILD)/lattn_host

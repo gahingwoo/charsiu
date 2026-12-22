@@ -81,75 +81,76 @@ int cpukern_init(struct cpukern *k, const struct gguf_tensor *w,
 
 /* ---- the packing --------------------------------------------------------- */
 
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
+#include <arm_neon.h>
+
 /*
- * Weight c (0 .. 31, or 0 .. 15 of a q6_K run) of row r sits in vector v,
- * byte p. DOT: v = c / 4, p = 4 r + c % 4. MULL: rows in pairs, eight
- * weights of each a vector. Both within the 16 weights a group of four
- * vectors holds.
+ * Sixteen consecutive codes of four rows into the four vectors that hold
+ * them. DOT: vector v is codes 4 v .. 4 v + 3 of row 0, then of row 1, 2, 3.
+ * MULL: codes 0 .. 7 of rows 0 and 1, of rows 2 and 3, then codes 8 .. 15.
  */
-static inline unsigned slot(enum cpukern_layout l, unsigned r, unsigned c)
+static inline uint8x16x4_t weave(enum cpukern_layout l, uint8x16_t r0, uint8x16_t r1,
+				 uint8x16_t r2, uint8x16_t r3)
 {
-	if (l == CPUKERN_DOT)
-		return c / 4 * 16 + r * 4 + c % 4;
-	return c / 8 * 32 + r / 2 * 16 + r % 2 * 8 + c % 8;
+	uint64x2_t a = vreinterpretq_u64_u8(r0), b = vreinterpretq_u64_u8(r1);
+	uint64x2_t c = vreinterpretq_u64_u8(r2), d = vreinterpretq_u64_u8(r3);
+	uint8x16x4_t o;
+
+	if (l == CPUKERN_DOT) {
+		uint32x4x2_t ab = vtrnq_u32(vreinterpretq_u32_u8(r0),
+					    vreinterpretq_u32_u8(r1));
+		uint32x4x2_t cd = vtrnq_u32(vreinterpretq_u32_u8(r2),
+					    vreinterpretq_u32_u8(r3));
+
+		a = vreinterpretq_u64_u32(ab.val[0]);
+		b = vreinterpretq_u64_u32(ab.val[1]);
+		c = vreinterpretq_u64_u32(cd.val[0]);
+		d = vreinterpretq_u64_u32(cd.val[1]);
+		o.val[0] = vreinterpretq_u8_u64(vzip1q_u64(a, c));
+		o.val[1] = vreinterpretq_u8_u64(vzip1q_u64(b, d));
+		o.val[2] = vreinterpretq_u8_u64(vzip2q_u64(a, c));
+		o.val[3] = vreinterpretq_u8_u64(vzip2q_u64(b, d));
+	} else {
+		o.val[0] = vreinterpretq_u8_u64(vzip1q_u64(a, b));
+		o.val[1] = vreinterpretq_u8_u64(vzip1q_u64(c, d));
+		o.val[2] = vreinterpretq_u8_u64(vzip2q_u64(a, b));
+		o.val[3] = vreinterpretq_u8_u64(vzip2q_u64(c, d));
+	}
+	return o;
 }
 
-static void slots(enum cpukern_layout l, uint8_t t[4][16])
+/* q4_0 and q8_0: a block is a half and 16 or 32 bytes of codes */
+static void pack_q0(const struct cpukern *k, uint64_t g, uint8_t *p)
 {
-	for (unsigned r = 0; r < 4; r++)
-		for (unsigned c = 0; c < 16; c++)
-			t[r][c] = (uint8_t)slot(l, r, c);
-}
-
-static void pack_q4_0(const struct cpukern *k, uint64_t g, uint8_t *p,
-		      uint8_t sl[4][16])
-{
-	uint64_t nb = k->nc / 32, rs = nb * 18;
+	unsigned cb = k->type == Q4_0 ? 16 : 32;
+	uint64_t nb = k->nc / 32, rs = nb * (2 + cb);
 	const uint8_t *src = (const uint8_t *)k->w.data + g * 4 * rs;
 	/* DOT wants signed nibbles; MULL keeps q + 8, which SMLAL sums as is */
-	uint8_t flip = k->layout == CPUKERN_DOT ? 0x88 : 0;
+	uint8x16_t flip = vdupq_n_u8(k->type == Q4_0 && k->layout == CPUKERN_DOT ?
+				     0x88 : 0);
 
 	for (uint64_t i = 0; i < nb; i += 8) {
 		uint64_t m = nb - i < 8 ? nb - i : 8;
+		uint8_t *q = p + 64;
 
 		if (m < 8)
 			memset(p, 0, 64);
-		for (uint64_t b = 0; b < m; b++)
-			for (unsigned r = 0; r < 4; r++) {
-				const uint8_t *s = src + r * rs + (i + b) * 18;
-				uint8_t *q = p + 64 + b * 64;
+		for (uint64_t b = 0; b < m; b++, p += 8) {
+			const uint8_t *s = src + (i + b) * (2 + cb);
 
-				memcpy(p + (b * 4 + r) * 2, s, 2);
-				for (unsigned c = 0; c < 16; c++)
-					q[sl[r][c]] = s[2 + c] ^ flip;
+			for (unsigned r = 0; r < 4; r++)
+				memcpy(p + r * 2, s + r * rs, 2);
+			for (unsigned c = 2; c < 2 + cb; c += 16, q += 64) {
+				uint8x16x4_t o = weave(k->layout, vld1q_u8(s + c),
+						       vld1q_u8(s + rs + c),
+						       vld1q_u8(s + 2 * rs + c),
+						       vld1q_u8(s + 3 * rs + c));
+
+				for (unsigned v = 0; v < 4; v++)
+					vst1q_u8(q + v * 16, veorq_u8(o.val[v], flip));
 			}
-		p += 64 + m * 64;
-	}
-}
-
-static void pack_q8_0(const struct cpukern *k, uint64_t g, uint8_t *p,
-		      uint8_t sl[4][16])
-{
-	uint64_t nb = k->nc / 32, rs = nb * 34;
-	const uint8_t *src = (const uint8_t *)k->w.data + g * 4 * rs;
-
-	for (uint64_t i = 0; i < nb; i += 8) {
-		uint64_t m = nb - i < 8 ? nb - i : 8;
-
-		if (m < 8)
-			memset(p, 0, 64);
-		for (uint64_t b = 0; b < m; b++)
-			for (unsigned r = 0; r < 4; r++) {
-				const uint8_t *s = src + r * rs + (i + b) * 34;
-				uint8_t *q = p + 64 + b * 128;
-
-				memcpy(p + (b * 4 + r) * 2, s, 2);
-				for (unsigned c = 0; c < 16; c++) {
-					q[sl[r][c]] = s[2 + c];
-					q[64 + sl[r][c]] = s[18 + c];
-				}
-			}
-		p += 64 + m * 128;
+		}
+		p = q;
 	}
 }
 
@@ -159,9 +160,9 @@ static void pack_q8_0(const struct cpukern *k, uint64_t g, uint8_t *p,
  * rows in 48 bytes: vectors 0..2 in the low six bits, vector 3 in pieces of
  * two bits on top of them. The codes stay q + 32.
  */
-static void pack_q6_K(const struct cpukern *k, uint64_t g, uint8_t *p,
-		      uint8_t sl[4][16])
+static void pack_q6_K(const struct cpukern *k, uint64_t g, uint8_t *p)
 {
+	const uint8x16_t m4 = vdupq_n_u8(0x0f), m3 = vdupq_n_u8(3);
 	uint64_t nb = k->nc / 256, rs = nb * 210;
 	const uint8_t *src = (const uint8_t *)k->w.data + g * 4 * rs;
 	size_t head = (size_t)(nb * 8 + 63) / 64 * 64;
@@ -169,53 +170,54 @@ static void pack_q6_K(const struct cpukern *k, uint64_t g, uint8_t *p,
 
 	memset(h, 0, head);
 	p += head;
-	for (uint64_t i = 0; i < nb; i++, p += 64 + 768)
-		for (unsigned r = 0; r < 4; r++) {
-			const uint8_t *s = src + r * rs + i * 210;
+	for (uint64_t i = 0; i < nb; i++, p += 64 + 768) {
+		for (unsigned r = 0; r < 4; r++)
+			memcpy(h + i * 8 + r * 2, src + r * rs + i * 210 + 208, 2);
+		for (unsigned run = 0; run < 16; run++) {
+			unsigned n = run / 8, gg = run / 4 % 2, t = run % 4;
+			uint8_t *q = p + 64 + run * 48;
+			uint8x16_t c[4];
+			uint8x16x4_t o;
 
-			memcpy(h + i * 8 + r * 2, s + 208, 2);
-			for (unsigned run = 0; run < 16; run++) {
-				unsigned n = run / 8, gg = run / 4 % 2, t = run % 4;
-				const uint8_t *ql = s + n * 64 + (t & 1) * 32 + gg * 16;
-				const uint8_t *qh = s + 128 + n * 32 + gg * 16;
-				uint8_t *q = p + 64 + run * 48;
+			for (unsigned r = 0; r < 4; r++) {
+				const uint8_t *s = src + r * rs + i * 210;
+				uint8x16_t l = vld1q_u8(s + n * 64 + (t & 1) * 32 + gg * 16);
+				uint8x16_t u = vld1q_u8(s + 128 + n * 32 + gg * 16);
 
 				p[run * 4 + r] = s[192 + n * 8 + gg + 2 * t];
-				for (unsigned c = 0; c < 16; c++) {
-					unsigned v = t < 2 ? ql[c] & 0xf : ql[c] >> 4;
-					unsigned at = sl[r][c];
-
-					v |= (qh[c] >> (2 * t) & 3u) << 4;
-					if (at < 48) {
-						q[at] = (uint8_t)((q[at] & 0xc0) | v);
-						continue;
-					}
-					at -= 48;
-					for (unsigned j = 0; j < 3; j++)
-						q[j * 16 + at] = (uint8_t)
-							((q[j * 16 + at] & 0x3f) |
-							 (v >> (2 * j) & 3u) << 6);
-				}
+				l = t < 2 ? vandq_u8(l, m4) : vshrq_n_u8(l, 4);
+				u = vandq_u8(vshlq_u8(u, vdupq_n_s8((int8_t)(-2 * (int)t))), m3);
+				c[r] = vorrq_u8(l, vshlq_n_u8(u, 4));
 			}
+			o = weave(k->layout, c[0], c[1], c[2], c[3]);
+			for (unsigned v = 0; v < 3; v++)
+				vst1q_u8(q + v * 16, vorrq_u8(o.val[v], vshlq_n_u8(
+					 vshlq_u8(o.val[3], vdupq_n_s8((int8_t)(-2 * (int)v))),
+					 6)));
 		}
+	}
 }
 
 void cpukern_pack(const struct cpukern *k, uint64_t g0, uint64_t ng)
 {
-	uint8_t sl[4][16];
-
-	slots(k->layout, sl);
 	for (uint64_t g = g0; g < g0 + ng; g++) {
 		uint8_t *p = k->data + g * k->panel;
 
-		if (k->type == Q4_0)
-			pack_q4_0(k, g, p, sl);
-		else if (k->type == Q8_0)
-			pack_q8_0(k, g, p, sl);
+		if (k->type == Q6_K)
+			pack_q6_K(k, g, p);
 		else
-			pack_q6_K(k, g, p, sl);
+			pack_q0(k, g, p);
 	}
 }
+#else
+/* no kernels, so nothing is ever repacked: cpukern_size is 0 */
+void cpukern_pack(const struct cpukern *k, uint64_t g0, uint64_t ng)
+{
+	(void)k;
+	(void)g0;
+	(void)ng;
+}
+#endif
 
 /* ---- the kernels: one group of four rows, all of K ------------------------ */
 
@@ -238,7 +240,6 @@ static size_t prfm_ahead(void)
 }
 
 #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
-#include <arm_neon.h>
 
 #ifdef CPUKERN_MCA              /* tools/cpu_ci_bench.sh: llvm-mca's regions */
 #define MCA_BEGIN(n) __asm__ volatile("// LLVM-MCA-BEGIN " n ::: "memory")
@@ -390,23 +391,28 @@ DOT_FN BODY dot4_q4_0(const uint8_t *p, uint64_t nb, const struct charsiu_act *a
 			int8x16_t h3 = vreinterpretq_s8_u8(vandq_u8(b3, hi));
 			float32x4_t d = half4(h);
 			int32x4_t t0, t1, t2, t3;
-			int8x16_t x;
+			int8x16_t x0, x1, x2, x3;
 
 			AHEAD(p);
-#define DOTS(j) do {							\
-	x = vld1q_s8(a[j].q + i * 32);					\
-	t##j = vdotq_laneq_s32(vdupq_n_s32(0), l0, x, 0);		\
-	t##j = vdotq_laneq_s32(t##j, l1, x, 1);				\
-	t##j = vdotq_laneq_s32(t##j, l2, x, 2);				\
-	t##j = vdotq_laneq_s32(t##j, l3, x, 3);				\
-	x = vld1q_s8(a[j].q + i * 32 + 16);				\
-	t##j = vdotq_laneq_s32(t##j, h0, x, 0);				\
-	t##j = vdotq_laneq_s32(t##j, h1, x, 1);				\
-	t##j = vdotq_laneq_s32(t##j, h2, x, 2);				\
-	t##j = vdotq_laneq_s32(t##j, h3, x, 3);				\
+/* one vector of weights by all four, so that no chain waits on itself */
+#define DOTS(v, i) do {							\
+	t0 = vdotq_laneq_s32(t0, v, x0, i);				\
+	t1 = vdotq_laneq_s32(t1, v, x1, i);				\
+	t2 = vdotq_laneq_s32(t2, v, x2, i);				\
+	t3 = vdotq_laneq_s32(t3, v, x3, i);				\
+} while (0)
+#define XS(o) do {							\
+	x0 = vld1q_s8(a[0].q + i * 32 + (o));				\
+	x1 = vld1q_s8(a[1].q + i * 32 + (o));				\
+	x2 = vld1q_s8(a[2].q + i * 32 + (o));				\
+	x3 = vld1q_s8(a[3].q + i * 32 + (o));				\
 } while (0)
 #define CVT(t) vcvtq_n_f32_s32(t, 4)
-			DOTS(0); DOTS(1); DOTS(2); DOTS(3);
+			t0 = t1 = t2 = t3 = vdupq_n_s32(0);
+			XS(0);
+			DOTS(l0, 0); DOTS(l1, 1); DOTS(l2, 2); DOTS(l3, 3);
+			XS(16);
+			DOTS(h0, 0); DOTS(h1, 1); DOTS(h2, 2); DOTS(h3, 3);
 			F4(0); F4(1); F4(2); F4(3);
 #undef CVT
 		}
@@ -434,14 +440,19 @@ DOT_FN BODY dot4_q8_0(const uint8_t *p, uint64_t nb, const struct charsiu_act *a
 			int8x16_t h2 = vld1q_s8(q + 96), h3 = vld1q_s8(q + 112);
 			float32x4_t d = half4(h);
 			int32x4_t t0, t1, t2, t3;
-			int8x16_t x;
+			int8x16_t x0, x1, x2, x3;
 
 			AHEAD(p);
 			AHEAD(p + 64);
 #define CVT(t) vcvtq_f32_s32(t)
-			DOTS(0); DOTS(1); DOTS(2); DOTS(3);
+			t0 = t1 = t2 = t3 = vdupq_n_s32(0);
+			XS(0);
+			DOTS(l0, 0); DOTS(l1, 1); DOTS(l2, 2); DOTS(l3, 3);
+			XS(16);
+			DOTS(h0, 0); DOTS(h1, 1); DOTS(h2, 2); DOTS(h3, 3);
 			F4(0); F4(1); F4(2); F4(3);
 #undef DOTS
+#undef XS
 		}
 	}
 	vst1q_f32(y[0], s0); vst1q_f32(y[1], s1);
@@ -508,6 +519,224 @@ DOT_FN BODY dot_q6_K(const uint8_t *p, uint64_t nb,
 						   vcvtq_f32_s32(t)));
 			sc += 4;
 			p += 48;
+			MCA_END();
+		}
+		h += 8;
+		x += 256;
+		da += 8;
+		xs += 16;
+	}
+	vst1q_f32(y, s);
+}
+
+/*
+ * ---- the same three for an in-order core ----
+ *
+ * A Cortex-A55 issues in order and an SDOT's result is not ready for the next
+ * one on the same accumulator for some cycles, so the chains above stall it:
+ * llvm-mca's A55 model gives 68 cycles a q4_0 block of 64 bytes where its
+ * units need 18.5. These take two blocks (two runs of q6_K) at a time in four
+ * chains, scheduled for the A55. The blocks are added to the rows' sums one
+ * after the other as above, so the bits are the same.
+ */
+#define A55_FN __attribute__((target("arch=armv8.2-a+dotprod,tune=cortex-a55")))
+
+#define DOT_4(v0, x0, v1, x1, v2, x2, v3, x3, i) do {			\
+	t0 = vdotq_laneq_s32(t0, v0, x0, i);				\
+	t1 = vdotq_laneq_s32(t1, v1, x1, i);				\
+	u0 = vdotq_laneq_s32(u0, v2, x2, i);				\
+	u1 = vdotq_laneq_s32(u1, v3, x3, i);				\
+} while (0)
+
+A55_FN static void a55_q4_0(const uint8_t *p, uint64_t nb,
+			    const struct charsiu_act *a, size_t ahead, float *y)
+{
+	const uint8x16_t hi = vdupq_n_u8(0xf0);
+	const int32x4_t z = vdupq_n_s32(0);
+	const int8_t *x = a->q;
+	const float *da = a->d;
+	float32x4_t s = vdupq_n_f32(0.0f);
+
+#define LO(v) vreinterpretq_s8_u8(vshlq_n_u8(v, 4))
+#define HI(v) vreinterpretq_s8_u8(vandq_u8(v, hi))
+	while (nb) {
+		uint64_t m = nb < 8 ? nb : 8;
+		const uint8_t *h = p;
+
+		p += 64;
+		nb -= m;
+		for (; m >= 2; m -= 2) {
+			int32x4_t t0 = z, t1 = z, u0 = z, u1 = z;
+			int8x16_t x0, x1, x2, x3;
+			uint8x16_t b, c;
+			float32x4_t d, e;
+
+			MCA_BEGIN("a55_q4_0");
+			x0 = vld1q_s8(x);
+			x1 = vld1q_s8(x + 16);
+			x2 = vld1q_s8(x + 32);
+			x3 = vld1q_s8(x + 48);
+			d = vmulq_n_f32(half4(h), da[0]);
+			e = vmulq_n_f32(half4(h + 8), da[1]);
+			if (ahead) {
+				__builtin_prefetch(p + ahead);
+				__builtin_prefetch(p + ahead + 64);
+			}
+			#define STEP2(i) do {							\
+	b = vld1q_u8(p + 16 * (i));					\
+	c = vld1q_u8(p + 64 + 16 * (i));				\
+	DOT_4(LO(b), x0, HI(b), x1, LO(c), x2, HI(c), x3, i);		\
+} while (0)
+			STEP2(0); STEP2(1); STEP2(2); STEP2(3);
+#undef STEP2
+			d = vmulq_f32(d, vcvtq_n_f32_s32(vaddq_s32(t0, t1), 4));
+			e = vmulq_f32(e, vcvtq_n_f32_s32(vaddq_s32(u0, u1), 4));
+			s = vaddq_f32(vaddq_f32(s, d), e);
+			x += 64;
+			da += 2;
+			p += 128;
+			h += 16;
+			MCA_END();
+		}
+		if (m) {
+			int8x16_t x0 = vld1q_s8(x), x1 = vld1q_s8(x + 16);
+			int32x4_t t0 = z, t1 = z;
+
+#define STEP1(i) do {							\
+	uint8x16_t b = vld1q_u8(p + 16 * (i));				\
+									\
+	t0 = vdotq_laneq_s32(t0, LO(b), x0, i);				\
+	t1 = vdotq_laneq_s32(t1, HI(b), x1, i);				\
+} while (0)
+			STEP1(0); STEP1(1); STEP1(2); STEP1(3);
+#undef STEP1
+			s = STEP(s, h, *da, vcvtq_n_f32_s32(vaddq_s32(t0, t1), 4));
+			x += 32;
+			da++;
+			p += 64;
+		}
+	}
+#undef LO
+#undef HI
+	vst1q_f32(y, s);
+}
+
+A55_FN static void a55_q8_0(const uint8_t *p, uint64_t nb,
+			    const struct charsiu_act *a, size_t ahead, float *y)
+{
+	const int32x4_t z = vdupq_n_s32(0);
+	const int8_t *x = a->q;
+	const float *da = a->d;
+	float32x4_t s = vdupq_n_f32(0.0f);
+
+	while (nb) {
+		uint64_t m = nb < 8 ? nb : 8;
+		const uint8_t *h = p;
+
+		p += 64;
+		nb -= m;
+		for (; m >= 2; m -= 2) {
+			const int8_t *q = (const int8_t *)p;
+			int32x4_t t0 = z, t1 = z, u0 = z, u1 = z;
+			int8x16_t x0, x1, x2, x3;
+			float32x4_t d, e;
+
+			MCA_BEGIN("a55_q8_0");
+			x0 = vld1q_s8(x);
+			x1 = vld1q_s8(x + 16);
+			x2 = vld1q_s8(x + 32);
+			x3 = vld1q_s8(x + 48);
+			d = vmulq_n_f32(half4(h), da[0]);
+			e = vmulq_n_f32(half4(h + 8), da[1]);
+			if (ahead) {
+				__builtin_prefetch(p + ahead);
+				__builtin_prefetch(p + ahead + 64);
+				__builtin_prefetch(p + ahead + 128);
+				__builtin_prefetch(p + ahead + 192);
+			}
+			#define STEP2(i) DOT_4(vld1q_s8(q + 16 * (i)), x0,			\
+		       vld1q_s8(q + 64 + 16 * (i)), x1,			\
+		       vld1q_s8(q + 128 + 16 * (i)), x2,		\
+		       vld1q_s8(q + 192 + 16 * (i)), x3, i)
+			STEP2(0); STEP2(1); STEP2(2); STEP2(3);
+#undef STEP2
+			d = vmulq_f32(d, vcvtq_f32_s32(vaddq_s32(t0, t1)));
+			e = vmulq_f32(e, vcvtq_f32_s32(vaddq_s32(u0, u1)));
+			s = vaddq_f32(vaddq_f32(s, d), e);
+			x += 64;
+			da += 2;
+			p += 256;
+			h += 16;
+			MCA_END();
+		}
+		if (m) {
+			const int8_t *q = (const int8_t *)p;
+			int8x16_t x0 = vld1q_s8(x), x1 = vld1q_s8(x + 16);
+			int32x4_t t0 = z, t1 = z;
+
+#define STEP1(i) do {							\
+	t0 = vdotq_laneq_s32(t0, vld1q_s8(q + 16 * (i)), x0, i);	\
+	t1 = vdotq_laneq_s32(t1, vld1q_s8(q + 64 + 16 * (i)), x1, i);	\
+} while (0)
+			STEP1(0); STEP1(1); STEP1(2); STEP1(3);
+#undef STEP1
+			s = STEP(s, h, *da, vcvtq_f32_s32(vaddq_s32(t0, t1)));
+			x += 32;
+			da++;
+			p += 128;
+		}
+	}
+	vst1q_f32(y, s);
+}
+
+A55_FN static void a55_q6_K(const uint8_t *p, uint64_t nb,
+			    const struct charsiu_act *a, const int32_t *xs,
+			    size_t ahead, float *y)
+{
+	const uint8_t *h = p;
+	const int8_t *x = a->q;
+	const float *da = a->d;
+	float32x4_t s = vdupq_n_f32(0.0f);
+
+	p += (nb * 8 + 63) / 64 * 64;
+	for (; nb; nb--) {
+		float32x4_t d = half4(h);
+		const uint8_t *sc = p;
+
+		p += 64;
+		for (unsigned run = 0; run < 16; run += 2) {
+			unsigned i = q6_at[run], j = q6_at[run + 1];
+			int8x16_t x0, x1, b0, b1, b2, b3, c0, c1, c2, c3;
+			int32x4_t t0, t1, u0, u1;
+			float32x4_t d0, d1;
+
+			MCA_BEGIN("a55_q6_K");
+			x0 = vld1q_s8(x + i * 16);
+			x1 = vld1q_s8(x + j * 16);
+			SIX(p, b0, b1, b2, b3);
+			SIX(p + 48, c0, c1, c2, c3);
+			if (ahead) {
+				__builtin_prefetch(p + ahead);
+				__builtin_prefetch(p + ahead + 64);
+			}
+			t0 = vdupq_n_s32(-32 * xs[i]);
+			u0 = vdupq_n_s32(-32 * xs[j]);
+			t1 = u1 = vdupq_n_s32(0);
+			d0 = vmulq_n_f32(q6_scale(sc, d), da[i / 2]);
+			d1 = vmulq_n_f32(q6_scale(sc + 4, d), da[j / 2]);
+			t0 = vdotq_laneq_s32(t0, b0, x0, 0);
+			t1 = vdotq_laneq_s32(t1, b1, x0, 1);
+			u0 = vdotq_laneq_s32(u0, c0, x1, 0);
+			u1 = vdotq_laneq_s32(u1, c1, x1, 1);
+			t0 = vdotq_laneq_s32(t0, b2, x0, 2);
+			t1 = vdotq_laneq_s32(t1, b3, x0, 3);
+			u0 = vdotq_laneq_s32(u0, c2, x1, 2);
+			u1 = vdotq_laneq_s32(u1, c3, x1, 3);
+			d0 = vmulq_f32(d0, vcvtq_f32_s32(vaddq_s32(t0, t1)));
+			d1 = vmulq_f32(d1, vcvtq_f32_s32(vaddq_s32(u0, u1)));
+			s = vaddq_f32(vaddq_f32(s, d0), d1);
+			sc += 8;
+			p += 96;
 			MCA_END();
 		}
 		h += 8;
@@ -771,6 +1000,16 @@ BODY mull_q6_K(const uint8_t *p, uint64_t nb, const struct charsiu_act *a,
 	vst1q_f32(y, s);
 }
 
+/* CHARSIU_CPU_INORDER=1 or =0: the A55's kernels or the others, anywhere */
+static int in_order(void)
+{
+	static int v = -1;
+
+	if (v < 0)
+		v = charsiu_env_flag("CHARSIU_CPU_INORDER", charsiu_cpu_inorder());
+	return v;
+}
+
 /* the codes are one stream over n groups: y[0 .. 4 n) */
 #define EACH(call) do {							\
 	for (; n; n--, p += k->panel, y += 4) {				\
@@ -812,6 +1051,16 @@ static void groups(const struct cpukern *k, const struct charsiu_act *a,
 {
 	const uint8_t *p = k->data + g * k->panel;
 
+	if (k->layout == CPUKERN_DOT && in_order()) {
+		for (; n; n--, p += k->panel, y += 4)
+			if (k->type == Q4_0)
+				a55_q4_0(p, k->nc / 32, a, ahead, y);
+			else if (k->type == Q8_0)
+				a55_q8_0(p, k->nc / 32, a, ahead, y);
+			else
+				a55_q6_K(p, k->nc / 256, a, xs, ahead, y);
+		return;
+	}
 	if (k->layout == CPUKERN_DOT)
 		groups_dot(k, a, xs, ahead, p, n, y);
 	else
@@ -996,6 +1245,8 @@ static unsigned g_nent, g_cap;
 static size_t g_bytes;
 static unsigned g_packed;
 static double g_ms;
+static size_t g_most;           /* g_bytes at its largest */
+static unsigned g_made;
 static long long g_reserve;
 
 static double now_ms(void)
@@ -1069,8 +1320,8 @@ static void pack_groups(void *ctx, uint64_t g0, uint64_t ng)
 static void say(void)
 {
 	fprintf(stderr, "charsiu: %u tensors repacked for the CPU, %.0f MB in %.0f ms "
-		"(CHARSIU_CPU_REPACK=0 reads the file's layout)\n", g_packed,
-		(double)g_bytes / 1048576.0, g_ms);
+		"(CHARSIU_CPU_REPACK=0 reads the file's layout)\n", g_made,
+		(double)g_most / 1048576.0, g_ms);
 }
 
 const struct cpukern *cpukern_get(const struct gguf_tensor *w)
@@ -1119,6 +1370,8 @@ const struct cpukern *cpukern_get(const struct gguf_tensor *w)
 		e->k = k;
 		g_bytes += n;
 		g_packed++;
+		g_made++;
+		g_most = g_bytes > g_most ? g_bytes : g_most;
 		{
 			/* whole pages of the original only */
 			uintptr_t pg = (uintptr_t)sysconf(_SC_PAGESIZE);

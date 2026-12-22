@@ -1571,6 +1571,8 @@ const char *charsiu_r76_int8_default(const char *md5);
 /* 1 when the q4_0, q8_0 and q6_K matvecs take the SDOT kernels: the core has
  * dotprod (HWCAP) and CHARSIU_CPU_SDOT is not 0. Same bits either way. */
 int charsiu_cpu_sdot(void);
+/* 1 when every CPU is a Cortex-A53 or A55, which issue in order */
+int charsiu_cpu_inorder(void);
 
 /*
  * How many prompt tokens the caller is about to feed in, before the first
