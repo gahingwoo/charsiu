@@ -1,0 +1,29 @@
+# greedy answer checks for charsiu_ppl --qa: prompt<TAB>answer. The answer is the
+# exact continuation (leading space included). \n \t \\ are escapes.
+The capital of France is	 Paris
+The capital of Japan is	 Tokyo
+Water freezes at a temperature of 0 degrees	 Celsius
+The largest planet in our solar system is	 Jupiter
+The chemical symbol for gold is	 Au
+Monday, Tuesday, Wednesday, Thursday,	 Friday
+January, February, March, April,	 May
+1, 2, 3, 4, 5, 6, 7,	 8
+2, 4, 6, 8, 10,	 12
+The opposite of hot is	 cold
+A triangle has three sides and a square has	 four
+The author of Romeo and Juliet is William	 Shakespeare
+The first man to walk on the Moon was Neil	 Armstrong
+In Python, to print hello you write print("hello	")
+int main(void)\n{\n\tprintf("hello\\n");\n\treturn	 0;
+for (int i = 0; i < n;	 i++)
+The Pacific is the largest	 ocean
+Light travels faster than	 sound
+中国的首都是	北京
+春天过去了，接下来是	夏天
+The plural of mouse is	 mice
+H2O is the chemical formula for	 water
+The sun rises in the	 east
+The boiling point of water at sea level is 100 degrees	 Celsius
+Two plus two equals	 four
+On a clear day the colour of the sky is	 blue
+Cats and dogs are mammals, while snakes and lizards are	 reptiles

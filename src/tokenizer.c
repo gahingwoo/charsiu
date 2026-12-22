@@ -311,7 +311,9 @@ struct tokenizer *tokenizer_from_gguf(const struct gguf *g)
 		p += n;
 	}
 
-	if (types && types->type == GGUF_V_ARRAY && types->arr_len == toks->arr_len)
+	if (types && types->type == GGUF_V_ARRAY &&
+	    (types->arr_type == GGUF_V_I32 || types->arr_type == GGUF_V_U32) &&
+	    types->arr_len == toks->arr_len)
 		for (uint32_t i = 0; i < tk->n_vocab; i++)
 			memcpy(&tk->type[i], types->arr + i * 4, 4);
 
@@ -419,7 +421,8 @@ struct tokenizer *tokenizer_from_gguf(const struct gguf *g)
 		 */
 		const struct gguf_kv *sc = gguf_find(g, "tokenizer.ggml.scores");
 
-		if (!sc || sc->type != GGUF_V_ARRAY || sc->arr_len != toks->arr_len) {
+		if (!sc || sc->type != GGUF_V_ARRAY ||
+		    sc->arr_type != GGUF_V_F32 || sc->arr_len != toks->arr_len) {
 			fprintf(stderr, "tokenizer: the file has neither a merge "
 				"table nor piece scores\n");
 			goto fail;
@@ -442,6 +445,15 @@ struct tokenizer *tokenizer_from_gguf(const struct gguf *g)
 		tk->eos = (int32_t)v;
 	if (!gguf_get_u32(g, "tokenizer.ggml.eot_token_id", &v))
 		tk->eot = (int32_t)v;
+	/* an id outside the vocabulary would index past the embedding */
+	if (tk->unk >= (int64_t)tk->n_vocab)
+		tk->unk = -1;
+	if (tk->bos >= (int64_t)tk->n_vocab)
+		tk->bos = -1;
+	if (tk->eos >= (int64_t)tk->n_vocab)
+		tk->eos = -1;
+	if (tk->eot >= (int64_t)tk->n_vocab)
+		tk->eot = -1;
 	tk->add_bos = 1;
 	if (!gguf_get_u32(g, "tokenizer.ggml.add_bos_token", &v))
 		tk->add_bos = (int)v;

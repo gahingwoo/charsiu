@@ -97,7 +97,8 @@ for b in $BINS; do
 	wait "$pid" 2>/dev/null
 	v=$(head -1 "$TMP" 2>/dev/null)
 	case "$v" in
-	*[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*)
+	# on a release tag the stamp is the tag itself, with no hash in it
+	*[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*|v[0-9]*.[0-9]*.[0-9]*)
 		case "$v" in
 		*" "*) echo "BAD   $b: --version printed a sentence, not a commit: $v"
 		       bad=$((bad + 1)) ;;
