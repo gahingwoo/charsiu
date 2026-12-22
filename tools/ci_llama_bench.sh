@@ -33,5 +33,5 @@ one() { # name arch extra...
 }
 one dot armv8.2-a+dotprod+fp16
 one v8 armv8-a
-one dot-kai armv8.2-a+dotprod+fp16 -DGGML_CPU_KLEIDIAI=ON
+[ -n "${NOKAI:-}" ] || one dot-kai armv8.2-a+dotprod+fp16 -DGGML_CPU_KLEIDIAI=ON
 ls -la "$OUT"/llama-bench.*
