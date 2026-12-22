@@ -48,6 +48,14 @@
  * kw (4 at 1024): |acc| up to about 1M, a loss of 16 against a typical
  * |acc| in the tens of thousands. A call with an inf or a NaN in its output
  * is given back to the CPU (counted, not fatal).
+ *
+ * CHARSIU_NPU356X_KVUP=1 (off by default): llama.c names k, v and up as calls
+ * whose input is the previous call's (q's and gate's), and that entry never
+ * reached this backend, so those three, a third of a layer's weights on
+ * Qwen3-0.6B, ran on the CPU a row at a time in every measurement up to r545
+ * (its 224 calls over two 28-layer prompts are 4 a layer: q, o, gate, down).
+ * This sends them here too. It changes the text the way the backend itself
+ * does, so it needs its own perplexity and chat run.
  */
 #define _POSIX_C_SOURCE 200809L
 #include <math.h>
@@ -91,6 +99,8 @@ struct npu356x {
 	float *ws;               /* int8 arm, uncached: this call's weight scales */
 	size_t wscap;
 	unsigned long ovf;       /* int8 calls given back for an inf or NaN */
+
+	int kvup;                /* CHARSIU_NPU356X_KVUP */
 };
 
 #define I8_NTILE 128u   /* int8 channels a task: the fp16 tile's weight bytes */
@@ -150,6 +160,7 @@ struct npu356x *npu356x_open(void)
 	e = getenv("CHARSIU_NPU356X_I8_SHIFT");
 	if (e && *e && atoi(e) >= 0 && atoi(e) <= 15)
 		r->i8_shift = atoi(e);
+	r->kvup = charsiu_env_flag("CHARSIU_NPU356X_KVUP", 0);
 	return r;
 }
 
@@ -878,4 +889,10 @@ int npu356x_matmul(struct npu356x *r, const struct gguf_tensor *w,
 	if (r->i8)
 		return w->ne[0] % 32 || w->ne[1] % 16 ? -1 : i8_matmul(r, w, X, m, Y);
 	return f16_matmul(r, w, X, m, Y);
+}
+
+int npu356x_matmul_same(struct npu356x *r, const struct gguf_tensor *w,
+			const float *X, unsigned m, float *Y)
+{
+	return r && r->kvup ? npu356x_matmul(r, w, X, m, Y) : -1;
 }

@@ -12853,6 +12853,9 @@ static int matmul_rows_same_x(struct llama_state *s,
 	}
 	if (r88_rows(s, w, X, n, Y, k, nout))
 		return 1;
+	if (s->r356 && w->ne[0] == k && w->ne[1] == nout &&
+	    !npu356x_matmul_same(s->r356, w, X, (unsigned)n, Y))
+		return 1;
 	if (stage_on > 0)
 		bmm_fell_rows += (unsigned long)n;
 	for (int r = 0; r < n; r++)
