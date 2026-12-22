@@ -249,6 +249,9 @@ static size_t prfm_ahead(void)
 #endif
 
 #define DOT_FN __attribute__((target("arch=armv8.2-a+dotprod")))
+/* inlined twice by group(), once with ahead a constant 0: no prefetch at all */
+#define BODY static inline __attribute__((always_inline)) void
+#define AHEAD(p) do { if (ahead) __builtin_prefetch((p) + ahead); } while (0)
 
 static inline float32x4_t half4(const uint8_t *p)
 {
@@ -259,7 +262,7 @@ static inline float32x4_t half4(const uint8_t *p)
 #define STEP(s, h, da, t) \
 	vaddq_f32(s, vmulq_f32(vmulq_n_f32(half4(h), da), t))
 
-DOT_FN static void dot_q4_0(const uint8_t *p, uint64_t nb,
+DOT_FN BODY dot_q4_0(const uint8_t *p, uint64_t nb,
 			    const struct charsiu_act *a, size_t ahead, float *y)
 {
 	const uint8x16_t hi = vdupq_n_u8(0xf0);
@@ -276,7 +279,7 @@ DOT_FN static void dot_q4_0(const uint8_t *p, uint64_t nb,
 		for (; m; m--) {
 			int8x16_t x0, x1;
 			uint8x16_t b0, b1, b2, b3;
-			int32x4_t t0, t1;
+			int32x4_t t;
 
 			MCA_BEGIN("dot_q4_0");
 			x0 = vld1q_s8(x);
@@ -285,24 +288,22 @@ DOT_FN static void dot_q4_0(const uint8_t *p, uint64_t nb,
 			b1 = vld1q_u8(p + 16);
 			b2 = vld1q_u8(p + 32);
 			b3 = vld1q_u8(p + 48);
-			__builtin_prefetch(p + ahead);
+			AHEAD(p);
 #define LO(v) vreinterpretq_s8_u8(vshlq_n_u8(v, 4))
 #define HI(v) vreinterpretq_s8_u8(vandq_u8(v, hi))
-			/* two chains: the low halves' weights and the high's */
-			t0 = vdotq_laneq_s32(vdupq_n_s32(0), LO(b0), x0, 0);
-			t1 = vdotq_laneq_s32(vdupq_n_s32(0), HI(b0), x1, 0);
-			t0 = vdotq_laneq_s32(t0, LO(b1), x0, 1);
-			t1 = vdotq_laneq_s32(t1, HI(b1), x1, 1);
-			t0 = vdotq_laneq_s32(t0, LO(b2), x0, 2);
-			t1 = vdotq_laneq_s32(t1, HI(b2), x1, 2);
-			t0 = vdotq_laneq_s32(t0, LO(b3), x0, 3);
-			t1 = vdotq_laneq_s32(t1, HI(b3), x1, 3);
+			t = vdotq_laneq_s32(vdupq_n_s32(0), LO(b0), x0, 0);
+			t = vdotq_laneq_s32(t, LO(b1), x0, 1);
+			t = vdotq_laneq_s32(t, LO(b2), x0, 2);
+			t = vdotq_laneq_s32(t, LO(b3), x0, 3);
+			t = vdotq_laneq_s32(t, HI(b0), x1, 0);
+			t = vdotq_laneq_s32(t, HI(b1), x1, 1);
+			t = vdotq_laneq_s32(t, HI(b2), x1, 2);
+			t = vdotq_laneq_s32(t, HI(b3), x1, 3);
 #undef LO
 #undef HI
 			/* 16 times the sum, under 2^20: the fixed point
 			 * conversion divides by 16 and is exact */
-			s = STEP(s, h, *da,
-				 vcvtq_n_f32_s32(vaddq_s32(t0, t1), 4));
+			s = STEP(s, h, *da, vcvtq_n_f32_s32(t, 4));
 			x += 32;
 			da++;
 			p += 64;
@@ -313,7 +314,7 @@ DOT_FN static void dot_q4_0(const uint8_t *p, uint64_t nb,
 	vst1q_f32(y, s);
 }
 
-DOT_FN static void dot_q8_0(const uint8_t *p, uint64_t nb,
+DOT_FN BODY dot_q8_0(const uint8_t *p, uint64_t nb,
 			    const struct charsiu_act *a, size_t ahead, float *y)
 {
 	const int8_t *x = a->q;
@@ -329,22 +330,22 @@ DOT_FN static void dot_q8_0(const uint8_t *p, uint64_t nb,
 		for (; m; m--) {
 			const int8_t *q = (const int8_t *)p;
 			int8x16_t x0, x1;
-			int32x4_t t0, t1;
+			int32x4_t t;
 
 			MCA_BEGIN("dot_q8_0");
 			x0 = vld1q_s8(x);
 			x1 = vld1q_s8(x + 16);
-			__builtin_prefetch(p + ahead);
-			__builtin_prefetch(p + ahead + 64);
-			t0 = vdotq_laneq_s32(vdupq_n_s32(0), vld1q_s8(q), x0, 0);
-			t1 = vdotq_laneq_s32(vdupq_n_s32(0), vld1q_s8(q + 64), x1, 0);
-			t0 = vdotq_laneq_s32(t0, vld1q_s8(q + 16), x0, 1);
-			t1 = vdotq_laneq_s32(t1, vld1q_s8(q + 80), x1, 1);
-			t0 = vdotq_laneq_s32(t0, vld1q_s8(q + 32), x0, 2);
-			t1 = vdotq_laneq_s32(t1, vld1q_s8(q + 96), x1, 2);
-			t0 = vdotq_laneq_s32(t0, vld1q_s8(q + 48), x0, 3);
-			t1 = vdotq_laneq_s32(t1, vld1q_s8(q + 112), x1, 3);
-			s = STEP(s, h, *da, vcvtq_f32_s32(vaddq_s32(t0, t1)));
+			AHEAD(p);
+			AHEAD(p + 64);
+			t = vdotq_laneq_s32(vdupq_n_s32(0), vld1q_s8(q), x0, 0);
+			t = vdotq_laneq_s32(t, vld1q_s8(q + 16), x0, 1);
+			t = vdotq_laneq_s32(t, vld1q_s8(q + 32), x0, 2);
+			t = vdotq_laneq_s32(t, vld1q_s8(q + 48), x0, 3);
+			t = vdotq_laneq_s32(t, vld1q_s8(q + 64), x1, 0);
+			t = vdotq_laneq_s32(t, vld1q_s8(q + 80), x1, 1);
+			t = vdotq_laneq_s32(t, vld1q_s8(q + 96), x1, 2);
+			t = vdotq_laneq_s32(t, vld1q_s8(q + 112), x1, 3);
+			s = STEP(s, h, *da, vcvtq_f32_s32(t));
 			x += 32;
 			da++;
 			p += 128;
@@ -382,7 +383,7 @@ static inline float32x4_t q6_scale(const uint8_t *p, float32x4_t d)
 			 vreinterpret_s8_u32(vdup_n_u32(v)))))));
 }
 
-DOT_FN static void dot_q6_K(const uint8_t *p, uint64_t nb,
+DOT_FN BODY dot_q6_K(const uint8_t *p, uint64_t nb,
 			    const struct charsiu_act *a, const int32_t *xs,
 			    size_t ahead, float *y)
 {
@@ -405,7 +406,7 @@ DOT_FN static void dot_q6_K(const uint8_t *p, uint64_t nb,
 			MCA_BEGIN("dot_q6_K");
 			x0 = vld1q_s8(x + at * 16);
 			SIX(p, b0, b1, b2, b3);
-			__builtin_prefetch(p + ahead);
+			AHEAD(p);
 			t = vdotq_laneq_s32(vdupq_n_s32(-32 * xs[at]), b0, x0, 0);
 			t = vdotq_laneq_s32(t, b1, x0, 1);
 			t = vdotq_laneq_s32(t, b2, x0, 2);
@@ -448,7 +449,7 @@ static inline int8x16_t dup8(const int8_t *x)
 	return vreinterpretq_s8_s64(vld1q_dup_s64((const int64_t *)(const void *)x));
 }
 
-static void mull_q4_0(const uint8_t *p, uint64_t nb, const struct charsiu_act *a,
+BODY mull_q4_0(const uint8_t *p, uint64_t nb, const struct charsiu_act *a,
 		      const int32_t *xs, size_t ahead, float *y)
 {
 	const uint8x16_t m4 = vdupq_n_u8(0x0f);
@@ -476,7 +477,7 @@ static void mull_q4_0(const uint8_t *p, uint64_t nb, const struct charsiu_act *a
 			b1 = vld1q_u8(p + 16);
 			b2 = vld1q_u8(p + 32);
 			b3 = vld1q_u8(p + 48);
-			__builtin_prefetch(p + ahead);
+			AHEAD(p);
 #define LO(v) vreinterpretq_s8_u8(vandq_u8(v, m4))
 #define HI(v) vreinterpretq_s8_u8(vshrq_n_u8(v, 4))
 			w = LO(b0);
@@ -511,7 +512,7 @@ static void mull_q4_0(const uint8_t *p, uint64_t nb, const struct charsiu_act *a
 }
 
 /* q8_0: two products a lane are at most 2 * 128 * 127, so SADALP every two */
-static void mull_q8_0(const uint8_t *p, uint64_t nb, const struct charsiu_act *a,
+BODY mull_q8_0(const uint8_t *p, uint64_t nb, const struct charsiu_act *a,
 		      size_t ahead, float *y)
 {
 	const int8_t *x = a->q;
@@ -531,8 +532,8 @@ static void mull_q8_0(const uint8_t *p, uint64_t nb, const struct charsiu_act *a
 			int8x16_t x0, x1, w;
 
 			MCA_BEGIN("mull_q8_0");
-			__builtin_prefetch(p + ahead);
-			__builtin_prefetch(p + ahead + 64);
+			AHEAD(p);
+			AHEAD(p + 64);
 #define TWO(q, xa, xb) do {						\
 	x0 = dup8(xa);							\
 	x1 = dup8(xb);							\
@@ -570,7 +571,7 @@ static void mull_q8_0(const uint8_t *p, uint64_t nb, const struct charsiu_act *a
 }
 
 /* q6_K: codes 0 .. 63, four products a lane after one pairwise add, 32004 */
-static void mull_q6_K(const uint8_t *p, uint64_t nb, const struct charsiu_act *a,
+BODY mull_q6_K(const uint8_t *p, uint64_t nb, const struct charsiu_act *a,
 		      const int32_t *xs, size_t ahead, float *y)
 {
 	const uint8_t *h = p;
@@ -594,7 +595,7 @@ static void mull_q6_K(const uint8_t *p, uint64_t nb, const struct charsiu_act *a
 			x0 = dup8(x + at * 16);
 			x1 = dup8(x + at * 16 + 8);
 			SIX(p, b0, b1, b2, b3);
-			__builtin_prefetch(p + ahead);
+			AHEAD(p);
 			t0 = vmull_s8(vget_low_s8(b0), vget_low_s8(x0));
 			t1 = vmull_high_s8(b0, x0);
 			t2 = vmull_s8(vget_low_s8(b1), vget_low_s8(x0));
@@ -620,31 +621,51 @@ static void mull_q6_K(const uint8_t *p, uint64_t nb, const struct charsiu_act *a
 	vst1q_f32(y, s);
 }
 
-static void group(const struct cpukern *k, const struct charsiu_act *a,
-		  const int32_t *xs, size_t ahead, uint64_t g, float *y)
+/* the codes are one stream over n groups: y[0 .. 4 n) */
+#define EACH(call) do {							\
+	for (; n; n--, p += k->panel, y += 4) {				\
+		if (ahead) {						\
+			call;						\
+		} else {						\
+			const size_t ahead = 0;				\
+			call;						\
+		}							\
+	}								\
+} while (0)
+
+DOT_FN static void groups_dot(const struct cpukern *k, const struct charsiu_act *a,
+			      const int32_t *xs, size_t ahead, const uint8_t *p,
+			      uint64_t n, float *y)
+{
+	if (k->type == Q4_0)
+		EACH(dot_q4_0(p, k->nc / 32, a, ahead, y));
+	else if (k->type == Q8_0)
+		EACH(dot_q8_0(p, k->nc / 32, a, ahead, y));
+	else
+		EACH(dot_q6_K(p, k->nc / 256, a, xs, ahead, y));
+}
+
+static void groups_mull(const struct cpukern *k, const struct charsiu_act *a,
+			const int32_t *xs, size_t ahead, const uint8_t *p,
+			uint64_t n, float *y)
+{
+	if (k->type == Q4_0)
+		EACH(mull_q4_0(p, k->nc / 32, a, xs, ahead, y));
+	else if (k->type == Q8_0)
+		EACH(mull_q8_0(p, k->nc / 32, a, ahead, y));
+	else
+		EACH(mull_q6_K(p, k->nc / 256, a, xs, ahead, y));
+}
+
+static void groups(const struct cpukern *k, const struct charsiu_act *a,
+		   const int32_t *xs, size_t ahead, uint64_t g, uint64_t n, float *y)
 {
 	const uint8_t *p = k->data + g * k->panel;
-	int dot = k->layout == CPUKERN_DOT;
 
-	switch (k->type) {
-	case Q4_0:
-		if (dot)
-			dot_q4_0(p, k->nc / 32, a, ahead, y);
-		else
-			mull_q4_0(p, k->nc / 32, a, xs, ahead, y);
-		break;
-	case Q8_0:
-		if (dot)
-			dot_q8_0(p, k->nc / 32, a, ahead, y);
-		else
-			mull_q8_0(p, k->nc / 32, a, ahead, y);
-		break;
-	default:
-		if (dot)
-			dot_q6_K(p, k->nc / 256, a, xs, ahead, y);
-		else
-			mull_q6_K(p, k->nc / 256, a, xs, ahead, y);
-	}
+	if (k->layout == CPUKERN_DOT)
+		groups_dot(k, a, xs, ahead, p, n, y);
+	else
+		groups_mull(k, a, xs, ahead, p, n, y);
 }
 
 /* the activation's sums over 32 or 16 codes, for the kernels with an offset */
@@ -660,12 +681,12 @@ static void code_sums(const struct cpukern *k, const struct charsiu_act *a,
 				vaddlvq_s8(vld1q_s8(a->q + i * 32 + 16));
 }
 #else
-static void group(const struct cpukern *k, const struct charsiu_act *a,
-		  const int32_t *xs, size_t ahead, uint64_t g, float *y)
+static void groups(const struct cpukern *k, const struct charsiu_act *a,
+		   const int32_t *xs, size_t ahead, uint64_t g, uint64_t n, float *y)
 {
 	(void)xs;
 	(void)ahead;
-	gguf_matvec(&k->w, a, y - g * 4, g * 4, 4);
+	gguf_matvec(&k->w, a, y - g * 4, g * 4, 4 * n);
 }
 
 static void code_sums(const struct cpukern *k, const struct charsiu_act *a,
@@ -695,11 +716,15 @@ void cpukern_rows(const struct cpukern *k, const struct charsiu_act *a,
 		uint64_t g = r / 4, lo = r % 4, hi = end - g * 4 < 4 ? end - g * 4 : 4;
 
 		if (!lo && hi == 4) {
-			group(k, a, xs, ahead, g, y + r);
+			uint64_t ng = ((end < body ? end : body) - r) / 4;
+
+			groups(k, a, xs, ahead, g, ng, y + r);
+			r += ng * 4;
+			continue;
 		} else {
 			float t[4];
 
-			group(k, a, xs, ahead, g, t);
+			groups(k, a, xs, ahead, g, 1, t);
 			memcpy(y + r, t + lo, (hi - lo) * sizeof(float));
 		}
 		r = g * 4 + hi;

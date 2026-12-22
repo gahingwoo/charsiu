@@ -39,10 +39,11 @@ done; done
 echo "## llvm-mca on the inner loops (cycles for 100 iterations; a q6_K iteration is 48 bytes, q4_0 64, q8_0 128)"
 if sudo apt-get install -y -qq llvm >/dev/null 2>&1; then
 	# shellcheck disable=SC2086
-	gcc $INC -DCPUKERN_MCA -S -o /tmp/k.s src/cpukern.c
+	gcc $INC -DCPUKERN_MCA -S -o - src/cpukern.c | sed -E 's/(movi\s+v[0-9]+\.16b, )0xf{14}([0-9a-f]{2})/\10x\2/; s/(movi\s+v[0-9]+\.16b, )-16/\1240/' > /tmp/k.s
+	cp /tmp/k.s "$O/cpukern_mca.s"
 	for c in cortex-a55 cortex-a76 cortex-a72 cortex-a53; do
 		echo "# $c"; llvm-mca -mtriple=aarch64-linux-gnu -mcpu=$c -mattr=+dotprod -iterations=100 -summary-view /tmp/k.s 2>&1 |
-			grep -E "Code Region|Total Cycles|uOps|Block RThr|error" | paste - - - - - | head -12 || true
+			grep -E "Code Region|Total Cycles|uOps|Block RThr|error" || true
 	done
 fi
 [ -z "${KERN_ONLY:-}" ] || exit 0
