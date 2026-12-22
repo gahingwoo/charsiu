@@ -145,6 +145,10 @@ struct npu356x {
 	unsigned in_m, in_k;
 	double ms_in, ms_out;
 	unsigned long in_reused, wtasks;
+	int badrows;             /* CHARSIU_NPU356X_BADROWS */
+	uint8_t *rowbad;         /* a flag per row of this call */
+	unsigned *badlist, nbad, rowbadcap;
+	unsigned long bad_total;
 	unsigned long long fetched;  /* weight bytes the tasks read from DRAM */
 };
 
@@ -235,7 +239,7 @@ void npu356x_close(struct npu356x *r)
 			r->i8 ? "int8, fp16 out" : "fp16",
 			r->calls, r->rows, r->tasks, r->ms_dev, r->ms_pack, r->i8 ? "" : "\n");
 	if (r->i8 && (r->calls || r->ovf))
-		fprintf(stderr, ", K slice %u, %lu calls given back for an inf or NaN\n",
+		fprintf(stderr, ", K slice %u, %lu calls with an inf or NaN\n",
 			r->i8_kslice, r->ovf);
 	for (unsigned i = 0; i < r->nce; i++) {
 		bo_drop(r, &r->ce[i].bo);
@@ -960,6 +964,12 @@ out:
  *                           CBUF, under one bank split. The vendor's rk3566
  *                           compiler does this between the row splits of a
  *                           convolution (0x17 then 0x2017)
+ *   CHARSIU_NPU356X_BADROWS=0  a call with an inf or a NaN in it goes back to the
+ *                           CPU whole, as without the pipeline. By default only
+ *                           the rows that hold one do (npu356x_bad_rows): r545's
+ *                           shift overflows on a prompt's outlier tokens, one or
+ *                           two rows of 144, and the whole call on the CPU cost
+ *                           more than the NPU saved there
  *   CHARSIU_NPU356X_CACHE=1 keeps the packs, here too; _CACHE_MB caps them
  *                           (0: no cap), and what does not fit is packed a call
  *
@@ -1057,6 +1067,7 @@ static int pipe_open(struct npu356x *r)
 	r->chunk = (size_t)env_tile("CHARSIU_NPU356X_CHUNK_KB", 1024, 64, 65536, 1) << 10;
 	r->cache_max = (size_t)env_tile("CHARSIU_NPU356X_CACHE_MB", 0, 0, 65536, 1) << 20;
 	r->wreuse = charsiu_env_flag("CHARSIU_NPU356X_WREUSE", 0);
+	r->badrows = charsiu_env_flag("CHARSIU_NPU356X_BADROWS", 1);
 	for (r->nt = nt; r->nt >= 16; r->nt -= 16) {
 		struct rk3588_mm mm = pipe_mm(r, r->mt, r->nt, r->ks);
 
@@ -1082,9 +1093,9 @@ static void pipe_close(struct npu356x *r)
 	if (r->calls)
 		fprintf(stderr, "charsiu: rk356x NPU pipeline: %u x %u x %u a task, %.0f ms waiting, "
 			"%.0f weights, %.0f inputs, %.0f outputs; %lu inputs reused, %.1f MB of "
-			"weights fetched by %lu of %lu tasks, %.0f MB cached\n",
+			"weights fetched by %lu of %lu tasks, %.0f MB cached, %lu rows given back\n",
 			r->mt, r->nt, r->ks, r->ms_dev, r->ms_pack, r->ms_in, r->ms_out,
-			r->in_reused, r->fetched / 1e6, r->wtasks, r->tasks, r->cache_now / 1e6);
+			r->in_reused, r->fetched / 1e6, r->wtasks, r->tasks, r->cache_now / 1e6, r->bad_total);
 	for (unsigned i = 0; i < r->npc; i++) {
 		bo_drop(r, &r->pc[i].bo);
 		free(r->pc[i].ws);
@@ -1100,6 +1111,8 @@ static void pipe_close(struct npu356x *r)
 		free(sl->tasks);
 	}
 	free(r->as);
+	free(r->rowbad);
+	free(r->badlist);
 }
 
 /* --- the kernels: each the scalar loop above, the same bits --- */
@@ -1361,7 +1374,6 @@ struct osum_job {
 	unsigned m, n, k, kss;
 	size_t out_tile;
 	float *Y;
-	int bad;
 };
 
 /* slices summed in fp32, slice order, from zero, as the loops above */
@@ -1372,13 +1384,13 @@ static void osum_rows(void *ctx, uint64_t b0, uint64_t nb)
 	const struct pipe_slot *sl = j->sl;
 	unsigned nch = sl->n1 - sl->n0, nts = (nch + r->nt - 1) / r->nt;
 	unsigned mts = (j->m + r->mt - 1) / r->mt;
-	unsigned bad = 0;
 
 	for (unsigned b = (unsigned)b0; b < (unsigned)(b0 + nb); b++) {
 		unsigned r0 = b * ROWBLK, i = r0 / r->mt, y0 = r0 % r->mt;
 		unsigned mt = j->m - i * r->mt < r->mt ? j->m - i * r->mt : r->mt;
 		unsigned nr = mt - y0 < ROWBLK ? mt - y0 : ROWBLK;
 		unsigned spx = (mt + 3) & ~3u;
+		unsigned bad[ROWBLK] = { 0 };
 
 		for (unsigned t = 0; t < nts; t++) {
 			unsigned nt = nch - t * r->nt < r->nt ? nch - t * r->nt : r->nt;
@@ -1403,7 +1415,7 @@ static void osum_rows(void *ctx, uint64_t b0, uint64_t nb)
 						float32x4_t v = vcvt_f32_f16(vreinterpret_f16_u16(hv));
 						float32x4_t acc = s ? vld1q_f32(o) : vdupq_n_f32(0);
 
-						bad |= vmaxv_u16(vceq_u16(vand_u16(hv, ex), ex));
+						bad[y] |= vmaxv_u16(vceq_u16(vand_u16(hv, ex), ex));
 						if (r->i8)
 							v = vmulq_f32(vmulq_n_f32(v, a), vld1q_f32(ws));
 						vst1q_f32(o, vaddq_f32(acc, v));
@@ -1411,7 +1423,7 @@ static void osum_rows(void *ctx, uint64_t b0, uint64_t nb)
 						for (unsigned c = 0; c < 4; c++) {
 							float v = h2f(h[c]);
 
-							bad |= (h[c] & 0x7c00) == 0x7c00;
+							bad[y] |= (h[c] & 0x7c00) == 0x7c00;
 							if (r->i8)
 								v = v * a * ws[c];
 							o[c] = (s ? o[c] : 0.0f) + v;
@@ -1421,9 +1433,10 @@ static void osum_rows(void *ctx, uint64_t b0, uint64_t nb)
 				}
 			}
 		}
+		for (unsigned y = 0; y < nr; y++)       /* a row is one worker's */
+			if (bad[y])
+				r->rowbad[r0 + y] = 1;
 	}
-	if (bad)
-		__atomic_store_n(&j->bad, 1, __ATOMIC_RELAXED);
 }
 
 /* the weights of chunk [n0, n0 + nch), cached or packed into the slot */
@@ -1508,7 +1521,7 @@ fail:
 	return NULL;
 }
 
-/* wait for a slot's job and sum its output; 1 when a cell is inf or NaN */
+/* wait for a slot's job and sum its output */
 static int pipe_finish(struct npu356x *r, struct pipe_slot *sl, const struct gguf_tensor *w,
 		       unsigned m, float *Y, size_t out_tile)
 {
@@ -1527,7 +1540,7 @@ static int pipe_finish(struct npu356x *r, struct pipe_slot *sl, const struct ggu
 	charsiu_parallel_for(osum_rows, &j, (m + ROWBLK - 1) / ROWBLK);
 	charsiu_bo_fini(r->dev, &sl->out);
 	r->ms_out += now_ms() - t0;
-	return j.bad;
+	return 0;
 }
 
 static int pipe_matmul(struct npu356x *r, const struct gguf_tensor *w,
@@ -1541,8 +1554,19 @@ static int pipe_matmul(struct npu356x *r, const struct gguf_tensor *w,
 	size_t out_tile = ((r->i8 ? rk3588_output_bytes(&full) : rk3588_f16_output_bytes(&full)) + 255) &
 			  ~(size_t)255;
 	size_t tile_bytes = pipe_wtotal(r, k, r->nt);
-	unsigned per, nchunk, bad = 0;
+	unsigned per, nchunk;
 	double t0;
+
+	if (r->rowbadcap < m) {
+		free(r->rowbad);
+		free(r->badlist);
+		r->rowbad = malloc(m);
+		r->badlist = malloc(m * sizeof(*r->badlist));
+		r->rowbadcap = r->rowbad && r->badlist ? m : 0;
+		if (!r->rowbadcap)
+			goto off;
+	}
+	memset(r->rowbad, 0, m);
 
 	/* channel tiles a chunk */
 	per = (unsigned)(r->chunk / tile_bytes);
@@ -1594,13 +1618,8 @@ static int pipe_matmul(struct npu356x *r, const struct gguf_tensor *w,
 		struct charsiu_joblist jobs[8], *jl = jobs;
 		unsigned njobs = (ntask + JOB_TASKS - 1) / JOB_TASKS;
 
-		if (sl->busy) {
-			int f = pipe_finish(r, sl, w, m, Y, out_tile);
-
-			if (f < 0)
-				goto off;
-			bad |= (unsigned)f;
-		}
+		if (sl->busy && pipe_finish(r, sl, w, m, Y, out_tile))
+			goto off;
 		t0 = now_ms();
 		wbo = pipe_weights(r, sl, w, n0, nch);
 		if (!wbo || grow(r, &sl->out, out_tile * ntask) ||
@@ -1689,15 +1708,18 @@ static int pipe_matmul(struct npu356x *r, const struct gguf_tensor *w,
 		sl->busy = 1;
 		r->tasks += ntask;
 	}
-	for (unsigned c = nchunk > PIPE_RING ? nchunk - PIPE_RING : 0; c < nchunk; c++) {
-		int f = pipe_finish(r, &r->ring[c % PIPE_RING], w, m, Y, out_tile);
-
-		if (f < 0)
+	for (unsigned c = nchunk > PIPE_RING ? nchunk - PIPE_RING : 0; c < nchunk; c++)
+		if (pipe_finish(r, &r->ring[c % PIPE_RING], w, m, Y, out_tile))
 			goto off;
-		bad |= (unsigned)f;
-	}
-	if (bad) {
-		r->ovf++;        /* the CPU computes this one; the backend stays on */
+	for (unsigned y = 0; y < m; y++)
+		if (r->rowbad[y])
+			r->badlist[r->nbad++] = y;
+	r->bad_total += r->nbad;
+	/* the CPU computes these rows, or the call; the backend stays on */
+	if (r->nbad)
+		r->ovf++;
+	if (r->nbad && (!r->badrows || r->nbad * 4 > m)) {
+		r->nbad = 0;
 		return -1;
 	}
 	r->calls++;
@@ -1720,6 +1742,7 @@ static int matmul_any(struct npu356x *r, const struct gguf_tensor *w,
 	 * reuse is only ever the call before it */
 	if (!same)
 		r->in_x = NULL;
+	r->nbad = 0;
 	if (r->dead || m < r->min_rows || w->n_dims < 2)
 		return -1;
 	if (w->type != GGML_Q8_0 && w->type != GGML_Q4_0 && w->type != GGML_F16)
@@ -1741,4 +1764,10 @@ int npu356x_matmul_same(struct npu356x *r, const struct gguf_tensor *w,
 			const float *X, unsigned m, float *Y)
 {
 	return r && r->kvup ? matmul_any(r, w, X, m, Y, 1) : -1;
+}
+
+unsigned npu356x_bad_rows(const struct npu356x *r, const unsigned **rows)
+{
+	*rows = r ? r->badlist : NULL;
+	return r ? r->nbad : 0;
 }

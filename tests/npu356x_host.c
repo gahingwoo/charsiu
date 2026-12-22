@@ -261,18 +261,30 @@ int main(void)
 		free((void *)w[0].data);
 		free((void *)w[1].data);
 	}
-	/* an overflowing fp16 cell gives the call back and leaves the backend on */
+	/* an overflowing fp16 row is reported, and the backend stays on */
 	{
 		struct npu356x *r = open_arm(&arms[0], 0);
 		struct gguf_tensor w = q8(1024, 64);
 		float *X = malloc(32 * 1024 * 4), *Y = malloc(32 * 64 * 4);
 
+		const unsigned *bad;
+
 		for (unsigned i = 0; i < 32 * 1024; i++)
-			X[i] = i / 1024 == 5 ? 60000.0f : 1.0f;
-		check(npu356x_matmul(r, &w, X, 32, Y) != 0, "%s %u%u%u", "an inf was returned", 0, 0, 0);
+			X[i] = i / 1024 == 5 || i / 1024 == 17 ? 60000.0f : 1.0f;
+		/* two rows of 32: only they come back, the others are answers */
+		check(!npu356x_matmul(r, &w, X, 32, Y), "%s %u%u%u", "refused for two rows", 0, 0, 0);
+		check(npu356x_bad_rows(r, &bad) == 2 && bad[0] == 5 && bad[1] == 17,
+		      "%s %u%u%u", "the bad rows are not 5 and 17", 0, 0, 0);
+		for (unsigned i = 0; i < 32 * 64; i++)
+			if (i / 64 != 5 && i / 64 != 17)
+				check(isfinite(Y[i]), "%s %u%u%u", "an unreported inf", i, 0, 0);
+		for (unsigned i = 0; i < 32 * 1024; i++)
+			X[i] = 60000.0f;
+		check(npu356x_matmul(r, &w, X, 32, Y) != 0, "%s %u%u%u", "every row bad and taken", 0, 0, 0);
 		for (unsigned i = 0; i < 32 * 1024; i++)
 			X[i] = 1.0f;
-		check(!npu356x_matmul(r, &w, X, 32, Y), "%s %u%u%u", "off after an inf", 0, 0, 0);
+		check(!npu356x_matmul(r, &w, X, 32, Y) && !npu356x_bad_rows(r, &bad),
+		      "%s %u%u%u", "off after an inf", 0, 0, 0);
 		npu356x_close(r);
 		unsetenv("CHARSIU_NPU356X_KVUP");
 		r = npu356x_open();

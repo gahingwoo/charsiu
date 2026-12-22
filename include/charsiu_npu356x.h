@@ -30,5 +30,11 @@ int npu356x_matmul(struct npu356x *r, const struct gguf_tensor *w,
  */
 int npu356x_matmul_same(struct npu356x *r, const struct gguf_tensor *w,
 			const float *X, unsigned m, float *Y);
+/*
+ * After either call returned 0: the rows of Y that hold an inf or a NaN, which
+ * the caller computes on the CPU. None without CHARSIU_NPU356X_PIPE=1. Valid
+ * until the next call.
+ */
+unsigned npu356x_bad_rows(const struct npu356x *r, const unsigned **rows);
 
 #endif
