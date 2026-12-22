@@ -1,30 +1,48 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-or-later
-# Perplexity of the RK356x arms on a CI runner, through the simulator. TEXTS and
-# ARMS choose; settings are picked on calib.txt only, the others are for the end.
+# Perplexity of the RK356x arms on a CI runner, through the simulator (its
+# totals on Qwen3-0.6B long.txt: fp16 34.3798 and int8 35.7951, against 34.3753
+# and 35.7712 on a TaishanPi 1M). Two stages:
+#   pick   four 512-token excerpts of On the Origin of Species, which no
+#          evaluation uses: the summed nll of every candidate setting
+#   eval   long.txt and long2.txt for the settings named in EVAL, all rows on
+#          the NPU (--batch), and a 257-token prompt decoded on (--prefix)
 set -u
-U=https://huggingface.co/ggml-org/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf
-[ -s /tmp/m.gguf ] || curl -sSL --retry 3 -o /tmp/m.gguf "$U"
-sha256sum /tmp/m.gguf | cut -c1-16
+HF=https://huggingface.co
+Q3=$HF/ggml-org/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf
+L1=$HF/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q8_0.gguf
+S3=$HF/bartowski/SmolLM2-360M-Instruct-GGUF/resolve/main/SmolLM2-360M-Instruct-Q8_0.gguf
 B=build/charsiu_ppl_r356sim; [ -x $B ] || make -s $B
 export CHARSIU_SOC=rk356x
 P="CHARSIU_NPU=1 CHARSIU_NPU356X_PIPE=1 CHARSIU_NPU356X_KVUP=1"
 I="$P CHARSIU_NPU356X_INT8=1 CHARSIU_NPU356X_CACHE=1"
-for f in ${TEXTS:-calib long}; do
-	while read -r name env; do
-		s=$(date +%s)
-		r=$(env $env $B /tmp/m.gguf tests/corpus/$f.txt --batch -n ${N:-512} 2>&1 | tr '\r' '\n' |
-			grep -aE '^ppl|rows given|gathering|sim356x|calls with' | sed 's/charsiu: rk356x NPU p[a-z]*//' | tr '\n' ' ')
-		echo "$f $name | $(( $(date +%s) - s )) s | $r"
-	done <<A
-cpu CHARSIU_NPU=0
-fp16 $P
-i8 $I
-i8top1 $I CHARSIU_NPU356X_I8_TOP=1
-i8top2 $I CHARSIU_NPU356X_I8_TOP=2
-i8top4 $I CHARSIU_NPU356X_I8_TOP=4
-i8top8 $I CHARSIU_NPU356X_I8_TOP=8
-i8k512 $I CHARSIU_NPU356X_I8_KSLICE=512
-i8k512top2 $I CHARSIU_NPU356X_I8_KSLICE=512 CHARSIU_NPU356X_I8_TOP=2
-A
+env_of() {
+	case $1 in
+	cpu)    echo CHARSIU_NPU=0;;
+	fp16)   echo "$P";;
+	i8)     echo "$I";;
+	i8top*) echo "$I CHARSIU_NPU356X_I8_TOP=${1#i8top}";;
+	esac
+}
+score() {  # arm, model, text, arguments: the ppl line's number, and nll
+	# shellcheck disable=SC2046
+	env $(env_of "$1") $B "$2" "$3" "${@:4}" 2>&1 | tr '\r' '\n' > /tmp/o.txt
+	grep -a sim356x: /tmp/o.txt | head -2
+	V=$(awk '/^ppl /{print $2}' /tmp/o.txt); G=$(grep -ao '[0-9]* rows given back' /tmp/o.txt)
+}
+curl -sSL --retry 3 -o /tmp/pg.txt https://www.gutenberg.org/cache/epub/2009/pg2009.txt
+for i in 1 2 3 4; do tail -c +$((i * 200000)) /tmp/pg.txt | head -c 4000 | tail -n +2 > /tmp/pick$i.txt; done
+for m in $Q3 $L1 $S3; do
+	f=/tmp/$(basename $m); curl -sSL --retry 3 -o "$f" "$m"
+	echo "== $(basename $m) $(sha256sum "$f" | cut -c1-16)"
+	for a in cpu fp16 i8 i8top1 i8top2 i8top4 i8top8; do
+		L=""; for i in 1 2 3 4; do score $a "$f" /tmp/pick$i.txt --batch -n 512; L="$L $V"; done
+		echo "pick $a $(echo "$L" | awk '{for(i=1;i<=NF;i++)s+=log($i); printf "geomean ppl %.4f of%s", exp(s/NF), $0}')"
+	done
+	for t in long long2; do for a in ${EVAL:-cpu fp16 i8 i8top4}; do
+		score $a "$f" tests/corpus/$t.txt --batch -n 512; b="$V ($G)"
+		score $a "$f" tests/corpus/$t.txt --prefix 257 -n 512
+		echo "eval $t $a: all rows $b, prompt then CPU decode $V"
+	done; done
+	rm -f "$f"
 done
