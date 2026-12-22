@@ -8,7 +8,8 @@
 #
 #   llama  llama-bench: PN random tokens, then N decoded after them. Its load,
 #          where it repacks the weights, is NOT in the prompt's time
-#   cpu    charsiu, the CPU alone          fp16  the NPU with its defaults
+#   cpu    charsiu, the CPU alone          fp16  the NPU in fp16
+#   def    the NPU, no knob set
 #   int8   the NPU in int8, each slice's four largest inputs on the CPU
 # charsiu runs are fresh processes: repacking or packing IS in the prompt's
 # time, and the line under it says how much. The NPU arms decode on the CPU with
@@ -51,10 +52,11 @@ arm() {
 	llama) go "llama p$PN" "$2" "$LLAMA" -m "$2" -t 4 -r 1 -p "$PN" -n 0
 	       [ "$N" -lt 8 ] || go "llama d$N" "$2" "$LLAMA" -m "$2" -t 4 -r 1 -p 0 -n "$N" -d "$PN" ;;
 	cpu)   go "cpu" "$2" env CHARSIU_NPU=0 "$CPU" "$2" -t 4 --spec 0 --ignore-eos -n "$N" -f "$P" ;;
-	fp16)  go "fp16" "$2" env CHARSIU_NPU=1 "$NPU" "$2" -t 4 --spec 0 --ignore-eos -n "$N" -f "$P" ;;
+	fp16)  go "fp16" "$2" env CHARSIU_NPU=1 CHARSIU_NPU356X_INT8=0 "$NPU" "$2" -t 4 --spec 0 --ignore-eos -n "$N" -f "$P" ;;
+	def)   go "def" "$2" env CHARSIU_NPU=1 "$NPU" "$2" -t 4 --spec 0 --ignore-eos -n "$N" -f "$P" ;;
 	# one build, the NPU with and without k, v and up (KVUP): the default's question
-	fp16k[01]) go "$1" "$2" env CHARSIU_NPU=1 CHARSIU_NPU356X_INT8=0 CHARSIU_NPU356X_KVUP=${1#fp16k} "$NPU" "$2" -t 4 --spec 0 --ignore-eos -n "$N" -f "$P" ;;
-	int8k[01]) go "$1" "$2" env CHARSIU_NPU=1 CHARSIU_NPU356X_INT8=1 CHARSIU_NPU356X_I8_TOP=4 CHARSIU_NPU356X_KVUP=${1#int8k} "$NPU" "$2" -t 4 --spec 0 --ignore-eos -n "$N" -f "$P" ;;
+	fp16k[01]) go "$1" "$2" env CHARSIU_NPU356X_MIN=8 CHARSIU_NPU=1 CHARSIU_NPU356X_INT8=0 CHARSIU_NPU356X_KVUP=${1#fp16k} "$NPU" "$2" -t 4 --spec 0 --ignore-eos -n "$N" -f "$P" ;;
+	int8k[01]) go "$1" "$2" env CHARSIU_NPU356X_MIN=8 CHARSIU_NPU=1 CHARSIU_NPU356X_INT8=1 CHARSIU_NPU356X_I8_TOP=4 CHARSIU_NPU356X_KVUP=${1#int8k} "$NPU" "$2" -t 4 --spec 0 --ignore-eos -n "$N" -f "$P" ;;
 	int8)  go "int8" "$2" env CHARSIU_NPU=1 CHARSIU_NPU356X_INT8=1 CHARSIU_NPU356X_I8_TOP=4 "$I8" "$2" -t 4 --spec 0 --ignore-eos -n "$N" -f "$P" ;;
 	esac
 }
