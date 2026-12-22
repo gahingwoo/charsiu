@@ -25,12 +25,14 @@ DF=$(ls -d /sys/class/devfreq/*.npu | head -1); PROMPTS=${PROMPTS:-$P}
 T0=$(dmesg | grep -c "timed out")
 watch() {  # pid: the clocks and the heat while it runs
 	hi=0; lo=9999999; sum=0; n=0; up=0
+	# read, not cat: a process every sample is work for the arm to wait on
 	while kill -0 "$1" 2>/dev/null; do
-		c=$(cat $F/scaling_cur_freq); t=$(cat $T); n=$((n + 1)); sum=$((sum + c / 1000))
+		read -r c < $F/scaling_cur_freq; read -r t < $T; read -r f < "$DF/cur_freq"
+		n=$((n + 1)); sum=$((sum + c / 1000))
 		[ "$c" -lt $lo ] && lo=$c; [ "$t" -gt $hi ] && hi=$t
-		[ "$(cat "$DF/cur_freq")" -ge 700000000 ] && up=$((up + 1))
+		[ "$f" -ge 700000000 ] && up=$((up + 1))
 		[ "$t" -gt "$HOT" ] && { kill "$1"; S="too hot"; return 1; }
-		sleep 0.2
+		sleep 0.5
 	done
 	S="CPU mean $((sum / n)) min $((lo / 1000)) MHz, max $((hi / 1000)) C, NPU at 700 MHz in $up of $n"
 }
