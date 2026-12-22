@@ -12,6 +12,11 @@ HF=https://huggingface.co
 Q3=$HF/ggml-org/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf
 L1=$HF/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q8_0.gguf
 S3=$HF/bartowski/SmolLM2-360M-Instruct-GGUF/resolve/main/SmolLM2-360M-Instruct-Q8_0.gguf
+# the RK3576's int8 activations broke this one outright through its outliers
+SM=$HF/bartowski/SmolLM2-1.7B-Instruct-GGUF/resolve/main/SmolLM2-1.7B-Instruct-Q4_0.gguf
+G3=$HF/bartowski/google_gemma-3-1b-it-GGUF/resolve/main/google_gemma-3-1b-it-Q4_0.gguf
+Q4=$HF/bartowski/Qwen_Qwen3-0.6B-GGUF/resolve/main/Qwen_Qwen3-0.6B-Q4_0.gguf
+[ "${1:-}" != break ] || { MODELS="$SM $G3 $Q4"; PICK=""; EVAL="cpu fp16 i8 i8top4"; }
 B=build/charsiu_ppl_r356sim; [ -x $B ] || make -s $B
 export CHARSIU_SOC=rk356x
 P="CHARSIU_NPU=1 CHARSIU_NPU356X_PIPE=1 CHARSIU_NPU356X_KVUP=1"
