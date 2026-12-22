@@ -4526,6 +4526,10 @@ static void aclip_auto(struct llama_model *m, const char *path)
 	{
 		const char *mix = r76_int8_auto(m, md5);
 
+		if (charsiu_env_flag("CHARSIU_NPU", 0) &&
+		    charsiu_soc(NULL, 0) == CHARSIU_SOC_RK3576 &&
+		    !charsiu_r76_asplit_default(md5))
+			setenv("CHARSIU_NPU_ASPLIT", "0", 1);
 		if (mix && !r76_int8_ours) {
 			charsiu_details_say("charsiu: int4 steps chosen by "
 				"calibration (%s), eight bits on %s; "
@@ -4561,6 +4565,9 @@ static void aclip_auto(struct llama_model *m, const char *path)
  * r505 measured what it costs them there (-8% and -17% decode); with it off
  * they run exactly the arithmetic their chat checks passed on. Every other
  * model takes the split (SmolLM2-1.7B does not talk without it).
+ * r76_asplit: the same on the RK3576's int8 device. The 0.6B's mix was
+ * validated without the split, and with it ppl on three calibration texts
+ * moved -3.2, -0.5 and +1.1%, so it keeps the output its chat check passed on.
  *
  * A model goes in only after a board ppl hash and a chat check on its own
  * file; plain RTN int4 without a table is 1.68x ppl on 0.6B
@@ -4602,11 +4609,12 @@ static const struct {
 	int r88_w4;
 	const char *r88_int8, *r76_int8;
 	int r88_asplit;     /* CHARSIU_NPU_ASPLIT's default on the RK3588 */
+	int r76_asplit;     /* and on the RK3576, for the r76_int8 mix */
 } model_defaults[] = {
 	{ "18cb0a3651e57aba6743882c7bfd09b0", "Qwen3-0.6B Q8_0", 1,
-	  MIX_Q06, MIX_Q06, 0 },
+	  MIX_Q06, MIX_Q06, 0, 0 },
 	{ "92c73a7fca33bef2890a40a45f703f8c", "Qwen3-1.7B Q8_0", 1,
-	  NULL, NULL, 0 },
+	  NULL, NULL, 0, 1 },
 };
 #undef MIX_Q06
 
@@ -4655,6 +4663,14 @@ const char *charsiu_r76_int8_default(const char *md5, int *ours)
 		return model_defaults[i].r76_int8;
 	*ours = 1;
 	return R76_INT8_KV;
+}
+
+int charsiu_r76_asplit_default(const char *md5)
+{
+	int i = model_defaults_find(md5);
+
+	return i < 0 || getenv("CHARSIU_NPU_ASPLIT") ? 1
+						  : model_defaults[i].r76_asplit;
 }
 
 /*
