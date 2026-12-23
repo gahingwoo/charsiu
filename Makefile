@@ -765,7 +765,7 @@ $(BUILD)/tokenizer_roundtrip: tools/tokenizer_roundtrip.c $(LLM) | $(BUILD)
 $(BUILD)/charsiu_serve.aarch64: tools/charsiu_serve.c $(LLM) | $(BUILD)
 	$(CROSS)gcc $(CFLAGS) -static -o $@ $^ -lm -lpthread
 
-test: $(BUILD)/charsiu_classify $(BUILD)/vision_shim.so $(BUILD)/vision_sha $(BUILD)/pack_int4 $(BUILD)/reuse_key $(BUILD)/argmax_fused $(BUILD)/sample_fast $(BUILD)/spec_sample $(BUILD)/overlap_guard $(BUILD)/cpu_hold $(BUILD)/pack_stride $(BUILD)/even_ks $(BUILD)/pack_f16w $(BUILD)/pack_w8 $(BUILD)/patch_waddr $(BUILD)/softmax_half $(BUILD)/pack_f16run $(BUILD)/sentinel $(BUILD)/coef_scales $(BUILD)/fp16_plan $(BUILD)/fp16_regrow $(BUILD)/fp16_regrow_fuzz $(BUILD)/pack_groups $(BUILD)/pack2 $(BUILD)/axpy8 $(BUILD)/attn_two_thresholds $(BUILD)/dattn_exact $(BUILD)/attn_tile $(BUILD)/acc_index_check $(BUILD)/vattn_bench $(BUILD)/charsiu_run_scalar $(BUILD)/soc_guard $(BUILD)/rk3588_i32_host $(BUILD)/rk3588_int8_host $(BUILD)/rk3588_pack_group $(BUILD)/rk3588_f16_host $(BUILD)/npu3588_host $(BUILD)/lattn_host $(BUILD)/npu3588_w4_host $(BUILD)/r88_w4_pick $(BUILD)/rk3588_gemm_bench_sim $(BUILD)/rk3588_w4_probe_sim $(BUILD)/act_q1_neon $(BUILD)/quant8_neon $(BUILD)/row_f32_neon $(BUILD)/gguf_bounds $(BUILD)/llama_shapes $(BUILD)/sdot_exact $(BUILD)/act_blocks_neon $(BUILD)/lineedit_drive $(BUILD)/charsiu_run $(BUILD)/charsiu_serve $(BUILD)/peer_gone $(BUILD)/npu_lock $(BUILD)/aclip_selfcal $(BUILD)/charsiu_calibrate $(BUILD)/mem_budget $(BUILD)/osplit_release $(BUILD)/cpu_rows_pool $(BUILD)/cache_prune $(BUILD)/wcache_remap $(BUILD)/sched_unit $(BUILD)/sched_pool $(BUILD)/sched_r88 $(BUILD)/exact8_tiles $(BUILD)/npu356x_host $(BUILD)/cpukern_exact
+test: $(BUILD)/charsiu_classify $(BUILD)/vision_shim.so $(BUILD)/vision_sha $(BUILD)/pack_int4 $(BUILD)/reuse_key $(BUILD)/argmax_fused $(BUILD)/sample_fast $(BUILD)/spec_sample $(BUILD)/overlap_guard $(BUILD)/cpu_hold $(BUILD)/pack_stride $(BUILD)/even_ks $(BUILD)/pack_f16w $(BUILD)/pack_w8 $(BUILD)/patch_waddr $(BUILD)/softmax_half $(BUILD)/pack_f16run $(BUILD)/sentinel $(BUILD)/coef_scales $(BUILD)/fp16_plan $(BUILD)/fp16_regrow $(BUILD)/fp16_regrow_fuzz $(BUILD)/pack_groups $(BUILD)/pack2 $(BUILD)/axpy8 $(BUILD)/attn_two_thresholds $(BUILD)/dattn_exact $(BUILD)/attn_tile $(BUILD)/acc_index_check $(BUILD)/vattn_bench $(BUILD)/charsiu_run_scalar $(BUILD)/soc_guard $(BUILD)/rk3588_i32_host $(BUILD)/rk3588_int8_host $(BUILD)/rk3588_pack_group $(BUILD)/rk3588_f16_host $(BUILD)/npu3588_host $(BUILD)/lattn_host $(BUILD)/npu3588_w4_host $(BUILD)/r88_w4_pick $(BUILD)/rk3588_gemm_bench_sim $(BUILD)/rk3588_w4_probe_sim $(BUILD)/act_q1_neon $(BUILD)/quant8_neon $(BUILD)/row_f32_neon $(BUILD)/gguf_bounds $(BUILD)/llama_shapes $(BUILD)/sdot_exact $(BUILD)/act_blocks_neon $(BUILD)/lineedit_drive $(BUILD)/charsiu_run $(BUILD)/charsiu_serve $(BUILD)/peer_gone $(BUILD)/npu_lock $(BUILD)/aclip_selfcal $(BUILD)/charsiu_calibrate $(BUILD)/mem_budget $(BUILD)/osplit_release $(BUILD)/cpu_rows_pool $(BUILD)/cache_prune $(BUILD)/wcache_remap $(BUILD)/pk_cache $(BUILD)/sched_unit $(BUILD)/sched_pool $(BUILD)/sched_r88 $(BUILD)/exact8_tiles $(BUILD)/npu356x_host $(BUILD)/cpukern_exact
 #
 # THE WIDTH LAW, WHICH NOTHING RAN. tools/acc_index_check.c says of itself
 # that it ASSERTS the law rather than only printing it, and that it is the
@@ -793,6 +793,7 @@ test: $(BUILD)/charsiu_classify $(BUILD)/vision_shim.so $(BUILD)/vision_sha $(BU
 	./$(BUILD)/cpu_rows_pool
 	./$(BUILD)/cache_prune
 	./$(BUILD)/wcache_remap
+	./$(BUILD)/pk_cache
 	./$(BUILD)/peer_gone
 	./$(BUILD)/coef_scales
 	./$(BUILD)/fp16_plan
@@ -984,6 +985,11 @@ $(BUILD)/cache_prune: tests/cache_prune.c $(LLM) | $(BUILD)
 # a mapped code cache read whole after another process rewrote the file
 $(BUILD)/wcache_remap: tests/wcache_remap.c $(LLM) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ -lm -lpthread
+
+# the packed cache beside a code cache that is read or written; it includes
+# src/npudev.c to reach the static functions, so that is not linked again
+$(BUILD)/pk_cache: tests/pk_cache.c $(LLM) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ tests/pk_cache.c $(filter-out src/npudev.c,$(LLM)) -lm -lpthread
 
 # the per-output-channel scale table, read back entry by entry. A table off by
 # one channel gives every output a plausible wrong magnitude, and this tree's

@@ -182,8 +182,9 @@ default's ppl ("half": +5% decode, chat 29/30 as the default, ppl 34.61 ->
    unpacking, packing or coefficient build, and the codes are never touched,
    so their pages are never read. Register streams are rebuilt (they hold
    this run's addresses; 12 ms). Keyed by the code cache's header, the
-   executable's size and mtime, and a hash of the CHARSIU_ environment;
-   read only while the code cache is read, written whenever it is written;
+   commit charsiu was built from (the executable's size and mtime in a build
+   of a changed tree), and a hash of the CHARSIU_ environment; read only
+   while the code cache is read, written whenever its key does not match;
    a record that does not match its slice removes the file. Not
    desk-testable (it lives inside add_slice); board part B checks it with
    charsiu_ppl fnv64 none / writing / reading.
