@@ -1229,8 +1229,10 @@ static void serve_one(int fd)
 		 * kilobyte and then waits a whole second for this line before
 		 * sending it anyway: a second added to every long prompt.
 		 */
-		if (expect && clen)
+		if (expect && clen) {
 			fputs("HTTP/1.1 100 Continue\r\n\r\n", f);
+			fflush(f);
+		}
 		body = malloc(clen + 1);
 		if (!body) { fclose(f); return; }
 		while (got < clen) {

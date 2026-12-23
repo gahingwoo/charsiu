@@ -117,6 +117,23 @@ def start_token(e):
           n[None] == n[True] == n[False] + 1, n)
 
 
+@test
+def expect_continue(e):
+    s = e.server()
+    body = json.dumps({"messages": [user("abc")], "max_tokens": 2}).encode()
+    with conn(s, 5) as c:
+        c.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nExpect: 100-continue"
+                  b"\r\nContent-Length: %d\r\n\r\n" % len(body))
+        try:
+            got = c.recv(100)
+        except socket.timeout:
+            got = b"nothing in 5 s"
+        check("100 Continue comes before the body", b" 100 " in got, got)
+        c.sendall(body)
+        got = rest(c)
+        check("and the reply after it", b"200 OK" in got, got)
+
+
 def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
