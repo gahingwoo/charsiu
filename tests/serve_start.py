@@ -9,6 +9,8 @@ whole while it is still running (it ends on a signal, not by exiting), reads
 them at the next start, and reads what charsiu_run wrote and the other way
 round. The int4 codes are made on the CPU here, so no NPU is needed.
 
+The start says that there is no password, on any address but loopback.
+
 -t sets the threads, which it did not: the script passes the config's, and
 the server ran one a CPU instead, eight of them on the four that cpus names.
 
@@ -99,6 +101,22 @@ def threads(serve, model, tmp):
     check("CHARSIU_THREADS=4 without -t is 4", got == 4, "%r" % got)
 
 
+def notice(serve, model, tmp):
+    """the start says there is no password, unless only this board can ask"""
+    def says(host):
+        log = os.path.join(tmp, "log")
+        s = serve_prompt.Server(serve, model, {}, log, "--host", host)
+        try:
+            s.ask([serve_prompt.user("a")])
+            return "no password" in open(log).read()
+        finally:
+            s.p.kill()
+            s.p.wait()
+    got = [says("0.0.0.0"), says("127.0.0.1")]
+    check("0.0.0.0 warns of no password, 127.0.0.1 does not",
+          got == [True, False], "%r" % got)
+
+
 def main():
     if len(sys.argv) != 3:
         sys.exit(__doc__)
@@ -108,6 +126,7 @@ def main():
         serve_prompt.gguf(model, "llama")
         cache(serve, runner, model, tmp)
         threads(serve, model, tmp)
+        notice(serve, model, tmp)
     if BAD:
         sys.exit("serve_start: %d FAILED" % len(BAD))
     print("serve_start: serve starts as charsiu_run does")

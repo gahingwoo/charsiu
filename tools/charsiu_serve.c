@@ -1592,6 +1592,9 @@ int main(int argc, char **argv)
 	fprintf(stderr, "charsiu_serve: %s on http://%s:%d  (model %s, ctx %d)\n"
 			"  one request at a time: the NPU is serial, so they queue\n",
 		"ready", host, port, MODEL_NAME, N_CTX);
+	if (ntohl(a.sin_addr.s_addr) >> 24 != 127)
+		fprintf(stderr, "  there is no password, so anyone on the network "
+				"can use it; --host 127.0.0.1 keeps it on this board\n");
 
 	for (;;) {
 		int c = accept(s, NULL, NULL);
