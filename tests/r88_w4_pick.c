@@ -29,7 +29,7 @@ static void clear(void)
 	static const char *const v[] = {
 		"CHARSIU_NPU3588_W4", "CHARSIU_NPU_W4V", "CHARSIU_NPU_W4_GROUP",
 		"CHARSIU_NPU_KMAX", "CHARSIU_NPU_W4_ACLIP", "CHARSIU_W4_FILE",
-		"CHARSIU_NPU_INT8_LAYERS",
+		"CHARSIU_NPU_INT8_LAYERS", "CHARSIU_NPU_ASPLIT",
 	};
 	size_t i;
 
@@ -155,21 +155,42 @@ int main(void)
 	want("4-bit 0.6B, validated entry still gets its mix", MATCH, Q06, 1, 0, 1, MIX);
 	src4 = 0;
 
-	/* the RK3576's half of the same table: the 0.6B's mix, nobody else's */
+	/* the RK3576's half of the same table: the 0.6B's mix, all int4 for
+	 * the 1.7B (validated so); for any other file k and v at eight bits on
+	 * the architectures that was measured on, all int4 on the rest */
 	{
-		const char *m = charsiu_r76_int8_default(Q06);
+		static const char *in[] = { "llama", "gemma3" };
+		static const char *out[] = { "qwen3", "qwen2", "phi3",
+					     "smollm3", "gemma4", "gemma",
+					     "gemma3n", "llama4", "", NULL };
+		static const char *file[] = { L1B, Q06Q4, NULL };
+		int ours, wrong = 0;
+		const char *m = charsiu_r76_int8_default(Q06, "qwen3", &ours);
 
-		if (!m || strcmp(m, MIX) || charsiu_r76_int8_default(Q17) ||
-		    charsiu_r76_int8_default(L1B) ||
-		    charsiu_r76_int8_default(Q06Q4) ||
-		    charsiu_r76_int8_default(NULL)) {
+		wrong |= !m || strcmp(m, MIX) || ours;
+		wrong |= charsiu_r76_int8_default(Q17, "qwen3", &ours) || ours;
+		for (size_t f = 0; f < 3; f++) {
+			for (size_t a = 0; a < sizeof(in) / sizeof(in[0]); a++) {
+				const char *o = charsiu_r76_int8_default(file[f],
+							in[a], &ours);
+
+				wrong |= !o || !ours ||
+					 strcmp(o, "0-999:attn_k+attn_v");
+			}
+			for (size_t a = 0; a < sizeof(out) / sizeof(out[0]); a++)
+				wrong |= charsiu_r76_int8_default(file[f],
+						out[a], &ours) || ours;
+		}
+		if (wrong) {
 			printf("  FAIL rk3576 INT8_LAYERS default\n");
 			bad++;
 		} else {
-			printf("  ok   rk3576: 0.6B Q8_0 gets %s, no other file\n", m);
+			printf("  ok   rk3576: 0.6B Q8_0 gets %s, 1.7B Q8_0 none, "
+			       "llama and gemma3 k and v, the rest none\n", m);
 		}
 		setenv("CHARSIU_NPU_INT8_LAYERS", "", 1);
-		if (charsiu_r76_int8_default(Q06)) {
+		if (charsiu_r76_int8_default(Q06, "qwen3", &ours) ||
+		    charsiu_r76_int8_default(L1B, "llama", &ours) || ours) {
 			printf("  FAIL rk3576: the caller's INT8_LAYERS= lost\n");
 			bad++;
 		} else {
@@ -177,6 +198,29 @@ int main(void)
 		}
 		clear();
 	}
+	/* and the outlier split: off for that same entry, on for the rest */
+	if (charsiu_r76_asplit_default(Q06) || !charsiu_r76_asplit_default(Q17) ||
+	    !charsiu_r76_asplit_default(L1B) ||
+	    !charsiu_r76_asplit_default(Q06Q4) ||
+	    !charsiu_r76_asplit_default(NULL)) {
+		printf("  FAIL rk3576 ASPLIT default\n");
+		bad++;
+	} else {
+		printf("  ok   rk3576: 0.6B Q8_0 without the split, others with\n");
+	}
+	for (int v = 0; v < 2; v++) {
+		setenv("CHARSIU_NPU_ASPLIT", v ? "1" : "0", 1);
+		/* 1 is "leave the variable alone", so the caller's value is
+		 * what npu_osplit_on reads, on either model */
+		if (!charsiu_r76_asplit_default(Q06) ||
+		    !charsiu_r76_asplit_default(L1B)) {
+			printf("  FAIL rk3576: the caller's ASPLIT=%d lost\n", v);
+			bad++;
+		} else {
+			printf("  ok   rk3576: the caller's ASPLIT=%d wins\n", v);
+		}
+	}
+	clear();
 
 	if (bad) {
 		printf("r88_w4_pick: %d FAILED\n", bad);

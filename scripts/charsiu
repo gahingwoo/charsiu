@@ -26,7 +26,6 @@
 # "easy to use" means.
 set -eu
 
-VERSION=0.2
 SELF=$(basename "$0")
 CHARSIU_HERE=$(dirname "$0")
 for _l in ${CHARSIU_LIB:+"$CHARSIU_LIB/charsiu-lib.sh"} \
@@ -38,6 +37,10 @@ for _l in ${CHARSIU_LIB:+"$CHARSIU_LIB/charsiu-lib.sh"} \
 done
 command -v ini_get >/dev/null 2>&1 \
 	|| { echo "$(basename "$0"): charsiu-lib.sh not found" >&2; exit 1; }
+# what mkdeb.sh and the installer record beside the library
+VERSION=
+[ -r "$(dirname "$_l")/COMMIT" ] && read -r VERSION < "$(dirname "$_l")/COMMIT" || :
+VERSION=${VERSION#v}; : "${VERSION:=(a source tree)}"
 
 for t in ${CHARSIU_LIB:+"$CHARSIU_LIB/charsiu-tui.sh"} \
 	 "$CHARSIU_HERE/charsiu-tui.sh" "$CHARSIU_HERE/../scripts/charsiu-tui.sh" \

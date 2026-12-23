@@ -30,5 +30,9 @@ check long.txt  4237c8fc3163a359fc21bde60c7b1d8b
 check calib.txt 7fd405ffb641d25ddbed66f3c6414fbe
 check ppl.txt   96bd8dd96214fcc776d55bbacb643dc8
 check long2.txt 9c1f92b423e3ab3d3f9279a8d70a4ae6
-echo "  corpus: $bad of 4 files changed"
+check eval-manual.txt f84ecf70fc1ac58f908b669209fcd70f
+check eval-code.txt   eca4aa2330bc46eff9ee0bc88add4060
+check eval-zh.txt     32de0b3191dadae48d0d0e5f7d64bc24
+check eval-qa.txt     00012ec3d3c968dd73b212d67fcdbfa4
+echo "  corpus: $bad of 8 files changed"
 exit $bad

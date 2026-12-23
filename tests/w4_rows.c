@@ -71,7 +71,9 @@ static int check(unsigned k, int extreme, unsigned long *n)
 static void bench(void)
 {
 	const char *e = getenv("CHARSIU_MB");
-	size_t mb = e && *e ? (size_t)atoi(e) : 64, stride = 512, rows = (mb << 20) / stride;
+	double mb = e && *e ? atof(e) : 64;
+	size_t stride = 512, rows = (size_t)(mb * 1e6) / stride;
+	int in = (int)(2e7 / (double)(rows * stride)) + 1;   /* 20 MB a reading at least */
 	int8_t *w = malloc(rows * stride);
 	struct npu3588 r;
 	struct cpu_ctx cc;
@@ -91,6 +93,7 @@ static void bench(void)
 			double t = now_ms();
 			int32_t s = 0;
 
+			for (int n = 0; n < in; n++)
 			for (size_t i = 0; i < rows; i++)
 				s += a ? w4_dot_eo(w + i * stride, x, cc.xe, cc.xo, 0, 1024)
 				       : w4_dot(w + i * stride, x, 0, 1024, 1);
@@ -99,9 +102,11 @@ static void bench(void)
 			if (t < best[a])
 				best[a] = t;
 		}
-	printf("w4_rows: %zu MB of 1024-column rows, one thread, best of 9: zipped %.2f GB/s, "
-	       "even/odd %.2f GB/s\n", mb, rows * stride / best[0] / 1e6,
-	       rows * stride / best[1] / 1e6);
+	double by = (double)rows * (double)stride * in;
+
+	printf("w4_rows: %.1f MB of 1024-column rows, one thread, best of 9: zipped %.2f GB/s, "
+	       "even/odd %.2f GB/s, %.1f billion weights a second\n", mb, by / best[0] / 1e6,
+	       by / best[1] / 1e6, 2 * by / best[1] / 1e6);
 	free(r.eo);
 	free(w);
 }

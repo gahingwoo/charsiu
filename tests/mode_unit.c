@@ -118,6 +118,9 @@ int main(void)
 	/* a fallback is said, and names both modes; npu never claims the CPU is idle */
 	T(charsiu_mode_line(b, sizeof(b), CHARSIU_MODE_NPU, CHARSIU_MODE_BOTH, CHARSIU_SOC_RK356X));
 	T(strstr(b, "npu asked for") && strstr(b, "both is what runs") && strstr(b, "prompt only"));
+	unsetenv("CHARSIU_NPU");
+	T(charsiu_mode_line(b, sizeof(b), CHARSIU_MODE_NPU, CHARSIU_MODE_CPU, CHARSIU_SOC_RK356X));
+	T(strstr(b, "Q8_0") != NULL);
 	T(charsiu_mode_line(b, sizeof(b), CHARSIU_MODE_BOTH, CHARSIU_MODE_NPU, CHARSIU_SOC_RK3576));
 	T(strstr(b, "slower on the RK3576") != NULL);
 	T(charsiu_mode_line(b, sizeof(b), CHARSIU_MODE_NPU, CHARSIU_MODE_CPU, CHARSIU_SOC_RK3588));

@@ -213,7 +213,7 @@ yes|1|true|on)
 	fi ;;
 esac
 # THE RK3566/RK3568 TAKES CHARSIU_NPU AND NOTHING ELSE. Its backend
-# (src/npu356x.c) runs a prompt's batched projections in fp16 on its one core
+# (src/npu356x.c) runs a Q8_0 prompt's batched projections in int8 on its one core
 # and leaves decode on the CPU; every knob below is the RK3576's or the
 # RK3588's, and CHARSIU_NPU_QUANT and CHARSIU_NPU_W4V there would turn on
 # activation quantising and int4 self-calibration that the board never ran
@@ -234,7 +234,7 @@ yes|1|true|on)
 		# validated on it with its step table beside it, int8 (w8a8) for
 		# every other, and says which on stderr. CHARSIU_NPU3588_W4=0
 		# forces int8, =1 int4. Three cores were exact on a TaishanPi 4M
-		# and faster than one (docs/rk3588-day-one.md).
+		# and faster than one (docs/rk3588-notes.md).
 		env_default CHARSIU_NPU3588_CORES 3
 	else
 		env_default CHARSIU_NPU_W4V 1
@@ -392,7 +392,7 @@ if [ "$BENCH" = 1 ]; then
 	printf '\n  charsiu bench: %s\n' "$(basename "$MODEL")"
 	printf '  %s, %s threads, context %s\n\n' \
 	       "$(case "$NPU" in
-		  rk356x) echo "NPU fp16 for the prompt, CPU for decode" ;;
+		  rk356x) echo "NPU for a Q8_0 file's prompt, CPU for the rest" ;;
 		  yes|1|true|on) [ "$(charsiu_soc)" = rk3588 ] \
 				 && echo "NPU (the weights line below says int4 or int8)" \
 				 || echo "NPU int4" ;;

@@ -16,6 +16,11 @@ Sections:
 - [The prompt gap](#the-prompt-gap)
 - [Decode attention and long context](#decode-attention-and-long-context)
 - [Where a decode token goes, and who should do it](#where-a-decode-token-goes-and-who-should-do-it)
+- [The mode setting](#the-mode-setting)
+- [Speed against llama.cpp and rknn-llm](#speed-against-llamacpp-and-rknn-llm)
+- [int8 from a Q8_0 file or a Q4_0 file](#int8-from-a-q8_0-file-or-a-q4_0-file)
+- [Speculation](#speculation)
+- [Clocks and interrupts](#clocks-and-interrupts)
 - [Qwen3-4B against open_rknpu2_lm_infer](#qwen3-4b-against-open_rknpu2_lm_infer)
 - [Ideas tried and closed](#ideas-tried-and-closed)
 
@@ -164,11 +169,16 @@ ACLIP table from release aclip-1, plus mixA on 0.6B):
 | Qwen3-1.7B Q8_0 | w8a8 | 14.5-14.7 tok/s | 413-469 ms | 3493 |
 | Qwen3-1.7B Q8_0 | W4A8 | 21.3-21.4 tok/s | 387-392 ms | 2693 |
 
-These absolute rates belong to r486's boot. r572 (2026-12-14, another boot,
+These absolute rates belong to r486's rocket module. r572 (2026-12-14, another boot,
 same model file and table) reads 0.6B W4A8 41.0 and w8a8 31.2 with the NPU's
 interrupts pinned to cpu7, 34.2 and 27.6 with them roaming, and r486's own
-binary 38 there: the boot moved, not the code. llama.cpp Q4_0 on the four A76
-decodes 53.9 on that boot.
+binary 38 there. The difference is the rocket module, not the boot or the code
+(r584, r585): r486 ran one that keeps the IOMMU domain attached between jobs,
+r572 one with Igor Paunovic's DVFS only. Swapped within one boot, with r572's
+binary, W4A8 decodes 40.45-40.82 tok/s on the DVFS-only module and 46.16-46.52
+on the armbian/build#11860 build; kernel-preview-1's own module gives
+46.34-46.90 (r587). Three boots of one module differ by 1-2%. On Qwen3-4B the
+module is worth 2%. llama.cpp Q4_0 on the four A76 decodes 53.9 on r572's boot.
 
 Every board ppl fnv64 (long.txt -n 300, token loop and --batch) equals the
 desk: 0.6B w8 37.1589 / W4 39.9557 (9e8fca7176bf8426, +7.5%), 1.7B w8
@@ -319,7 +329,18 @@ Long-prompt attention on the NPU (`CHARSIU_NPU3588_LATTN`, on from
 `CHARSIU_NPU3588_LATTN_MIN` = 1024 positions; not exact, fp16): r493, 0.6B,
 2049 tokens 10.6 s -> 6.2 s (1.7x), 3407 tokens 26.2 s -> 12.7 s (2.1x).
 ppl at threshold 1024: 2048 positions 32.4912 -> 32.4940 (+0.01%), 3407
-positions 28.1085 -> 28.2026 (+0.3%); chat PASS. The CPU softmax was then the
+positions 28.1085 -> 28.2026 (+0.3%); chat PASS. The threshold itself, three interleaved reps
+on the Q4_0 file in int8 (r493; before the fp16 KV cache and the fused attention
+values were defaults):
+
+| Prompt | CPU attention | NPU attention | ppl, CPU -> NPU |
+|---|---:|---:|---:|
+| 512 tokens | 1.11-1.13 s | the same (below 1024) | |
+| 1023 tokens | 3.21-3.23 s | 2.83-2.87 s | |
+| 2049 tokens | 10.6-10.8 s | **7.0-7.2 s** | 32.4912 -> 32.4940 (+0.01%) |
+| 3407 tokens | 26.2-27.4 s | **13.0-13.1 s** | 28.1085 -> 28.2026 (+0.3%) |
+
+The CPU softmax was then the
 largest part of the arm; the 8-part pipelined softmax and sum (r506, r510)
 took another 10-13% off a 3407-token 0.6B prompt (14.4 s -> 12.5 s in r510's
 arms). Below 1024 positions the NPU arm does not help: Qwen3-4B at 512
@@ -456,18 +477,138 @@ passes and the head stay on the NPU. Off until a board has timed it:
 - `CHARSIU_NPU3588_CPU_EARLY=1`: the submits are the first item of the CPU's
   rows, so three threads do not wait through them.
 - `CHARSIU_NPU3588_CPU_FRAC=1`: nothing is packed or submitted for a layer.
-- `--mode both` is the first two at the measured share; `--mode npu` is a
-  share of 0 with the sums on one thread, for free cores rather than speed.
+
+The other way to the CPU changes the text: decode from the gguf's own blocks
+by the repacked kernels behind the NPU's prompt
+(`CHARSIU_NPU3588_DECODE_CPU=1`), or no NPU at all (`--mode cpu`). r464 has
+the first at 41.8 tok/s from a Q4_0 file before those kernels existed, and its
+decode perplexity 1.0-2.5% lower than w8a8's from the same file.
 
 `tools/rk3588_modes_kit.sh` (`make rk3588-modes-kit`) decides in one session:
-the memory together, every share from 0 to 1, each knob alone, the four modes
-with the cores they keep busy, and llama-bench Q4_0 between them. Qwen3-1.7B
+the memory together, every share from 0 to 1, each knob alone, the four modes,
+the gguf's own weights by the repacked kernels, prompt times and busy cores,
+with its own llama-bench (Q4_0, the commit tools/ci_llama_bench.sh pins)
+between them. Qwen3-1.7B
 is in it because it stands differently: 21.2-21.4 tok/s (r486, r491) against
 llama.cpp's 19.3 on another boot (r445).
 
 Not measured: a stage table at the 0.15 share, or of the 1.7B; the 0.6B's
 attention since the four-query kernel; CPU load in any mode; whether the
 host codes' 4 KB pages cost the CPU's rows anything.
+
+## The mode setting
+
+One word over the knobs, the same through `charsiu --mode X`, `CHARSIU_MODE=X`
+and `mode = X` under `[npu]`, for `charsiu serve` as for the rest
+(src/mode.c; tests/mode_unit.c, tests/mode_front.sh, tests/serve_env.sh):
+
+| mode | RK3588 | RK3576 | RK3566 / RK3568 |
+|---|---|---|---|
+| `auto` | nothing set: what charsiu does without a mode | the same | the same |
+| `npu` | a CPU share of 0, the sums on one thread, workers asleep between jobs | as `auto` | runs as `both` with a Q8_0 file, as `cpu` with another |
+| `both` | the share `auto` has, with `CHARSIU_NPU3588_W4_EO` and `_CPU_EARLY` | runs as `npu`: a CPU share was slower (r507) | as `npu` |
+| `cpu` | the gguf's weights by src/cpukern.c, prompt and decode | the same | the same |
+
+- The option wins over the variable, the variable over config.ini, and there
+  `enable = no` over `mode`. A `CHARSIU_*` knob set by hand, or a line under
+  `[extra]`, wins over the mode for what it controls.
+- When another mode runs than the one asked for, one line on stderr says which
+  and why. With no NPU device every mode is `cpu`.
+- `npu` still leaves the CPU attention (up to the lengths where it goes to the
+  NPU), norms, silu, rope, sampling, quantising the input, and the sums after
+  each job; a thread waits on every job.
+- `cpu` prints other text than the NPU modes: it multiplies the file's own
+  weights. `npu`, `both` and `auto` print the same text as each other.
+
+WHICH CPU KERNEL. `cpu`, and decode under `CHARSIU_NPU3588_DECODE_CPU=1`, use
+the repacked gguf kernels (cpukern). The CPU's share of a matrix the NPU has
+the rest of uses `w4_dot_eo` on the NPU's codes, because cpukern's rows carry
+the gguf's rounding (blocks of 32) and a matrix made of both would be neither
+arm's text.
+
+## Speed against llama.cpp and rknn-llm
+
+Qwen3-0.6B by weights and kernel is in the [README](../README.md#rk3588-against-the-vendor).
+
+In int8 (w8a8) on every model, forced for the Q4_0 files used here, which run int4 by
+default since r531:
+
+| Model (Q4_0 file) | Arm | Decode tok/s | 164-token prompt |
+|---|---|---:|---:|
+| Qwen3-0.6B | llama.cpp, CPU, Q4_0 | **56.1** | 0.56 s |
+| | charsiu, NPU, w8a8 | 34.7 | **0.26 s** |
+| Llama-3.2-1B | llama.cpp, CPU, Q4_0 | **30.0** | 1.02 s |
+| | charsiu, NPU, w8a8 | 21.5 | **0.35 s** |
+| Qwen3-1.7B | llama.cpp, CPU, Q4_0 | **19.3** | 1.69 s |
+| | charsiu, NPU, w8a8 | 14.8 | **0.51 s** |
+
+CPU governor `performance`. llama.cpp 648018d, 4 threads on the four A76
+(`taskset -c 4-7`), `llama-bench -p 164 -n 64 -t 4 -r 3`, 2026-12-10 (r445).
+charsiu (91f9b4c, 2026-12-12, r468): three cores, no taskset, a 164-token prompt
+then 64 tokens, `--spec 0`, `-t 4`, medians of three from one boot, on a rocket
+with Igor Paunovic's DVFS and the patch that keeps the IOMMU domain attached.
+Without that patch int8 decode was about 8% slower on Qwen3-0.6B, 2.4% on
+Llama-3.2-1B and 3.4% on Qwen3-1.7B (r447).
+
+The NPU wins the prompt on every model (2.2x at 0.6B, 2.9x at 1B, 3.3x at 1.7B).
+llama.cpp's Q4_0 decodes 1.3x to 1.6x faster than int8: int8 weights are twice
+Q4_0's bytes.
+
+Against Rockchip's published Qwen3-0.6B w8a8 row (32.9 tok/s, 128 tokens in 199
+ms; cited, not run here) charsiu's int8 decode is about 5% ahead with the IOMMU
+patch (34.7, r468) and about 5% behind without it (31.2, r572). 127 tokens take
+201-204 ms (198-200 in a second check), 99% of the vendor's rate per token (r476,
+with the patch), and 225-228 ms without it (r572).
+
+On an RK3588 the NPU gives exactly the logits of charsiu's own CPU w8a8 path on
+one, two and three cores (`CHARSIU_NPU3588_CORES`; the front door uses three).
+AWQ stays on the CPU.
+
+## int8 from a Q8_0 file or a Q4_0 file
+
+charsiu requantises every gguf, so a Q4_0 file is rounded twice. In int8 on both
+sides, perplexity on long.txt / a held-out passage (300 tokens, 200 for 1.7B;
+r466):
+
+| Model | Q4_0 file | Q8_0 file |
+|---|---|---|
+| Qwen3-0.6B | 45.1 / 79.3 | 37.2 / 61.4 |
+| Llama-3.2-1B | 20.3 / 38.8 | 18.1 / 34.4 |
+| Qwen3-1.7B | 22.6 / 54.9 | 21.2 / 49.1 |
+
+The speed was the same and the Q8_0 file takes 0.3 to 0.75 GB more memory. A Q4_0
+file runs int4 by default now, which is faster than int8 (1.34x to 1.51x on three
+models, r531) and less accurate ([self-made step tables](#self-made-step-tables)).
+
+## Speculation
+
+On by default for greedy output, and the text is the same as without it
+(`CHARSIU_NPU3588_SPEC=0` or `CHARSIU_SPEC=0` turns it off). It pays only when the
+text repeats what is already in the context. In a chat turn, where Qwen3 thinks
+first, it gives 0-7% on Qwen3-0.6B and nothing on Qwen3-1.7B, sampled or greedy
+(r477). As a plain completion it gives 1.5x on the Q8_0 file. The 2.6x measured on
+the Q4_0 file (r472) is that file's greedy text looping, which speculation copies.
+The front door samples in a chat, so a chat does not speculate.
+`CHARSIU_SPEC_SAMPLE=1` speculates under `--temp` too, with the same text as plain
+sampling for the same seed (r477).
+
+## Clocks and interrupts
+
+- Mainline holds the RK3588 NPU at 200 MHz. Igor Paunovic's DVFS series (posted,
+  not merged; in Armbian edge) adds the rates up to 1 GHz. Its `simple_ondemand`
+  governor starts a prompt at 200 MHz, so charsiu raises the NPU's devfreq
+  `min_freq` to the maximum while it holds the NPU and puts it back at exit: a
+  third off the 0.6B prompt (r447). The file is root's;
+  `61-charsiu-npu-devfreq.rules` gives it to group `render`.
+- The NPU's three interrupts belong on one A76. Left to roam they cost int4 a
+  sixth of decode on Qwen3-0.6B: 34.1-34.4 tok/s against 41.0, and int8 27.5-27.8
+  against 31.2 (r572). `63-charsiu-npu-irq.rules` puts them on cpu7 when rocket
+  binds. `charsiu doctor` checks where they are.
+- `60-charsiu-cpu-dma-latency.rules` keeps the CPUs out of deep idle between NPU
+  calls: 2-5% of decode (r574).
+- The installer and the `.deb` install all of these.
+- Weights are packed at load: about 0.7 s for 0.6B, 1.4 s for 1B, 2.1 s for 1.7B
+  in int8 (r468).
 
 ## Qwen3-4B against open_rknpu2_lm_infer
 
@@ -510,6 +651,15 @@ its prompt (r526).
 | decode128 at 512 | 5.77 tok/s | 10.73 | 10.05-10.18 (r519) |
 | decode128 at 3800 | 2.31 | 8.54 | 7.63 / 7.76 (r547) |
 | pp512 | 105 tok/s | 191 (222 dual ubatch) | 109-122 (4.2-4.7 s) |
+
+A later boot reads lower: 9.71-9.72 at 512, 7.28-7.29 at 3800, the prompt at
+118-119 tok/s (r575, a rocket without the IOMMU patch).
+
+The prompt gap is DRAM traffic. Each K slice of 1024 writes 4 bytes an output, so a
+512-token prompt moves about 8.3 GB of partial sums from the NPU to the CPU, the
+same order as the weights themselves. Overlapping the sums with the NPU hides the
+wait and slows both by about as much (r576). The step table is not in a release,
+so a plain `charsiu` on this file runs int8.
 
 Where we stand: decode at 512 is 94-95% of their table, decode at 3800
 89-91%, the 512-token prompt about 0.6x (see [the prompt

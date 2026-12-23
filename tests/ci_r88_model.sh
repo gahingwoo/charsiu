@@ -43,3 +43,21 @@ done
 ppl "npu" 12 $N CHARSIU_MODE=npu
 [ "$H" = "$want" ] || { echo "not the reference's $want"; exit 1; }
 echo "model: every arm has the reference's logits"
+
+# THE TWO WAYS TO DECODE ON THE CPU, the same binary and token loop: the W4A8
+# codes by w4_dot_eo (what --mode both reaches at a share of 1), and a Q4_0 file
+# by cpukern (--mode cpu). A Neoverse host, not a board.
+Q=$D/q4.gguf
+curl -fsSL --retry 3 -o "$Q" https://huggingface.co/ggml-org/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_0.gguf || exit 0
+T="taskset -c 0-3"
+for r in 1 2 3; do
+	for a in codes gguf; do
+		if [ $a = codes ]; then set -- $W $N CHARSIU_MODE=both CHARSIU_NPU3588_CPU_FRAC=1 CHARSIU_NPU3588_CPU_FRAC_HEAD=1; F=$M
+		else set -- CHARSIU_NPU=0 CHARSIU_CPU_REPACK=2 CHARSIU_KV16=0; F=$Q; fi
+		for n in 40 296; do
+			s=$(date +%s%N); env "$@" CHARSIU_THREADS=4 $T ./build/charsiu_ppl_r88sim "$F" tests/corpus/long.txt -n $n > /dev/null 2>&1
+			t[$n]=$(($(date +%s%N) - s))
+		done
+		echo "rep $r $a: $(((t[296] - t[40]) / 256000)) us a token between 40 and 296, load and repack taken out"
+	done
+done

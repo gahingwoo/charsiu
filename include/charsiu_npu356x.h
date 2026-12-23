@@ -23,5 +23,22 @@ void npu356x_close(struct npu356x *r);
  */
 int npu356x_matmul(struct npu356x *r, const struct gguf_tensor *w,
 		   const float *X, unsigned m, float *Y);
+/* 0 for a tensor whose prompts are faster on the CPU whatever their length */
+int npu356x_takes(const struct npu356x *r, const struct gguf_tensor *w);
+/* 1 when a chunk of any number of rows is one call here: the int8 pipeline */
+int npu356x_wide(const struct npu356x *r);
+/*
+ * The same, for a call whose X is the previous npu356x_matmul's X, not
+ * written since (k and v after q, up after gate). Refused with
+ * CHARSIU_NPU356X_KVUP=0.
+ */
+int npu356x_matmul_same(struct npu356x *r, const struct gguf_tensor *w,
+			const float *X, unsigned m, float *Y);
+/*
+ * After either call returned 0: the rows of Y that hold an inf or a NaN, which
+ * the caller computes on the CPU. None without CHARSIU_NPU356X_PIPE=1. Valid
+ * until the next call.
+ */
+unsigned npu356x_bad_rows(const struct npu356x *r, const unsigned **rows);
 
 #endif

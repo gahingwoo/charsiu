@@ -154,6 +154,13 @@ struct charsiu_act {
 	float *d;            /* nb scales */
 	float *bs;           /* nb block sums of f, for the types with an offset */
 	int quantised;
+	/*
+	 * Set by the owner when no tensor of the model has an offset (q4_1):
+	 * bs is then not filled. 32 dependent adds a block, kept in the
+	 * scalar order for q4_1's bits, are the dearest part of the block on
+	 * an A55. 0, the default, fills it.
+	 */
+	int nosum;
 
 	/*
 	 * The SAME vector under ONE scale, which is the shape the NPU takes:
@@ -209,6 +216,12 @@ void charsiu_act_set(struct charsiu_act *a, const float *x, int n);
  */
 void charsiu_act_blocks(struct charsiu_act *a);
 void charsiu_act_q1(struct charsiu_act *a);
+/*
+ * charsiu_act_q1's scale for a->f[0..n) and, with a->osplit, the channels it
+ * takes out (a->no, oi, ov), without the codes: for a caller that packs its
+ * own. Reads f, n and osplit only.
+ */
+float charsiu_act_d1(struct charsiu_act *a);
 /* the outlier split's threshold, and how often it fired (process totals) */
 float charsiu_act_split_t(void);
 void charsiu_act_split_stats(unsigned long *acts, unsigned long *asked,
@@ -405,8 +418,7 @@ void npu_outlier_prepare(struct npu_tensor *t, unsigned no, const int *oi);
 int npu_outlier_recomputable(const struct npu_tensor *t);
 /*
  * Whether an activation multiplied in the NPU's int8 format splits its
- * outliers out (charsiu_act's osplit). CHARSIU_NPU_ASPLIT=0/1; unset, on
- * except on an RK3576, whose int8 device does not add the float half back.
+ * outliers out (charsiu_act's osplit). CHARSIU_NPU_ASPLIT=0/1; unset, on.
  */
 int npu_osplit_on(void);
 /*
@@ -478,6 +490,8 @@ extern unsigned charsiu_pool_prewarm_m;
 /* int4 takes the float activation; int8 needs q1 realised first */
 int  charsiu_npu_needs_q1(const struct charsiu_npu *g);
 int  charsiu_npu_needs_q1_id(const struct charsiu_npu *g, int id);
+/* whether its int8 device adds a split activation's float half (osplit) */
+int  charsiu_npu_splits(const struct charsiu_npu *g);
 int  charsiu_npu_matvec(struct charsiu_npu *g, int id,
 			const struct charsiu_act *a, float *y);
 /*
@@ -543,6 +557,9 @@ int  charsiu_npu_matmul_same_defer(struct charsiu_npu *g, int id,
 				   const float *X, unsigned m, float *Y);
 int  charsiu_npu_flush(struct charsiu_npu *g);
 
+/* the next _same call's input is not what any earlier call packed: for a
+ * leading tensor the caller computes without the device */
+void charsiu_npu_new_input(struct charsiu_npu *g);
 int  charsiu_npu_matmul_same(struct charsiu_npu *g, int id, const float *X,
 			     unsigned m, float *Y);
 /*
@@ -1479,6 +1496,8 @@ int llama_batch_probe(struct llama_state *s, const struct llama_model *m,
  * 163840 / min(widest K, KMAX). A clamp, not a default.
  */
 int llama_prefill_chunk_cap(const struct llama_model *m);
+/* the same for the backend this state opened: more than the cap on the RK356x */
+int llama_prefill_chunk_max(const struct llama_state *s, const struct llama_model *m);
 
 /*
  * The prompt chunk a caller gets when CHARSIU_PREFILL_CHUNK is unset, and
@@ -1555,14 +1574,26 @@ struct charsiu_r88_w4 {
 void charsiu_r88_w4_pick(int table, const char *md5, int src4,
 			 struct charsiu_r88_w4 *p);
 /*
- * The RK3576's CHARSIU_NPU_INT8_LAYERS default for the gguf with this md5
- * (llama.c, model_defaults), NULL when it has none or the caller set the
- * variable. Applied only when the step table validates for that gguf.
+ * The RK3576's CHARSIU_NPU_INT8_LAYERS default: a validated model's own mix
+ * (llama.c, model_defaults; NULL when it was validated all int4), k and v in
+ * every layer for another gguf (or a NULL md5) of an architecture that was
+ * measured (*ours 1: a rule, which the memory plan may drop), else NULL. NULL
+ * when the caller set the variable. arch is the gguf's general.architecture.
  */
-const char *charsiu_r76_int8_default(const char *md5);
+const char *charsiu_r76_int8_default(const char *md5, const char *arch,
+				     int *ours);
+/*
+ * 0 when the same table's entry for this gguf runs its int8 mix without the
+ * activation outlier split (CHARSIU_NPU_ASPLIT=0). 1 leaves it alone: another
+ * model, whose split is on, or a caller who set the variable, whose value
+ * stands.
+ */
+int charsiu_r76_asplit_default(const char *md5);
 /* 1 when the q4_0, q8_0 and q6_K matvecs take the SDOT kernels: the core has
  * dotprod (HWCAP) and CHARSIU_CPU_SDOT is not 0. Same bits either way. */
 int charsiu_cpu_sdot(void);
+/* 1 when every CPU is a Cortex-A53 or A55, which issue in order */
+int charsiu_cpu_inorder(void);
 
 /*
  * How many prompt tokens the caller is about to feed in, before the first

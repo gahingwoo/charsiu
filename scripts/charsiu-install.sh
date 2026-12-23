@@ -346,8 +346,8 @@ Continue?" || { echo "  stopped."; exit 1; }
 	_boot_fetch
 
 	# THE RK3566/RK3568 THE SAME WAY: its prompt backend is src/npu356x.c,
-	# on dev first. It also needs a kernel no distribution ships (see
-	# KERNEL_NOTE below), and the question says so rather than promise.
+	# on dev first. It also needs a kernel with the RK356x NPU series:
+	# Armbian edge has it from 7.3.9 (see KERNEL_NOTE below).
 	_q=
 	if [ "$_BOOT_SOC" = rk3588 ] && [ ! -f "$DIR/src/npu3588.c" ]; then
 		_q="This board is an RK3588. The $_BOOT_CH channel has no RK3588 NPU
@@ -361,9 +361,9 @@ Install from dev?"
 		_q="This board is an RK3566 or RK3568. The $_BOOT_CH channel has no NPU
 path for it yet, so charsiu from it would run on the CPU only.
 
-The dev channel has it (the prompt in fp16 on the NPU, decode on the
-CPU), though the NPU also needs a kernel with rocket fixes that no
-distribution ships yet; without one dev runs on the CPU too. dev also
+The dev channel has it (the prompt of a Q8_0 file on the NPU, decode on the
+CPU). The NPU also needs Armbian's edge kernel, 7.3.9 or newer;
+without it dev runs on the CPU too. dev also
 installs the hardware probes; 'charsiu update stable' switches back.
 
 Install from dev?"
@@ -804,10 +804,10 @@ beta.armbian.com), which has the NPU driver."
 	# dpkg-deb, NOT installed with dpkg: their maintainer scripts expect
 	# Armbian's /boot (armbianEnv.txt, boot.scr) and would rewrite it.
 	#
-	# THE DEFAULT IS THE BETA REPOSITORY because that is where the kernel
-	# with the series is. apt.armbian.com still had 7.2.8 on 2026-11-09,
-	# built before the merge. CHARSIU_ARMBIAN_APT moves it once a release
-	# carries the series; CHARSIU_ARMBIAN_VERSION pins one build.
+	# THE DEFAULT IS THE BETA REPOSITORY, where a new NPU board or fix
+	# arrives first: on 2026-12-23 it had 7.3.10 and apt.armbian.com 7.3.9,
+	# and both carry the series. CHARSIU_ARMBIAN_APT picks the other one;
+	# CHARSIU_ARMBIAN_VERSION pins one build.
 	#
 	# CHARSIU_KERNEL_TAG=<tag> installs one of OUR releases instead, which
 	# is how a kernel with patches under test reaches a board; nobody else
@@ -1506,9 +1506,8 @@ if [ "$SOC" = rk3588 ] && [ "$NPU_OK" = 1 ]; then
 		ui_ok "the NPU clock scales (DVFS), and charsiu raises it while it runs"
 	else
 		ui_warn "this kernel has no NPU DVFS, so the NPU stays at 200 MHz and charsiu runs slower than it can"
-		ui_info "the fix is a kernel with Igor Paunovic's rocket DVFS series (not merged yet;
-  proposed for Armbian in armbian/build#11800, not merged). No command fixes it
-  on this kernel."
+		ui_info "the fix is a kernel with Igor Paunovic's rocket DVFS series: Armbian edge
+  has it (7.3.9 or newer). No command fixes it on this kernel."
 	fi
 fi
 
@@ -1519,7 +1518,7 @@ if [ "$SOC" = rk356x ] && [ ! -f "$SRC/src/npu356x.c" ]; then
 	ui_warn "this source ($CHANNEL) has no RK3566/RK3568 NPU path, so charsiu will run on the CPU here"
 	ui_info "to fix it, after this install:  charsiu update dev"
 elif [ "$SOC" = rk356x ] && [ "$NPU_OK" = 1 ]; then
-	ui_ok "the $SOCNAME NPU runs the prompt in fp16; decode stays on the CPU, which is faster per token on this chip"
+	ui_ok "the $SOCNAME NPU runs the prompts of Q8_0 files; decode and other files stay on the CPU, which is faster there"
 	# NOT HELD BY charsiu ON THIS CHIP (src/npu356x.c leaves devfreq alone,
 	# so 61-charsiu-npu-devfreq.rules does not cover it); the measured
 	# prompt rates had min_freq pinned at 700 MHz by hand
@@ -1737,7 +1736,7 @@ corpus_fixed.sh board_record.sh vendor_quality.sh board_bimodal.sh \
 board_prefill_stages.sh board_cpu_clock.sh board_ttft_curve.sh \
 board_attn_npu.sh board_chunk_band.sh board_width_atom.sh \
 board_core_cost.sh board_fp16_pack.sh board_fp16_tri.sh board_fp16_read.sh board_cpu_share_3576.sh board_squeeze_3576.sh board_startup_3576.sh board_fix76group.sh
-board_w8a16.sh board_causal_n.sh board_kv_ladder.sh board_attn_pipe.sh board_spin.sh \
+board_w8a16.sh board_r356x.sh board_r356x_joint.sh board_causal_n.sh board_kv_ladder.sh board_attn_pipe.sh board_spin.sh \
 board_attn_min.sh board_drift.sh board_clk.sh board_iommu.sh \
 board_min_mac.sh board_deal.sh board_regress.sh board_remount.sh \
 version_all.sh arch_list.sh arch_sanity.sh neon_control.sh"

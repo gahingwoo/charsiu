@@ -3690,6 +3690,13 @@ static float w4_cpu_channel(const struct r88_ent *e, unsigned o, const int8_t *q
  * at most 128 * 127 are 2^24, far inside int32. The idea of leaving the
  * codes in the high nibble is llama.cpp's q4_0 kernels'; the code is ours.
  */
+#ifdef CPUKERN_MCA              /* tests/ci_r88_cpu.sh: llvm-mca's region, as cpukern.c's */
+#define EO_BEGIN() __asm__ volatile("// LLVM-MCA-BEGIN w4_eo" ::: "memory")
+#define EO_END()   __asm__ volatile("// LLVM-MCA-END" ::: "memory")
+#else
+#define EO_BEGIN() (void)0
+#define EO_END()   (void)0
+#endif
 #if defined(__aarch64__)
 static int32_t w4_dot_eo(const int8_t *row, const int8_t *x, const int8_t *xe,
 			 const int8_t *xo, unsigned lo, unsigned len)
@@ -3702,12 +3709,14 @@ static int32_t w4_dot_eo(const int8_t *row, const int8_t *x, const int8_t *xe,
 	int32_t s;
 
 	for (; j + 32 <= nb; j += 32) {
+		EO_BEGIN();
 		uint8x16_t w0 = vld1q_u8(b + j), w1 = vld1q_u8(b + j + 16);
 
 		SDOT(a0, vreinterpretq_s8_u8(vshlq_n_u8(w0, 4)), vld1q_s8(e + j));
 		SDOT(a1, vreinterpretq_s8_u8(vandq_u8(w0, top)), vld1q_s8(o + j));
 		SDOT(a2, vreinterpretq_s8_u8(vshlq_n_u8(w1, 4)), vld1q_s8(e + j + 16));
 		SDOT(a3, vreinterpretq_s8_u8(vandq_u8(w1, top)), vld1q_s8(o + j + 16));
+		EO_END();
 	}
 	for (; j + 16 <= nb; j += 16) {
 		uint8x16_t w0 = vld1q_u8(b + j);

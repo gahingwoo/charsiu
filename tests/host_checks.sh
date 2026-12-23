@@ -28,8 +28,13 @@ MK="$ROOT/Makefile"
 fail=0
 
 # name:reason. These need something a bare checkout does not have.
-EXCEPT="arch_sanity.sh:needs a directory of models and built binaries
+EXCEPT="emit_same.sh:needs the git history of another commit; ci_r356x.sh runs it
+ci_r356x.sh:a CI runner script, its suites run by make test
+ci_r356x_break.sh:downloads models, for a CI runner
+ci_r356x_ppl.sh:downloads models, for a CI runner
+arch_sanity.sh:needs a directory of models and built binaries
 chat_quality.sh:takes a model file and about 45 minutes
+eval_suite.sh:takes a model file and a directory of reference runs
 fake_charsiu_run.sh:a stand-in binary that board_arms.sh runs, not a test
 get_stall.sh:run by .github/workflows/scripts.yml, which installs every wget it needs
 host_awq.sh:takes a model file as argv[1]
@@ -43,7 +48,7 @@ spec_identity.sh:takes a binary and a board directory
 spec_sample.sh:takes a model file (tests/spec_sample.c is the model-free half)
 ci_r88.sh:for a CI host, runs the next two and builds the kit
 ci_r88_cpu.sh:for a CI host, rebuilds with mistakes in a copy
-ci_r88_model.sh:downloads a model on a CI host
+ci_r88_model.sh:downloads two models on a CI host
 vattn_sweep.sh:a timing sweep, not a pass or fail
 vendor_quality.sh:needs the vendor .rkllm and an f16 gguf
 whisper_transcribe.sh:takes a tool, a model and a .wav"

@@ -1446,7 +1446,7 @@ void charsiu_act_blocks(struct charsiu_act *a)
 			d = amax / 127.0f;
 			id = d != 0.0f ? 1.0f / d : 0.0f;
 			if (act_codes(x + base, 32, id, a->q + base)) {
-				for (int j = 0; j < 32; j++)
+				for (int j = 0; j < 32 && !a->nosum; j++)
 					sum += x[base + j];
 				a->d[i] = d;
 				a->bs[i] = sum;
@@ -1696,14 +1696,11 @@ static float act_split(struct charsiu_act *a, const float *x, int n, float amax)
 	return j ? mag[j] : amax;
 }
 
-void charsiu_act_q1(struct charsiu_act *a)
+float charsiu_act_d1(struct charsiu_act *a)
 {
 	const float *x = a->f;
-	int n = a->n, done = 0;
-
-	if (a->q1_valid || !a->npu_ok)
-		return;
-	float amax = 0.0f, d, id;
+	int n = a->n;
+	float amax = 0.0f;
 
 #if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
 	amax = act_amax(x, n);
@@ -1720,7 +1717,18 @@ void charsiu_act_q1(struct charsiu_act *a)
 		__atomic_add_fetch(&as_acts, 1, __ATOMIC_RELAXED);
 		amax = act_split(a, x, n, amax);
 	}
-	d = amax / 127.0f;
+	return amax / 127.0f;
+}
+
+void charsiu_act_q1(struct charsiu_act *a)
+{
+	const float *x = a->f;
+	int n = a->n, done = 0;
+	float d, id;
+
+	if (a->q1_valid || !a->npu_ok)
+		return;
+	d = charsiu_act_d1(a);
 	id = d != 0.0f ? 1.0f / d : 0.0f;
 	a->d1 = d;
 #if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
@@ -2145,16 +2153,13 @@ int charsiu_cpu_sdot(void)
  * overrides. A big.LITTLE board runs on its out-of-order cores and keeps
  * the four rows.
  */
-static int sdot_rows4(void)
+int charsiu_cpu_inorder(void)
 {
 	static int v = -1;
 	char line[256];
 	FILE *f;
 	int seen = 0, inorder = 0;
 
-	if (v >= 0)
-		return v;
-	v = charsiu_env_flag("CHARSIU_CPU_SDOT_ROWS4", -1);
 	if (v >= 0)
 		return v;
 	f = fopen("/proc/cpuinfo", "r");
@@ -2169,7 +2174,19 @@ static int sdot_rows4(void)
 	}
 	if (f)
 		fclose(f);
-	v = !(seen && inorder == seen);
+	v = seen && inorder == seen;
+	return v;
+}
+
+static int sdot_rows4(void)
+{
+	static int v = -1;
+
+	if (v < 0) {
+		v = charsiu_env_flag("CHARSIU_CPU_SDOT_ROWS4", -1);
+		if (v < 0)
+			v = !charsiu_cpu_inorder();
+	}
 	return v;
 }
 
@@ -2343,6 +2360,11 @@ SDOT_FN static float sdot_row_q6_K(const struct block_q6_K *b,
 SDOT_ROWS(q8_0, 34, sdot_q8_0, sdot_row_q8_0)
 
 #else
+int charsiu_cpu_inorder(void)
+{
+	return 0;
+}
+
 int charsiu_cpu_sdot(void)
 {
 	return 0;

@@ -19,13 +19,16 @@
  *         adding up the NPU's partial sums are the CPU's, and a thread waits
  *         on every job.
  *   both  CPU and NPU share the matrices, for speed.
- *   cpu   no NPU: the gguf's own weights on the CPU.
+ *   cpu   no NPU: the gguf's own weights, by the repacked kernels (cpukern.c).
+ *         Not the NPU's codes on the CPU: those are what `both` shares by rows,
+ *         and a matrix made of the two would be neither's text.
  *
  * What a chip cannot do falls back, and the report prints it:
  *   RK3576   both runs as npu: a CPU share of decode lost at every size
  *            tried (r507, 0.03 to 0.10).
  *   RK356x   npu and both are one thing, the prompt on the NPU and decode on
  *            the CPU, because its backend has no decode path. It is called both.
+ *            Only a Q8_0 file's prompt goes there; any other file runs as cpu.
  */
 #define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
@@ -151,6 +154,8 @@ int charsiu_mode_line(char *buf, size_t n, enum charsiu_mode want, enum charsiu_
 	if (ran == CHARSIU_MODE_CPU)
 		why = npu && !charsiu_env_flag("CHARSIU_NPU", 0)
 			? "no NPU here, or CHARSIU_NPU=0 is set"
+			: soc == CHARSIU_SOC_RK356X
+			? "this NPU takes the prompts of Q8_0 files, and this is another"
 			: "the NPU did not open, or the model does not fit beside it";
 	else if (soc == CHARSIU_SOC_RK356X)
 		why = "this NPU runs the prompt only, decode is the CPU's";
