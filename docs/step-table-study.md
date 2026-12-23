@@ -25,3 +25,17 @@ On 300 tokens a text the faulty recipe had the lower perplexity in five of six c
 - **A new recipe** is worth offering only if it beats `m` by the same rule, and is chosen on calibration text (KL on cal text), not on
   the 24 documents. A default needs tests/chat_quality.sh as well.
 - If the board's time runs out, the large models lose calibration texts v2 to v4 first; no model is dropped after its result is seen.
+
+## Second part, also fixed before its results
+
+Seen when this was written: SmolLM2-135M on v1 only (41.08 `m`, 41.61 `dbl`), and that the statistics themselves are of the true
+activation in both recipes: the double count changes the model's state, not the weight a channel gets.
+
+Candidates on purpose, all from the `m` statistics of v1 to v4, so no further pass over text:
+
+- `avg4`: the four texts' moments averaged, by tokens. What more calibration text buys.
+- `nf4`: the same without position 0, whose massive activations are half of some ffn_down moments.
+- `nm4`: the same with every token's input scaled to one norm, so no single token decides.
+
+The best on KL over twelve other passages of cal-b, cal-c, cal-d (not the ones calibrated on), as the mean over models of
+log KL against `m` on v1, is then compared with `m` on the 24 documents under the rule above, on every model it was made for.
