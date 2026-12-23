@@ -72,6 +72,58 @@ Two larger files on the 3M's A72, the same text as dev: Llama-3.2-1B Q4_0, a
 Phi-3.5-mini Q4_0 on the 4 GB board, one pair, a 136-token prompt 62.6 -> 26.0
 s with 1.89 GB repacked in 4.5 s and never less than 1.5 GB available.
 
+## The prompt in `charsiu serve` (2026-12-23)
+
+serve read a prompt a token at a time. It reads it in charsiu_run's chunks now
+(src/prompt.c), from wherever the kept cache ends. Seconds from sending the
+request to the first text, medians of three interleaved server starts at 2048
+context, 610ac54 against f6e300a, with what scripts/charsiu-serve sets and
+CHARSIU_WCACHE=0. The last columns are charsiu_run on the same bytes (its
+prompt time alone, first and third pass in one process).
+
+| new tokens | Qwen3-0.6B Q8_0 | charsiu_run | Llama-3.2-1B Q8_0 | charsiu_run |
+|---|---:|---:|---:|---:|
+| 14, 15: the first request | 4.95 -> 0.09 | 0.11, 0.08 | 8.06 -> 0.11 | 0.11, 0.10 |
+| 12 | 0.40 -> 0.08 | | 0.55 -> 0.10 | |
+| 124 | 4.40 -> 0.45 | 0.48, 0.42 | 5.83 -> 0.61 | 0.61, 0.58 |
+| 493, 492 | 20.2 -> 2.61 | 2.61, 2.25 | 24.0 -> 2.87 | 2.84, 2.81 |
+| 25, a follow-up at 576 | 1.26 -> 0.27 | | 1.30 -> 0.27 | |
+| 119, after the long one | 4.24 -> 0.43 | | 5.59 -> 0.54 | |
+
+The first request also staged every tensor again: the warm-up freed the state
+it had staged. Costs: a start 0.6 to 1.9 s longer, 3 to 13 MB at the peak, and a
+client that hangs up is noticed after a chunk, not after 32 tokens.
+
+THE TEXT IS NOT ALWAYS THE OLD ONE. A batch and the token loop round
+differently on the NPU. In every new conversation above serve answered
+charsiu_run's bytes, old serve those of charsiu_run with
+CHARSIU_NO_BATCH_PREFILL=1, and the two pairs often differ from each other. A
+follow-up can differ from both, its history having been decoded, not read.
+The perplexity of the two paths, from an earlier build and one text each:
+Qwen3-0.6B Q8_0 53.7144 by token and 53.7156 by batch, gemma-3-1b Q4_0 70.1810
+and 70.1770. It was not taken again for this change.
+
+Two things one long prompt leaves behind in a server: its
+attention mirror and its wide buffers. New tokens at the
+position they end at, Qwen3-0.6B then Llama-3.2-1B, seconds:
+
+| | fp16 mirror | CPU attention |
+|---|---:|---:|
+| 25 at 1339 | 1.03, 0.55 | 0.52, 0.46 |
+| 68 at 1387 (64 at 1385) | 0.64, 0.79 | 1.18, 1.05 |
+| 154 at 1536 (153 at 1526) | 1.38, 1.49 | 2.84, 2.28 |
+
+serve asks for each prompt which to use, by rows times positions
+(attn_npu_get). charsiu_run's later turns keep the mirror as before. And up to
+32 rows get buffers of their own (CHARSIU_NPU_SMALL_M=32): 12 rows 0.10 -> 0.075
+and 0.14 -> 0.09 s. 64 made Llama's 1300-token prompt slower, 8.4 -> 9.8 s.
+
+On the CPU ([npu] enable = no), one start each: 124 tokens 11.5 -> 3.1 s, 493
+46.5 -> 11.0, the follow-up 2.5 -> 0.73.
+
+Not measured on a board: gemma3 (the host test covers its window), the RK3588
+and the RK356x.
+
 ## Which projections stay at eight bits
 
 Default for the architectures llama and gemma3 (src/llama.c, R76_INT8_KV):
