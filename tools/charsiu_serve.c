@@ -304,6 +304,7 @@ static struct {
 	char buf[16384];
 	size_t n;
 	int err;                /* a send failed: the client is gone */
+	double waited;          /* seconds in send(), over the whole reply */
 } CONN;
 
 static int out_is_std(FILE *f) { return f == stdout || f == stderr; }
@@ -319,8 +320,11 @@ static int out_flush(FILE *f)
 
 	if (out_is_std(f)) return (fflush)(f);
 	while (done < CONN.n && !CONN.err) {
+		double t = now_s();
 		long long w = (long long)send(fileno(f), CONN.buf + done, CONN.n - done, flags);
-		if (w <= 0) CONN.err = 1;
+
+		CONN.waited += now_s() - t;
+		if (w <= 0 || CONN.waited > 60) CONN.err = 1;
 		else done += (size_t)w;
 	}
 	CONN.n = 0;
@@ -1171,9 +1175,9 @@ static void serve_one(int fd)
 	 * A CLIENT THAT CONNECTS AND SAYS NOTHING used to hold the server
 	 * forever: requests are served one at a time, so everyone behind it
 	 * waited too. Thirty seconds to send the head of a request, thirty and
-	 * one for every 64 KB to send its body, and thirty to take each piece
-	 * of a reply. The first two are for the whole of it: a timeout on each
-	 * read alone let a byte every twenty seconds hold the server for good.
+	 * one for every 64 KB to send its body, and sixty of waiting for it to
+	 * take the reply. All for the whole of it: a timeout on each read alone
+	 * let a byte every twenty seconds hold the server for good.
 	 */
 	double until = now_s() + 30;
 	struct timeval tv = { .tv_sec = 30 };
@@ -1186,6 +1190,7 @@ static void serve_one(int fd)
 	if (!f) { close(fd); return; }
 	CONN.n = 0;
 	CONN.err = 0;
+	CONN.waited = 0;
 	setvbuf(f, NULL, _IONBF, 0);
 
 	/*

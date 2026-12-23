@@ -178,6 +178,62 @@ def slow_clients(e):
               st == 200 and s < 45, "%s after %.0f s" % (st, s))
 
 
+def shim(e, name, body):
+    """a library whose accept() is `body`, for LD_PRELOAD"""
+    src, so = (os.path.join(e.tmp, name + x) for x in (".c", ".so"))
+    with open(src, "w") as f:
+        f.write("""#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <sys/socket.h>
+int accept(int s, struct sockaddr *a, socklen_t *l)
+{
+	int (*real)(int, struct sockaddr *, socklen_t *) = dlsym(RTLD_NEXT, "accept");
+%s
+}
+""" % body)
+    subprocess.check_call([os.environ.get("CC", "cc"), "-shared", "-fPIC", "-o",
+                           so, src, "-ldl"])
+    return so
+
+
+@test
+def slow_reader(e):
+    """a long streamed reply taken a little at a time. Loopback would hold all
+    of it in the kernel, so accept() gives the server a small send buffer."""
+    s = e.server(None, "-c", "8192", LD_PRELOAD=shim(e, "sndbuf", """
+	int fd = real(s, a, l), n = 4096;
+	setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &n, sizeof(n));
+	return fd;"""))
+    c = socket.socket()
+    c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2048)
+    c.connect(("127.0.0.1", s.port))
+    body = json.dumps({"messages": [user("abc")], "max_tokens": 4096,
+                       "stream": True}).encode()
+    c.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: %d\r\n"
+              b"\r\n" % len(body) + body)
+    t0 = time.time()
+    done = threading.Event()
+
+    def sip():
+        while not done.wait(1):
+            try:
+                c.recv(1024)
+            except OSError:
+                return
+    threading.Thread(target=sip, daemon=True).start()
+    try:
+        st = raw(s, b"GET /health HTTP/1.1\r\n\r\n", 110)[0]
+    except OSError as x:
+        st = repr(x)
+    took = time.time() - t0
+    done.set()
+    c.close()
+    log = open(s.log).read()
+    check("a client that sips its reply is given up on", st == 200 and
+          "client hung up" in log, "%s after %.0f s\n%s" % (st, took, log[-300:]))
+
+
 def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
