@@ -39,3 +39,7 @@ Candidates on purpose, all from the `m` statistics of v1 to v4, so no further pa
 
 The best on KL over twelve other passages of cal-b, cal-c, cal-d (not the ones calibrated on), as the mean over models of
 log KL against `m` on v1, is then compared with `m` on the 24 documents under the rule above, on every model it was made for.
+
+Changed at 04:25 for time, with the v1 results of six models seen (recipes) and the choosing passages of one (SmolLM2-135M: `avg4` 0.299,
+`m` 0.326, `nm4` 0.325, `nf4` 0.379): the three smallest models get v3 and v4 and all three candidates; the larger ones get `avg4`
+instead of recipe tables on v2 to v4, if `avg4` is also the choice of the other two small ones.
