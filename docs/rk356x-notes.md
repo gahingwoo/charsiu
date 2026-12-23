@@ -289,8 +289,11 @@ prompt such a file is not repacked early. With that it took 11.0 s once and 27.6
 once, because the copy pushed the file's pages out while decode still read them.
 
 Q8_0 files run on the board: Qwen3-0.6B and gemma-3-1b. On the simulator also
-Llama-3.2-1B (long and long2: CPU 20.09 and 30.94, int8 20.03 and 30.87) and
-SmolLM2-360M (22.30 and 29.46, 22.21 and 29.63).
+Llama-3.2-1B (long and long2: CPU 20.09 and 30.94, int8 20.03 and 30.95) and
+SmolLM2-360M (22.30 and 29.46, 22.16 and 29.38). Those score every row through
+the NPU. A prompt of 257 tokens there and the next 255 decoded on the CPU, as a
+run is: Qwen3-0.6B 36.93 and 42.53 on the CPU, 36.96 and 42.63 in int8; Llama
+26.24 and 28.66, 26.38 and 28.61; SmolLM2-360M 27.19 and 23.84, 27.33 and 23.66.
 
 Chat (tests/chat_quality.sh, Qwen3-0.6B Q8_0, int8 from 24 rows): 14 of 15 greedy
 replies and 15 of 15 sampled, as in fp16, and the same one missed (7 x 8).
