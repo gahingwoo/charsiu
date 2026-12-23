@@ -297,6 +297,10 @@ ACLIP_FILES="
 	SmolVLM-500M-Instruct-Q8_0.gguf
 	Llama-3.2-3B-Instruct-Q4_0.gguf
 	SmolLM3-3B-Q4_0.gguf
+	Phi-3.5-mini-instruct-Q4_0.gguf
+	Qwen3-4B-Instruct-2507-Q4_0.gguf
+	gemma-3-4b-it-Q4_0.gguf
+	gemma-4-E2B-it-Q4_0.gguf
 "
 ACLIP_FILES=$(echo $ACLIP_FILES)
 
