@@ -20,7 +20,7 @@
 # ON THE DESK THE TWO ARMS MUST AGREE TO THE BIT: the CPU computes each row of
 # a batched matmul alone, so a chunk's width changes no row's arithmetic. On
 # the board it may not -- a different width is a different set of matmul
-# shapes and the note over CHARSIU_PREFILL_CHUNK in charsiu_run.c has a text
+# shapes and the note over CHARSIU_PREFILL_CHUNK in src/prompt.c has a text
 # that moved with the chunk -- so there a DIFF is something to read, not a
 # verdict: look at whether the two logit vectors' argmaxes are a near tie.
 #

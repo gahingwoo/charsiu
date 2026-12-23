@@ -2,10 +2,10 @@
 /*
  * Copyright (c) 2026 Jiaxing Hu <gahing@gahingwoo.com>
  *
- * A STEP TABLE FOR EVERY MODEL, NOT ONLY THE SIX WE PUBLISH.
+ * A STEP TABLE FOR EVERY MODEL, NOT ONLY THE ONES WE PUBLISH.
  *
  * The int4 path's accuracy rests on the ACLIP step table (npuquant.c,
- * ACLIP_TABLE_MAGIC). Release aclip-1 carries one for six zoo files; any
+ * ACLIP_TABLE_MAGIC). Release aclip-1 carries one for most zoo files; any
  * other gguf ran on plain round-to-nearest steps, and Qwen3-0.6B Q4_0 on
  * those loops in a chat. So when an int4 run finds no table beside the
  * model, it makes one, once, and keeps it:

@@ -473,6 +473,18 @@ static void wcache_commit(void)
 	wc.writing = 0;
 }
 
+/*
+ * A PROCESS THAT DOES NOT EXIT KEEPS ITS CACHE TOO. A server ends on a signal,
+ * which runs no atexit handler: what it wrote stayed a .tmp file, and the next
+ * start wrote another. Only a cache being written is finished here; one being
+ * read stays open, npudev's packed cache is read beside it.
+ */
+void npu_wcache_done(void)
+{
+	if (wc.writing)
+		wcache_commit();
+}
+
 static void wcache_atexit(void)
 {
 	wcache_commit();
@@ -3191,6 +3203,9 @@ void npu_matvec(const struct npu_tensor *t, const struct charsiu_act *a,
 	const int8_t *aq = a->q1;
 	int8_t *free_after = NULL;
 	float ad = a->d1;
+	/* the 16 bit activation, for every tensor or the four bit ones: below */
+	const int a16 = charsiu_env_flag("CHARSIU_NPU_A16", 0) ||
+			(pk && charsiu_env_flag("CHARSIU_NPU_A16_W4", 0));
 
 	if (getenv("CHARSIU_CALIB") && row0 == 0)
 		npu_calib_note((struct npu_tensor *)t, a);
@@ -3254,8 +3269,7 @@ void npu_matvec(const struct npu_tensor *t, const struct charsiu_act *a,
 		 * device reads a 16 bit activation and the second, eight bit
 		 * device runs exact8 on charsiu_act_q1's codes.
 		 */
-		if (charsiu_env_flag("CHARSIU_NPU_A16", 0) ||
-		    (pk && charsiu_env_flag("CHARSIU_NPU_A16_W4", 0))) {
+		if (a16) {
 			for (uint64_t g = 0; g < ngrp; g++) {
 				uint64_t lo = g * grp;
 				uint64_t len = lo + grp < t->k ? grp : t->k - lo;
@@ -3302,8 +3316,9 @@ void npu_matvec(const struct npu_tensor *t, const struct charsiu_act *a,
 		}
 		y[n] = (float)(acc * ad);
 	}
-	/* the split's float half, only where q1 itself was the operand */
-	if (aq == a->q1)
+	/* the split's float half, only where q1 itself was the operand. a->f
+	 * still holds the split channels, so with A16 they are in already */
+	if (aq == a->q1 && !a16)
 		npu_outlier_add(t, (unsigned)a->no, a->oi, a->ov, y, row0, nrows);
 	/* ONCE, AFTER THE LOOP. It used to be freed at the bottom of every
 	 * iteration, which was consistent with allocating at the top of every

@@ -390,6 +390,14 @@ unsigned charsiu_mem_ctx_fit(const struct charsiu_mem_in *in, uint64_t extra,
 			     uint64_t extra_per);
 unsigned charsiu_mem_ctx_npu(const struct charsiu_mem_in *in, unsigned floor,
 			     struct charsiu_mem_in *out);
+/* the smallest context the budget lowers an unchosen one to */
+#define CHARSIU_MEM_CTX_FLOOR 1024u
+/* the context that is long enough to keep eight-bit k and v for */
+#define CHARSIU_MEM_KV8_CTX 2048u
+int charsiu_mem_kv8(const struct charsiu_mem_in *kv8, const struct charsiu_mem_in *w4,
+		    int ctx_auto, struct charsiu_mem_in *out);
+void charsiu_mem_plain_kv8(int kept, unsigned ctx, unsigned was, int chat,
+			   char *out, size_t max);
 unsigned charsiu_mem_plain(const struct charsiu_mem_plan *p, unsigned n_layer,
 			   int mirror_off, unsigned ctx_fit, int chat,
 			   char *l1, char *l2, size_t max);
@@ -402,6 +410,7 @@ unsigned npu_wcache_hits(void);
 int npu_wcache_state(void);
 const void *npu_wcache_ident(size_t *len);
 void npu_wcache_advise_random(void);
+void npu_wcache_done(void);
 /*
  * y[r] += W[r][oi[j]] * ov[j] over the j < no outliers charsiu_act_q1 took out
  * of an activation, for rows row0 .. row0 + nrows of t, with W as t holds it
@@ -1292,6 +1301,11 @@ long long charsiu_cache_prune(const char *keep, unsigned long long cap);
 int charsiu_cache_room(const char *keep, unsigned long long need,
 		       unsigned long long floor);
 void charsiu_cache_touch(const char *keep);
+/* the language model's weight cache, before and after its load (npupool.c) */
+const char *charsiu_model_cache(const char *model, const char *cache);
+void charsiu_model_cache_prune(const char *cache);
+/* every tensor is staged: a cache being written is whole, keep it now */
+void charsiu_model_cache_done(void);
 
 extern double charsiu_pool_stage_ms;
 extern double charsiu_pool_quant_ms, charsiu_pool_add_ms, charsiu_pool_prewarm_ms;
@@ -1347,6 +1361,14 @@ struct llama_state {
 	 * llama_prefill_hint.
 	 */
 	int prompt_total;
+	/*
+	 * THE FP16 MIRROR OUTLIVES THE PROMPT THAT BUILT IT. 0: every later
+	 * prompt uses it, whatever its length, as charsiu_run's next turn
+	 * does. 1: `auto` decides again for each (charsiu_serve, whose state
+	 * serves one conversation after another). See attn_npu_get.
+	 */
+	int mirror_again;
+	int prompt_pos;		/* where the prompt of prompt_total starts */
 	/*
 	 * SET WHILE A VERIFY PASS RUNS, AND IT KEEPS ATTENTION ON THE CPU. A
 	 * speculative pass must compute the token loop's bits, or which rows
@@ -1464,6 +1486,9 @@ int  llama_load(struct llama_model *m, const char *path);
 void llama_free(struct llama_model *m);
 
 struct llama_state *llama_state_new(const struct llama_model *m, int n_ctx);
+/* is this environ entry ("NAME=value") a default the RK3576's memory plan may
+ * change, set by this process and not by its caller? */
+int llama_env_ours(const char *entry);
 void llama_state_free(struct llama_state *s);
 
 /*
@@ -1619,6 +1644,37 @@ int llama_prefill_batch(struct llama_state *s, const struct llama_model *m,
 int llama_prefill_batch_keep(struct llama_state *s,
 			     const struct llama_model *m, const int32_t *toks,
 			     int n, int pos0, int keep);
+
+/*
+ * A WHOLE PROMPT, FROM WHEREVER THE CACHE ENDS (src/prompt.c): the chunk
+ * widths charsiu_run and charsiu_serve share. llama_prompt_plan picks the
+ * widest chunk for n_ids tokens; llama_prompt_read runs them at st->pos in
+ * chunks no wider than that, what no chunk takes a token at a time, and
+ * returns the last token's logits. The caller has checked that n_ids fit in
+ * the context.
+ *
+ * `stop`, when not NULL, is asked before every chunk and every 32 tokens of
+ * the token loop; when it says yes the read returns NULL with pr->stopped set
+ * and the cache holding what was read, st->pos tokens of it.
+ *
+ * CHARSIU_NO_BATCH_PREFILL (any value) is the token loop, the reference.
+ */
+struct llama_prompt {
+	int chunk, even;	/* the plan */
+	int done;		/* tokens the batched chunks took */
+	int npad;		/* pad rows they carried */
+	int stopped;
+	int w[6], n[6];		/* the widths that ran, and how often */
+	int used;
+	int over;		/* more distinct widths than the table holds */
+};
+void llama_prompt_plan(const struct llama_state *st, const struct llama_model *m,
+		       int n_ids, struct llama_prompt *pr);
+const float *llama_prompt_read(struct llama_state *st,
+			       const struct llama_model *m,
+			       const int32_t *ids, int n_ids,
+			       int (*stop)(void *), void *arg,
+			       struct llama_prompt *pr);
 
 /*
  * Move the end of the cache back to `pos` (never forward): s->pos, and every

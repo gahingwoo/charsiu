@@ -202,8 +202,8 @@ tests/r88_w4_pick.c):
   or K slice other than 1024 keeps w8a8. One stderr line says which weights
   run and why.
 
-The weight cache with W4 on 1.7B is not validated on the board (the runs
-used `CHARSIU_NO_WCACHE=1`; 0.6B's mix turns the cache off anyway).
+The weight cache with W4 is not validated on the board (the runs used
+`CHARSIU_NO_WCACHE=1`), and it is off by default on this chip.
 
 ## Self-made step tables
 

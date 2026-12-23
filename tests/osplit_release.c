@@ -202,6 +202,67 @@ out:
 	free(y1);
 }
 
+/*
+ * A 16 BIT ACTIVATION HAS NO FLOAT HALF. npu_matvec's A16 arm multiplies the
+ * whole a->f, split channels included, so adding the half on top counts them
+ * twice. v0.3.0 to v0.4.1 did, and charsiu_calibrate took its statistics from
+ * that model. So: the same bits with the split on and off.
+ */
+static void a16(const char *knob, int w4)
+{
+	enum { N = 48, K = 4096 };   /* T = 32 needs K > 32 * 32 */
+	struct gguf_tensor w;
+	struct npu_tensor t;
+	struct charsiu_act a, b;
+	static float f[N * K], x[K], y0[N], y1[N];
+	int bad;
+
+	for (int i = 0; i < N * K; i++)
+		f[i] = frand() * 0.02f;
+	for (int i = 0; i < K; i++)
+		x[i] = frand();
+	x[5] = 900.0f;
+	x[130] = -700.0f;
+	memset(&w, 0, sizeof(w));
+	snprintf(w.name, sizeof(w.name), "osplit.a16");
+	w.n_dims = 2;
+	w.ne[0] = K;
+	w.ne[1] = N;
+	w.type = GGML_F32;
+	w.data = f;
+	w.nbytes = sizeof(f);
+	memset(&t, 0, sizeof(t));
+	if (w4)
+		setenv("CHARSIU_NPU_W4V", "1", 1);
+	memset(&a, 0, sizeof(a));
+	memset(&b, 0, sizeof(b));
+	if (npu_tensor_build(&t, &w) || !!t.packed != w4 ||
+	    charsiu_act_alloc(&a, K) || charsiu_act_alloc(&b, K)) {
+		printf("  %s: set up failed  FAIL\n", knob);
+		fails++;
+		return;
+	}
+	setenv(knob, "1", 1);
+	a.osplit = 1;
+	b.osplit = 0;
+	charsiu_act_set(&a, x, K);
+	charsiu_act_set(&b, x, K);
+	charsiu_act_q1(&a);
+	charsiu_act_q1(&b);
+	npu_matvec(&t, &a, y1, 0, N);
+	npu_matvec(&t, &b, y0, 0, N);
+	bad = memcmp(y0, y1, sizeof(y0)) != 0;
+	printf("  %-20s int%d, %d channels split: %s  %s\n", knob, w4 ? 4 : 8,
+	       (int)a.no, bad ? "counted twice" : "same bits",
+	       bad || a.no < 1 ? "FAIL" : "ok");
+	fails += bad || a.no < 1;
+	unsetenv(knob);
+	unsetenv("CHARSIU_NPU_W4V");
+	charsiu_act_free(&a);
+	charsiu_act_free(&b);
+	npu_tensor_free(&t);
+}
+
 int main(void)
 {
 	struct gguf_tensor w;
@@ -209,6 +270,7 @@ int main(void)
 	float *f;
 
 	setenv("CHARSIU_NPU_ASPLIT", "1", 1);
+	setenv("CHARSIU_NPU_QUANT", "1", 1);   /* or no eight bit activation at all */
 	unsetenv("CHARSIU_NPU_W4V");
 	printf("osplit_release: outlier codes from the gguf after release\n");
 	one(GGML_F32, 96, 256);
@@ -242,6 +304,9 @@ int main(void)
 	unsetenv("CHARSIU_NPU_W4V");
 	npu_tensor_free(&t);
 	free(f);
+	a16("CHARSIU_NPU_A16", 1);
+	a16("CHARSIU_NPU_A16", 0);
+	a16("CHARSIU_NPU_A16_W4", 1);
 	printf("osplit_release: %s\n", fails ? "FAIL" : "ok");
 	return fails ? 1 : 0;
 }

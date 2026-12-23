@@ -812,6 +812,93 @@ void charsiu_cache_touch(const char *keep)
 	utimensat(AT_FDCWD, pk, NULL, 0);
 }
 
+/*
+ * THE CACHE OF A LANGUAGE MODEL'S WEIGHTS, named to the quantiser before the
+ * model loads. charsiu_run and charsiu_serve both call this; while it lived in
+ * charsiu_run, `charsiu serve` set CHARSIU_WCACHE=1 and nothing read it.
+ *
+ * `cache`: a file name, "" for MODEL.wcache beside the model, or NULL for what
+ * CHARSIU_WCACHE says. Returns the name when it is in the cache directory, for
+ * charsiu_model_cache_prune after the load, NULL otherwise.
+ */
+const char *charsiu_model_cache(const char *model, const char *cache)
+{
+	static char buf[1024];
+	const char *dirfile = NULL;
+	struct stat sb;
+	char stamp[64];
+
+	/*
+	 * CHARSIU_WCACHE=1: the same cache with no flag, under XDG_CACHE_HOME
+	 * (charsiu_cache_path) rather than beside the model, so a runner can
+	 * turn it on from the environment. Opt in for the same reason as
+	 * --cache: it writes 0.36 GB (Qwen3-0.6B) to 0.9 GB (1.7B) unasked.
+	 */
+	if (!cache && model && charsiu_env_flag("CHARSIU_WCACHE", 0)) {
+		const char *cp = charsiu_cache_path(model, buf, sizeof(buf));
+
+		if (cp && !stat(cp, &sb)) {
+			charsiu_cache_touch(cp);
+			cache = cp;
+		} else if (cp && !stat(model, &sb)) {
+			/*
+			 * A FIRST START WRITES IT, AND SAYS SO ONCE. The codes
+			 * and the packed slices together come to about 1.1 to
+			 * 1.2 times the gguf; a filesystem that would keep less
+			 * than 1 GB free after that does not get one.
+			 */
+			unsigned long long need =
+				(unsigned long long)sb.st_size / 5 * 6;
+
+			if (charsiu_cache_room(cp, need, 1ull << 30)) {
+				fprintf(stderr, "charsiu: keeping this model's "
+					"prepared weights in %s (about %llu MB, "
+					"once; later starts skip the preparation; "
+					"CHARSIU_WCACHE=0 turns this off)\n", cp,
+					need >> 20);
+				cache = cp;
+			} else {
+				fprintf(stderr, "charsiu: not caching the "
+					"prepared weights: under 1 GB would be "
+					"left free\n");
+			}
+		}
+		dirfile = cache;
+	}
+	if (!cache)
+		return NULL;
+	if (!*cache) {
+		snprintf(buf, sizeof(buf), "%s.wcache", model ? model : "model");
+		cache = buf;
+	}
+	/*
+	 * The stamp is the model's size and mtime. A cache whose header does
+	 * not match it is rebuilt rather than trusted: the failure mode of a
+	 * stale cache is a slightly wrong sentence, which is far worse than a
+	 * slow start.
+	 */
+	if (model && !stat(model, &sb))
+		snprintf(stamp, sizeof(stamp), "%llu:%llu",
+			 (unsigned long long)sb.st_size,
+			 (unsigned long long)sb.st_mtime);
+	else
+		snprintf(stamp, sizeof(stamp), "nostat");
+	setenv("CHARSIU_NPU_CACHE", cache, 1);
+	setenv("CHARSIU_NPU_CACHE_STAMP", stamp, 1);
+	return dirfile;
+}
+
+/* CHARSIU_WCACHE_MAX_MB (default 4096): the directory's ceiling */
+void charsiu_model_cache_prune(const char *cache)
+{
+	const char *mx = getenv("CHARSIU_WCACHE_MAX_MB");
+	unsigned long long cap = (mx && *mx ? strtoull(mx, NULL, 10)
+				  : 4096ull) << 20;
+
+	if (cache)
+		charsiu_cache_prune(cache, cap);
+}
+
 int charsiu_pool_stage_all(struct charsiu_npu_pool *p,
 			   const struct gguf_tensor *const *w, unsigned n,
 			   const char *cache, const char *stamp)

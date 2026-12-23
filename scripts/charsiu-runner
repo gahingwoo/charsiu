@@ -173,7 +173,8 @@ if [ -z "$RUN" ]; then
 fi
 [ -n "$RUN" ] || { echo "charsiu: charsiu_run not found" >&2; exit 1; }
 
-THREADS=$(ini_get run threads);  : "${THREADS:=4}"
+# an exported CHARSIU_THREADS wins, as every other does: -t would undo it
+THREADS=${CHARSIU_THREADS:-$(ini_get run threads)}; : "${THREADS:=4}"
 CTX=$(ini_get run context);      : "${CTX:=2048}"
 CPUS=$(ini_get run cpus)
 NPU=$(ini_get npu enable);       : "${NPU:=yes}"
