@@ -134,6 +134,50 @@ def expect_continue(e):
         check("and the reply after it", b"200 OK" in got, got)
 
 
+@test
+def slow_clients(e):
+    """a head and a body a byte at a time, each on a server of its own"""
+    body = json.dumps({"messages": [user("abc")], "max_tokens": 2}).encode()
+    drips = {"head": (b"POST /v1/chat/completions HTTP/1.1\r\nX: ", b"a"),
+             "headers": (b"GET /health HTTP/1.1\r\n", b"X: a\r\n"),
+             "body": (b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length:"
+                      b" 1000\r\n\r\n", b" ")}
+    took = {}
+
+    def one(name, s):
+        start, piece = drips[name]
+        t0 = time.time()
+        c = conn(s)
+        c.sendall(start)
+        done = threading.Event()
+
+        def drip():
+            while not done.wait(0.5):
+                try:
+                    c.sendall(piece)
+                except OSError:
+                    return
+        threading.Thread(target=drip, daemon=True).start()
+        try:
+            st = raw(s, b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length:"
+                     b" %d\r\n\r\n" % len(body) + body, 45)[0] \
+                if name == "body" else raw(s, b"GET /health HTTP/1.1\r\n\r\n", 45)[0]
+        except OSError as x:
+            st = repr(x)
+        took[name] = (st, time.time() - t0)
+        done.set()
+        c.close()
+
+    th = [threading.Thread(target=one, args=(n, e.server())) for n in drips]
+    for t in th:
+        t.start()
+    for t in th:
+        t.join()
+    for n, (st, s) in sorted(took.items()):
+        check("a slow %s does not hold the next client" % n,
+              st == 200 and s < 45, "%s after %.0f s" % (st, s))
+
+
 def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)

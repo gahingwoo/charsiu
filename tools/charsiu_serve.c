@@ -284,8 +284,7 @@ static size_t j_content(const char *p, const char *end, char *dst, size_t max)
  * fprintf sent nothing and set the error flag (every reply lost its status
  * line and body, clients saw HTTP/0.9, the server thought the client had
  * gone), and with that worked around, single bytes still went missing (the
- * LF of a CR LF, so no client found the end of the headers). Reading through
- * the stream works and stays.
+ * LF of a CR LF, so no client found the end of the headers).
  *
  * So everything written to the connection collects in CONN (not OUT: the
  * Windows headers define OUT away) and goes out
@@ -293,6 +292,14 @@ static size_t j_content(const char *p, const char *end, char *dst, size_t max)
  * at fclose; the stream functions below are routed here for the connection
  * and left alone for stdout and stderr. One connection is served at a time.
  */
+static double now_s(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+}
+
 static struct {
 	char buf[16384];
 	size_t n;
@@ -856,14 +863,6 @@ static int parse_stops(const char *body, const char *end,
 	return n;
 }
 
-static double now_s(void)
-{
-	struct timespec t;
-
-	clock_gettime(CLOCK_MONOTONIC, &t);
-	return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
-}
-
 /*
  * One generation loop, two dialects. `anth` selects Anthropic's /v1/messages
  * shape over OpenAI's /v1/chat/completions; everything between the two is the
@@ -1139,24 +1138,50 @@ static void chat(FILE *f, int fd, const char *body, size_t blen, int anth)
 /* a body bigger than this is not a conversation that fits any context here */
 #define BODY_MAX (16u << 20)
 
+/*
+ * One line of the head, its newline with it. 1 is a line, 0 the end of what the
+ * client sent, -1 a line that does not fit, -2 out of time. A read waits thirty
+ * seconds at most (SO_RCVTIMEO), so the deadline can be missed by that much.
+ */
+static int rd_line(int fd, char *line, size_t max, double until)
+{
+	size_t n = 0;
+
+	while (n + 1 < max) {
+		if (now_s() > until) return -2;
+		if (recv(fd, line + n, 1, 0) != 1) {
+			line[n] = 0;
+			return now_s() > until ? -2 : 0;
+		}
+		if (line[n++] == '\n') {
+			line[n] = 0;
+			return 1;
+		}
+	}
+	return -1;
+}
+
 static void serve_one(int fd)
 {
 	FILE *f;
 	char line[8192], method[16] = "", path[256] = "";
 	size_t clen = 0;
-	int expect = 0, chunked = 0, have_len = 0;
+	int expect = 0, chunked = 0, have_len = 0, r;
 	/*
 	 * A CLIENT THAT CONNECTS AND SAYS NOTHING used to hold the server
 	 * forever: requests are served one at a time, so everyone behind it
-	 * waited too. Thirty seconds to send a request, and thirty to take each
-	 * piece of a reply.
+	 * waited too. Thirty seconds to send the head of a request, thirty and
+	 * one for every 64 KB to send its body, and thirty to take each piece
+	 * of a reply. The first two are for the whole of it: a timeout on each
+	 * read alone let a byte every twenty seconds hold the server for good.
 	 */
+	double until = now_s() + 30;
 	struct timeval tv = { .tv_sec = 30 };
 
 	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-	/* binary: the Windows CRT must not translate what it reads (POSIX
-	 * ignores the "b"); writes bypass the stream (CONN, above) */
+	/* the stream is a name for the connection: the request is read with
+	 * recv() (rd_line) and the reply written with send() (CONN, above) */
 	f = fdopen(fd, "r+b");
 	if (!f) { close(fd); return; }
 	CONN.n = 0;
@@ -1164,16 +1189,18 @@ static void serve_one(int fd)
 	setvbuf(f, NULL, _IONBF, 0);
 
 	/*
-	 * A LINE LONGER THAN THE BUFFER IS REFUSED, not split: fgets returned
-	 * its first 8191 bytes, and when the rest was just the CRLF the next
-	 * fgets read a bare line and the headers ended early, so a header
-	 * after it (Content-Length) was taken as body.
+	 * A LINE LONGER THAN THE BUFFER IS REFUSED, not split: when the rest
+	 * was just the CRLF the headers ended early, so a header after it
+	 * (Content-Length) was taken as body.
 	 */
-	if (!fgets(line, sizeof(line), f)) { fclose(f); return; }
-	if (!strchr(line, '\n')) goto too_long;
+	r = rd_line(fd, line, sizeof(line), until);
+	if (!r) { fclose(f); return; }
+	if (r == -1) goto too_long;
+	if (r < 0) goto too_slow;
 	sscanf(line, "%15s %255s", method, path);
-	while (fgets(line, sizeof(line), f)) {
-		if (!strchr(line, '\n')) goto too_long;
+	while ((r = rd_line(fd, line, sizeof(line), until))) {
+		if (r == -1) goto too_long;
+		if (r < 0) goto too_slow;
 		if (line[0] == '\r' || line[0] == '\n') break;
 		if (!strncasecmp(line, "Content-Length:", 15)) {
 			clen = (size_t)strtoull(line + 15, NULL, 10);
@@ -1235,15 +1262,21 @@ static void serve_one(int fd)
 		}
 		body = malloc(clen + 1);
 		if (!body) { fclose(f); return; }
-		while (got < clen) {
-			size_t r = fread(body + got, 1, clen - got, f);
+		until = now_s() + 30 + (double)(clen >> 16);
+		while (got < clen && now_s() < until) {
+			long long k = (long long)recv(fd, body + got, clen - got, 0);
 
-			if (!r) break;
-			got += r;
+			if (k <= 0) break;
+			got += (size_t)k;
 		}
 		body[got] = 0;
 		fprintf(stderr, "  POST %s  %zu bytes\n", path, got);
-		if (got < clen)
+		if (got < clen && now_s() >= until)
+			send_err(f, "408 Request Timeout", anth,
+				 "invalid_request_error", NULL,
+				 "%zu of %zu bytes came in the time a body has",
+				 got, clen);
+		else if (got < clen)
 			send_err(f, "400 Bad Request", anth, "invalid_request_error",
 				 NULL, "the body ended after %zu of %zu bytes",
 				 got, clen);
@@ -1257,6 +1290,11 @@ static void serve_one(int fd)
 		send_err(f, "404 Not Found", anth, "not_found_error", NULL,
 			 "no %s %s here; GET / lists what there is", method, path);
 	}
+	fclose(f);
+	return;
+too_slow:
+	send_err(f, "408 Request Timeout", 0, "invalid_request_error", NULL,
+		 "the head of the request took over 30 seconds");
 	fclose(f);
 	return;
 too_long:
