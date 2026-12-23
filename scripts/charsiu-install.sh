@@ -1393,8 +1393,8 @@ by hand, with the steps there):
   $RK356X_BRANCH
 
 Without them charsiu runs on the CPU only. Decode is the CPU's on this
-chip anyway, and the A55 fix for it is in charsiu itself; only the
-prompt is slower (Qwen3-0.6B Q8_0: 10.3 against 12.6 tok/s)." ;;
+chip anyway; only the prompt of a Q8_0 file is slower (Qwen3-0.6B,
+127 tokens: 4.2 against 2.7 s)." ;;
 *)      KERNEL_NOTE="Armbian's edge kernel has the rocket NPU driver (RK3588) and carries
 the RK3576 series for the boards whose support is merged there." ;;
 esac
@@ -1520,10 +1520,10 @@ if [ "$SOC" = rk356x ] && [ ! -f "$SRC/src/npu356x.c" ]; then
 elif [ "$SOC" = rk356x ] && [ "$NPU_OK" = 1 ]; then
 	ui_ok "the $SOCNAME NPU runs the prompts of Q8_0 files; decode and other files stay on the CPU, which is faster there"
 	# NOT HELD BY charsiu ON THIS CHIP (src/npu356x.c leaves devfreq alone,
-	# so 61-charsiu-npu-devfreq.rules does not cover it); the measured
-	# prompt rates had min_freq pinned at 700 MHz by hand
+	# so 61-charsiu-npu-devfreq.rules does not cover it), nor for the
+	# prompt rates in docs/rk356x-notes.md
 	if [ -d "${CHARSIU_SOC_ROOT:-}/sys/class/devfreq/fde40000.npu" ]; then
-		ui_info "the NPU clock is left to its governor; the measured prompt rates are at 700 MHz (charsiu doctor shows how to hold it there)"
+		ui_info "the NPU clock is left to its governor, as it was for the measured prompt rates (charsiu doctor shows how to hold it at 700 MHz)"
 	fi
 fi
 
@@ -2065,7 +2065,7 @@ elif [ "$NPU_OK" = 1 ] && [ -r "$ACCEL" ] && [ -w "$ACCEL" ]; then
 	NPULINE="ready${SOCNAME:+ ($SOCNAME)}"
 	[ "$SOC" = rk3588 ] && [ ! -d "${CHARSIU_SOC_ROOT:-}/sys/class/devfreq/fdab0000.npu" ] && \
 		NPULINE="ready (RK3588), at 200 MHz: this kernel has no NPU DVFS"
-	[ "$SOC" = rk356x ] && NPULINE="ready ($SOCNAME): the prompt on the NPU, decode on the CPU"
+	[ "$SOC" = rk356x ] && NPULINE="ready ($SOCNAME): a Q8_0 file's prompt on the NPU, the rest on the CPU"
 elif [ "$NPU_OK" = 1 ]; then
 	NPULINE="CPU only: $(id -un) cannot open $ACCEL
           fix: sudo usermod -aG render $(id -un), then log in again"

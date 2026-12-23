@@ -38,8 +38,8 @@ the CPU ([Quality](#quality-rk3576)).
 them in an earlier version. That is the kernel to use. Without NPU support in
 the kernel, charsiu runs on the CPU.
 
-v0.4.0 was checked on a TaishanPi 3M (RK3576) and a TaishanPi 1M (RK3566). No
-RK3588 has run it.
+v0.4.0 and v0.4.1 were checked on a TaishanPi 3M (RK3576) and a TaishanPi 1M
+(RK3566). No RK3588 has run either.
 
 Armbian edge also turns the NPU on for the DshanPi A1 and the NanoPi R76S
 (RK3576). charsiu has not been run on those two.
@@ -128,16 +128,18 @@ files run int8. A 4-bit file runs int4, which decodes faster than int8
 
 charsiu loads llama, qwen2, qwen3, gemma3, gemma4, phi3 and smollm3 files, with
 weights in f32, f16, Q4_0, Q4_1, Q8_0 or Q6_K. There is no run of smollm3 on
-record. Vision uses llama.cpp `mmproj` files, speech whisper.cpp files.
+a board on record. Vision uses llama.cpp `mmproj` files, speech whisper.cpp files.
 
 ### The first run
 
-- A 4-bit model without a published step table calibrates once on the RK3576 and
-  the RK3588. gemma-3-1b takes about five and a half minutes on the RK3576.
+- A model without a published step table calibrates once: any model on the RK3576,
+  a 4-bit one on the RK3588. `charsiu pull` fetches the table for most models it
+  lists. Without it gemma-3-1b took about five minutes on the RK3576 (r498).
   charsiu says so when it starts.
 - On the RK3576, charsiu keeps the prepared weights under `~/.cache/charsiu`, so
   later starts are faster. They take about 1.2 times the size of the gguf, 4 GB
-  at most over all models. `CHARSIU_WCACHE=0` turns this off.
+  at most over all models. `CHARSIU_WCACHE=0` turns this off. `charsiu serve` does not
+  use them and prepares the weights at every start.
 
 ### The endpoint
 
@@ -247,7 +249,7 @@ attached between jobs is in Armbian edge from 7.3.9. The 46.2-46.5 is from a tes
 build with that patch (r585), the other measured rows are one boot on 7.3.8
 without it (r572).
 
-These numbers are older than v0.4.0, which no RK3588 has run.
+These numbers are older than v0.4.0, and no RK3588 has run it or v0.4.1.
 
 On larger models charsiu wins one and loses one. charsiu ran with the IOMMU patch;
 the rows are from different days (r445, r468, r486):
@@ -349,7 +351,7 @@ interrupts are worth: [RK3576](docs/rk3576-notes.md#what-slows-a-measurement),
   [RK3588](docs/rk3588-notes.md). They hold the protocols and what was tried and lost.
 - A round number such as r573 names a board log in
   [linux-rockchip-npu/board-logs](https://github.com/gahingwoo/linux-rockchip-npu/tree/main/board-logs).
-  r585 is in r584's directory.
+  r585 is in r584's directory, r587 in r586's.
 - [docs/paper-evidence.md](docs/paper-evidence.md) is the RK3576 evidence pack of
   12 September 2026. The older lab notebook is in the git history.
 - The kernel and Mesa work is in
