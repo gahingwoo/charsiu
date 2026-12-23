@@ -4558,6 +4558,20 @@ int charsiu_model_md5(const char *path, char out[33])
 /* CHARSIU_NPU_INT8_LAYERS is R76_INT8_KV, set by r76_int8_auto: the memory
  * plan may take it back (mem_budget) */
 static int r76_int8_ours;
+/* CHARSIU_ATTN_NPU_MB is what mem_budget found left on the RK3576 */
+static int r76_mirror_ours;
+
+/*
+ * A conversation that starts this program again (/set context, /model) hands
+ * its environment on, and there these two would read as the caller's: k and v
+ * at eight bits that the plan may not take back, on whatever model, and a
+ * mirror held to what the old context left.
+ */
+int llama_env_ours(const char *entry)
+{
+	return (r76_int8_ours && !strncmp(entry, "CHARSIU_NPU_INT8_LAYERS=", 24)) ||
+	       (r76_mirror_ours && !strncmp(entry, "CHARSIU_ATTN_NPU_MB=", 20));
+}
 
 /*
  * The RK3576's eight-bit layers (charsiu_r76_int8_default), on the NPU only:
@@ -6325,6 +6339,7 @@ again:
 			snprintf(buf, sizeof(buf), "%llu",
 				 (unsigned long long)(left >> 20));
 			setenv("CHARSIU_ATTN_NPU_MB", buf, 1);
+			r76_mirror_ours = 1;
 			/* not printed, as before: recorded for /details */
 			charsiu_details_add("charsiu: memory: the fp16 attention "
 				"mirror (%.0f MB at -c %d) is held to the %s MB left "

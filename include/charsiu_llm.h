@@ -1472,6 +1472,9 @@ int  llama_load(struct llama_model *m, const char *path);
 void llama_free(struct llama_model *m);
 
 struct llama_state *llama_state_new(const struct llama_model *m, int n_ctx);
+/* is this environ entry ("NAME=value") a default the RK3576's memory plan may
+ * change, set by this process and not by its caller? */
+int llama_env_ours(const char *entry);
 void llama_state_free(struct llama_state *s);
 
 /*
