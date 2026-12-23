@@ -121,7 +121,7 @@ def gguf(path, arch):
 
 
 class Server:
-    def __init__(self, binary, model, env, log):
+    def __init__(self, binary, model, env, log, *args):
         with socket.socket() as so:
             so.bind(("127.0.0.1", 0))
             self.port = so.getsockname()[1]
@@ -137,7 +137,8 @@ class Server:
         with open(log, "w") as f:
             self.p = subprocess.Popen(
                 [binary, model, "--host", "127.0.0.1", "--port",
-                 str(self.port), "-c", str(CTX)], env=e, stderr=f, stdout=f)
+                 str(self.port), "-c", str(CTX), *args], env=e, stderr=f,
+                stdout=f)
         for _ in range(600):
             if "ready on" in open(log).read():
                 return

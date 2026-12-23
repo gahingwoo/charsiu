@@ -33,8 +33,7 @@ for a in "$@"; do
 		echo "usage: charsiu serve [--port N] [--host ADDR] [-c CTX] [--name NAME]"
 		echo "  the model and context come from config.ini; -c here overrides"
 		echo "  the context, CHARSIU_MODEL=FILE serves another file, and"
-		echo "  CHARSIU_THREADS sets the CPU threads (without it one per CPU, or"
-		echo "  one per fast CPU when [run] cpus is empty)."
+		echo "  CHARSIU_THREADS overrides the config's threads."
 		echo "  What the engine takes:"
 		echo
 		exec "$BIN" --help ;;
@@ -57,7 +56,7 @@ fi
 [ -f "$MODEL" ] || { echo "charsiu serve: $MODEL does not exist (charsiu pull)" >&2; exit 1; }
 
 CTX=$(ini_get run context);      : "${CTX:=2048}"
-THREADS=$(ini_get run threads);  : "${THREADS:=4}"
+THREADS=${CHARSIU_THREADS:-$(ini_get run threads)}; : "${THREADS:=4}"
 CPUS=$(ini_get run cpus)
 NPU=$(ini_get npu enable);       : "${NPU:=yes}"
 KSLICE=$(ini_get npu kslice);    : "${KSLICE:=1024}"

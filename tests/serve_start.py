@@ -9,6 +9,9 @@ whole while it is still running (it ends on a signal, not by exiting), reads
 them at the next start, and reads what charsiu_run wrote and the other way
 round. The int4 codes are made on the CPU here, so no NPU is needed.
 
+-t sets the threads, which it did not: the script passes the config's, and
+the server ran one a CPU instead, eight of them on the four that cpus names.
+
   serve_start.py charsiu_serve charsiu_run
 """
 import os
@@ -76,6 +79,26 @@ def cache(serve, runner, model, tmp):
           three[0] == off[0], three[1])
 
 
+def threads(serve, model, tmp):
+    """-t N is N threads, the main one with them, as it is in charsiu_run"""
+    def count(*args, **env):
+        s = serve_prompt.Server(serve, model, env, os.path.join(tmp, "log"),
+                                *args)
+        try:
+            s.ask([serve_prompt.user("a")])
+            return int(open("/proc/%d/status" % s.p.pid).read()
+                       .split("Threads:")[1].split()[0])
+        finally:
+            s.p.kill()
+            s.p.wait()
+    # CHARSIU_CPUS named, as the shipped config does: nothing else caps it
+    got = [count("-t", n, CHARSIU_CPUS="0", CHARSIU_THREADS="4")
+           for n in ("3", "2")]
+    check("-t 3 and -t 2 are 3 and 2 threads", got == [3, 2], "%r" % got)
+    got = count(CHARSIU_CPUS="0", CHARSIU_THREADS="4")
+    check("CHARSIU_THREADS=4 without -t is 4", got == 4, "%r" % got)
+
+
 def main():
     if len(sys.argv) != 3:
         sys.exit(__doc__)
@@ -84,6 +107,7 @@ def main():
         model = os.path.join(tmp, "llama.gguf")
         serve_prompt.gguf(model, "llama")
         cache(serve, runner, model, tmp)
+        threads(serve, model, tmp)
     if BAD:
         sys.exit("serve_start: %d FAILED" % len(BAD))
     print("serve_start: serve starts as charsiu_run does")

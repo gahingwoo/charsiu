@@ -44,7 +44,7 @@
 static struct llama_model M;
 static struct llama_state *ST;
 static const char *MODEL_NAME = "charsiu";
-static int N_CTX = 2048, N_THREADS = 4;
+static int N_CTX = 2048;
 static float TEMP = 0.0f, TOP_P = 0.9f;
 static enum chat_fmt CHAT = CHAT_LLAMA3;   /* set from the vocabulary at load */
 
@@ -1274,9 +1274,9 @@ static void usage(FILE *o)
 "  --host ADDR   the address to listen on (default 0.0.0.0, every interface;\n"
 "                127.0.0.1 answers only on this machine)\n"
 "  -c CTX        context in tokens, prompt and reply together (default 2048)\n"
-"  -t THREADS    read and NOT used: CHARSIU_THREADS sets the CPU threads.\n"
-"                Without it, one per CPU of the fast cluster on a\n"
-"                big.LITTLE board, or one per CPU if CHARSIU_CPUS is set\n"
+"  -t THREADS    CPU threads (CHARSIU_THREADS without it). Without either,\n"
+"                one per CPU of the fast cluster on a big.LITTLE board, or\n"
+"                one per CPU if CHARSIU_CPUS is set\n"
 "  --name NAME   the model name clients see (default: the file's name)\n"
 "\n"
 "endpoints\n"
@@ -1325,7 +1325,11 @@ int main(int argc, char **argv)
 		if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--host") && i + 1 < argc) host = argv[++i];
 		else if (!strcmp(argv[i], "-c") && i + 1 < argc) N_CTX = atoi(argv[++i]);
-		else if (!strcmp(argv[i], "-t") && i + 1 < argc) N_THREADS = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "-t") && i + 1 < argc) {
+			/* as charsiu_run does: the pool reads it on first use */
+			if (atoi(argv[++i]) > 0)
+				setenv("CHARSIU_THREADS", argv[i], 1);
+		}
 		else if (!strcmp(argv[i], "--name") && i + 1 < argc) MODEL_NAME = argv[++i];
 		else if (argv[i][0] != '-' && !path) path = argv[i];
 		else {
