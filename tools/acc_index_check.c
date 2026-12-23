@@ -23,7 +23,7 @@
  *
  * AND IT ASSERTS IT AGAINST THE PREDICATE THAT SHIPS. The law used to be
  * written out four separate times -- the gate in src/npudev.c, the chunker in
- * tools/charsiu_run.c, this sweep, and the map itself -- and this sweep
+ * src/prompt.c, this sweep, and the map itself -- and this sweep
  * compared the map only against its own copy, so the two that reach the
  * hardware were never checked by anything. They all call charsiu_acc_width_ok
  * now, which lives next to charsiu_acc_index because P = m / 2 is where the
@@ -117,7 +117,7 @@ int main(int argc, char **argv)
 		/*
 		 * AGAINST THE PREDICATE THAT SHIPS, not against a copy of it
 		 * written here. charsiu_acc_width_ok is what the gate in
-		 * npudev.c and the chunker in charsiu_run.c both call, so a
+		 * npudev.c and the chunker in src/prompt.c both call, so a
 		 * map that disagrees with it fails this sweep whichever of the
 		 * two somebody edited.
 		 */
@@ -131,7 +131,7 @@ int main(int argc, char **argv)
 	}
 	if (bad) {
 		printf("\n%d width(s) contradict charsiu_acc_width_ok. The"
-		       " gate in npudev.c and the chunker in charsiu_run.c"
+		       " gate in npudev.c and the chunker in src/prompt.c"
 		       " both call it, so both are now wrong too.\n", bad);
 		return 1;
 	}

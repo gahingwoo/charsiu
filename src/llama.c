@@ -14964,7 +14964,7 @@ int llama_prefill_chunk_cap(const struct llama_model *m)
  * (one chunk either way) the same. Even at 80 alone was slower. The width
  * law and the ceiling still clamp it (prefill_width, the cap). Below 1024
  * the old 80 stays: SmolLM2-135M (576) lost badly at 160 (the note in
- * tools/charsiu_run.c) and nothing since has measured a small model.
+ * src/prompt.c) and nothing since has measured a small model.
  */
 #define R356_CHUNK 512   /* about 35 MB of rows on Qwen3-0.6B, 70 on Llama-3.2-1B */
 
