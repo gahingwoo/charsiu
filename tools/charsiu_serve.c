@@ -57,8 +57,10 @@ static enum chat_fmt CHAT = CHAT_LLAMA3;   /* set from the vocabulary at load */
  * re-prefilled the nine turns before it. That is O(n^2) on exactly the workload
  * where prefill hurts, so it is made to happen once instead.
  *
- * THIS DOES NOT SPECULATE. charsiu_run does on the RK3588, so decode there is
- * slower than the same thing through `charsiu`.
+ * A SPECULATED REPLY LEAVES THE SAME LIST AND THE SAME CACHE AS A PLAIN ONE:
+ * the tokens the plain loop would have fed, no accepted draft the client never
+ * got. A next prompt that started two tokens elsewhere would be cut into other
+ * chunks, and on the NPU that alone can change its reply.
  */
 static int32_t *CACHED;
 static int CACHED_N, CACHED_MAX;
@@ -85,6 +87,7 @@ static const float *feed(int32_t tok)
 	return l;
 }
 static uint64_t SEED = 1234;
+static int SPEC_K;              /* CHARSIU_SPEC, read once at startup */
 
 static struct llama_state *new_state(void)
 {
@@ -1043,10 +1046,25 @@ static void chat(FILE *f, int fd, const char *body, size_t blen, int anth)
 	}
 	if (ferror(f)) e.gone = 1;
 
-	int hit_eog = 0;
+	/*
+	 * SPECULATE WHERE charsiu_run WOULD (src/specrun.c), greedy only. A
+	 * sampled reply stays plain here whatever CHARSIU_SPEC_SAMPLE says:
+	 * without a "seed" the random stream carries on into the next request,
+	 * and a pass cut short by a stop string has drawn past the reply's end.
+	 *
+	 * A pass commits up to six tokens. They wait in pend and take the loop
+	 * one at a time, so a stop string, an end of turn, max_tokens and a
+	 * client that hangs up each end the reply on the token they always did.
+	 */
+	struct llama_spec spec;
+	int32_t pend[16];
+	int npend = 0, ipend = 0, hit_eog = 0;
+	int spec_on = !(temp > 0.0f) &&
+		      llama_spec_open(&spec, ST, &M, SPEC_K, 0, 1, IDS, n_ids);
 
 	for (i = 0; i < n_gen && !e.gone && !e.hit; i++) {
-		int32_t tok = temp > 0.0f
+		int32_t tok = ipend < npend ? pend[ipend++]
+			: temp > 0.0f
 			? llama_sample(logits, M.n_vocab, temp, top_p, rngp)
 			: llama_argmax(logits, M.n_vocab);
 		int len;
@@ -1059,11 +1077,37 @@ static void chat(FILE *f, int fd, const char *body, size_t blen, int anth)
 		produced++;
 		if (e.hit) break;
 		if (client_gone(fd)) e.gone = 1;
-		if (e.gone || ST->pos >= ST->n_ctx) break;
-		logits = feed(tok);
-		if (!logits) break;
+		/* CACHED_N, not ST->pos: a pass is ahead of what was sent */
+		if (e.gone || CACHED_N >= ST->n_ctx) break;
+		if (!spec_on) {
+			logits = feed(tok);
+			if (!logits) break;
+			continue;
+		}
+		CACHED[CACHED_N++] = tok;
+		if (ipend < npend || i + 1 == n_gen)
+			continue;       /* the next one is here, or not wanted */
+		npend = llama_spec_step(&spec, ST, &M, tok, pend, 16);
+		ipend = 0;
+		if (npend <= 0) break;
 	}
 	em_flush(&e);
+
+	char drafts[96] = "";
+
+	if (spec_on) {
+		llama_spec_settle(ST, CACHED_N,
+				  CACHED_N ? CACHED[CACHED_N - 1] : -1);
+		if (CACHED_N > ST->pos)
+			CACHED_N = ST->pos;
+		if (spec.drafted)
+			snprintf(drafts, sizeof(drafts), ", %lu passes took "
+				 "%lu of %lu drafts", spec.passes - spec.plain,
+				 spec.accepted, spec.drafted);
+		if (charsiu_env_flag("CHARSIU_SPEC_TRACE", 0))
+			llama_spec_report(&spec, stderr);
+		llama_spec_free(&spec);
+	}
 	double t2 = now_s();
 
 	/* Both dialects distinguish "it finished" from "it ran out of room",
@@ -1074,9 +1118,9 @@ static void chat(FILE *f, int fd, const char *body, size_t blen, int anth)
 			       : (e.hit || hit_eog ? "stop" : "length");
 
 	fprintf(stderr, "  prompt %d tok (%d new, %d batched) %.2f s, "
-		"reply %d tok %.1f s, %s\n",
+		"reply %d tok %.2f s, %s%s\n",
 		n_ids, n_ids - keep, pr.done, t1 - t0, produced, t2 - t1,
-		e.gone ? "client hung up" : why);
+		e.gone ? "client hung up" : why, drafts);
 	if (e.gone) { free(e.acc); return; }
 
 	if (stream && anth) {
@@ -1299,7 +1343,9 @@ static void usage(FILE *o)
 "One request at a time: the NPU is serial, so a second client waits its turn.\n"
 "A client that hangs up stops its own reply. A conversation longer than the\n"
 "context is refused with a 400, not cut. A follow-up that repeats the last\n"
-"conversation only runs its new part through the model.\n");
+"conversation only runs its new part through the model.\n"
+"A reply at temperature 0 speculates where that is faster, with the same\n"
+"text; CHARSIU_SPEC=0 turns it off.\n");
 }
 
 int main(int argc, char **argv)
@@ -1353,6 +1399,8 @@ int main(int argc, char **argv)
 			host);
 		return 2;
 	}
+
+	SPEC_K = llama_spec_default();
 
 	/* a client that hangs up mid-stream must not take the server with it */
 	signal(SIGPIPE, SIG_IGN);

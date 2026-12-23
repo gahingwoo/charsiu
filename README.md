@@ -144,9 +144,9 @@ record. Vision uses llama.cpp `mmproj` files, speech whisper.cpp files.
 `charsiu serve` listens on port 11434 (ollama's) on every network interface, with
 no password; `--host 127.0.0.1` keeps it on the board. It handles one request at
 a time. It reads a prompt in batches, as `charsiu chat` does, and keeps the last
-conversation, so a follow-up only reads its new part. It does not speculate, so on
-the RK3588 its replies are slower than in `charsiu chat`. `charsiu serve --help`
-lists what a request may set.
+conversation, so a follow-up only reads its new part. A request at temperature 0,
+the default, speculates as `charsiu -p` does; one that samples does not.
+`charsiu serve --help` lists what a request may set.
 
 ### Switches
 
@@ -161,7 +161,7 @@ variables change them:
 | `CHARSIU_NPU356X=0` | RK3566/RK3568: the prompt on the CPU too |
 | `CHARSIU_NPU356X_INT8=0` | RK3566/RK3568: every prompt on the NPU in fp16, as in v0.4.0 |
 | `CHARSIU_ACLIP_SELFCAL=0` | no calibration on the first run; a 4-bit file then runs int8 on the RK3588, and with plain steps on the RK3576, where a small model can loop |
-| `CHARSIU_SPEC=0` | speculation off. It is on for greedy output only (`-p "..."`, `--temp 0`) and does not change the text; a chat samples and does not use it |
+| `CHARSIU_SPEC=0` | speculation off. It is on for greedy output only (`-p "..."`, `--temp 0`, and `charsiu serve` at temperature 0) and does not change the text; a chat samples and does not use it |
 | `CHARSIU_CPU_HOLD=0` | RK3576 and RK3588: leave the CPU clock to the governor (default: held at its maximum while the NPU is open) |
 
 More, with what each was measured to do:

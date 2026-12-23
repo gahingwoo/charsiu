@@ -484,6 +484,14 @@ The front door samples in a chat, so a chat does not speculate.
 `CHARSIU_SPEC_SAMPLE=1` speculates under `--temp` too, with the same text as plain
 sampling for the same seed (r477).
 
+`charsiu serve` speculates by the same default and the same switches
+(src/specrun.c) when a request's temperature is 0, which is its default. A
+request that samples stays plain there, `CHARSIU_SPEC_SAMPLE` or not. Its drafts
+come from the whole conversation the client sent, where `charsiu_run -i` looks
+through the last turn only. tests/serve_spec.py holds replies and follow-ups to
+those of a server with `CHARSIU_SPEC=0`. Not measured on a board yet, on any
+chip: tests/board_serve_spec.py is that run.
+
 ## Clocks and interrupts
 
 - Mainline holds the RK3588 NPU at 200 MHz. Igor Paunovic's DVFS series (posted,
