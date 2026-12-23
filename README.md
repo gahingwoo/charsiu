@@ -8,10 +8,11 @@ in the execution path.
 curl -fsSL https://raw.githubusercontent.com/gahingwoo/charsiu/stable/scripts/charsiu-install.sh | sh
 ```
 
-On the RK3576 it beats Rockchip's own closed runtime (rkllm v1.3.1) running on
-Rockchip's own kernel at its maximum NPU clock, 950 MHz; charsiu runs on
-mainline at 594 MHz. ArmSoM CM5-IO, Qwen3-0.6B, the same token ids on both
-sides ([details](#rk3576-against-the-vendor)):
+On the RK3576, charsiu v0.2.0 on mainline at 594 MHz was faster than Rockchip's
+own closed runtime (rkllm v1.3.1) on Rockchip's own kernel at its maximum NPU
+clock, 950 MHz. ArmSoM CM5-IO, Qwen3-0.6B, the same token ids on both sides.
+charsiu ran the Q4_0 file in all int4, which is not the file to chat with on this
+chip ([details](#rk3576-against-the-vendor)):
 
 | | charsiu | rkllm, 950 MHz |
 |---|---:|---:|
@@ -23,15 +24,16 @@ It also reads pictures, transcribes speech (Whisper), matches pictures to
 captions (CLIP) and serves an OpenAI and Anthropic compatible endpoint. Its CPU
 decode is ahead of llama.cpp's on the RK3576 and the RK3566
 ([RK3576](#rk3576-against-the-vendor), [RK3566](#rk3566--rk3568)). On the
-RK3588, llama.cpp's Q4_0 on the four A76 decodes faster than charsiu (53.9
-against 41.0 tok/s on Qwen3-0.6B); charsiu reads the prompt about twice as fast
-and leaves the big cores free ([details](#rk3588-against-the-vendor)).
+RK3588, llama.cpp's Q4_0 on the four A76 decodes faster than charsiu: 53.9
+tok/s on Qwen3-0.6B against 46.2-46.5 on a kernel that keeps the IOMMU attached
+between jobs and 41.0 on one that does not. charsiu reads the prompt about twice
+as fast ([details](#rk3588-against-the-vendor)). No RK3588 has run v0.4.0.
 
 | SoC | Channel | NPU weights | Kernel | Tested on |
 |---|---|---|---|---|
-| RK3576 | `stable` | int4, one scale per 1024 inputs | `rocket` with RK3576 support ([PATCH v18](https://lore.kernel.org/all/cover.1795478392.git.gahing@gahingwoo.com/), carried by Armbian edge) | ArmSoM CM5-IO, Radxa ROCK 4D, LCKFB TaishanPi 3M |
+| RK3576 | `stable` | int4, one scale per 1024 inputs | `rocket` with RK3576 support ([PATCH v19](https://lore.kernel.org/all/cover.1797916149.git.gahing@gahingwoo.com/), not merged; Armbian edge carries the series) | ArmSoM CM5-IO, Radxa ROCK 4D, LCKFB TaishanPi 3M |
 | RK3588 | `stable` | int4 (W4A8) for Qwen3-0.6B and Qwen3-1.7B Q8_0 with their step table and for any 4-bit (Q4_0/Q4_1) gguf on its own step table; int8 (w8a8) for every other model | mainline `rocket`; full speed needs NPU DVFS (below) | LCKFB TaishanPi 4M |
-| RK3566 / RK3568 | `stable` | fp16 for the prompt; decode on the CPU | `rocket` with Midgy BALON's RK3568 series and the RK356x fixes (posted as [RFC](https://lore.kernel.org/all/20261214064554.3678160-1-gahing@gahingwoo.com/), not merged; carried by Armbian edge from 7.3.9 through [armbian/build#11860](https://github.com/armbian/build/pull/11860)); without them charsiu runs on the CPU | LCKFB TaishanPi 1M (RK3566) |
+| RK3566 / RK3568 | `stable` | fp16 for the prompt; decode on the CPU | `rocket` with Midgy BALON's RK3568 series and the RK356x fixes ([PATCH v13](https://lore.kernel.org/all/20261222134433.120031-1-midgy971@gmail.com/), not merged; an earlier version with the fixes is carried by Armbian edge from 7.3.9 through [armbian/build#11860](https://github.com/armbian/build/pull/11860)); without them charsiu runs on the CPU | LCKFB TaishanPi 1M (RK3566) |
 
 The kernel and Mesa work is in
 [linux-rockchip-npu](https://github.com/gahingwoo/linux-rockchip-npu). charsiu also
@@ -42,10 +44,10 @@ runs under Windows on Arm through
 
 | Board | Kernel | Install |
 |---|---|---|
-| RK3576 on Armbian (ArmSoM CM5-IO, Radxa ROCK 4D, TaishanPi 3M) | Armbian edge | `sudo apt install charsiu && charsiu pull` |
+| RK3576 on Armbian (ArmSoM CM5-IO, Radxa ROCK 4D, TaishanPi 3M) | Armbian edge | `sudo apt install charsiu`, or the installer |
 | Other RK3576 boards | one with the RK3576 `rocket` series; the installer says how to get Armbian's edge kernel | the installer |
-| RK3588 (TaishanPi 4M) | Armbian edge: Igor Paunovic's NPU DVFS series and the TaishanPi 4M since 14 December, the IOMMU patch from 7.3.9 | the installer |
-| RK3566 / RK3568 (TaishanPi 1M) | Armbian edge 7.3.9 or newer, with the NPU overlay on (below); any kernel for the CPU path | the installer |
+| RK3588 (TaishanPi 4M) | Armbian edge 7.3.9 or newer: Igor Paunovic's NPU DVFS series and the IOMMU patch | the same |
+| RK3566 / RK3568 (TaishanPi 1M) | Armbian edge 7.3.9 or newer, with the NPU overlay on (below); any kernel for the CPU path | the same |
 
 ```
 curl -fsSL https://raw.githubusercontent.com/gahingwoo/charsiu/stable/scripts/charsiu-install.sh | sh
@@ -71,7 +73,8 @@ sudo reboot
 its own rocket.ko passes the same checks as kernel-preview-1 did (r588): the
 vendor 1x1 convolution 200/200, runtime PM 20/20, MobileNet V1 through Teflon
 with the CPU's top-5 (largest difference 2, 6.4 ms), and `charsiu vision`.
-charsiu's installer never installs a kernel by itself.
+On Armbian the installer never installs a kernel by itself; on another system
+without NPU support it offers Armbian's edge kernel and asks first.
 
 kernel-preview-1's packages are numbered 27.02.0-trunk, above Armbian's
 26.11.9, so `apt upgrade` keeps them. To move from it to Armbian's kernel:
@@ -101,26 +104,29 @@ drive the NPU, fetches a model and asks it something (`--dry-run` changes
 nothing). Anything that keeps charsiu off the NPU (no driver, a blacklisted
 module, a user outside the `render` group, an RK3588 kernel without NPU DVFS)
 is named with the command that fixes it. On another arm64 Debian or Ubuntu,
-take the `.deb` from the releases page (RK3576, RK3588 and RK3566/RK3568
-from v0.3.0; v0.2.0's is RK3576 only).
+take the `.deb` from the releases page. Armbian's repository can be behind the
+newest release: on 23 December 2026 it had v0.3.2.
 
-Then take the Q8_0 file of your model where it helps: on an RK3588 every
-model, on an RK3576 Qwen3-0.6B (`charsiu pull qwen3-0.6b-q8`): the same
-speed and lower perplexity, for more memory. On an RK3588 the Qwen3-0.6B and
-Qwen3-1.7B Q8_0 files, with the step table `charsiu pull` fetches beside
-them, also run int4 weights there, which is faster (RK3588, below).
+Then take the Q8_0 file of your model where it helps. On an RK3576 that is
+Qwen3-0.6B (`charsiu pull qwen3-0.6b-q8`): its Q4_0 file loops in a chat there.
+On an RK3588 the Q8_0 file had lower perplexity on all three models measured
+(r466). The Qwen3-0.6B and Qwen3-1.7B Q8_0 files run int4 weights there with the
+step table `charsiu pull` fetches; other Q8_0 files run int8, and a 4-bit file
+runs int4, which decodes faster (RK3588, below).
 
 Three channels: `release` is the newest tagged release (vX.Y.Z), `stable` the
 stable branch between releases, and `dev` adds the board probes, the test
 corpora and `charsiu_ppl`. A fresh install takes `release` (v0.3.0 and later;
 v0.2.0 predates the channel). An install from the installer switches with `charsiu update release`,
-`charsiu update stable` or `charsiu update dev`; a package updates through apt.
+`charsiu update stable` or `charsiu update dev`; a package from Armbian updates through apt, and one from the releases
+page by installing the next `.deb`.
 
 ## Use
 
 | Command | Does |
 |---|---|
-| `charsiu` | a conversation, or the guided setup on a new board; in one, `/new` starts over, `/quit` leaves and Ctrl-C stops a reply |
+| `charsiu` | the home screen (chat, models, settings, doctor), or the guided setup on a new board |
+| `charsiu chat` | a conversation; `/new` starts over, `/quit` leaves and Ctrl-C stops a reply |
 | `charsiu "what is a bandgap"` | ask once |
 | `charsiu --image FILE "..."` | ask about a picture |
 | `charsiu pull`, `list`, `rm`, `show`, `ps`, `bench`, `doctor` | manage models and the board |
@@ -132,23 +138,23 @@ v0.2.0 predates the channel). An install from the installer switches with `chars
 | Switch | Effect |
 |---|---|
 | `CHARSIU_NPU=0` | CPU only |
-| `CHARSIU_SPEC=0` | speculation off |
+| `CHARSIU_SPEC=0` | speculation off (default: on, for greedy output only; a chat samples, so it does not speculate) |
 | `CHARSIU_NPU3588_W4=0` / `=1` | RK3588: int8 weights (w8a8) / int4 weights (W4A8) on any model (default: int4 for Qwen3-0.6B and Qwen3-1.7B Q8_0 with their step table and for 4-bit ggufs on their own step table) |
 | `CHARSIU_KV16=0` | fp32 KV cache for decode attention (default: an fp16 copy) |
-| `CHARSIU_ATTN_PV_FMA=0` / `=1` | the exact two-rounding / the fused prompt attention values (default: fused on both boards; exact on the desk) |
+| `CHARSIU_ATTN_PV_FMA=0` / `=1` | the exact two-rounding / the fused prompt attention values (default: fused on the RK3576 and RK3588, exact elsewhere) |
 | `CHARSIU_NPU3588_LATTN=0` | RK3588: prompt attention on the CPU at any length (default: on the NPU once the context reaches 1024 tokens, `CHARSIU_NPU3588_LATTN_MIN`) |
 | `CHARSIU_NPU3588_DATTN=0` | RK3588: decode attention on the CPU at any length (default: on the NPU from 3072 positions, `CHARSIU_NPU3588_DATTN_MIN`) |
 | `CHARSIU_NPU356X=0` | RK3566/RK3568: the prompt on the CPU too |
-| `CHARSIU_CPU_HOLD=0` | leave the CPU clock to the governor (default: held at max while the NPU is open) |
-| `CHARSIU_NPU_INT8_LAYERS=` | all int4 (default: eight bits in `attn_k` and `attn_v` on llama and gemma3 models; in `ffn_down` 0-6 and attention 14-27 on Qwen3-0.6B Q8_0 with its table; all int4 elsewhere) |
+| `CHARSIU_CPU_HOLD=0` | leave the CPU clock to the governor (default, RK3576 and RK3588: held at max while the NPU is open) |
+| `CHARSIU_NPU_INT8_LAYERS=` | all int4 (default on the RK3576: eight bits in `attn_k` and `attn_v` on llama and gemma3 models; in `ffn_down` 0-6 and attention 14-27 on Qwen3-0.6B Q8_0 with its table; all int4 elsewhere) |
 
 Defaults that changed the numbers, each measured on a board before it was
 turned on (2026-12-12): the fp16 KV cache gives the same text on the RK3576 at
 148 and 520 tokens and +5..16% decode, and on the RK3588 +20..29% decode at
 1754-3407 tokens for +0.5..1.1% ppl, chat 29/30 and 30/30 (r489); the fused
 attention values take 4-5% off a 127-token prompt and 17% off a 2049-token one
-on the RK3588, chat 30/30 on 0.6B and 1.7B (r488), and stay off on the RK3576
-until its 0.6B chat check passes with them; the CPU clock hold is exact
+on the RK3588, chat 30/30 on 0.6B and 1.7B (r488), and on the RK3576 give +8%
+decode at 520 tokens on 0.6B, chat 29/30 (r500); the CPU clock hold is exact
 and +2..8% decode (r487); the RK3588's NPU attention for long prompts
 (below) halves a 3407-token prompt for +0.3% ppl (r493); on the RK3576 Qwen3-0.6B Q8_0 with its table keeps
 eight bits in `ffn_down` of blocks 0-6 and attention of blocks 14-27, ppl -7..-14%, chat 30/30 against
@@ -200,7 +206,10 @@ carries their licences in `LICENSES`.
 
 ArmSoM CM5-IO, Qwen3-0.6B, the same token ids on both sides. The vendor is
 rkllm v1.3.1 on its own kernel (Armbian vendor 6.1, rknpu 0.9.8) with its own
-w4a16 model. charsiu runs the NPU at 594 MHz, the mainline clock.
+w4a16 model. charsiu is v0.2.0 with the Q4_0 file in all int4, the NPU at 594
+MHz, the mainline clock. That file loops in a chat on this chip (`charsiu pull`
+warns about it), and the comparison has not been repeated with the Q8_0 file
+charsiu recommends.
 
 | Time to first token, ms | 115 tok | 124 tok | 128 tok | 131 tok | 139 tok |
 |---|---:|---:|---:|---:|---:|
@@ -216,13 +225,14 @@ w4a16 model. charsiu runs the NPU at 594 MHz, the mainline clock.
 
 charsiu is the median of three runs (a79ff74, 2026-11-26), every run ahead of
 the vendor at 950 MHz; the vendor rows (board log r431) are from another boot
-of the same board, which drifts about 3% between boots. Speculative decoding is on by default on
-the RK3576 and gives the same text as with it off.
+of the same board, which drifts about 3% between boots. Speculative decoding is on by default for
+greedy output and gives the same text as with it off.
 
 Against llama.cpp on the same board's four Cortex-A72 (TaishanPi 3M, one boot,
 governor `performance`, r573; llama.cpp b13171's own arm64 build, llama-bench
 pp128/tg128 pinned to cpu4-7; charsiu Qwen3-0.6B Q8_0 with its step table,
-`--spec 0`, 127-token prompt):
+`--spec 0`, 127-token prompt). llama-bench measures decode from an empty
+context, charsiu after the prompt:
 
 | | Decode tok/s | Prompt |
 |---|---:|---:|
@@ -257,8 +267,8 @@ Qwen3-0.6B, with llama.cpp on the same board's four Cortex-A76 beside it:
 | charsiu, w8a8 | 31.2 | 127 tokens in 225-228 ms |
 | charsiu, W4A8 (the default with its step table) | 41.0 | **127 tokens in 212-218 ms** |
 
-**llama.cpp's Q4_0 decodes 1.31x faster than charsiu**; charsiu reads the
-prompt about twice as fast and leaves the big cores free. Every row but the
+**llama.cpp's Q4_0 decodes 1.31x faster than charsiu here**; charsiu reads the
+prompt about twice as fast. Every row but the
 cited one is r572, one boot, governor `performance`, the NPU at 1 GHz,
 speculation off, and the NPU's three interrupts pinned to one A76 (`echo 80 >
 /proc/irq/N/smp_affinity`): left to roam they cost charsiu a sixth of its
@@ -342,12 +352,12 @@ The text repeats in every rep and `tests/chat_quality.sh` passes with the
 threshold at 0, where every chat prompt takes this path. Measured before the
 fp16 KV cache and the fused attention values were defaults.
 
-### int4 weights (W4A8), the default for two models
+### int4 weights (W4A8)
 
 The NPU's int4 x int4 mode runs bit-exact through rocket (r479). With the
 step table from release `aclip-1` beside the gguf (`charsiu pull` fetches it)
-charsiu runs int4 weights and int8 activations on it, by default for the two
-files it was validated on: Qwen3-0.6B Q8_0 (with eight bits kept for
+charsiu runs int4 weights and int8 activations on it. That is the default for
+4-bit ggufs (end of this section) and for the two Q8_0 files it was validated on: Qwen3-0.6B Q8_0 (with eight bits kept for
 `ffn_down` in blocks 0-6 and attention in blocks 14-27) and Qwen3-1.7B Q8_0
 (the table alone). TaishanPi 4M, three cores, 128 tokens decoded after a
 127-token prompt, three interleaved reps a arm from one boot, `--spec 0`
@@ -383,8 +393,8 @@ SmolLM2-1.7B Q4_0 10.40, 10.88, 14.27; the RK3576's int4 default gives
 which weights run and why. `CHARSIU_NPU3588_W4=0` forces w8a8,
 `=1` forces int4 on any model.
 
-Speculation is on by default and gives the same text as without it
-(`CHARSIU_NPU3588_SPEC=0` turns it off). It only pays when the text repeats
+Speculation is on by default for greedy output and gives the same text as
+without it (`CHARSIU_NPU3588_SPEC=0` turns it off). It only pays when the text repeats
 what is already in the context. In a chat turn, where Qwen3 thinks first,
 it gives 0-7% on Qwen3-0.6B and nothing on Qwen3-1.7B, sampled or greedy
 (r477). As a plain completion it gives 1.5x on the Q8_0 file; the 2.6x
@@ -402,8 +412,8 @@ ms (198-200 in a second check), 99% of the vendor's rate per token, now that
 the prompt pipeline splits a one-job chunk and each call's buffers are sized
 to it, both on by default (r476).
 
-The RK3588 requantises every gguf to int8, one scale a row, so a Q4_0 file is
-rounded twice. From the Q8_0 file of the same model the int8 is better and the
+charsiu requantises every gguf for the RK3588, so a Q4_0 file is rounded twice.
+In int8 (w8a8) on both sides, the Q8_0 file of the same model is better and the
 speed is the same (TaishanPi 4M, r466, perplexity on long.txt / a held-out
 passage, 300 tokens, 200 for 1.7B): Qwen3-0.6B 45.1 / 79.3 -> 37.2 / 61.4,
 Llama-3.2-1B 20.3 / 38.8 -> 18.1 / 34.4, Qwen3-1.7B 22.6 / 54.9 -> 21.2 /
@@ -450,10 +460,10 @@ The kernel needs Midgy BALON's RK3568 `rocket` series and fixes to it: the
 command stream length counted in single entries (the RK356x counts what the
 RK3588 counts in pairs), no 1 GHz kick at probe, the submit error, the rate
 changed only between jobs, and the v2 IOMMU compatible, plus an overlay with
-the 200-700 MHz table. The first two are
-[posted as an RFC](https://lore.kernel.org/all/20261214064554.3678160-1-gahing@gahingwoo.com/)
-on that series' thread (2026-12-14), not merged;
-all of them are in [armbian/build#11860](https://github.com/armbian/build/pull/11860),
+the 200-700 MHz table. The series is at
+[PATCH v13](https://lore.kernel.org/all/20261222134433.120031-1-midgy971@gmail.com/)
+(2026-12-22), not merged, and has taken in the command stream count and the
+submit error; all of the fixes, on an earlier version, are in [armbian/build#11860](https://github.com/armbian/build/pull/11860),
 merged, so in Armbian's edge kernel from 7.3.9 and in kernel-preview-1. The CMAC enable is userspace's: charsiu's
 register stream and the vision runtime's libteflon-rk356x. Notes: [docs/rk356x-notes.md](docs/rk356x-notes.md).
 
@@ -495,8 +505,8 @@ What else was tried, and what it cost:
 
 ## Evidence
 
-Every number a paper may cite, with how it was measured, is in
-[docs/paper-evidence.md](docs/paper-evidence.md). A round number such as r468
+The RK3576 evidence pack of 12 September 2026, with how each number was measured,
+is [docs/paper-evidence.md](docs/paper-evidence.md). A round number such as r468
 names a board log in
 [linux-rockchip-npu/board-logs](https://github.com/gahingwoo/linux-rockchip-npu/tree/main/board-logs).
 The lab notebook is in the git history (removed 2026-11-26).

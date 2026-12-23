@@ -163,11 +163,16 @@ ACLIP table from release aclip-1, plus mixA on 0.6B):
 | Qwen3-1.7B Q8_0 | w8a8 | 14.5-14.7 tok/s | 413-469 ms | 3493 |
 | Qwen3-1.7B Q8_0 | W4A8 | 21.3-21.4 tok/s | 387-392 ms | 2693 |
 
-These absolute rates belong to r486's boot. r572 (2026-12-14, another boot,
+These absolute rates belong to r486's rocket module. r572 (2026-12-14, another boot,
 same model file and table) reads 0.6B W4A8 41.0 and w8a8 31.2 with the NPU's
 interrupts pinned to cpu7, 34.2 and 27.6 with them roaming, and r486's own
-binary 38 there: the boot moved, not the code. llama.cpp Q4_0 on the four A76
-decodes 53.9 on that boot.
+binary 38 there. The difference is the rocket module, not the boot or the code
+(r584, r585): r486 ran one that keeps the IOMMU domain attached between jobs,
+r572 one with Igor Paunovic's DVFS only. Swapped within one boot, with r572's
+binary, W4A8 decodes 40.45-40.82 tok/s on the DVFS-only module and 46.16-46.52
+on the armbian/build#11860 build; kernel-preview-1's own module gives
+46.34-46.90 (r587). Three boots of one module differ by 1-2%. On Qwen3-4B the
+module is worth 2%. llama.cpp Q4_0 on the four A76 decodes 53.9 on r572's boot.
 
 Every board ppl fnv64 (long.txt -n 300, token loop and --batch) equals the
 desk: 0.6B w8 37.1589 / W4 39.9557 (9e8fca7176bf8426, +7.5%), 1.7B w8
