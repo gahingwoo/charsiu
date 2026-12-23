@@ -37,7 +37,8 @@ CTX = 512
 D, HEADS, KV, HD, FF, LAYERS = 64, 4, 2, 16, 1024, 4
 
 
-def gguf(path, arch):
+def gguf(path, arch, attn=1.0, eos=2):
+    """attn 0 leaves a reply that depends on the last token alone"""
     rnd = random.Random(7)
     special = ["<unk>", "<s>", "</s>", "<|im_start|>", "<|im_end|>"]
     toks = special + ["<0x%02X>" % i for i in range(256)] + ["\u2581"] + \
@@ -67,7 +68,7 @@ def gguf(path, arch):
         t[b + "ffn_norm.weight"] = ones(D)
         t[b + "attn_q.weight"] = q8(HEADS * HD, D, 0.2)
         t[b + "attn_k.weight"] = q8(KV * HD, D, 0.2)
-        t[b + "attn_v.weight"] = q8(KV * HD, D, 1.0)
+        t[b + "attn_v.weight"] = q8(KV * HD, D, attn)
         t[b + "attn_output.weight"] = q8(D, HEADS * HD, 1.0)
         t[b + "ffn_gate.weight"] = q8(FF, D, 0.1)
         t[b + "ffn_up.weight"] = q8(FF, D, 0.1)
@@ -97,7 +98,7 @@ def gguf(path, arch):
               [struct.pack("<i", x) for x in types]),
           u32("tokenizer.ggml.unknown_token_id", 0),
           u32("tokenizer.ggml.bos_token_id", 1),
-          u32("tokenizer.ggml.eos_token_id", 2)]
+          u32("tokenizer.ggml.eos_token_id", eos)]
     for k, v in (("embedding_length", D), ("block_count", LAYERS),
                  ("attention.head_count", HEADS),
                  ("attention.head_count_kv", KV),
@@ -147,7 +148,8 @@ class Server:
         sys.exit("serve_prompt: the server did not start:\n" + open(log).read())
 
     def send(self, msgs, **kw):
-        body = json.dumps(dict(messages=msgs, max_tokens=16, **kw)).encode()
+        body = json.dumps(dict(dict(messages=msgs, max_tokens=16),
+                               **kw)).encode()
         return (b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: %d"
                 b"\r\n\r\n" % len(body)), body
 
@@ -286,4 +288,5 @@ def main():
     print("serve_prompt: batched and token loop replies are the same bytes")
 
 
-main()
+if __name__ == "__main__":
+    main()

@@ -33,6 +33,7 @@ ci_r356x.sh:a CI runner script, its suites run by make test
 ci_r356x_break.sh:downloads models, for a CI runner
 ci_r356x_ppl.sh:downloads models, for a CI runner
 ci_serve_prompt.sh:a CI runner script; make test runs tests/serve_prompt.py itself
+ci_serve_spec.sh:a CI runner script; make test runs tests/serve_spec.py itself
 arch_sanity.sh:needs a directory of models and built binaries
 chat_quality.sh:takes a model file and about 45 minutes
 eval_suite.sh:takes a model file and a directory of reference runs
