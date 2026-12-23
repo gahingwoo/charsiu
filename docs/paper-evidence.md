@@ -28,6 +28,11 @@ of board rounds on one ROCK 4D.
 Tree state: `dev 4057a39`. Board: Armbian, kernel `7.2.0-rc5-next-20260730+`,
 GCC 15.2.0, glibc 2.43. Desk: aarch64 VM, GCC 13.3.0, glibc 2.39.
 
+This pack is dated. Its last rounds are of 15 September 2026, before the step
+tables, the int8 layers and the fp16 KV cache became defaults, so its numbers are
+not today's. Those are in the [README](../README.md) and
+[rk3576-notes.md](rk3576-notes.md).
+
 ---
 
 ## 0. Three things that must be said beside the numbers
@@ -65,6 +70,10 @@ board, an ArmSoM CM5-IO, ran none of these rounds.
 One boot, `performance` governor, `board_record.sh` REPEAT=7, median of seven
 with every reading kept. The binary pins its calling thread to the fast cluster
 (a58086c). Their protocol is a 128-token prompt and 64 new tokens.
+
+charsiu ran the four Q4_0 files `tests/board_vendor.sh` names, in all int4. The
+Qwen3-0.6B one loops in a chat on this chip, so its row is a speed and not a
+usable setup ([README](../README.md#which-model-file)).
 
 ```
               decode t/s                      TTFT ms
@@ -142,10 +151,10 @@ stdout: `Enabled cpus: [4, 5, 6, 7]`.
                    charsiu 1.44x          <- r389
 ```
 
-**1.44 here and 1.39 in the README are the same condition in two rounds.**
+**1.44 here and 1.39 below are the same condition in two rounds.**
 r389 read 18.56 against 12.88; r390, below, read 17.85 against 12.85 at the same
-594 MHz. The README quotes r390 because r390 is the round that has a second
-clock beside it and so can say the ratio moves. Two rounds apart is the size of
+594 MHz. The README of September quoted r390 because r390 is the round that has a
+second clock beside it and so can say the ratio moves. Two rounds apart is the size of
 the disagreement, and it is why the next line exists.
 
 **1.44x IS NOT A CONSTANT AND MUST NOT BE QUOTED AS ONE.** `board-logs/r390`
@@ -324,8 +333,8 @@ The per-point marginal ms/token is not usable -- both curves step. What the
 stepping does not hide is the trend: ours more than doubles across the range,
 5.5 to 11.9 ms a token, and theirs moves 24%.
 
-Not supported by this: why their quadratic term is six times smaller. That
-is the next question and nothing here touches it.
+Not supported by this: why their quadratic term is smaller. That is the next
+question and nothing here touches it.
 
 The rail differs: 800 mV for charsiu, 750 for the vendor, because their
 driver sets it through `npu-supply` and its OPP table rather than taking the
@@ -665,7 +674,7 @@ feed arithmetic per dispatch. head_dim 256 wins from about 230 tokens and by
 12.3% at 852.
 
 **"head_dim 64 is flat at 1.25 because no length makes a dispatch worth
-taking there" is WITHDRAWN — see 1j.** It was flat because the fp16 path spent
+taking there" is WITHDRAWN, see 1j.** It was flat because the fp16 path spent
 1550 ms of its 2924 on one core doing work proportional to the answer, not
 because of anything about head_dim 64. With that gone the ratio falls with
 length and crosses at about 376 tokens.
@@ -1711,14 +1720,15 @@ what 1g supports is that moving to their condition does not change the RATIO,
 because it moves both columns by the same 22%.
 
 ANY single number for the prefill gap, and in particular the 1.23x this list
-used to give -- 1b-ii now has both curves and the answer is a CROSSOVER at
-about 248 of our tokens, with our per-token linear rate 12% BETTER than theirs
-and their fixed cost 4x smaller. Their quadratic term is smaller too and the
+used to give. 1b-ii has both curves, with our per-token linear rate 12% BETTER
+than theirs and their fixed cost 4x smaller. Its crossover at about 248 of our
+tokens was that section's binary; on the later one, 1k-ii, charsiu is ahead to 602
+tokens and level at 852. Their quadratic term is smaller too and the
 6x that used to stand here is withdrawn: the fit does not determine it. The 1.23x was two
 points a side over two different token ranges and it pointed the wrong way.
-What cannot be quoted as one number: the matched-text ratio changes sign with
-prompt length, and the matched-token ratio runs 1.08x to 1.39x over the
-measured span.
+What cannot be quoted as one number: in 1b-ii the matched-text ratio changes sign
+with prompt length and the matched-token ratio runs 1.08x to 1.39x over the
+measured span, and in 1k-ii the lead runs from +29.5% to level.
 
 That the overlap fault is gone. Section 4a: it is rail-conditioned, this board
 is at 800 mV, and a probe that did not fire says nothing on its own.
@@ -1743,7 +1753,11 @@ own prompt time, 69 to 81% inside the NPU entry, of which the read-back is 25
 to 36% of the whole and matches the fence. There is no equivalent breakdown of
 theirs, and read/fence does not track the gap across models.
 
-`CHARSIU_NPU_INT8_LAYERS` on hardware. `npu_mixed_test` shows that one open
+`CHARSIU_NPU_INT8_LAYERS` on hardware, as of September. Since 25 November the
+int8 layers run on a second, int8 device (f39c0b5), and they are a default for
+some models, measured in
+[rk3576-notes.md](rk3576-notes.md#which-projections-stay-at-eight-bits). What
+stood here: `npu_mixed_test` shows that one open
 device alternates w8a8 and w4a16 correctly, 0 of 18 dispatches wrong over eight
 alternations in both directions, at K=256 and N=64. That says the per-tensor
 width refactor is justified, and the refactor IS written: `w4_for(g, t)` is
