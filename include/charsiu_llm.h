@@ -1781,6 +1781,28 @@ void llama_spec_report(const struct llama_spec *sp, FILE *out);
 void llama_spec_sampling(struct llama_spec *sp, int mode, float temp,
 			 float top_p, uint64_t *rng);
 
+/*
+ * What charsiu_run and charsiu_serve share (src/specrun.c). k is
+ * LLAMA_SPEC_AUTO for the policy, a number of drafts to force, 0 for off;
+ * llama_spec_default is CHARSIU_SPEC, or auto without it.
+ *
+ * llama_spec_open decides whether this reply speculates and says why not where
+ * that is owed: 1 with *sp ready and ids[0..n_ids) in its history, 0 for the
+ * plain loop with *sp untouched. plain_only is a sampled reply that did not
+ * ask for speculation.
+ *
+ * llama_spec_settle, when the reply is over: the cache ends at `want`, where
+ * the plain loop would have left it. `last` is the token at want - 1, forwarded
+ * when it was the next pass's row 0 and never went in.
+ */
+#define LLAMA_SPEC_AUTO (-5)
+int  llama_spec_parse(const char *v);
+int  llama_spec_default(void);
+int  llama_spec_open(struct llama_spec *sp, const struct llama_state *st,
+		     const struct llama_model *m, int k, int plain_only,
+		     int say, const int32_t *ids, int n_ids);
+void llama_spec_settle(struct llama_state *st, int want, int32_t last);
+
 /* argmax, which is the only sampler an oracle is allowed. */
 /*
  * The clock of the first pinned CPU, in MHz, or 0 where sysfs has none. Read it
