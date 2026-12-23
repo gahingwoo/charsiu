@@ -29,6 +29,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <ctype.h>
 #include <errno.h>
 #include <time.h>
 #include <signal.h>
@@ -44,7 +45,7 @@
 static struct llama_model M;
 static struct llama_state *ST;
 static const char *MODEL_NAME = "charsiu";
-static int N_CTX = 2048, N_THREADS = 4;
+static int N_CTX = 2048;
 static float TEMP = 0.0f, TOP_P = 0.9f;
 static enum chat_fmt CHAT = CHAT_LLAMA3;   /* set from the vocabulary at load */
 
@@ -201,7 +202,8 @@ static size_t j_str(const char *p, const char *end, char *dst, size_t max)
 						p += 6;
 					}
 				}
-				if (cp >= 0xd800 && cp < 0xe000) cp = 0xfffd;
+				/* nor does a NUL end the text: this is a C string */
+				if (!cp || (cp >= 0xd800 && cp < 0xe000)) cp = 0xfffd;
 				if (cp < 0x80) dst[n++] = (char)cp;
 				else if (cp < 0x800) {
 					dst[n++] = (char)(0xc0 | (cp >> 6));
@@ -277,6 +279,14 @@ static size_t j_content(const char *p, const char *end, char *dst, size_t max)
 	return n;
 }
 
+static double now_s(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+}
+
 /*
  * WRITES TO THE CONNECTION GO THROUGH send(), NOT THE CRT. On Windows the
  * connection is a Winsock socket behind a CRT descriptor (woa-rockchip-npu
@@ -284,8 +294,7 @@ static size_t j_content(const char *p, const char *end, char *dst, size_t max)
  * fprintf sent nothing and set the error flag (every reply lost its status
  * line and body, clients saw HTTP/0.9, the server thought the client had
  * gone), and with that worked around, single bytes still went missing (the
- * LF of a CR LF, so no client found the end of the headers). Reading through
- * the stream works and stays.
+ * LF of a CR LF, so no client found the end of the headers).
  *
  * So everything written to the connection collects in CONN (not OUT: the
  * Windows headers define OUT away) and goes out
@@ -297,6 +306,7 @@ static struct {
 	char buf[16384];
 	size_t n;
 	int err;                /* a send failed: the client is gone */
+	double waited;          /* seconds in send(), over the whole reply */
 } CONN;
 
 static int out_is_std(FILE *f) { return f == stdout || f == stderr; }
@@ -312,8 +322,11 @@ static int out_flush(FILE *f)
 
 	if (out_is_std(f)) return (fflush)(f);
 	while (done < CONN.n && !CONN.err) {
+		double t = now_s();
 		long long w = (long long)send(fileno(f), CONN.buf + done, CONN.n - done, flags);
-		if (w <= 0) CONN.err = 1;
+
+		CONN.waited += now_s() - t;
+		if (w <= 0 || CONN.waited > 60) CONN.err = 1;
 		else done += (size_t)w;
 	}
 	CONN.n = 0;
@@ -396,10 +409,43 @@ static int out_printf(FILE *f, const char *fmt, ...)
 #define ferror(f)               out_error(f)
 #define fclose(f)               out_close(f)
 
+/* the length of the character s[0..n) begins with, 0 if that is not utf-8 */
+static size_t utf8_len(const char *s, size_t n)
+{
+	const unsigned char *u = (const unsigned char *)s;
+	size_t l = u[0] < 0x80 ? 1 : u[0] >= 0xc2 && u[0] < 0xe0 ? 2 :
+		   (u[0] & 0xf0) == 0xe0 ? 3 : u[0] >= 0xf0 && u[0] < 0xf5 ? 4 : 0;
+
+	if (!l || l > n) return 0;
+	for (size_t i = 1; i < l; i++)
+		if ((u[i] & 0xc0) != 0x80) return 0;
+	/* too long a spelling, a surrogate, past U+10FFFF */
+	if ((u[0] == 0xe0 && u[1] < 0xa0) || (u[0] == 0xed && u[1] >= 0xa0) ||
+	    (u[0] == 0xf0 && u[1] < 0x90) || (u[0] == 0xf4 && u[1] >= 0x90))
+		return 0;
+	return l;
+}
+
 static void j_escape(FILE *f, const char *s, size_t n)
 {
 	for (size_t i = 0; i < n; i++) {
 		unsigned char c = (unsigned char)s[i];
+
+		if (c >= 0x80) {
+			size_t l = utf8_len(s + i, n - i);
+
+			if (l) {
+				fwrite(s + i, 1, l, f);
+				i += l - 1;
+				continue;
+			}
+			/* one U+FFFD for a lead byte and what follows it */
+			fputs("\xef\xbf\xbd", f);
+			while (c >= 0xc0 && i + 1 < n &&
+			       ((unsigned char)s[i + 1] & 0xc0) == 0x80)
+				i++;
+			continue;
+		}
 
 		switch (c) {
 		case '"':  fputs("\\\"", f); break;
@@ -409,8 +455,7 @@ static void j_escape(FILE *f, const char *s, size_t n)
 		case '\t': fputs("\\t", f); break;
 		default:
 			/* control bytes must be escaped or the JSON is invalid
-			 * and the client drops the whole message. Everything at
-			 * 0x20 and above, utf-8 included, goes through as it is. */
+			 * and the client drops the whole message */
 			if (c < 0x20) out_printf(f, "\\u%04x", c);
 			else fputc(c, f);
 		}
@@ -434,7 +479,13 @@ static const char *jv_ws(const char *p, const char *e)
 static const char *jv_str(const char *p, const char *e)
 {
 	for (p++; p < e; p++) {
-		if (*p == '\\') { p++; continue; }
+		if (*p == '\\') {
+			if (++p < e && *p == 'u')
+				for (int i = 0; i < 4; i++)
+					if (++p >= e || !isxdigit((unsigned char)*p))
+						return NULL;
+			continue;
+		}
 		if (*p == '"') return p + 1;
 		if ((unsigned char)*p < 0x20) return NULL;
 	}
@@ -472,7 +523,7 @@ static const char *jv_val(const char *p, const char *e, int depth)
 		return p + 4;
 	if (e - p >= 5 && !strncmp(p, "false", 5)) return p + 5;
 	if (*p == '-' || (*p >= '0' && *p <= '9')) {
-		for (p++; p < e && strchr("0123456789.eE+-", *p); p++)
+		for (p++; p < e && *p && strchr("0123456789.eE+-", *p); p++)
 			;
 		return p;
 	}
@@ -676,7 +727,7 @@ static void count_tokens(FILE *f, const char *body, size_t blen)
 		return;
 	}
 	if (rc == P_OK)
-		n = tokenizer_encode(M.tk, PROMPT, 1, IDS, IDS_MAX);
+		n = tokenizer_encode(M.tk, PROMPT, -1, IDS, IDS_MAX);
 	if (rc == P_TOO_LONG || n < 0) {
 		send_err(f, "400 Bad Request", 1, "invalid_request_error", NULL,
 			 "the conversation is longer than the %d-token context",
@@ -831,7 +882,7 @@ static int parse_stops(const char *body, const char *end,
 	const char *v = j_find(body, end, "stop_sequences");
 	int n = 0;
 
-	if (!v) v = j_find(body, end, "stop");
+	if (!v || *v == 'n') v = j_find(body, end, "stop");
 	if (!v || *v == 'n') return 0;          /* absent or null */
 	if (*v == '"') {
 		J_TRUNC = 0;
@@ -854,14 +905,6 @@ static int parse_stops(const char *body, const char *end,
 		if (!v) break;
 	}
 	return n;
-}
-
-static double now_s(void)
-{
-	struct timespec t;
-
-	clock_gettime(CLOCK_MONOTONIC, &t);
-	return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
 }
 
 /*
@@ -895,7 +938,7 @@ static void chat(FILE *f, int fd, const char *body, size_t blen, int anth)
 	const char *v = j_find(body, end, "stream");
 	if (v && !strncmp(v, "true", 4)) stream = 1;
 	v = j_find(body, end, "max_tokens");
-	if (!v) v = j_find(body, end, "max_completion_tokens");
+	if (!v || *v == 'n') v = j_find(body, end, "max_completion_tokens");
 	/* strtol, not atoi: a 20-digit max_tokens overflowed int into a
 	 * negative or arbitrary count; strtol saturates and the clamp holds */
 	if (v && *v >= '0' && *v <= '9') {
@@ -950,7 +993,8 @@ static void chat(FILE *f, int fd, const char *body, size_t blen, int anth)
 	charsiu_npu_idle(ST->pool.dev, 0);   /* the hold is back before the first token */
 	npu3588_idle(ST->r88, 0);
 
-	int n_ids = rc == P_OK ? tokenizer_encode(M.tk, PROMPT, 1, IDS, IDS_MAX) : -1;
+	/* -1: the file says whether a prompt begins with the start token */
+	int n_ids = rc == P_OK ? tokenizer_encode(M.tk, PROMPT, -1, IDS, IDS_MAX) : -1;
 	if (n_ids < 1 || n_ids + 8 >= ST->n_ctx) {
 		char what[96];
 
@@ -1138,44 +1182,89 @@ static void chat(FILE *f, int fd, const char *body, size_t blen, int anth)
 /* a body bigger than this is not a conversation that fits any context here */
 #define BODY_MAX (16u << 20)
 
+/*
+ * One line of the head, its newline with it. 1 is a line, 0 the end of what the
+ * client sent, -1 a line that does not fit, -2 out of time. A read waits thirty
+ * seconds at most (SO_RCVTIMEO), so the deadline can be missed by that much.
+ */
+static int rd_line(int fd, char *line, size_t max, double until)
+{
+	size_t n = 0;
+
+	while (n + 1 < max) {
+		if (now_s() > until) return -2;
+		if (recv(fd, line + n, 1, 0) != 1) {
+			line[n] = 0;
+			return now_s() > until ? -2 : 0;
+		}
+		if (line[n++] == '\n') {
+			line[n] = 0;
+			return 1;
+		}
+	}
+	return -1;
+}
+
 static void serve_one(int fd)
 {
 	FILE *f;
 	char line[8192], method[16] = "", path[256] = "";
 	size_t clen = 0;
-	int expect = 0, chunked = 0, have_len = 0;
+	int expect = 0, chunked = 0, have_len = 0, bad_len = 0, r;
 	/*
 	 * A CLIENT THAT CONNECTS AND SAYS NOTHING used to hold the server
 	 * forever: requests are served one at a time, so everyone behind it
-	 * waited too. Thirty seconds to send a request, and thirty to take each
-	 * piece of a reply.
+	 * waited too. Thirty seconds to send the head of a request, thirty and
+	 * one for every 64 KB to send its body, and sixty of waiting for it to
+	 * take the reply. All for the whole of it: a timeout on each read alone
+	 * let a byte every twenty seconds hold the server for good.
 	 */
+	double until = now_s() + 30;
 	struct timeval tv = { .tv_sec = 30 };
 
 	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-	/* binary: the Windows CRT must not translate what it reads (POSIX
-	 * ignores the "b"); writes bypass the stream (CONN, above) */
+	/* the stream is a name for the connection: the request is read with
+	 * recv() (rd_line) and the reply written with send() (CONN, above) */
 	f = fdopen(fd, "r+b");
 	if (!f) { close(fd); return; }
 	CONN.n = 0;
 	CONN.err = 0;
+	CONN.waited = 0;
 	setvbuf(f, NULL, _IONBF, 0);
 
 	/*
-	 * A LINE LONGER THAN THE BUFFER IS REFUSED, not split: fgets returned
-	 * its first 8191 bytes, and when the rest was just the CRLF the next
-	 * fgets read a bare line and the headers ended early, so a header
-	 * after it (Content-Length) was taken as body.
+	 * A LINE LONGER THAN THE BUFFER IS REFUSED, not split: when the rest
+	 * was just the CRLF the headers ended early, so a header after it
+	 * (Content-Length) was taken as body.
 	 */
-	if (!fgets(line, sizeof(line), f)) { fclose(f); return; }
-	if (!strchr(line, '\n')) goto too_long;
+	r = rd_line(fd, line, sizeof(line), until);
+	if (!r) { fclose(f); return; }
+	if (r == -1) goto too_long;
+	if (r < 0) goto too_slow;
 	sscanf(line, "%15s %255s", method, path);
-	while (fgets(line, sizeof(line), f)) {
-		if (!strchr(line, '\n')) goto too_long;
+	/* both are printed to the terminal the server runs in */
+	for (char *q = method; *q; q++)
+		if (*q <= 0x20 || *q >= 0x7f) *q = '?';
+	for (char *q = path; *q; q++)
+		if (*q <= 0x20 || *q >= 0x7f) *q = '?';
+	while ((r = rd_line(fd, line, sizeof(line), until))) {
+		if (r == -1) goto too_long;
+		if (r < 0) goto too_slow;
 		if (line[0] == '\r' || line[0] == '\n') break;
 		if (!strncasecmp(line, "Content-Length:", 15)) {
-			clen = (size_t)strtoull(line + 15, NULL, 10);
+			char *q = line + 15, *stop;
+			unsigned long long v;
+
+			while (*q == ' ' || *q == '\t') q++;
+			v = strtoull(q, &stop, 10);
+			while (*stop == ' ' || *stop == '\t') stop++;
+			if (*q < '0' || *q > '9' ||
+			    (*stop != '\r' && *stop != '\n') ||
+			    (have_len && v != clen))
+				bad_len = 1;
+			/* saturated, or past size_t: over BODY_MAX either way */
+			clen = v > BODY_MAX ? (size_t)BODY_MAX + 1 : (size_t)v;
 			have_len = 1;
 		} else if (!strncasecmp(line, "Expect:", 7) &&
 			   strcasestr(line, "100-continue")) {
@@ -1208,7 +1297,14 @@ static void serve_one(int fd)
 		char *body;
 		size_t got = 0;
 
-		if (chunked && !have_len) {
+		if (bad_len) {
+			send_err(f, "400 Bad Request", anth,
+				 "invalid_request_error", NULL,
+				 "Content-Length is not one number");
+			fclose(f);
+			return;
+		}
+		if (chunked) {
 			send_err(f, "411 Length Required", anth,
 				 "invalid_request_error", NULL,
 				 "send the body with a Content-Length");
@@ -1218,8 +1314,7 @@ static void serve_one(int fd)
 		if (clen > BODY_MAX) {
 			send_err(f, "413 Payload Too Large", anth,
 				 "request_too_large", NULL,
-				 "the body is %zu bytes; the most this takes is %u",
-				 clen, BODY_MAX);
+				 "the most a body may have is %u bytes", BODY_MAX);
 			fclose(f);
 			return;
 		}
@@ -1228,19 +1323,27 @@ static void serve_one(int fd)
 		 * kilobyte and then waits a whole second for this line before
 		 * sending it anyway: a second added to every long prompt.
 		 */
-		if (expect && clen)
+		if (expect && clen) {
 			fputs("HTTP/1.1 100 Continue\r\n\r\n", f);
+			fflush(f);
+		}
 		body = malloc(clen + 1);
 		if (!body) { fclose(f); return; }
-		while (got < clen) {
-			size_t r = fread(body + got, 1, clen - got, f);
+		until = now_s() + 30 + (double)(clen >> 16);
+		while (got < clen && now_s() < until) {
+			long long k = (long long)recv(fd, body + got, clen - got, 0);
 
-			if (!r) break;
-			got += r;
+			if (k <= 0) break;
+			got += (size_t)k;
 		}
 		body[got] = 0;
 		fprintf(stderr, "  POST %s  %zu bytes\n", path, got);
-		if (got < clen)
+		if (got < clen && now_s() >= until)
+			send_err(f, "408 Request Timeout", anth,
+				 "invalid_request_error", NULL,
+				 "%zu of %zu bytes came in the time a body has",
+				 got, clen);
+		else if (got < clen)
 			send_err(f, "400 Bad Request", anth, "invalid_request_error",
 				 NULL, "the body ended after %zu of %zu bytes",
 				 got, clen);
@@ -1254,6 +1357,11 @@ static void serve_one(int fd)
 		send_err(f, "404 Not Found", anth, "not_found_error", NULL,
 			 "no %s %s here; GET / lists what there is", method, path);
 	}
+	fclose(f);
+	return;
+too_slow:
+	send_err(f, "408 Request Timeout", 0, "invalid_request_error", NULL,
+		 "the head of the request took over 30 seconds");
 	fclose(f);
 	return;
 too_long:
@@ -1274,8 +1382,9 @@ static void usage(FILE *o)
 "  --host ADDR   the address to listen on (default 0.0.0.0, every interface;\n"
 "                127.0.0.1 answers only on this machine)\n"
 "  -c CTX        context in tokens, prompt and reply together (default 2048)\n"
-"  -t THREADS    read and NOT used: CHARSIU_THREADS sets the CPU threads,\n"
-"                and without it every CPU is used\n"
+"  -t THREADS    CPU threads (CHARSIU_THREADS without it). Without either,\n"
+"                one per CPU of the fast cluster on a big.LITTLE board, or\n"
+"                one per CPU if CHARSIU_CPUS is set\n"
 "  --name NAME   the model name clients see (default: the file's name)\n"
 "\n"
 "endpoints\n"
@@ -1324,7 +1433,11 @@ int main(int argc, char **argv)
 		if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--host") && i + 1 < argc) host = argv[++i];
 		else if (!strcmp(argv[i], "-c") && i + 1 < argc) N_CTX = atoi(argv[++i]);
-		else if (!strcmp(argv[i], "-t") && i + 1 < argc) N_THREADS = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "-t") && i + 1 < argc) {
+			/* as charsiu_run does: the pool reads it on first use */
+			if (atoi(argv[++i]) > 0)
+				setenv("CHARSIU_THREADS", argv[i], 1);
+		}
 		else if (!strcmp(argv[i], "--name") && i + 1 < argc) MODEL_NAME = argv[++i];
 		else if (argv[i][0] != '-' && !path) path = argv[i];
 		else {
@@ -1366,7 +1479,11 @@ int main(int argc, char **argv)
 	setenv("CHARSIU_NPU_SMALL_M", "32", 0);
 
 	fprintf(stderr, "charsiu_serve: loading %s\n", path);
+	/* CHARSIU_WCACHE=1, as in charsiu_run */
+	const char *wcache = charsiu_model_cache(path, NULL);
+
 	if (llama_load(&M, path) < 0) return 1;
+	charsiu_model_cache_prune(wcache);
 	CHAT = chat_format_of(M.tk);
 	fprintf(stderr, "  chat format: %s\n",
 		CHAT == CHAT_PHI3  ? "phi3"  :
@@ -1445,6 +1562,9 @@ int main(int argc, char **argv)
 				llama_prefill_batch(ST, &M, IDS, 32, 0);
 			llama_forward(ST, IDS[0], ST->pos);
 			llama_cache_truncate(ST, 0);
+			/* every tensor has been through a forward pass, and
+			 * the signal that ends a server runs no atexit */
+			charsiu_model_cache_done();
 		}
 	}
 	/*
@@ -1476,7 +1596,18 @@ int main(int argc, char **argv)
 	for (;;) {
 		int c = accept(s, NULL, NULL);
 
-		if (c < 0) { if (errno == EINTR) continue; break; }
+		if (c < 0) {
+			if (errno == EBADF || errno == EINVAL ||
+			    errno == ENOTSOCK) {
+				perror("charsiu_serve: accept");
+				return 1;
+			}
+			/* one connection's error, or a shortage that passes:
+			 * neither is a reason to stop serving */
+			if (errno != EINTR && errno != ECONNABORTED)
+				usleep(100000);
+			continue;
+		}
 		serve_one(c);
 		/* the request is answered: let the CPUs sleep until the next */
 		if (ST) { charsiu_npu_idle(ST->pool.dev, 1); npu3588_idle(ST->r88, 1); }

@@ -37,7 +37,7 @@ RK3576 path already has the mechanism; read the code named.
 | 6 | DATA_REUSE, CNA_CBUF_CON0 bit 12 (r452: prompt -4..-6%) | not set (job.c) | same CNA block, but the RK3576 deal puts consecutive tasks on different K slices, so few tasks share an input; only same-slice group members would | <= 3% of the prompt | job.c emit + deal ordering; garbage if the bit is not honoured; board only | later |
 | 7 | narrower output (RK3588 int16 out: needed for int4 x int4 exactness, not a read saving) | the RK3576 read stays 4 bytes: the WIDE8 bundle has widths 1 and 4 only, one byte ppl 125 (closed 2026-09-08) | no fp16 out width found | if an fp16 out width existed: read bytes -1/3, about 1 ms a 1.7B row | register sweep; overflow bound per tensor (tools/out16_bound.c) | research only |
 | 8 | (not an RK3588 feature) K slices summed on the NPU (DPU element-wise add of the previous slice) | the CPU sums 6 slices of down, 2 of gate/up | unknown on rocket RK3576 | the read is 59% of the prompt entry; down alone is 6 surfaces | RTL research | research only |
-| 9 | decode on the CPU from the gguf blocks (r464: +29% 0.6B, -12% 1.7B, text changes) | not on the RK3576 | A72 has no SDOT (r464's 2.3x came from SDOT) | likely a loss | run llama-bench Q4_0 on the 3M (performance governor) before any claim | measured, see the last section |
+| 9 | decode on the CPU from the gguf blocks (r464: +29% 0.6B, -12% 1.7B, text changes) | not on the RK3576 | A72 has no SDOT (r464's 2.3x came from SDOT) | likely a loss | run llama-bench Q4_0 on the 3M (performance governor) before any claim | measured, see [rk3576-notes.md](rk3576-notes.md#the-cpu-path-against-llamacpp-2026-12-23) |
 | 10 | STREAM decode (r443: +15..25%) | exists in effect: one task covers up to nmax 8192 channels of a K slice; decode at 18.5 GB/s | - | none | - | exists |
 | 11 | grouped rounds (several tensors a submit) | exists: charsiu_npu_matvec_group, up to 8 | - | none | - | exists |
 | 12 | REGCACHE | exists: one register program per slice, emitted at staging | - | none | - | exists |
@@ -182,8 +182,9 @@ default's ppl ("half": +5% decode, chat 29/30 as the default, ppl 34.61 ->
    unpacking, packing or coefficient build, and the codes are never touched,
    so their pages are never read. Register streams are rebuilt (they hold
    this run's addresses; 12 ms). Keyed by the code cache's header, the
-   executable's size and mtime, and a hash of the CHARSIU_ environment;
-   read only while the code cache is read, written whenever it is written;
+   commit charsiu was built from (the executable's size and mtime in a build
+   of a changed tree), and a hash of the CHARSIU_ environment; read only
+   while the code cache is read, written whenever its key does not match;
    a record that does not match its slice removes the file. Not
    desk-testable (it lives inside add_slice); board part B checks it with
    charsiu_ppl fnv64 none / writing / reading.

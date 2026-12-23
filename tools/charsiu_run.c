@@ -157,7 +157,8 @@ static void usage(void)
 "  --sys TEXT    the system message, with --chat\n"
 "  -n N          how many tokens to generate (default 64; in a\n"
 "                 conversation, until the reply ends or the context does)\n"
-"  -c N          context, in tokens (default: the model's training context)\n"
+"  -c N          context, in tokens (default: the model's training context,\n"
+"                 at most 4096, and less when the memory is short)\n"
 "  -t N          threads (default: one per CPU of the fast cluster on a\n"
 "                 big.LITTLE board, one per CPU elsewhere; more than the\n"
 "                 fast CPUs only with CHARSIU_POOL_LITTLE=1)\n"
@@ -341,8 +342,6 @@ int main(int argc, char **argv)
 	 * conversation. The model and the staged NPU tensors stay put.
 	 */
 	int repeat = 1;
-	char cachepath[1024];
-	int wcache_cap = 0;
 	double t_load, t0, t_prompt, stage0 = 0.0;
 	double temp_start = 0.0, t_half = 0.0;
 	int i;
@@ -438,83 +437,15 @@ int main(int argc, char **argv)
 	}
 
 	t0 = now_ms();
-	/*
-	 * CHARSIU_WCACHE=1: the same cache with no flag, under XDG_CACHE_HOME
-	 * (charsiu_cache_path) rather than beside the model, so a runner can
-	 * turn it on from the environment. Opt in for the same reason as
-	 * --cache: it writes 0.36 GB (Qwen3-0.6B) to 0.9 GB (1.7B) unasked.
-	 */
-	if (!cache && path && charsiu_env_flag("CHARSIU_WCACHE", 0)) {
-		const char *cp = charsiu_cache_path(path, cachepath,
-						    sizeof(cachepath));
-		struct stat cs, ms;
-
-		if (cp && !stat(cp, &cs)) {
-			charsiu_cache_touch(cp);
-			cache = cp;
-		} else if (cp && !stat(path, &ms)) {
-			/*
-			 * A FIRST START WRITES IT, AND SAYS SO ONCE. The codes
-			 * and the packed slices together come to about 1.1 to
-			 * 1.2 times the gguf; a filesystem that would keep less
-			 * than 1 GB free after that does not get one.
-			 */
-			unsigned long long need =
-				(unsigned long long)ms.st_size / 5 * 6;
-
-			if (charsiu_cache_room(cp, need, 1ull << 30)) {
-				fprintf(stderr, "charsiu: keeping this model's "
-					"prepared weights in %s (about %llu MB, "
-					"once; later starts skip the preparation; "
-					"CHARSIU_WCACHE=0 turns this off)\n", cp,
-					need >> 20);
-				cache = cp;
-			} else {
-				fprintf(stderr, "charsiu: not caching the "
-					"prepared weights: under 1 GB would be "
-					"left free\n");
-			}
-		}
-		wcache_cap = 1;
-	}
-	if (cache) {
-		struct stat sb;
-		char stamp[64];
-
-		if (!*cache) {
-			snprintf(cachepath, sizeof(cachepath), "%s.wcache",
-				 path ? path : "model");
-			cache = cachepath;
-		}
-		/*
-		 * The stamp is the model's size and mtime. A cache whose header
-		 * does not match it is rebuilt rather than trusted: the failure
-		 * mode of a stale cache is a slightly wrong sentence, which is
-		 * far worse than a slow start.
-		 */
-		if (path && !stat(path, &sb))
-			snprintf(stamp, sizeof(stamp), "%llu:%llu",
-				 (unsigned long long)sb.st_size,
-				 (unsigned long long)sb.st_mtime);
-		else
-			snprintf(stamp, sizeof(stamp), "nostat");
-		setenv("CHARSIU_NPU_CACHE", cache, 1);
-		setenv("CHARSIU_NPU_CACHE_STAMP", stamp, 1);
-	}
+	/* --cache, --cache-at or CHARSIU_WCACHE=1 (npupool.c) */
+	const char *wcache = charsiu_model_cache(path, cache);
 
 	enum chat_fmt fmt = CHAT_LLAMA3;
 
 	if (llama_load(&m, path) < 0)
 		return 1;
 	t_load = now_ms() - t0;
-	/* CHARSIU_WCACHE_MAX_MB (default 4096): the directory's ceiling */
-	if (wcache_cap && cache) {
-		const char *mx = getenv("CHARSIU_WCACHE_MAX_MB");
-		unsigned long long cap = (mx && *mx ? strtoull(mx, NULL, 10)
-					  : 4096ull) << 20;
-
-		charsiu_cache_prune(cache, cap);
-	}
+	charsiu_model_cache_prune(wcache);
 	fmt = chat_format_of(m.tk);
 
 	/*
@@ -718,10 +649,9 @@ int main(int argc, char **argv)
 	 * A PIPE IS DEV'S CONVERSATION, BYTE FOR BYTE. Board harnesses feed
 	 * -i through a pipe and diff its stdout, so with stdin not a terminal
 	 * every turn runs exactly as before the editor came: 64 tokens unless
-	 * -n says otherwise, the template and BOS keyed on the loop counter,
-	 * /quit and /exit the only words it reads, and a full context ends
-	 * the run. Slash commands, replies until done and starting over are
-	 * for a person at a terminal.
+	 * -n says otherwise, /quit and /exit the only words it reads, and a
+	 * full context ends the run. Slash commands, replies until done and
+	 * starting over are for a person at a terminal.
 	 */
 	int piped = interactive && !isatty(0);
 
@@ -824,7 +754,7 @@ int main(int argc, char **argv)
 
 		/* turn two onwards has to close the reply the model just gave:
 		 * generation stops AT the end marker without emitting it. */
-		if ((piped ? turn : conv) > 0) {
+		if (conv > 0) {
 			k = chat_close(turnbuf, turnbuf_n, fmt);
 		} else {
 			k = chat_turn(turnbuf, turnbuf_n, fmt, "system", sys);
@@ -859,7 +789,14 @@ int main(int argc, char **argv)
 		cc.next_conv0 = conv;
 	}
 
-	/* add_bos only once: a second one mid-conversation is a new document */
+	/*
+	 * add_bos only once: a second one mid-conversation is a new document.
+	 * ASKED OF conv AND NOT OF THE LOOP COUNTER, and the picture below too:
+	 * a --repeat pass starts from an empty cache but the counter goes on,
+	 * so from the second pass the token (and the picture) was missing; a
+	 * pipe whose first line was empty lost it the same way, and the system
+	 * message with it.
+	 */
 	/*
 	 * WHERE THE PICTURE GOES IS PART OF THE PROMPT. Every family spells
 	 * its placeholder differently and puts it somewhere different in its
@@ -870,9 +807,9 @@ int main(int argc, char **argv)
 	 * seen puts it -- and it says so rather than doing it quietly.
 	 */
 	n_img_at = -1;
-	if (img_embd && (interactive && !piped ? cc.img_pending : turn == 0)) {
+	if (img_embd && (interactive && !piped ? cc.img_pending : conv == 0)) {
 		/* a BOS only at the start of a conversation */
-		int bos = interactive && !piped && conv > 0 ? 0 : add_bos;
+		int bos = conv > 0 ? 0 : add_bos;
 
 		const char *mk = strstr(feed, "<image>");
 
@@ -903,9 +840,8 @@ int main(int argc, char **argv)
 					"prompt, so the picture goes first\n");
 		}
 	} else {
-		n_ids = tokenizer_encode(m.tk, feed,
-					 (interactive && !piped ? conv : turn) == 0
-					 ? add_bos : 0, ids, max_ids);
+		n_ids = tokenizer_encode(m.tk, feed, conv > 0 ? 0 : add_bos,
+					 ids, max_ids);
 	}
 	/* a loaded conversation too long to tokenize: drop it, keep going */
 	if (n_ids < 0 && interactive && cc.replay) {
@@ -1647,6 +1583,7 @@ next:
 		 * would see one long string and call every repeat identical.
 		 */
 		llama_cache_truncate(st, 0);
+		t_half = 0.0;   /* or the halves are timed from this pass's */
 		printf("\n--- charsiu repeat %d ---\n", turn + 2);
 		fflush(stdout);
 		continue;

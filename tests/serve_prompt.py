@@ -37,7 +37,7 @@ CTX = 512
 D, HEADS, KV, HD, FF, LAYERS = 64, 4, 2, 16, 1024, 4
 
 
-def gguf(path, arch):
+def gguf(path, arch, add_bos=None, head=lambda r: r >= 5 + 256):
     rnd = random.Random(7)
     special = ["<unk>", "<s>", "</s>", "<|im_start|>", "<|im_end|>"]
     toks = special + ["<0x%02X>" % i for i in range(256)] + ["\u2581"] + \
@@ -59,7 +59,7 @@ def gguf(path, arch):
     # the attention adds and the reply only depends on the last few tokens
     t = {"token_embd.weight": q8(vocab, D, 0.125 if arch == "gemma3" else 1.0),
          # printable replies only: every other row of the head is zero
-         "output.weight": q8(vocab, D, 1.0, lambda r: r >= 5 + 256),
+         "output.weight": q8(vocab, D, 1.0, head),
          "output_norm.weight": ones(D)}
     for i in range(LAYERS):
         b = "blk.%d." % i
@@ -104,6 +104,9 @@ def gguf(path, arch):
                  ("attention.key_length", HD), ("rope.dimension_count", HD),
                  ("feed_forward_length", FF), ("context_length", 4096)):
         kv.append(u32(arch + "." + k, v))
+    if add_bos is not None:
+        kv.append(s("tokenizer.ggml.add_bos_token") +
+                  struct.pack("<IB", 7, add_bos))
     if arch == "gemma3":        # every other layer slides
         kv.append(u32(arch + ".attention.sliding_window", 24))
         kv.append(u32(arch + ".attention.sliding_window_pattern", 2))
@@ -121,7 +124,7 @@ def gguf(path, arch):
 
 
 class Server:
-    def __init__(self, binary, model, env, log):
+    def __init__(self, binary, model, env, log, *args):
         with socket.socket() as so:
             so.bind(("127.0.0.1", 0))
             self.port = so.getsockname()[1]
@@ -137,7 +140,8 @@ class Server:
         with open(log, "w") as f:
             self.p = subprocess.Popen(
                 [binary, model, "--host", "127.0.0.1", "--port",
-                 str(self.port), "-c", str(CTX)], env=e, stderr=f, stdout=f)
+                 str(self.port), "-c", str(CTX), *args], env=e, stderr=f,
+                stdout=f)
         for _ in range(600):
             if "ready on" in open(log).read():
                 return
@@ -286,4 +290,5 @@ def main():
     print("serve_prompt: batched and token loop replies are the same bytes")
 
 
-main()
+if __name__ == "__main__":
+    main()

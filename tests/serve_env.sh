@@ -5,15 +5,19 @@
 # `charsiu serve` gives charsiu_serve the NPU settings `charsiu` gives
 # charsiu_run, on each chip, with and without an NPU device, and with the
 # config's opt-outs. No board: both binaries are a stub that prints its
-# environment, on a made-up SoC (CHARSIU_SOC, CHARSIU_ACCEL_DEV).
+# environment and its -t, on a made-up SoC (CHARSIU_SOC, CHARSIU_ACCEL_DEV).
 set -u
 SCR=$(cd "$(dirname "$0")/../scripts" && pwd)
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 FAIL=0
 mkdir -p "$T/bin" "$T/home/.charsiu"; : > "$T/m.gguf"; : > "$T/accel0"
 for b in charsiu_run charsiu_serve; do
-	printf '#!/bin/sh\nenv | grep "^CHARSIU_\\(NPU\\|COEF\\|WCACHE\\|ACLIP\\)" | sort > "%s/%s.env"\n' \
-		"$T" "$b" > "$T/bin/$b"
+	cat > "$T/bin/$b" <<-EOF
+	#!/bin/sh
+	{ env | grep "^CHARSIU_\(NPU\|COEF\|WCACHE\|ACLIP\|CPUS\|POOL\)"
+	  while [ \$# -gt 0 ]; do [ "\$1" = -t ] && echo "threads=\$2"; shift; done
+	} | sort > "$T/$b.env"
+	EOF
 	chmod +x "$T/bin/$b"
 done
 # CHARSIU_LIB is searched first, so the stubs win over anything in build/
@@ -21,13 +25,13 @@ cp "$SCR"/charsiu-lib.sh "$SCR"/charsiu-tui.sh "$T/bin/"
 
 # got SOC DEV CONFIG-LINE: both environments, in run.env and serve.env
 got() {
-	printf '[model]\npath = %s\n[npu]\nenable = yes\n%s\n' "$T/m.gguf" "$3" \
+	printf '[run]\nthreads = 3\ncpus = 4-7\n[model]\npath = %s\n[npu]\nenable = yes\n%s\n' "$T/m.gguf" "$3" \
 		> "$T/home/.charsiu/config.ini"
 	rm -f "$T"/*.env
 	for s in runner serve; do
 		a=; [ $s = runner ] && a=hi
 		env -i PATH="$T/bin:$PATH" HOME="$T/home" CHARSIU_SOC="$1" \
-			CHARSIU_ACCEL_DEV="$2" CHARSIU_LIB="$T/bin" \
+			CHARSIU_ACCEL_DEV="$2" CHARSIU_LIB="$T/bin" ${TH:+CHARSIU_THREADS=$TH} \
 			sh "$SCR/charsiu-$s" $a > "$T/$s.out" 2>&1 < /dev/null
 	done
 	for b in charsiu_run charsiu_serve; do
@@ -45,11 +49,13 @@ set_() { grep -qx "$1" "$T/charsiu_serve.cmp" || { echo "FAIL [$2]: serve has no
 
 for soc in rk3576 rk3588 rk356x; do
 	got $soc "$T/accel0" ""; same "$soc"; set_ CHARSIU_NPU=1 "$soc"
+	set_ threads=3 "$soc"; set_ CHARSIU_CPUS=4-7 "$soc"
 	got $soc "$T/none" ""; same "$soc, no NPU device"
 	grep -q '^CHARSIU_NPU=1' "$T/charsiu_serve.cmp" && {
 		echo "FAIL [$soc]: serve turns the NPU on without a device"; FAIL=1; }
 done
 got rk3576 "$T/accel0" "aclip_selfcal = no"; same selfcal; set_ CHARSIU_ACLIP_SELFCAL=0 selfcal
 got rk3576 "$T/accel0" "group_fit = yes"; same group_fit; set_ CHARSIU_NPU_W4_GROUP_FIT=1 group_fit
-[ "$FAIL" = 0 ] && echo "serve_env: serve and run give the same NPU settings"
+TH=2; got rk3576 "$T/accel0" ""; same CHARSIU_THREADS; set_ threads=2 CHARSIU_THREADS
+[ "$FAIL" = 0 ] && echo "serve_env: serve and run give the same NPU settings and threads"
 exit "$FAIL"

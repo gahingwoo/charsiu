@@ -127,6 +127,8 @@ static inline void charsiu_sp_radix(struct charsiu_sp_pair *c,
 /* xorshift64*, so a seed reproduces a run exactly: 53 bits, one step */
 static inline uint64_t charsiu_sp_next(uint64_t *rng)
 {
+	if (!*rng)		/* xorshift never leaves 0 */
+		*rng = 0x9e3779b97f4a7c15ull;
 	*rng ^= *rng >> 12; *rng ^= *rng << 25; *rng ^= *rng >> 27;
 	return (*rng * 2685821657736338717ull) >> 11;
 }

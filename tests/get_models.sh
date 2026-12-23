@@ -211,7 +211,7 @@ CHARSIU_SOC=rk356x CHARSIU_RAM_MB=1900 sh "$G" | grep -q '^  qwen3-1.7b-q8 .*\[m
 w=$(printf 'q\n' | CHARSIU_PLAIN=1 CHARSIU_SOC=rk356x CHARSIU_RAM_MB=3800 \
 	CHARSIU_MODELS="$T/nomodels" timeout 10 sh "$G" --wizard 2>&1)
 case "$(printf '%s\n' "$w" | grep '^   1) ')" in *qwen3-0.6b-q8*) ;; *) fail "rk356x wizard top row: $w" ;; esac
-case "$w" in *"RK3566/RK3568, "*"the NPU runs the prompt and the CPU the decode"*) ;;
+case "$w" in *"RK3566/RK3568, "*"the NPU runs the prompts of q8 files and the CPU the rest"*) ;;
 	*) fail "rk356x wizard header: $w" ;; esac
 echo "ok  recommendations: q8 on rk3588, q8 on rk3576 too (with its step table), q4 when RAM is short, never the 0.6B q4 on rk3576; the 0.6B q8 first on rk356x"
 

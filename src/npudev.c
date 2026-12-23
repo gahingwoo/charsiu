@@ -3945,10 +3945,10 @@ static unsigned deal_pick(const struct charsiu_npu *g, double load[2],
  * WHAT MAKES ITS BYTES THE SAME BYTES. They are a function of the codes and
  * of how this binary packs them under this environment, so the header holds
  * all three: the code cache's own header (model, variant, width, group), the
- * executable's size and mtime (any relink of the packer rebuilds it), and a
+ * commit this was built from (pk_packer), and a
  * hash of every CHARSIU_ variable but the few that cannot touch staging. It
  * is read only while the code cache is being read (the codes are the cached
- * ones) and written whenever the code cache is written. The register streams
+ * ones) and written whenever it does not match. The register streams
  * are NOT cached: they hold this run's buffer addresses, and cost 12 ms.
  *
  * CHARSIU_NPU_PACK_CACHE=0 turns it off with the code cache still on.
@@ -3995,6 +3995,10 @@ static int pk_env_skip(const char *e)
 		"CHARSIU_NPU_CACHE=", "CHARSIU_NPU_CACHE_STAMP=",
 		"CHARSIU_NPU_PACK_CACHE=", "CHARSIU_CPUS=", "CHARSIU_STAGES=",
 		"CHARSIU_RUN=", "CHARSIU_NPU_VERBOSE=", "CHARSIU_CPU_HOLD=",
+		/* set by the scripts or by charsiu_serve, and no weight's */
+		"CHARSIU_MODEL=", "CHARSIU_CONFIG=", "CHARSIU_LIB=",
+		"CHARSIU_HOME=", "CHARSIU_POOL_CPUS=", "CHARSIU_SPEC=",
+		"CHARSIU_NPU_SMALL_M=",
 	};
 
 	for (size_t i = 0; i < sizeof(skip) / sizeof(skip[0]); i++)
@@ -4060,6 +4064,34 @@ static void pk_atexit(void)
 	pk.mode = 0;
 }
 
+void charsiu_model_cache_done(void)
+{
+	pk_atexit();
+	npu_wcache_done();
+}
+
+/*
+ * WHICH PACKER THIS IS. The executable's size and mtime said it, and with two
+ * programs sharing a file (charsiu_run and charsiu_serve) each would find the
+ * other's not its own. Programs of one clean commit pack alike, so the commit
+ * names it; a build of a changed tree, or of none, still goes by the file.
+ */
+static void pk_packer(struct pk_head *h)
+{
+	static const char b[] = CHARSIU_BUILD;
+	struct stat sb;
+
+	if (!strstr(b, "dirty") && !strstr(b, "unknown")) {
+		h->exe_size = 1469598103934665603ull;
+		for (const char *p = b; *p; p++)
+			h->exe_size = (h->exe_size ^ (unsigned char)*p) *
+				      1099511628211ull;
+	} else if (!stat("/proc/self/exe", &sb)) {
+		h->exe_size = (uint64_t)sb.st_size;
+		h->exe_mtime = (uint64_t)sb.st_mtime;
+	}
+}
+
 static void pk_init(void)
 {
 	const char *cache = getenv("CHARSIU_NPU_CACHE");
@@ -4078,10 +4110,7 @@ static void pk_init(void)
 	memset(&want, 0, sizeof(want));
 	want.magic = PK_MAGIC;
 	want.format = PK_FORMAT;
-	if (!stat("/proc/self/exe", &sb)) {
-		want.exe_size = (uint64_t)sb.st_size;
-		want.exe_mtime = (uint64_t)sb.st_mtime;
-	}
+	pk_packer(&want);
 	want.env_hash = pk_env_hash();
 	id = npu_wcache_ident(&idl);
 	memcpy(want.codes, id, idl < sizeof(want.codes) ? idl : sizeof(want.codes));
@@ -4109,6 +4138,12 @@ static void pk_init(void)
 		}
 		if (f)
 			fclose(f);
+		/* about the codes' size again, beside the old file until the
+		 * new one is whole: the rule a first start has for both */
+		if (!charsiu_cache_room(pk.path, stat(cache, &sb) ? 0 :
+					(unsigned long long)sb.st_size / 5 * 6,
+					1ull << 30))
+			return;
 	}
 	snprintf(pk.tmp, sizeof(pk.tmp), "%s.tmp.%ld", pk.path, (long)getpid());
 	pk.f = fopen(pk.tmp, "wb");
@@ -4214,8 +4249,14 @@ static void pk_put(const struct npu_tensor *t, unsigned n0, unsigned n,
 		pk_init();
 	if (pk.mode != 2)
 		return;
-	if (npu_wcache_state() != 2) {
-		pk_drop("the code cache stopped being written");
+	/*
+	 * BESIDE CODES THAT ARE READ AS WELL AS WRITTEN. The codes are the
+	 * same either way, and asking for a cache being written meant that
+	 * once the .wq was there a .pk of another program, build or setting
+	 * was never replaced: every start opened a new one and dropped it.
+	 */
+	if (!npu_wcache_state()) {
+		pk_drop("the code cache stopped being used");
 		return;
 	}
 	pk_key(&r, t, n0, n, k0, k, wdtype, wb, cb);
