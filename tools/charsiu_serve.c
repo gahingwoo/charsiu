@@ -1210,7 +1210,7 @@ static void serve_one(int fd)
 	FILE *f;
 	char line[8192], method[16] = "", path[256] = "";
 	size_t clen = 0;
-	int expect = 0, chunked = 0, have_len = 0, r;
+	int expect = 0, chunked = 0, have_len = 0, bad_len = 0, r;
 	/*
 	 * A CLIENT THAT CONNECTS AND SAYS NOTHING used to hold the server
 	 * forever: requests are served one at a time, so everyone behind it
@@ -1248,7 +1248,18 @@ static void serve_one(int fd)
 		if (r < 0) goto too_slow;
 		if (line[0] == '\r' || line[0] == '\n') break;
 		if (!strncasecmp(line, "Content-Length:", 15)) {
-			clen = (size_t)strtoull(line + 15, NULL, 10);
+			char *q = line + 15, *stop;
+			unsigned long long v;
+
+			while (*q == ' ' || *q == '\t') q++;
+			v = strtoull(q, &stop, 10);
+			while (*stop == ' ' || *stop == '\t') stop++;
+			if (*q < '0' || *q > '9' ||
+			    (*stop != '\r' && *stop != '\n') ||
+			    (have_len && v != clen))
+				bad_len = 1;
+			/* saturated, or past size_t: over BODY_MAX either way */
+			clen = v > BODY_MAX ? (size_t)BODY_MAX + 1 : (size_t)v;
 			have_len = 1;
 		} else if (!strncasecmp(line, "Expect:", 7) &&
 			   strcasestr(line, "100-continue")) {
@@ -1281,7 +1292,14 @@ static void serve_one(int fd)
 		char *body;
 		size_t got = 0;
 
-		if (chunked && !have_len) {
+		if (bad_len) {
+			send_err(f, "400 Bad Request", anth,
+				 "invalid_request_error", NULL,
+				 "Content-Length is not one number");
+			fclose(f);
+			return;
+		}
+		if (chunked) {
 			send_err(f, "411 Length Required", anth,
 				 "invalid_request_error", NULL,
 				 "send the body with a Content-Length");
@@ -1291,8 +1309,7 @@ static void serve_one(int fd)
 		if (clen > BODY_MAX) {
 			send_err(f, "413 Payload Too Large", anth,
 				 "request_too_large", NULL,
-				 "the body is %zu bytes; the most this takes is %u",
-				 clen, BODY_MAX);
+				 "the most a body may have is %u bytes", BODY_MAX);
 			fclose(f);
 			return;
 		}

@@ -290,6 +290,32 @@ def json_escapes(e):
     check("a surrogate pair still is", a[0] == 200, a)
 
 
+@test
+def content_length(e):
+    s = e.server()
+    body = json.dumps({"messages": [user("abc")], "max_tokens": 2}).encode()
+
+    def st(*heads):
+        return raw(s, b"POST /v1/chat/completions HTTP/1.1\r\n" +
+                   b"".join(h + b"\r\n" for h in heads) + b"\r\n" + body)[0]
+    n = b"Content-Length: %d" % len(body)
+    for want, name, heads in (
+            (200, "one", [n]), (200, "the same twice", [n, n]),
+            (200, "no space, one after", [n.replace(b" ", b"") + b" "]),
+            (400, "two that differ", [b"Content-Length: 2", n]),
+            (400, "a negative one", [b"Content-Length: -1"]),
+            (400, "a word", [b"Content-Length: ten"]),
+            (400, "a list", [n + b", 5"]),
+            (400, "none", []),
+            (413, "2^64 and more", [b"Content-Length: 18446744073709551700"]),
+            (413, "2^32", [b"Content-Length: 4294967296"]),
+            (411, "chunked", [b"Transfer-Encoding: chunked"]),
+            (411, "chunked and a length", [b"Transfer-Encoding: chunked", n])):
+        got = st(*heads)
+        check("Content-Length, %s: %d" % (name, want), got == want, got)
+    check("and the server is there", alive(s))
+
+
 def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
