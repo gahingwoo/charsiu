@@ -265,18 +265,40 @@ REC=$(rec_fit)
 # INT4 STEP TABLES. On the int4 paths charsiu chooses each row's int4
 # step by its error under calibration activations when <model>.gguf.aclip is
 # beside the model and was recorded on that exact file (its header carries the
-# md5; charsiu declines a table for any other file out loud). The search is
-# done once on a desk; the table is its answer, so the board stages as fast as
-# it does without one. These are the zoo files a table is published for.
-# Missing or unreachable, the model runs with the plain steps on the RK3576,
-# and with int8 weights (w8a8) on the RK3588, which takes int4 by default only
-# for Qwen3-0.6B and Qwen3-1.7B Q8_0 with their table (llama.c, model_defaults).
+# md5; charsiu declines a table for any other file out loud). The table is the
+# answer of a search that charsiu can also do itself: without one, the first
+# int4 run on the RK3576 makes it, which takes minutes. These are the zoo files
+# a table is published for; tests/ci_aclip_tables.sh makes them, byte for byte
+# what the board makes. The RK3588 takes int4 by default only for Qwen3-0.6B
+# and Qwen3-1.7B Q8_0 with their table (llama.c, model_defaults).
 #
 #   CHARSIU_ACLIP_URL   where the tables are (default: the charsiu release)
 #   CHARSIU_NPU_W4_ACLIP=0 at run time turns a fetched table off.
 # ---------------------------------------------------------------------------
 ACLIP_URL="${CHARSIU_ACLIP_URL:-https://github.com/gahingwoo/charsiu/releases/download/aclip-1}"
-ACLIP_FILES="Qwen3-0.6B-Q4_0.gguf Qwen3-0.6B-Q8_0.gguf Llama-3.2-1B-Instruct-Q4_0.gguf Llama-3.2-1B-Instruct-Q8_0.gguf Qwen3-1.7B-Q4_0.gguf Qwen3-1.7B-Q8_0.gguf"
+ACLIP_FILES="
+	Qwen3-0.6B-Q4_0.gguf
+	Qwen3-0.6B-Q8_0.gguf
+	Llama-3.2-1B-Instruct-Q4_0.gguf
+	Llama-3.2-1B-Instruct-Q8_0.gguf
+	Qwen3-1.7B-Q4_0.gguf
+	Qwen3-1.7B-Q8_0.gguf
+	gemma-3-1b-it-Q4_0.gguf
+	SmolLM2-1.7B-Instruct-Q4_0.gguf
+	SmolLM2-135M-Instruct-Q4_0.gguf
+	SmolLM2-135M-Instruct-Q8_0.gguf
+	SmolLM2-360M-Instruct-Q4_0.gguf
+	tinyllama-1.1b-chat-v1.0.Q4_0.gguf
+	Llama-3.2-1B-Instruct-Q4_1.gguf
+	gemma-3-270m-it-Q8_0.gguf
+	Qwen2.5-1.5B-Instruct-Q4_0.gguf
+	Qwen2.5-Coder-1.5B-Instruct-Q4_0.gguf
+	SmolVLM-256M-Instruct-Q8_0.gguf
+	SmolVLM-500M-Instruct-Q8_0.gguf
+	Llama-3.2-3B-Instruct-Q4_0.gguf
+	SmolLM3-3B-Q4_0.gguf
+"
+ACLIP_FILES=$(echo $ACLIP_FILES)
 
 fetch_aclip() {
 	case " $ACLIP_FILES " in *" $1 "*) ;; *) return 0 ;; esac
@@ -288,7 +310,7 @@ fetch_aclip() {
 		say "and its int4 step table: $_a"
 	else
 		rm -f "$_a.part"
-		warn "no int4 step table came down for $1; it runs with the plain steps"
+		warn "no int4 step table came down for $1; on the RK3576 the first run makes it, which takes minutes"
 	fi
 	return 0
 }
