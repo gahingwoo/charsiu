@@ -29,6 +29,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <ctype.h>
 #include <errno.h>
 #include <time.h>
 #include <signal.h>
@@ -201,7 +202,8 @@ static size_t j_str(const char *p, const char *end, char *dst, size_t max)
 						p += 6;
 					}
 				}
-				if (cp >= 0xd800 && cp < 0xe000) cp = 0xfffd;
+				/* nor does a NUL end the text: this is a C string */
+				if (!cp || (cp >= 0xd800 && cp < 0xe000)) cp = 0xfffd;
 				if (cp < 0x80) dst[n++] = (char)cp;
 				else if (cp < 0x800) {
 					dst[n++] = (char)(0xc0 | (cp >> 6));
@@ -477,7 +479,13 @@ static const char *jv_ws(const char *p, const char *e)
 static const char *jv_str(const char *p, const char *e)
 {
 	for (p++; p < e; p++) {
-		if (*p == '\\') { p++; continue; }
+		if (*p == '\\') {
+			if (++p < e && *p == 'u')
+				for (int i = 0; i < 4; i++)
+					if (++p >= e || !isxdigit((unsigned char)*p))
+						return NULL;
+			continue;
+		}
 		if (*p == '"') return p + 1;
 		if ((unsigned char)*p < 0x20) return NULL;
 	}
@@ -515,7 +523,7 @@ static const char *jv_val(const char *p, const char *e, int depth)
 		return p + 4;
 	if (e - p >= 5 && !strncmp(p, "false", 5)) return p + 5;
 	if (*p == '-' || (*p >= '0' && *p <= '9')) {
-		for (p++; p < e && strchr("0123456789.eE+-", *p); p++)
+		for (p++; p < e && *p && strchr("0123456789.eE+-", *p); p++)
 			;
 		return p;
 	}

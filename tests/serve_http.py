@@ -268,6 +268,28 @@ def utf8_reply(e):
           b.decode(errors="ignore").encode() == b, b)
 
 
+@test
+def json_escapes(e):
+    s = e.server()
+
+    def ask(content, extra=b""):
+        st, b = post(s, b'{"max_tokens":8%s,"messages":[{"role":"user",'
+                     b'"content":%s}]}' % (extra, content))
+        return st, json.loads(b)
+    a, b = ask(b'"abc\\u0000def"'), ask(b'"abc"')
+    check("the text after \\u0000 is read", a[0] == 200 and
+          a[1]["usage"]["prompt_tokens"] >= b[1]["usage"]["prompt_tokens"] + 3,
+          (a, b))
+    a = ask(b'[{"type":"text","text":"\\u0000"},{"type":"text","text":"abc"}]')
+    check("and the blocks after one", a[0] == 200 and
+          a[1]["usage"]["prompt_tokens"] > b[1]["usage"]["prompt_tokens"], a)
+    for bad in b'"\\u12"', b'"\\uzzzz"', b'"\\u"', b'"abc\\u123"':
+        check("%s is not JSON" % bad.decode(), ask(bad)[0] == 400, ask(bad))
+    check("a NUL in a number is not JSON", ask(b'"a"', b',"n":1\0')[0] == 400)
+    a = ask(b'"\\ud83d\\ude00 \\u00e9"')
+    check("a surrogate pair still is", a[0] == 200, a)
+
+
 def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
