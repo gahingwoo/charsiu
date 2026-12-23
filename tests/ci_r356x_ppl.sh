@@ -20,7 +20,8 @@ Q4=$HF/bartowski/Qwen_Qwen3-0.6B-GGUF/resolve/main/Qwen_Qwen3-0.6B-Q4_0.gguf
 [ "${1:-}" != break ] || { MODELS="$SM $G3 $Q4"; PICK=""; EVAL="cpu fp16 i8 i8top4"; }
 B=build/charsiu_ppl_r356sim; [ -x $B ] || make -s $B
 export CHARSIU_SOC=rk356x
-P="CHARSIU_NPU=1 CHARSIU_NPU356X_PIPE=1 CHARSIU_NPU356X_KVUP=1"
+# MIN: --batch scores in chunks of 80, and the default leaves those to the CPU
+P="CHARSIU_NPU=1 CHARSIU_NPU356X_MIN=8 CHARSIU_NPU356X_PIPE=1 CHARSIU_NPU356X_KVUP=1"
 I="$P CHARSIU_NPU356X_INT8=1 CHARSIU_NPU356X_CACHE=1"
 env_of() {
 	case $1 in

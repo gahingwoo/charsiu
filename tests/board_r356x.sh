@@ -37,7 +37,7 @@ if [ -n "$PIN" ] && [ -w "$DF/min_freq" ]; then
 	OLD=$(cat "$DF/min_freq"); trap 'echo $OLD > $DF/min_freq' EXIT INT TERM
 	cat "$DF/max_freq" > "$DF/min_freq"
 fi
-P="CHARSIU_NPU=1 CHARSIU_NPU356X_PIPE=1 CHARSIU_NPU356X_KVUP=1"
+P="CHARSIU_NPU=1 CHARSIU_NPU356X_MIN=8 CHARSIU_NPU356X_PIPE=1 CHARSIU_NPU356X_KVUP=1"
 arm() {
 	case $1 in
 	cpu)       echo "CHARSIU_NPU=0";;
