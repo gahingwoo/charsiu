@@ -421,7 +421,7 @@ int main(void)
 		check(!memcmp(Y[0], Y[1], b), "%s: not int8 with four out (%u %u %u)", "defaults", 0, 0, 0);
 		check(!memcmp(Y[2], Y[3], b), "%s: INT8=0 is not fp16 (%u %u %u)", "defaults", 0, 0, 0);
 		check(memcmp(Y[0], Y[2], b) != 0, "%s: int8 and fp16 are the same (%u %u %u)", "defaults", 0, 0, 0);
-		/* with no CHARSIU_NPU356X_MIN: 24 rows, and Q4_0 never but in fp16 */
+		/* with no CHARSIU_NPU356X_MIN: 96 rows, and Q4_0 never but in fp16 */
 		{
 			struct gguf_tensor w4 = q4(1024, 256);
 			struct npu356x *r;
@@ -429,8 +429,8 @@ int main(void)
 			unsetenv("CHARSIU_NPU356X_MIN");
 			unsetenv("CHARSIU_NPU356X_INT8");
 			r = npu356x_open();
-			check(npu356x_matmul(r, &w, X, 23, Y[0]) != 0, "%s: 23 rows taken (%u %u %u)", "defaults", 0, 0, 0);
-			check(!npu356x_matmul(r, &w, X, 24, Y[0]), "%s: 24 rows refused (%u %u %u)", "defaults", 0, 0, 0);
+			check(npu356x_matmul(r, &w, X, 95, Y[0]) != 0, "%s: 95 rows taken (%u %u %u)", "defaults", 0, 0, 0);
+			check(!npu356x_matmul(r, &w, X, 96, Y[0]), "%s: 96 rows refused (%u %u %u)", "defaults", 0, 0, 0);
 			check(npu356x_matmul(r, &w4, X, m, Y[0]) != 0 && !npu356x_takes(r, &w4) &&
 			      npu356x_takes(r, &w), "%s: Q4_0 taken (%u %u %u)", "defaults", 0, 0, 0);
 			npu356x_close(r);
