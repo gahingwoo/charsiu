@@ -33,7 +33,8 @@ for a in "$@"; do
 		echo "usage: charsiu serve [--port N] [--host ADDR] [-c CTX] [--name NAME]"
 		echo "  the model and context come from config.ini; -c here overrides"
 		echo "  the context, CHARSIU_MODEL=FILE serves another file, and"
-		echo "  CHARSIU_THREADS sets the CPU threads (every CPU without it)."
+		echo "  CHARSIU_THREADS sets the CPU threads (without it one per CPU, or"
+		echo "  one per fast CPU when [run] cpus is empty)."
 		echo "  What the engine takes:"
 		echo
 		exec "$BIN" --help ;;
