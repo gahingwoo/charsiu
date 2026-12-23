@@ -6355,6 +6355,7 @@ static void repack_for_decode(const struct llama_state *s)
 {
 	const struct llama_model *m = s->m;
 	const struct gguf_tensor **w;
+	uint64_t avail, both = 0;
 	unsigned c = 0;
 
 	if (!s->r356 &&
@@ -6362,7 +6363,6 @@ static void repack_for_decode(const struct llama_state *s)
 		return;
 	if (!charsiu_env_flag("CHARSIU_CPU_REPACK_BG", 1))
 		return;
-	cpukern_decode_here(1, m->output);
 	w = malloc(((size_t)m->n_layer * 7 + 1) * sizeof(*w));
 	if (!w)
 		return;
@@ -6376,6 +6376,19 @@ static void repack_for_decode(const struct llama_state *s)
 			if (t[i])
 				w[c++] = t[i];
 	}
+	/*
+	 * SOONER ONLY WHERE THE FILE AND ITS COPY BOTH STAY IN MEMORY. The
+	 * layers are repacked over a few tokens, and until the last of them is
+	 * done every token still reads the rest from the file. gemma-3-1b in
+	 * Q8_0, 1.07 GB on a 2 GB TaishanPi 1M, lost those pages as the copy
+	 * grew and read them from the eMMC again: 15 s of repacking in one run
+	 * of two. There decode earns its repack as it always did.
+	 */
+	avail = charsiu_mem_available();
+	for (unsigned i = 0; i < c; i++)
+		both += w[i]->nbytes + (i ? cpukern_size(w[i]) : 0);
+	if (!avail || both + charsiu_mem_margin(avail) <= avail)
+		cpukern_decode_here(1, m->output);
 	cpukern_background(w, c);
 	free(w);
 }
