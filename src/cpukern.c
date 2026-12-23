@@ -1803,24 +1803,34 @@ static unsigned pay_rows(uint32_t type)
 }
 
 static int g_here;
+static const void *g_head;       /* the output head's data, see pay_tokens */
 
-void cpukern_decode_here(int on)
+void cpukern_decode_here(int on, const struct gguf_tensor *head)
 {
 	g_here = on;
+	g_head = head ? head->data : NULL;
 }
 
 /*
  * With g_here a prompt was already answered to by the NPU and decode is all
- * the CPU will do: q4_0 is repacked over the first eight tokens (18 pay for
- * it on an A55) and q8_0 after 128 (184). Two and not one: the prompt's own
- * last row goes through the head here, and repacking that made the first token
- * later.
+ * the CPU will do: the weights are repacked over the first eight tokens. For
+ * q4_0 18 tokens pay for that on an A55. For q8_0 184 do by the clock, and it
+ * waited for 128 of them until a TaishanPi 1M was timed end to end: decoding
+ * from the file's layout also makes more heat, and 128 tokens behind a
+ * 127-token prompt took 23.9 s at a throttled 1.3 GHz, or reached 77 C, where
+ * the repacked weights take 20.0. Two and not one: the prompt's own last row
+ * goes through the head here, and repacking that made the first token later.
+ *
+ * A Q8_0 HEAD WAITS AS LONG AS ON THE CPU ALONE. It is a quarter of
+ * Qwen3-0.6B's weights and 0.43 s of the 1.30 s: repacked at the start, 16
+ * tokens behind that prompt took 0.1 s longer in all than CHARSIU_NPU=0, and
+ * repacked after 128, 128 tokens were level with it.
  */
-static unsigned pay_tokens(uint32_t type)
+static unsigned pay_tokens(const struct entry *e)
 {
-	if (g_here)
-		return type == Q8_0 ? 128 : 2;
-	return type == Q8_0 ? 256 : 32;
+	if (g_here && !(e->type == Q8_0 && e->src == g_head))
+		return 2;
+	return e->type == Q8_0 ? 256 : 32;
 }
 
 /* tokens over which decode spreads the repacking of a model */
@@ -1839,7 +1849,7 @@ static int earned(struct entry *e, unsigned rows)
 		return 1;
 	if (rows > 1)
 		return rows >= pay_rows(e->type);
-	return ++e->single >= pay_tokens(e->type) + (unsigned)((e - g_ent) % SPREAD);
+	return ++e->single >= pay_tokens(e) + (unsigned)((e - g_ent) % SPREAD);
 }
 
 const struct cpukern *cpukern_get(const struct gguf_tensor *w, unsigned rows)

@@ -147,10 +147,11 @@ const struct cpukern *cpukern_have(const struct gguf_tensor *w);
  * had not reached stays in the file's layout until decode has earned it.
  * Both on the calling thread, outside any pool job.
  *
- * cpukern_decode_here(1) says every token of this model decodes on the CPU
- * after a prompt that did not: tokens then earn a repack sooner.
+ * cpukern_decode_here(1, head) says every token of this model decodes on the CPU
+ * after a prompt that did not: tokens then earn a repack sooner, a q8_0 output
+ * head last.
  */
-void cpukern_decode_here(int on);
+void cpukern_decode_here(int on, const struct gguf_tensor *head);
 void cpukern_background(const struct gguf_tensor *const *w, unsigned n);
 void cpukern_settle(void);
 /*

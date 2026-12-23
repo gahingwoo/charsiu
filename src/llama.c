@@ -6362,7 +6362,7 @@ static void repack_for_decode(const struct llama_state *s)
 		return;
 	if (!charsiu_env_flag("CHARSIU_CPU_REPACK_BG", 1))
 		return;
-	cpukern_decode_here(1);
+	cpukern_decode_here(1, m->output);
 	w = malloc(((size_t)m->n_layer * 7 + 1) * sizeof(*w));
 	if (!w)
 		return;
