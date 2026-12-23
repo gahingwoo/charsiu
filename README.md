@@ -38,8 +38,9 @@ the CPU ([Quality](#quality-rk3576)).
 them in an earlier version. That is the kernel to use. Without NPU support in
 the kernel, charsiu runs on the CPU.
 
-v0.4.0 and v0.4.1 were checked on a TaishanPi 3M (RK3576) and a TaishanPi 1M
-(RK3566). No RK3588 has run either.
+v0.4.2 was checked on a TaishanPi 3M (RK3576). A TaishanPi 4M (RK3588) ran the
+chat check on a build shortly before it, 29 of 30 replies right. The last release
+checked on a TaishanPi 1M (RK3566) is v0.4.1.
 
 Armbian edge also turns the NPU on for the DshanPi A1 and the NanoPi R76S
 (RK3576). charsiu has not been run on those two.
@@ -248,7 +249,7 @@ attached between jobs is in Armbian edge from 7.3.9. The 46.2-46.5 is from a tes
 build with that patch (r585), the other measured rows are one boot on 7.3.8
 without it (r572).
 
-These numbers are older than v0.4.0, and no RK3588 has run it or v0.4.1.
+These numbers are older than v0.4.0. No speeds have been taken on an RK3588 since.
 
 On larger models charsiu wins one and loses one. charsiu ran with the IOMMU patch;
 the rows are from different days (r445, r468, r486):
