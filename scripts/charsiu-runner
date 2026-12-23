@@ -231,7 +231,7 @@ yes|1|true|on)
 		# validated on it with its step table beside it, int8 (w8a8) for
 		# every other, and says which on stderr. CHARSIU_NPU3588_W4=0
 		# forces int8, =1 int4. Three cores were exact on a TaishanPi 4M
-		# and faster than one (docs/rk3588-day-one.md).
+		# and faster than one (docs/rk3588-notes.md).
 		env_default CHARSIU_NPU3588_CORES 3
 	else
 		env_default CHARSIU_NPU_W4V 1

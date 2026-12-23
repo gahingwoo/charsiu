@@ -233,7 +233,7 @@ rk356x) ok "the SoC is an $SOCNAME: one NPU core runs the prompt in fp16, decode
 *)      bad "the SoC is ${SOC}, not an RK3576, RK3588, RK3566 or RK3568: charsiu runs on the CPU here whatever [npu] enable says" ;;
 esac
 # WHAT IS ON BY DEFAULT that moves numerics, so a hash compared against an old
-# reference is not a surprise (README, "Defaults").
+# reference is not a surprise (docs/rk3576-notes.md, docs/rk3588-notes.md).
 case "${SOC:-}" in rk3576|rk3588)
 	_d=
 	[ "${CHARSIU_KV16-}" = 0 ] || _d="$_d, fp16 KV cache for decode attention (CHARSIU_KV16=0: fp32)"
@@ -658,7 +658,9 @@ else
 			Qwen3-0.6B-Q8_0.gguf|Qwen3-1.7B-Q8_0.gguf)
 				info "no step table beside the model, so it runs int8 weights (w8a8); with $(basename "$M").aclip it would run int4 (W4A8), about 1.3-1.5x the decode"
 				fix "charsiu pull again fetches it (release aclip-1)" ;;
-			*)	info "int8 weights (w8a8): int4 on the RK3588 is validated only on Qwen3-0.6B and Qwen3-1.7B Q8_0" ;;
+			*[Qq]4_[01]*.gguf)
+				info "a 4-bit file: int4 weights (W4A8) on a step table charsiu makes on its first run" ;;
+			*)	info "int8 weights (w8a8): of the 8-bit files, int4 on the RK3588 is validated only on Qwen3-0.6B and Qwen3-1.7B Q8_0" ;;
 			esac
 		fi
 	fi

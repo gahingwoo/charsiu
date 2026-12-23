@@ -346,8 +346,8 @@ Continue?" || { echo "  stopped."; exit 1; }
 	_boot_fetch
 
 	# THE RK3566/RK3568 THE SAME WAY: its prompt backend is src/npu356x.c,
-	# on dev first. It also needs a kernel no distribution ships (see
-	# KERNEL_NOTE below), and the question says so rather than promise.
+	# on dev first. It also needs a kernel with the RK356x NPU series:
+	# Armbian edge has it from 7.3.9 (see KERNEL_NOTE below).
 	_q=
 	if [ "$_BOOT_SOC" = rk3588 ] && [ ! -f "$DIR/src/npu3588.c" ]; then
 		_q="This board is an RK3588. The $_BOOT_CH channel has no RK3588 NPU
@@ -804,10 +804,10 @@ beta.armbian.com), which has the NPU driver."
 	# dpkg-deb, NOT installed with dpkg: their maintainer scripts expect
 	# Armbian's /boot (armbianEnv.txt, boot.scr) and would rewrite it.
 	#
-	# THE DEFAULT IS THE BETA REPOSITORY because that is where the kernel
-	# with the series is. apt.armbian.com still had 7.2.8 on 2026-11-09,
-	# built before the merge. CHARSIU_ARMBIAN_APT moves it once a release
-	# carries the series; CHARSIU_ARMBIAN_VERSION pins one build.
+	# THE DEFAULT IS THE BETA REPOSITORY, where a new NPU board or fix
+	# arrives first: on 2026-12-23 it had 7.3.10 and apt.armbian.com 7.3.9,
+	# and both carry the series. CHARSIU_ARMBIAN_APT picks the other one;
+	# CHARSIU_ARMBIAN_VERSION pins one build.
 	#
 	# CHARSIU_KERNEL_TAG=<tag> installs one of OUR releases instead, which
 	# is how a kernel with patches under test reaches a board; nobody else
@@ -1506,9 +1506,8 @@ if [ "$SOC" = rk3588 ] && [ "$NPU_OK" = 1 ]; then
 		ui_ok "the NPU clock scales (DVFS), and charsiu raises it while it runs"
 	else
 		ui_warn "this kernel has no NPU DVFS, so the NPU stays at 200 MHz and charsiu runs slower than it can"
-		ui_info "the fix is a kernel with Igor Paunovic's rocket DVFS series (not merged yet;
-  proposed for Armbian in armbian/build#11800, not merged). No command fixes it
-  on this kernel."
+		ui_info "the fix is a kernel with Igor Paunovic's rocket DVFS series: Armbian edge
+  has it (7.3.9 or newer). No command fixes it on this kernel."
 	fi
 fi
 
