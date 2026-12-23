@@ -248,6 +248,26 @@ def accept_errors(e):
     check("a failed accept does not end the server", ok, s.p.poll())
 
 
+@test
+def utf8_reply(e):
+    # a head that writes nothing but the bytes 0x80 to 0xff
+    s = e.server(e.gguf("bytes", head=lambda r: 5 + 128 <= r < 5 + 256))
+    for path in "/v1/chat/completions", "/v1/messages":
+        for stream in False, True:
+            st, b = post(s, {"messages": [user("abc")], "max_tokens": 40,
+                             "stream": stream}, path)
+            try:
+                b.decode()
+                why = ""
+            except UnicodeDecodeError as x:
+                why = repr(x)[:200]
+            check("%s%s is UTF-8" % (path, " streamed" if stream else ""),
+                  st == 200 and not why and len(b) > 100, "%s %s" % (st, why))
+    st, b = raw(s, b"GET /\xff\xfe HTTP/1.1\r\n\r\n")
+    check("an error that repeats the request is UTF-8", st == 404 and
+          b.decode(errors="ignore").encode() == b, b)
+
+
 def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)

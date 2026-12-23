@@ -277,6 +277,14 @@ static size_t j_content(const char *p, const char *end, char *dst, size_t max)
 	return n;
 }
 
+static double now_s(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+}
+
 /*
  * WRITES TO THE CONNECTION GO THROUGH send(), NOT THE CRT. On Windows the
  * connection is a Winsock socket behind a CRT descriptor (woa-rockchip-npu
@@ -292,14 +300,6 @@ static size_t j_content(const char *p, const char *end, char *dst, size_t max)
  * at fclose; the stream functions below are routed here for the connection
  * and left alone for stdout and stderr. One connection is served at a time.
  */
-static double now_s(void)
-{
-	struct timespec t;
-
-	clock_gettime(CLOCK_MONOTONIC, &t);
-	return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
-}
-
 static struct {
 	char buf[16384];
 	size_t n;
@@ -407,10 +407,43 @@ static int out_printf(FILE *f, const char *fmt, ...)
 #define ferror(f)               out_error(f)
 #define fclose(f)               out_close(f)
 
+/* the length of the character s[0..n) begins with, 0 if that is not utf-8 */
+static size_t utf8_len(const char *s, size_t n)
+{
+	const unsigned char *u = (const unsigned char *)s;
+	size_t l = u[0] < 0x80 ? 1 : u[0] >= 0xc2 && u[0] < 0xe0 ? 2 :
+		   (u[0] & 0xf0) == 0xe0 ? 3 : u[0] >= 0xf0 && u[0] < 0xf5 ? 4 : 0;
+
+	if (!l || l > n) return 0;
+	for (size_t i = 1; i < l; i++)
+		if ((u[i] & 0xc0) != 0x80) return 0;
+	/* too long a spelling, a surrogate, past U+10FFFF */
+	if ((u[0] == 0xe0 && u[1] < 0xa0) || (u[0] == 0xed && u[1] >= 0xa0) ||
+	    (u[0] == 0xf0 && u[1] < 0x90) || (u[0] == 0xf4 && u[1] >= 0x90))
+		return 0;
+	return l;
+}
+
 static void j_escape(FILE *f, const char *s, size_t n)
 {
 	for (size_t i = 0; i < n; i++) {
 		unsigned char c = (unsigned char)s[i];
+
+		if (c >= 0x80) {
+			size_t l = utf8_len(s + i, n - i);
+
+			if (l) {
+				fwrite(s + i, 1, l, f);
+				i += l - 1;
+				continue;
+			}
+			/* one U+FFFD for a lead byte and what follows it */
+			fputs("\xef\xbf\xbd", f);
+			while (c >= 0xc0 && i + 1 < n &&
+			       ((unsigned char)s[i + 1] & 0xc0) == 0x80)
+				i++;
+			continue;
+		}
 
 		switch (c) {
 		case '"':  fputs("\\\"", f); break;
@@ -420,8 +453,7 @@ static void j_escape(FILE *f, const char *s, size_t n)
 		case '\t': fputs("\\t", f); break;
 		default:
 			/* control bytes must be escaped or the JSON is invalid
-			 * and the client drops the whole message. Everything at
-			 * 0x20 and above, utf-8 included, goes through as it is. */
+			 * and the client drops the whole message */
 			if (c < 0x20) out_printf(f, "\\u%04x", c);
 			else fputc(c, f);
 		}
