@@ -882,7 +882,7 @@ static int parse_stops(const char *body, const char *end,
 	const char *v = j_find(body, end, "stop_sequences");
 	int n = 0;
 
-	if (!v) v = j_find(body, end, "stop");
+	if (!v || *v == 'n') v = j_find(body, end, "stop");
 	if (!v || *v == 'n') return 0;          /* absent or null */
 	if (*v == '"') {
 		J_TRUNC = 0;
@@ -938,7 +938,7 @@ static void chat(FILE *f, int fd, const char *body, size_t blen, int anth)
 	const char *v = j_find(body, end, "stream");
 	if (v && !strncmp(v, "true", 4)) stream = 1;
 	v = j_find(body, end, "max_tokens");
-	if (!v) v = j_find(body, end, "max_completion_tokens");
+	if (!v || *v == 'n') v = j_find(body, end, "max_completion_tokens");
 	/* strtol, not atoi: a 20-digit max_tokens overflowed int into a
 	 * negative or arbitrary count; strtol saturates and the clamp holds */
 	if (v && *v >= '0' && *v <= '9') {

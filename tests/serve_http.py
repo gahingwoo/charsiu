@@ -337,6 +337,21 @@ def seeds(e):
               x[0] == x[1] != plain, (x, plain))
 
 
+@test
+def nulls(e):
+    s = e.server()
+
+    def ask(**kw):
+        return json.loads(post(s, dict(messages=[user("abc")], **kw))[1])
+    a = ask(max_tokens=None, max_completion_tokens=3)
+    check("max_completion_tokens beside a null max_tokens",
+          a["usage"]["completion_tokens"] == 3, a)
+    a = ask(max_tokens=20)["choices"][0]["message"]["content"]
+    b = ask(max_tokens=20, stop_sequences=None, stop=a[5:7])
+    check("stop beside a null stop_sequences",
+          a[5:7] not in b["choices"][0]["message"]["content"], (a, b))
+
+
 def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
