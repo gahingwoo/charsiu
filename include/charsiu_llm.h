@@ -390,6 +390,14 @@ unsigned charsiu_mem_ctx_fit(const struct charsiu_mem_in *in, uint64_t extra,
 			     uint64_t extra_per);
 unsigned charsiu_mem_ctx_npu(const struct charsiu_mem_in *in, unsigned floor,
 			     struct charsiu_mem_in *out);
+/* the smallest context the budget lowers an unchosen one to */
+#define CHARSIU_MEM_CTX_FLOOR 1024u
+/* the context that is long enough to keep eight-bit k and v for */
+#define CHARSIU_MEM_KV8_CTX 2048u
+int charsiu_mem_kv8(const struct charsiu_mem_in *kv8, const struct charsiu_mem_in *w4,
+		    int ctx_auto, struct charsiu_mem_in *out);
+void charsiu_mem_plain_kv8(int kept, unsigned ctx, unsigned was, int chat,
+			   char *out, size_t max);
 unsigned charsiu_mem_plain(const struct charsiu_mem_plan *p, unsigned n_layer,
 			   int mirror_off, unsigned ctx_fit, int chat,
 			   char *l1, char *l2, size_t max);

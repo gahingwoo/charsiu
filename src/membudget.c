@@ -377,6 +377,58 @@ unsigned charsiu_mem_ctx_npu(const struct charsiu_mem_in *in, unsigned floor,
 	return 0;
 }
 
+static int all_on_npu(const struct charsiu_mem_in *in)
+{
+	struct charsiu_mem_plan p;
+
+	charsiu_mem_plan(in, &p);
+	return p.mode == CHARSIU_MEM_FULL || p.mode == CHARSIU_MEM_RELEASE;
+}
+
+/*
+ * DO THE EIGHT-BIT K AND V STAY (the RK3576's default for llama and gemma3)?
+ * kv8 and w4 are the same model at the same context, with them and all int4.
+ * Returns 1 to keep them, with *out the inputs at the context to run (kv8's
+ * own when it fits), 0 to run all int4.
+ *
+ * A context the caller chose is kept, and then the eight bits go first, as
+ * they always did. One nobody chose gives way before they do: SmolLM2-1.7B on
+ * a 4 GB board used to run all int4 at 3584 and fail the chat check (26 of
+ * 30), and passes it with them at 3328 (28 of 30).
+ *
+ * The price is small whatever the model. They add n_layer * n_embd * kv_dim
+ * bytes and a token of context is n_layer * kv_dim * 12 (float KV and its fp16
+ * copy), so they cost n_embd / 12 tokens: 171 on SmolLM2, 256 at n_embd 3072,
+ * and one step of 256 more at most from the rounding. So they stay at
+ *
+ *   - CHARSIU_MEM_KV8_CTX (2048) or more: what config.ini and charsiu_serve
+ *     run by default, so it is never less than the front door gives;
+ *   - under that, three quarters or more of what all int4 would get. There a
+ *     step of 256 is a real part of the conversation, and losing more than a
+ *     quarter of it is not worth the better answers.
+ *
+ * Never under CHARSIU_MEM_CTX_FLOOR.
+ */
+int charsiu_mem_kv8(const struct charsiu_mem_in *kv8, const struct charsiu_mem_in *w4,
+		    int ctx_auto, struct charsiu_mem_in *out)
+{
+	unsigned c8, c4;
+
+	*out = *kv8;
+	if (all_on_npu(kv8))
+		return 1;
+	if (!ctx_auto)
+		return 0;
+	c8 = charsiu_mem_ctx_npu(kv8, CHARSIU_MEM_CTX_FLOOR, out);
+	if (!c8)
+		return 0;
+	if (c8 >= CHARSIU_MEM_KV8_CTX)
+		return 1;
+	c4 = all_on_npu(w4) ? w4->n_ctx
+			    : charsiu_mem_ctx_npu(w4, CHARSIU_MEM_CTX_FLOOR, NULL);
+	return 4 * c8 >= 3 * c4;
+}
+
 static const char *details_hint(int chat)
 {
 	return chat ? "/details shows why." : "Run with --details to see why.";
@@ -446,6 +498,31 @@ unsigned charsiu_mem_plain(const struct charsiu_mem_plan *p, unsigned n_layer,
 	snprintf(l1, max, "%s", ev);
 	snprintf(l2, max, "charsiu: %s %s", fit, details_hint(chat));
 	return 2;
+}
+
+/*
+ * What became of the eight-bit k and v, when the plan is otherwise the whole
+ * model on the NPU: kept, at a context of `ctx` instead of `was`; or given up,
+ * with `ctx` the context that would keep them (0 for none).
+ */
+void charsiu_mem_plain_kv8(int kept, unsigned ctx, unsigned was, int chat,
+			   char *out, size_t max)
+{
+	char fit[80] = "";
+
+	if (kept) {
+		snprintf(out, max, "charsiu: a conversation can hold %u tokens "
+			 "instead of %u, which is what fits in memory beside this "
+			 "model at its better quality. %s", ctx, was,
+			 details_hint(chat));
+		return;
+	}
+	if (ctx)
+		snprintf(fit, sizeof(fit), chat ? "; /set context %u avoids that"
+						: "; -c %u avoids that", ctx);
+	snprintf(out, max, "charsiu: there is not enough free memory for this "
+		 "model at its better quality, so its answers may be worse%s. %s",
+		 fit, details_hint(chat));
 }
 
 /* the backstop's sentence: staging stopped under the floor */
