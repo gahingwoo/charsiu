@@ -72,7 +72,7 @@ LLM    := src/gguf.c src/tokenizer.c src/llama.c src/npuquant.c src/aclipcal.c \
 # it tests would not rebuild it.
 LLMNOLL := src/gguf.c src/tokenizer.c src/npuquant.c src/aclipcal.c \
           src/npudev.c src/npupool.c src/npufp16.c src/device.c src/job.c src/regcmd.c \
-          src/npu3588.c src/job_rk3588.c src/npu356x.c src/membudget.c src/cpukern.c
+          src/npu3588.c src/job_rk3588.c src/npu356x.c src/membudget.c src/prompt.c src/cpukern.c
 
 all: $(BUILD)/emit_dump $(BUILD)/emit_job $(BUILD)/charsiu_run \
      $(BUILD)/charsiu_check $(BUILD)/charsiu_serve $(BUILD)/bench_batch \
@@ -706,6 +706,12 @@ $(BUILD)/lattn_bench: tools/lattn_bench.c src/npu3588_sim.c $(LLM) | $(BUILD)
 $(BUILD)/charsiu_run_r88sim: tools/charsiu_run.c tools/chatcmd.c tools/lineedit.c src/vision.c src/image.c src/npu3588_sim.c $(LLM) | $(BUILD)
 	$(CC) $(CFLAGS) -Ithird_party -DCHARSIU_RK3588_SIM -o $@ $^ -lm -lpthread
 
+# charsiu_serve on either simulator, by hand, for tests/serve_prompt.py
+$(BUILD)/charsiu_serve_r88sim: tools/charsiu_serve.c src/npu3588_sim.c $(LLM) | $(BUILD)
+	$(CC) $(CFLAGS) -DCHARSIU_RK3588_SIM -o $@ $^ -lm -lpthread
+$(BUILD)/charsiu_serve_r356sim: tools/charsiu_serve.c src/npu356x_sim.c $(LLM) | $(BUILD)
+	$(CC) $(CFLAGS) -DCHARSIU_RK356X_SIM -o $@ $^ -lm -lpthread
+
 # NO $(LLM). This one links nothing: it is the two arms of one loop lifted
 # out of npudev.c so a rewrite of them can be proved identical without a
 # model, a device, or a board that has to boot first.
@@ -759,7 +765,7 @@ $(BUILD)/tokenizer_roundtrip: tools/tokenizer_roundtrip.c $(LLM) | $(BUILD)
 $(BUILD)/charsiu_serve.aarch64: tools/charsiu_serve.c $(LLM) | $(BUILD)
 	$(CROSS)gcc $(CFLAGS) -static -o $@ $^ -lm -lpthread
 
-test: $(BUILD)/charsiu_classify $(BUILD)/vision_shim.so $(BUILD)/vision_sha $(BUILD)/pack_int4 $(BUILD)/reuse_key $(BUILD)/argmax_fused $(BUILD)/sample_fast $(BUILD)/spec_sample $(BUILD)/overlap_guard $(BUILD)/cpu_hold $(BUILD)/pack_stride $(BUILD)/even_ks $(BUILD)/pack_f16w $(BUILD)/pack_w8 $(BUILD)/patch_waddr $(BUILD)/softmax_half $(BUILD)/pack_f16run $(BUILD)/sentinel $(BUILD)/coef_scales $(BUILD)/fp16_plan $(BUILD)/fp16_regrow $(BUILD)/fp16_regrow_fuzz $(BUILD)/pack_groups $(BUILD)/pack2 $(BUILD)/axpy8 $(BUILD)/attn_two_thresholds $(BUILD)/dattn_exact $(BUILD)/attn_tile $(BUILD)/acc_index_check $(BUILD)/vattn_bench $(BUILD)/charsiu_run_scalar $(BUILD)/soc_guard $(BUILD)/rk3588_i32_host $(BUILD)/rk3588_int8_host $(BUILD)/rk3588_pack_group $(BUILD)/rk3588_f16_host $(BUILD)/npu3588_host $(BUILD)/lattn_host $(BUILD)/npu3588_w4_host $(BUILD)/r88_w4_pick $(BUILD)/rk3588_gemm_bench_sim $(BUILD)/rk3588_w4_probe_sim $(BUILD)/act_q1_neon $(BUILD)/quant8_neon $(BUILD)/row_f32_neon $(BUILD)/gguf_bounds $(BUILD)/llama_shapes $(BUILD)/sdot_exact $(BUILD)/act_blocks_neon $(BUILD)/lineedit_drive $(BUILD)/charsiu_run $(BUILD)/peer_gone $(BUILD)/npu_lock $(BUILD)/aclip_selfcal $(BUILD)/charsiu_calibrate $(BUILD)/mem_budget $(BUILD)/osplit_release $(BUILD)/cpu_rows_pool $(BUILD)/cache_prune $(BUILD)/wcache_remap $(BUILD)/sched_unit $(BUILD)/sched_pool $(BUILD)/sched_r88 $(BUILD)/exact8_tiles $(BUILD)/npu356x_host $(BUILD)/cpukern_exact
+test: $(BUILD)/charsiu_classify $(BUILD)/vision_shim.so $(BUILD)/vision_sha $(BUILD)/pack_int4 $(BUILD)/reuse_key $(BUILD)/argmax_fused $(BUILD)/sample_fast $(BUILD)/spec_sample $(BUILD)/overlap_guard $(BUILD)/cpu_hold $(BUILD)/pack_stride $(BUILD)/even_ks $(BUILD)/pack_f16w $(BUILD)/pack_w8 $(BUILD)/patch_waddr $(BUILD)/softmax_half $(BUILD)/pack_f16run $(BUILD)/sentinel $(BUILD)/coef_scales $(BUILD)/fp16_plan $(BUILD)/fp16_regrow $(BUILD)/fp16_regrow_fuzz $(BUILD)/pack_groups $(BUILD)/pack2 $(BUILD)/axpy8 $(BUILD)/attn_two_thresholds $(BUILD)/dattn_exact $(BUILD)/attn_tile $(BUILD)/acc_index_check $(BUILD)/vattn_bench $(BUILD)/charsiu_run_scalar $(BUILD)/soc_guard $(BUILD)/rk3588_i32_host $(BUILD)/rk3588_int8_host $(BUILD)/rk3588_pack_group $(BUILD)/rk3588_f16_host $(BUILD)/npu3588_host $(BUILD)/lattn_host $(BUILD)/npu3588_w4_host $(BUILD)/r88_w4_pick $(BUILD)/rk3588_gemm_bench_sim $(BUILD)/rk3588_w4_probe_sim $(BUILD)/act_q1_neon $(BUILD)/quant8_neon $(BUILD)/row_f32_neon $(BUILD)/gguf_bounds $(BUILD)/llama_shapes $(BUILD)/sdot_exact $(BUILD)/act_blocks_neon $(BUILD)/lineedit_drive $(BUILD)/charsiu_run $(BUILD)/charsiu_serve $(BUILD)/peer_gone $(BUILD)/npu_lock $(BUILD)/aclip_selfcal $(BUILD)/charsiu_calibrate $(BUILD)/mem_budget $(BUILD)/osplit_release $(BUILD)/cpu_rows_pool $(BUILD)/cache_prune $(BUILD)/wcache_remap $(BUILD)/sched_unit $(BUILD)/sched_pool $(BUILD)/sched_r88 $(BUILD)/exact8_tiles $(BUILD)/npu356x_host $(BUILD)/cpukern_exact
 #
 # THE WIDTH LAW, WHICH NOTHING RAN. tools/acc_index_check.c says of itself
 # that it ASSERTS the law rather than only printing it, and that it is the
@@ -883,6 +889,7 @@ test: $(BUILD)/charsiu_classify $(BUILD)/vision_shim.so $(BUILD)/vision_sha $(BU
 	./tests/update_channels.sh
 	./tests/host_checks.sh
 	sh ./tests/serve_writes.sh
+	python3 -P tests/serve_prompt.py $(BUILD)/charsiu_serve
 	./tests/doctor_fake_root.sh
 	./tests/rk356x_user.sh
 	./tests/serve_env.sh
