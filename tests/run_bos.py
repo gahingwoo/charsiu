@@ -15,6 +15,7 @@ prompt writes another text. The control asks for exactly that: --bos and
   run_bos.py charsiu_run
 """
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -35,9 +36,9 @@ def check(name, ok, why=""):
         print("       " + why)
 
 
-def run(binary, model, *args, stdin=None):
+def run(binary, model, *args, stdin=None, diag="0"):
     e = {k: v for k, v in os.environ.items() if not k.startswith("CHARSIU_")}
-    e.update(CHARSIU_NPU="0", CHARSIU_THREADS="2", CHARSIU_DIAG="0")
+    e.update(CHARSIU_NPU="0", CHARSIU_THREADS="2", CHARSIU_DIAG=diag)
     r = subprocess.run([binary, model, "-c", "512", "-n", "12", *args], env=e,
                        input=stdin, capture_output=True, text=True, timeout=120)
     if r.returncode:
@@ -87,6 +88,13 @@ def main():
             check(arch + " a pipe with an empty first line",
                   len(said(a)) >= 2 and said(a) == said(b),
                   "%r\n       %r" % (said(a), said(b)))
+
+        got = run(binary, os.path.join(tmp, "llama.gguf"), "-p", "abc", "--repeat",
+                  "3", diag="1")
+        rates = re.findall(r"first \d+ tok (-?[\d.]+) tok/s, last \d+ tok "
+                           r"(-?[\d.]+) tok/s", got)
+        check("--repeat 3 times the halves of each pass", len(rates) == 3 and
+              all(float(x) > 0 for r in rates for x in r), "%r" % rates)
 
         mmproj_synth.PROJ = serve_prompt.D
         tower = mmproj_synth.write(os.path.join(tmp, "mmproj.gguf"))

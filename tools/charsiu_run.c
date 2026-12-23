@@ -1652,6 +1652,7 @@ next:
 		 * would see one long string and call every repeat identical.
 		 */
 		llama_cache_truncate(st, 0);
+		t_half = 0.0;   /* or the halves are timed from this pass's */
 		printf("\n--- charsiu repeat %d ---\n", turn + 2);
 		fflush(stdout);
 		continue;
