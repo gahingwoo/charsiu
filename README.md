@@ -20,7 +20,7 @@ How fast it is, on Qwen3-0.6B:
 - **RK3588:** llama.cpp on the four big cores decodes faster, 53.9 tok/s against
   46.2-46.5. charsiu reads the prompt about twice as fast
   ([RK3588](#rk3588-against-the-vendor)).
-- **RK3566:** the NPU reads the prompt and the CPU decodes
+- **RK3566:** the NPU reads the prompt of a Q8_0 file; the CPU does the rest
   ([RK3566 / RK3568](#rk3566--rk3568)).
 
 On the RK3576, int4 weights cost some answer quality against the same file on
@@ -32,7 +32,7 @@ the CPU ([Quality](#quality-rk3576)).
 |---|---|---|---|
 | RK3576 | prompt and decode, int4 with some int8 | `rocket` with the RK3576 series ([PATCH v19](https://lore.kernel.org/all/cover.1797916149.git.gahing@gahingwoo.com/), not merged) | ArmSoM CM5-IO, Radxa ROCK 4D, LCKFB TaishanPi 3M |
 | RK3588 | prompt and decode, int4 or int8 by model | mainline `rocket`, which holds the NPU at 200 MHz; full speed needs Igor Paunovic's [DVFS series](https://lore.kernel.org/all/20260922080114.44662-1-royalnet026@gmail.com/), not merged | LCKFB TaishanPi 4M |
-| RK3566 / RK3568 | the prompt, in fp16; decode is on the CPU | `rocket` with Midgy BALON's RK3568 series ([PATCH v13](https://lore.kernel.org/all/20261222134433.120031-1-midgy971@gmail.com/), not merged) | LCKFB TaishanPi 1M (RK3566) |
+| RK3566 / RK3568 | the prompt of a Q8_0 file, in int8; the rest is on the CPU | `rocket` with Midgy BALON's RK3568 series ([PATCH v13](https://lore.kernel.org/all/20261222134433.120031-1-midgy971@gmail.com/), not merged) | LCKFB TaishanPi 1M (RK3566) |
 
 **Armbian's edge kernel carries all three from 7.3.9** (package 26.11.9), some of
 them in an earlier version. That is the kernel to use. Without NPU support in
@@ -158,6 +158,7 @@ variables change them:
 | `CHARSIU_NPU_INT8_LAYERS=` | RK3576: all int4 (default: see [Quality](#quality-rk3576)) |
 | `CHARSIU_NPU3588_W4=0` / `=1` | RK3588: int8 / int4 weights on any model |
 | `CHARSIU_NPU356X=0` | RK3566/RK3568: the prompt on the CPU too |
+| `CHARSIU_NPU356X_INT8=0` | RK3566/RK3568: every prompt on the NPU in fp16, as in v0.4.0 |
 | `CHARSIU_ACLIP_SELFCAL=0` | no calibration on the first run; a 4-bit file then runs int8 on the RK3588, and with plain steps on the RK3576, where a small model can loop |
 | `CHARSIU_SPEC=0` | speculation off. It is on for greedy output only (`-p "..."`, `--temp 0`) and does not change the text; a chat samples and does not use it |
 | `CHARSIU_CPU_HOLD=0` | RK3576 and RK3588: leave the CPU clock to the governor (default: held at its maximum while the NPU is open) |
@@ -269,31 +270,36 @@ More models, long prompts, speculation and clocks:
 
 ## RK3566 / RK3568
 
-The RK356x NPU has one core and no int32 output, so charsiu runs the prompt's
-matmuls on it in fp16 and decodes on the four A55s. The CPU decode reads at
-82-87% of the board's memory rate (r538), so moving decode to the NPU would
-gain little. TaishanPi 1M (RK3566, no fan), Qwen3-0.6B, defaults, a
-124-token prompt and 32 tokens decoded in a fresh process, three interleaved
-repeats, the same text in every pair (2026-12-23):
+The RK356x NPU has one core and no int32 output. charsiu gives it the prompts of
+Q8_0 files, from 96 tokens up, in int8 with an fp16 output. The four A55s decode,
+which reads at 82-87% of the board's memory rate (r538), so the NPU would gain
+little there. Shorter prompts and every other file, Q4_0 among them, run on the
+CPU because that is faster; charsiu says so when it happens.
+
+TaishanPi 1M (RK3566, no fan), Qwen3-0.6B, defaults, a fresh process (2026-12-23;
+124 tokens of prompt and 32 decoded for v0.3.2, 127 for the row under it with 16
+decoded for Q4_0 and 128 for Q8_0). The Q8_0 decode there includes 0.9 s in which
+the CPU rearranges the weights for itself; 6.8 tok/s after that:
 
 | | Q4_0 prompt | Q4_0 decode | Q8_0 prompt | Q8_0 decode |
 |---|---:|---:|---:|---:|
 | v0.3.2 | 11.1 - 11.3 s | 6.9 - 7.0 tok/s | 11.6 - 12.1 s | 6.6 tok/s |
-| now | **3.7 - 3.8 s** | **7.6 - 7.8 tok/s** | **3.9 s** | **6.7 tok/s** |
+| now | **3.1 s** | **10.2 - 10.5 tok/s** | **2.7 s** | 6.0 - 6.4 tok/s |
 
-The new CPU kernels start only once a run is long enough to pay for repacking
-the weights. With them in full use, `CHARSIU_NPU=0`, four A55, against llama.cpp
-de66854b3 (medians of three jobs, a 127-token prompt, then decode):
+Against llama.cpp de66854b3 on the four A55s, a 127-token prompt and then decode,
+in tok/s. charsiu's prompt includes preparing the weights, llama.cpp's does not,
+and its Q8_0 decode is the rate once that is done:
 
 | | Q4_0 decode | Q8_0 decode | Q4_0 prompt | Q8_0 prompt |
 |---|---:|---:|---:|---:|
-| charsiu, CPU | **11.5** | **6.8** | 32.5 | 21.5 |
-| llama.cpp | 9.9 | 6.2 | **48.6** | **35.9** |
+| charsiu | **11.5** | **6.8** | 42.8 | **46.5** |
+| llama.cpp | 9.9 | 6.2 | **49.1** | 36.3 |
 
-All tok/s. The fp16 prompt changes perplexity by +0.4% (long.txt 34.28 to
-34.43) and the 30-reply chat check passes, 29/30. A Q4_0 file decodes faster at
-+27% perplexity, so Q8_0 stays the recommended file. The board reaches its
-thermal limit in minutes under load; cool it.
+The int8 prompt changes Qwen3-0.6B's perplexity by +1.5% and +0.5% on two texts
+(long.txt 34.28 to 34.78), and the 30-reply chat check passes, 29/30, the same as
+in fp16. A Q4_0 file decodes faster at +27% perplexity, so Q8_0 stays the
+recommended file. The board reaches its thermal limit in minutes under load; cool
+it.
 
 The NPU needs Armbian edge 7.3.9 or newer. What is in that kernel, and more
 measurements: [docs/rk356x-notes.md](docs/rk356x-notes.md).
