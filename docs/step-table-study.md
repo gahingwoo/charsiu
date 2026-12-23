@@ -1,0 +1,27 @@
+# Two recipes for the int4 step tables, compared
+
+Written before the first result, 2026-12-24. Results are appended below the rule, which is not edited.
+
+**Question.** `charsiu_calibrate` takes its statistics from the CPU reference. From v0.3.0 to v0.4.1 that
+reference added an activation's outlier channels twice (recipe `dbl`); the fixed one does not (recipe `m`).
+On 300 tokens a text the faulty recipe had the lower perplexity in five of six comparisons. Is that real?
+
+## The rule, fixed first
+
+- **Arms.** Per model, recipe `m` and `dbl`, each on several calibration texts of about 560 bytes: v1 = tests/corpus/calib.txt
+  (what ships), v2, v3, v4 = one passage each from cal-b, cal-c, cal-d. A calibration text is an arbitrary choice, so
+  the spread over texts inside one recipe is the noise floor. Also `none`, the plain steps.
+- **Evaluation.** 24 documents, each from an empty cache with the model's own BOS and cut at 257 tokens: 8 from three
+  books, 8 from WikiText-2, 8 of manual, C code and long2.txt; about 5700 scored positions. None chose anything here before. Every other
+  setting is the shipped RK3576 default (attn_k and attn_v at eight bits on llama and gemma3).
+- **Measures.** Primary: d = mean over positions of nll(dbl) - nll(m), same text, same positions, averaged over
+  the calibration texts. Secondary: the same for KL to the gguf's own logits on the CPU.
+- **Models.** The two that raised the question (SmolLM2-1.7B Q4_0, gemma-3-1b Q4_0) are reported but do not vote. The
+  vote is over others: SmolLM2-135M and 360M Q4_0, gemma-3-270m Q8_0, TinyLlama-1.1B Q4_0, Qwen3-0.6B Q8_0, Llama-3.2-1B
+  Q8_0, Qwen2.5-1.5B Q4_0.
+- **Decision.** The difference is real only if the 95% t interval of d over the voting models leaves out 0, its mean is at
+  least 0.010 (1% of perplexity), and KL has the same sign. If the interval leaves out 0 but the mean is smaller it is
+  real and does not matter. Otherwise: no difference, and the correct recipe stays.
+- **A new recipe** is worth offering only if it beats `m` by the same rule, and is chosen on calibration text (KL on cal text), not on
+  the 24 documents. A default needs tests/chat_quality.sh as well.
+- If the board's time runs out, the large models lose calibration texts v2 to v4 first; no model is dropped after its result is seen.
