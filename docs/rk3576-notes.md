@@ -134,7 +134,7 @@ about 15% less decode, every layer 15.1 / 12.7 / 12.1 (speed not measured).
 
 ## Int4 codes by error feedback on the ACLIP step: works, not enough to ship
 
-A solver (branch int4/quant, tools/w4_solve.c, not merged) keeps ACLIP's step and chooses the codes against calibration
+A solver (not in this tree) keeps ACLIP's step and chooses the codes against calibration
 rows (CHARSIU_CALIB_ROWS): one Cholesky factor per 1024 inputs, each code
 cancelling the error already made, then coordinate descent, with the covariance
 shrunk halfway to ACLIP's own model (diagonal plus means; --rho 0.5). Same
