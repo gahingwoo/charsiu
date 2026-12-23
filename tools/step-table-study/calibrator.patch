@@ -1,0 +1,221 @@
+diff --git a/include/charsiu_llm.h b/include/charsiu_llm.h
+index 9f4fdea..5acc1bb 100644
+--- a/include/charsiu_llm.h
++++ b/include/charsiu_llm.h
+@@ -274,6 +274,8 @@ struct npu_tensor {
+ 	double *asq;       /* k, the running sums of x*x and of x over the same
+ 			    * run: what CHARSIU_NPU_W4_ACLIP weighs the int4
+ 			    * rounding error by. 2k doubles, sq then sum. */
++	double *asq_nf, *asq_nm; /* study: without position 0; per token norm */
++	uint64_t anf;
+ 	double *acov;      /* k*k, upper triangle, one named tensor only */
+ 	float *xcal;       /* nxcal * k input vectors, for offline GPTQ */
+ 	unsigned nxcal;
+diff --git a/src/llama.c b/src/llama.c
+index 039a032..648804e 100644
+--- a/src/llama.c
++++ b/src/llama.c
+@@ -6721,6 +6721,26 @@ void llama_state_free(struct llama_state *s)
+ 					fclose(sf);
+ 				}
+ 			}
++			for (int v = 0; v < 2; v++) {
++				double *q = v ? t->asq_nm : t->asq_nf;
++				uint64_t c = v ? t->acalls : t->anf;
++				char sp[300];
++				FILE *sf;
++
++				if (!q || !c)
++					continue;
++				for (uint64_t j = 0; j < 2 * t->k; j++)
++					q[j] /= (double)c;
++				snprintf(sp, sizeof(sp), "%s.%s.sq",
++					 getenv("CHARSIU_CALIB"), v ? "nm" : "nf");
++				sf = fopen(sp, wrote > 1 ? "ab" : "wb");
++				if (sf) {
++					fwrite(t->name, 1, sizeof(t->name), sf);
++					fwrite(&t->k, sizeof(t->k), 1, sf);
++					fwrite(q, sizeof(double), 2 * t->k, sf);
++					fclose(sf);
++				}
++			}
+ 			if (t->xcal && t->nxcal) {
+ 				char xp[256];
+ 				FILE *xf;
+diff --git a/src/npuquant.c b/src/npuquant.c
+index c27b096..9b670b7 100644
+--- a/src/npuquant.c
++++ b/src/npuquant.c
+@@ -2810,6 +2810,8 @@ static int32_t qdot(const int8_t *row, const int8_t *x, uint64_t lo,
+  * Two passes. CHARSIU_CALIB=<file> runs the model and writes the per tensor
+  * mean |x_k|; CHARSIU_AWQ_STATS=<file> reads it back at build time.
+  */
++int study_pos;	/* the position the calibrator is at */
++
+ void npu_calib_note(struct npu_tensor *t, const struct charsiu_act *a)
+ {
+ 	/*
+@@ -2838,6 +2840,28 @@ void npu_calib_note(struct npu_tensor *t, const struct charsiu_act *a)
+ 	}
+ 	if (!t->asq)
+ 		t->asq = calloc(2 * t->k, sizeof(*t->asq));
++	if (!t->asq_nf) {
++		t->asq_nf = calloc(2 * t->k, sizeof(*t->asq));
++		t->asq_nm = calloc(2 * t->k, sizeof(*t->asq));
++	}
++	if (t->asq_nf && t->asq_nm) {
++		double s2 = 0.0;
++
++		for (uint64_t i = 0; i < t->k; i++)
++			s2 += (double)xf[i] * xf[i];
++		s2 = s2 > 0.0 ? (double)t->k / s2 : 0.0;
++		for (uint64_t i = 0; i < t->k; i++) {
++			double v = xf[i];
++
++			if (study_pos) {
++				t->asq_nf[i] += v * v;
++				t->asq_nf[t->k + i] += v;
++			}
++			t->asq_nm[i] += v * v * s2;
++			t->asq_nm[t->k + i] += v * sqrt(s2);
++		}
++		t->anf += study_pos != 0;
++	}
+ 	for (uint64_t i = 0; i < t->k; i++) {
+ 		double v = xf[i];
+ 
+@@ -3306,7 +3330,7 @@ void npu_matvec(const struct npu_tensor *t, const struct charsiu_act *a,
+ 	}
+ 	/* the split's float half, only where q1 itself was the operand. a->f
+ 	 * still holds the split channels, so with A16 they are in already */
+-	if (aq == a->q1 && !a16)
++	if (aq == a->q1 && (!a16 || getenv("STUDY_DOUBLE")))
+ 		npu_outlier_add(t, (unsigned)a->no, a->oi, a->ov, y, row0, nrows);
+ 	/* ONCE, AFTER THE LOOP. It used to be freed at the bottom of every
+ 	 * iteration, which was consistent with allocating at the top of every
+diff --git a/tools/charsiu_calibrate.c b/tools/charsiu_calibrate.c
+index 040aa3d..f92fc6c 100644
+--- a/tools/charsiu_calibrate.c
++++ b/tools/charsiu_calibrate.c
+@@ -80,6 +80,8 @@ static const unsigned char calib_txt[] = {
+ #define CALIB_CTX    512        /* charsiu_ppl's default context */
+ 
+ extern char **environ;
++extern int study_pos;
++static const char *study_sq;
+ 
+ static double now_s(void)
+ {
+@@ -144,7 +146,7 @@ static void desk_env(void)
+ 	setenv("CHARSIU_ATTN_PV_FMA", "0", 1);
+ 	setenv("CHARSIU_NPU3588_LATTN", "0", 1);
+ 	/* the outlier split is the eight bit activation's; this is A16 */
+-	setenv("CHARSIU_NPU_ASPLIT", "0", 1);
++	setenv("CHARSIU_NPU_ASPLIT", getenv("STUDY_DOUBLE") ? "1" : "0", 1);
+ 	/* and nothing beside the model decides for it: llama_load would
+ 	 * otherwise take a <model>.gguf.aclip or .awq it finds there */
+ 	setenv("CHARSIU_NPU_W4_ACLIP", "0", 1);
+@@ -166,7 +168,16 @@ static int encode(struct llama_model *m, const char *text, size_t tlen,
+ 		tokenizer_free(tk);
+ 		return -1;
+ 	}
+-	n = tokenizer_encode(tk, text, 1, *ids, (int)(tlen + 8));
++	{
++		char *one = malloc(tlen + 1);
++
++		if (!one)
++			return -1;
++		memcpy(one, text, tlen);
++		one[tlen] = '\0';
++		n = tokenizer_encode(tk, one, 1, *ids, (int)(tlen + 8));
++		free(one);
++	}
+ 	tokenizer_free(tk);
+ 	if (n > CALIB_TOKENS)
+ 		n = CALIB_TOKENS;
+@@ -194,7 +205,10 @@ static int run_pass(int pass, const char *model, const char *tmp,
+ 	if (pass == 1) {
+ 		setenv("CHARSIU_CALIB", p1, 1);
+ 	} else {
+-		snprintf(p2, sizeof(p2), "%s/cal.sq", tmp);
++		if (study_sq)
++			snprintf(p2, sizeof(p2), "%s", study_sq);
++		else
++			snprintf(p2, sizeof(p2), "%s/cal.sq", tmp);
+ 		setenv("CHARSIU_NPU_W4_ACLIP", p2, 1);
+ 		setenv("CHARSIU_NPU_W4_ACLIP_MEAN", "1", 1);
+ 		snprintf(p2, sizeof(p2), "%s/raw.aclip", tmp);
+@@ -202,7 +216,7 @@ static int run_pass(int pass, const char *model, const char *tmp,
+ 	}
+ 	if (llama_load(&m, model) < 0)
+ 		return 3;
+-	n = encode(&m, text, tlen, &ids);
++	n = encode(&m, text, strcspn(text, "\f"), &ids);
+ 	if (n < 2)
+ 		return 4;
+ 	st = llama_state_new(&m, CALIB_CTX);
+@@ -211,12 +225,26 @@ static int run_pass(int pass, const char *model, const char *tmp,
+ 	if (pass == 1) {
+ 		/* charsiu_ppl's loop: positions 0 .. n-2, the last token is
+ 		 * only ever a target */
+-		for (i = 0; i + 1 < n; i++) {
+-			if (!llama_forward(st, ids[i], i))
+-				return 6;
+-			if ((i & 7) == 7 || i + 2 == n)
+-				dprintf(prog, "\r  reading calibration text: "
+-					"%d/%d tokens ", i + 1, n - 1);
++		const char *d = text;
++		int tot = 0;
++
++		for (;;) {
++			size_t dl = strcspn(d, "\f");
++
++			for (i = 0; i + 1 < n; i++) {
++				study_pos = i;
++				if (!llama_forward(st, ids[i], i))
++					return 6;
++				tot++;
++			}
++			dprintf(prog, "  read %d tokens (%d here)\n", tot, n - 1);
++			if (!d[dl] || !d[dl + 1])
++				break;
++			d += dl + 1;
++			free(ids);
++			n = encode(&m, d, strcspn(d, "\f"), &ids);
++			if (n < 2)
++				return 4;
+ 		}
+ 		dprintf(prog, "\n");
+ 	} else {
+@@ -449,6 +477,8 @@ int main(int argc, char **argv)
+ 			tfile = argv[++i];
+ 		} else if (!strcmp(argv[i], "--keep") && i + 1 < argc) {
+ 			keep = argv[++i];
++		} else if (!strcmp(argv[i], "--sq") && i + 1 < argc) {
++			study_sq = argv[++i];
+ 		} else if (argv[i][0] == '-') {
+ 			model = NULL;
+ 			break;
+@@ -513,7 +543,7 @@ int main(int argc, char **argv)
+ 		flock(lfd, LOCK_EX);
+ 	}
+ 	if (!charsiu_aclip_sealed_for(out, md5, (unsigned long long)sb.st_size)
+-	    && !tfile) {
++	    && !tfile && !study_sq) {
+ 		fprintf(stderr, "charsiu: int4 step table already made: %s\n",
+ 			out);
+ 		return 0;
+@@ -541,8 +571,12 @@ int main(int argc, char **argv)
+ 	t0 = now_s();
+ 	fprintf(stderr, "  pass 1 of 2: activation statistics (~%.0f s)\n",
+ 		e1);
+-	if (child_pass(1, model, tmp, text, tlen))
++	if (!study_sq && child_pass(1, model, tmp, text, tlen))
+ 		goto done;
++	if (getenv("STUDY_STATS_ONLY")) {
++		fprintf(stderr, "pass 1 took %.1f s\n", now_s() - t0);
++		return 0;
++	}
+ 	t1 = now_s();
+ 	fprintf(stderr, "  pass 2 of 2: the step search (~%.0f s; pass 1 "
+ 		"took %.1f s)\n", e2, t1 - t0);

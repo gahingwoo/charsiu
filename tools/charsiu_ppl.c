@@ -158,6 +158,8 @@ struct scorer {
 	double kl_sum, kl_max, tail_sum;
 	int agree;
 	double *kls;
+	FILE *pos_out;
+	int doc;
 	uint32_t ord[REF_K];
 };
 
@@ -167,7 +169,7 @@ static int score_row(struct scorer *S, const float *lg, uint32_t nv,
 {
 	float mx = lg[0], sum = 0.0f;
 	uint32_t j, am = 0;
-	double lse;
+	double lse, nll0 = S->nll, klp = -1.0;
 
 	S->fnv = logits_fnv(S->fnv, lg, nv);
 	/* log softmax, shifted by the max so the exp cannot overflow */
@@ -253,12 +255,16 @@ static int score_row(struct scorer *S, const float *lg, uint32_t nv,
 			ptail = 0.0;
 		if (kl < 0.0) kl = 0.0;	/* rounding at kl ~ 1e-9 */
 		S->kls[S->scored] = kl;
+		klp = kl;
 		S->kl_sum += kl;
 		if (kl > S->kl_max) S->kl_max = kl;
 		S->tail_sum += ptail;
 		S->agree += am == r->argmax;
 	}
 	S->scored++;
+	if (S->pos_out)
+		fprintf(S->pos_out, "%d %d %.6f %.6f\n", S->doc, pos + 1,
+			S->nll - nll0, klp);
 	return 0;
 }
 
@@ -376,6 +382,116 @@ static void unescape(char *s)
 	*d = 0;
 }
 
+/*
+ * --docs: TEXT is documents separated by a form feed. Each is read as its own
+ * prompt from an empty cache, with the model's own BOS, and cut at -c tokens;
+ * every position but the first is scored, over the batched path. One load for
+ * all of them, and --pos-out writes "doc prefix_len nll kl" a position, so two
+ * arms can be compared position by position.
+ */
+static int run_docs(struct llama_model *m, struct tokenizer *tk, char *text,
+		    size_t tlen, int n_ctx, struct scorer *S, const char *ref_in,
+		    const char *ref_out)
+{
+	const char *why = llama_batch_why_not(m);
+	int cap = llama_prefill_chunk_cap(m), chunk = 80, n = 0, nd = 0, a, r;
+	int32_t *ids = malloc((tlen + 64) * sizeof(*ids));
+	int *start = malloc((tlen + 2) * sizeof(*start));
+	uint32_t hdr[3];
+	float *lg;
+	char *d = text, *e;
+
+	if (!ids || !start)
+		return 1;
+	for (; d; d = e) {
+		int k;
+
+		e = strchr(d, '\f');
+		if (e)
+			*e++ = 0;
+		if (!*d)
+			continue;
+		k = tokenizer_encode(tk, d, 1, ids + n, (int)(tlen + 64) - n);
+		if (k > n_ctx)
+			k = n_ctx;
+		if (k < 2)
+			continue;
+		start[nd++] = n;
+		n += k;
+	}
+	start[nd] = n;
+	hdr[0] = REF_K; hdr[1] = m->n_vocab; hdr[2] = (uint32_t)(n - nd);
+	if (ref_in) {
+		int32_t *one = malloc((size_t)(n + 1) * sizeof(*one));
+		int j = 0, q;
+
+		for (q = 0; q < nd; q++)
+			for (a = start[q] + 1; a < start[q + 1]; a++)
+				one[++j] = ids[a];
+		if (ref_load(S, ref_in, m->n_vocab, j + 1, one))
+			return 1;
+		free(one);
+	}
+	if (ref_out) {
+		S->ref_out = fopen(ref_out, "wb");
+		if (!S->ref_out || fwrite(REF_MAGIC, 8, 1, S->ref_out) != 1 ||
+		    fwrite(hdr, sizeof(hdr), 1, S->ref_out) != 1)
+			return 1;
+	}
+	if (chunk > cap)
+		chunk = cap;
+	if (chunk < 2)
+		chunk = 2;
+	lg = malloc((size_t)chunk * m->n_vocab * sizeof(*lg));
+	if (!lg)
+		return 1;
+	if (why)
+		fprintf(stderr, "--docs: token loop (%s)\n", why);
+	{
+		struct llama_state *st = llama_state_new(m, n_ctx);
+
+		if (!st)
+			return 1;
+		for (S->doc = 0; S->doc < nd; S->doc++) {
+			int32_t *p = ids + start[S->doc];
+			int k = start[S->doc + 1] - start[S->doc];
+
+			for (a = 0; a + 1 < k; a += why ? 1 : chunk) {
+				int w = why ? 1 : k - a < chunk ? k - a : chunk;
+				const float *l = lg;
+
+				if (why) {
+					l = llama_forward(st, p[a], a);
+					if (!l)
+						return 1;
+				} else {
+					llama_prefill_scope(w);
+					r = llama_verify_batch(st, m, p + a, w,
+							       a, lg);
+					llama_prefill_scope(0);
+					if (r)
+						return 1;
+				}
+				for (r = 0; r < w && a + r + 1 < k; r++)
+					if (score_row(S, l + (size_t)r * m->n_vocab,
+						      m->n_vocab,
+						      (uint32_t)p[a + r + 1], a + r))
+						return 1;
+			}
+			fprintf(stderr, "\r  doc %d/%d  ppl %.4f   ", S->doc + 1,
+				nd, exp(S->nll / S->scored));
+		}
+		fprintf(stderr, "\n");
+		llama_state_free(st);
+	}
+	printf("docs %d  positions %d  ppl %.4f  fnv64 %016llx\n", nd, S->scored,
+	       exp(S->nll / S->scored), (unsigned long long)S->fnv);
+	if (ref_report(S) || (S->ref_out && fclose(S->ref_out)) ||
+	    (S->pos_out && fclose(S->pos_out)))
+		return 1;
+	return 0;
+}
+
 static int run_qa(struct llama_model *m, struct tokenizer *tk, char *text,
 		  int n_ctx)
 {
@@ -465,6 +581,8 @@ int main(int argc, char **argv)
 	int prefix = 0, windows = 0, n_all = 0, w;
 	int32_t *all;
 	struct scorer S;
+	int docs = 0;
+	const char *pos_out = NULL;
 	const char *path = NULL, *tfile = NULL, *ref_in = NULL, *ref_out = NULL;
 	FILE *f;
 
@@ -498,6 +616,10 @@ int main(int argc, char **argv)
 			ref_in = argv[++i];
 		else if (!strcmp(argv[i], "--qa"))
 			qa = 1;
+		else if (!strcmp(argv[i], "--docs"))
+			docs = 1;
+		else if (!strcmp(argv[i], "--pos-out") && i + 1 < argc)
+			pos_out = argv[++i];
 		/* --prefix P: the first P tokens as ONE prompt (the runner's
 		 * llama_prefill_batch, so the prompt path's arithmetic), then
 		 * the token loop for the rest. Scores the P-1..n-2 predictions
@@ -533,7 +655,12 @@ int main(int argc, char **argv)
 			"  --ref-in FILE   report top-1 agreement and KL against"
 			" such a file\n"
 			"  --qa    TEXT is prompt<TAB>answer lines: greedy"
-			" answer checks\n", REF_K);
+			" answer checks\n"
+			"  --docs  TEXT is documents separated by a form feed,"
+			" each from an empty cache,\n"
+			"          cut at -c tokens\n"
+			"  --pos-out FILE  \"doc prefix_len nll kl\" a scored"
+			" position, to pair two arms\n", REF_K);
 		return 2;
 	}
 	f = fopen(tfile, "rb");
@@ -556,6 +683,9 @@ int main(int argc, char **argv)
 	if (!tk) { fprintf(stderr, "no tokenizer\n"); return 1; }
 	if (qa)
 		return run_qa(&m, tk, text, n_ctx);
+	if (pos_out && !(S.pos_out = fopen(pos_out, "w"))) { perror(pos_out); return 1; }
+	if (docs)
+		return run_docs(&m, tk, text, tlen, n_ctx, &S, ref_in, ref_out);
 	ids = malloc((tlen + 8) * sizeof(*ids));
 	n = tokenizer_encode(tk, text, windows ? 0 : 1, ids, (int)(tlen + 8));
 	if (n < 2) { fprintf(stderr, "text too short: %d tokens\n", n); return 1; }
