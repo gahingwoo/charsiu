@@ -1348,6 +1348,14 @@ struct llama_state {
 	 */
 	int prompt_total;
 	/*
+	 * THE FP16 MIRROR OUTLIVES THE PROMPT THAT BUILT IT. 0: every later
+	 * prompt uses it, whatever its length, as charsiu_run's next turn
+	 * does. 1: `auto` decides again for each (charsiu_serve, whose state
+	 * serves one conversation after another). See attn_npu_get.
+	 */
+	int mirror_again;
+	int prompt_pos;		/* where the prompt of prompt_total starts */
+	/*
 	 * SET WHILE A VERIFY PASS RUNS, AND IT KEEPS ATTENTION ON THE CPU. A
 	 * speculative pass must compute the token loop's bits, or which rows
 	 * a run happened to verify -- a timing decision under the auto policy

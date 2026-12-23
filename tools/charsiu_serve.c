@@ -86,6 +86,16 @@ static const float *feed(int32_t tok)
 }
 static uint64_t SEED = 1234;
 
+static struct llama_state *new_state(void)
+{
+	struct llama_state *s = llama_state_new(&M, N_CTX);
+
+	/* one state for every conversation: each prompt picks its attention */
+	if (s)
+		s->mirror_again = 1;
+	return s;
+}
+
 /* ---- just enough JSON ---------------------------------------------------- */
 
 /* Find "key" at the top level of an object and return the byte after its colon. */
@@ -929,7 +939,7 @@ static void chat(FILE *f, int fd, const char *body, size_t blen, int anth)
 	}
 
 	if (!ST) {
-		ST = llama_state_new(&M, N_CTX);
+		ST = new_state();
 		CACHED_N = 0;
 	}
 	if (!ST) {
@@ -1347,6 +1357,14 @@ int main(int argc, char **argv)
 	/* a client that hangs up mid-stream must not take the server with it */
 	signal(SIGPIPE, SIG_IGN);
 
+	/*
+	 * A SHORT PROMPT GETS SHORT BUFFERS. The RK3576's per call costs are
+	 * per byte owned, and here one long prompt has always been before: up
+	 * to 32 rows take the small bank (small_m in src/npudev.c). 12 rows on
+	 * Qwen3-0.6B, 0.10 -> 0.075 s; no value moves.
+	 */
+	setenv("CHARSIU_NPU_SMALL_M", "32", 0);
+
 	fprintf(stderr, "charsiu_serve: loading %s\n", path);
 	if (llama_load(&M, path) < 0) return 1;
 	CHAT = chat_format_of(M.tk);
@@ -1378,7 +1396,7 @@ int main(int argc, char **argv)
 		MODEL_NAME = name;
 	}
 	if (N_CTX <= 0) N_CTX = (int)M.n_ctx_train;
-	ST = llama_state_new(&M, N_CTX);
+	ST = new_state();
 	if (!ST) { fprintf(stderr, "charsiu_serve: no room for %d tokens\n", N_CTX); return 1; }
 
 	/* a prompt of N_CTX tokens is a few bytes a token; 64 is generous, and
@@ -1403,10 +1421,11 @@ int main(int argc, char **argv)
 	 * new one, and the staged tensors live in the state, so the first
 	 * request staged them all again. Giving the positions back is enough.
 	 *
-	 * On an NPU that batches a whole chunk goes through, so the chunk's
-	 * buffers exist too; on the CPU, and on the RK356x, where a chunk is
-	 * 512 tokens of work, a few tokens do. No llama_prefill_hint: a hint
-	 * would build the attention mirror for a prompt nobody sent.
+	 * On an NPU that batches a whole chunk goes through, and a short one,
+	 * so the buffers of both exist too; on the CPU, and on the RK356x,
+	 * where a chunk is 512 tokens of work, a few tokens do. No
+	 * llama_prefill_hint: a hint would build the attention mirror for a
+	 * prompt nobody sent.
 	 */
 	{
 		struct llama_prompt pr;
@@ -1422,6 +1441,8 @@ int main(int argc, char **argv)
 				IDS[i] = IDS[i % n];
 			if (w >= 2 && !getenv("CHARSIU_NO_BATCH_PREFILL"))
 				llama_prefill_batch(ST, &M, IDS, w, 0);
+			if (w >= 64 && !getenv("CHARSIU_NO_BATCH_PREFILL"))
+				llama_prefill_batch(ST, &M, IDS, 32, 0);
 			llama_forward(ST, IDS[0], ST->pos);
 			llama_cache_truncate(ST, 0);
 		}
