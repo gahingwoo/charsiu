@@ -128,16 +128,18 @@ files run int8. A 4-bit file runs int4, which decodes faster than int8
 
 charsiu loads llama, qwen2, qwen3, gemma3, gemma4, phi3 and smollm3 files, with
 weights in f32, f16, Q4_0, Q4_1, Q8_0 or Q6_K. There is no run of smollm3 on
-record. Vision uses llama.cpp `mmproj` files, speech whisper.cpp files.
+a board on record. Vision uses llama.cpp `mmproj` files, speech whisper.cpp files.
 
 ### The first run
 
-- A 4-bit model without a published step table calibrates once on the RK3576 and
-  the RK3588. gemma-3-1b takes about five and a half minutes on the RK3576.
+- A model without a published step table calibrates once: any model on the RK3576,
+  a 4-bit one on the RK3588. `charsiu pull` fetches the table for most models it
+  lists. Without it gemma-3-1b took about five minutes on the RK3576 (r498).
   charsiu says so when it starts.
 - On the RK3576, charsiu keeps the prepared weights under `~/.cache/charsiu`, so
   later starts are faster. They take about 1.2 times the size of the gguf, 4 GB
-  at most over all models. `CHARSIU_WCACHE=0` turns this off.
+  at most over all models. `CHARSIU_WCACHE=0` turns this off. `charsiu serve` does not
+  use them and prepares the weights at every start.
 
 ### The endpoint
 
