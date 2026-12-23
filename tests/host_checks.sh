@@ -35,6 +35,7 @@ ci_r356x_ppl.sh:downloads models, for a CI runner
 ci_aclip_tables.sh:downloads models, for a CI runner
 ci_serve_prompt.sh:a CI runner script; make test runs tests/serve_prompt.py itself
 ci_aclip_recipe.sh:downloads models, for a CI runner
+ci_aclip_tables_4b.sh:downloads models, for a CI runner
 arch_sanity.sh:needs a directory of models and built binaries
 chat_quality.sh:takes a model file and about 45 minutes
 eval_suite.sh:takes a model file and a directory of reference runs
