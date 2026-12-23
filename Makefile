@@ -885,6 +885,7 @@ test: $(BUILD)/charsiu_classify $(BUILD)/vision_shim.so $(BUILD)/vision_sha $(BU
 	sh ./tests/serve_writes.sh
 	./tests/doctor_fake_root.sh
 	./tests/rk356x_user.sh
+	./tests/serve_env.sh
 	./tests/profile_hint.sh
 #
 # A HOMOGLYPH IN AN IDENTIFIER IS ALWAYS A BUG. npuquant.c declared
