@@ -76,6 +76,16 @@ conf 'mode = fast\n'
 o=$(go -- -p hi); hasnt "$o" CHARSIU_MODE= "a wrong word in the file"; grep -q "using auto" "$T/err" || bad "a wrong word in the file was not said"
 conf ''
 o=$(go -- -p --mode); has "$o" "-p" "a prompt that looks like the option"; has "$o" "--mode" "a prompt that looks like the option"
+# words that only START like what the parser looks for are not its words
+mkdir -p "$T/w/models"; cp "$T/models/m.gguf" "$T/w/models/m.gguf"; : > "$T/w/models/x.png"
+( cd "$T/w" || exit 1
+  o=$(go -- run models/m.gguf -p hi); has "$o" "$T/w/models/m.gguf" "run models/m.gguf"; has "$o" CHARSIU_NPU=1 "run models/m.gguf"
+  o=$(go -- modern); has "$o" modern "a question that is one word, modern"
+  o=$(go -- --image models/x.png -p hi); has "$o" models/x.png "--image models/x.png"
+  o=$(go -- show models/m.gguf); grep -q -- "--mode takes" "$T/err" && bad "show models/m.gguf: read as a --mode"
+  o=$(go -- raw rawhide); has "$o" raw "a question of raw"; has "$o" rawhide "a question of raw"
+  o=$(go -- --sys mode -p raw --mode npu); has "$o" CHARSIU_MODE=npu "values that are mode and raw"; has "$o" "--sys mode" "--sys mode"
+  exit $FAIL ) || FAIL=1
 DEV="$T/none"; o=$(go -- --mode npu -p hi); has "$o" CHARSIU_NPU=0 "no device"; DEV=
 SOC=rk356x; o=$(go -- --mode npu -p hi); hasnt "$o" CHARSIU_NPU_QUANT "rk356x takes CHARSIU_NPU alone"; SOC=
 o=$(go -- --mode npu serve); has "$o" CHARSIU_MODE=npu serve

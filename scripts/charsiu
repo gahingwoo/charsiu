@@ -149,16 +149,18 @@ USAGE
 
 # --mode X, ANYWHERE ON THE LINE, taken out of it and exported: the commands
 # behind this one read CHARSIU_MODE (run_mode in charsiu-lib.sh). The word
-# after -p, -f or --sys is that option's, whatever it looks like.
+# after -p, -f or --sys is that option's, whatever it looks like. What the word
+# before asked for and the word itself are matched apart by the colon: run
+# together, `charsiu run models/x.gguf` read as the value of a --mode.
 _n=$#; _want=
 while [ "$_n" -gt 0 ]; do
 	_a=$1; shift; _n=$((_n - 1))
-	case "$_want$_a" in
-	raw*)     _want=; set -- "$@" "$_a"; continue ;;
-	mode*)    _want=; CHARSIU_MODE=$_a ;;
-	--mode)   _want=mode; continue ;;
-	--mode=*) CHARSIU_MODE=${_a#--mode=} ;;
-	-p|-f|--sys) _want=raw; set -- "$@" "$_a"; continue ;;
+	case "$_want:$_a" in
+	raw:*)    _want=; set -- "$@" "$_a"; continue ;;
+	mode:*)   _want=; CHARSIU_MODE=$_a ;;
+	:--mode)  _want=mode; continue ;;
+	:--mode=*) CHARSIU_MODE=${_a#--mode=} ;;
+	:-p|:-f|:--sys) _want=raw; set -- "$@" "$_a"; continue ;;
 	*)        set -- "$@" "$_a"; continue ;;
 	esac
 	case "$CHARSIU_MODE" in
