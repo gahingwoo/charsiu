@@ -43,3 +43,6 @@ log KL against `m` on v1, is then compared with `m` on the 24 documents under th
 Changed at 04:25 for time, with the v1 results of six models seen (recipes) and the choosing passages of one (SmolLM2-135M: `avg4` 0.299,
 `m` 0.326, `nm4` 0.325, `nf4` 0.379): the three smallest models get v3 and v4 and all three candidates; the larger ones get `avg4`
 instead of recipe tables on v2 to v4, if `avg4` is also the choice of the other two small ones.
+
+Choice at 05:54, KL on the choosing passages (log ratio to `m` on v1; 135M, gemma-3-270m, 360M): `avg4` -0.087, -0.119, -0.058;
+`nm4` -0.005, -0.179, -0.013; `nf4` +0.151, -0.050, +0.031. So `avg4` goes on, before any of its results on the 24 documents.
