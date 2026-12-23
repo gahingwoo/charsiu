@@ -520,11 +520,24 @@ and `mode = X` under `[npu]`, for `charsiu serve` as for the rest
 - `cpu` prints other text than the NPU modes: it multiplies the file's own
   weights. `npu`, `both` and `auto` print the same text as each other.
 
+On the RK3576 (TaishanPi 3M, Qwen3-0.6B Q8_0, 2026-12-23, three interleaved
+runs), auto, npu and both decode alike at 24.6-26.8 tok/s with dev's text and
+keep 1.7-1.8 cores busy; cpu decodes 8.7-9.8 with 4.0. No RK3588 has run a mode.
+
 WHICH CPU KERNEL. `cpu`, and decode under `CHARSIU_NPU3588_DECODE_CPU=1`, use
 the repacked gguf kernels (cpukern). The CPU's share of a matrix the NPU has
 the rest of uses `w4_dot_eo` on the NPU's codes, because cpukern's rows carry
 the gguf's rounding (blocks of 32) and a matrix made of both would be neither
 arm's text.
+
+The two are equally fast, so nothing is lost by it. On one core of a GitHub
+arm64 runner (a Neoverse, not a board), 400 MB of rows of 1024: w4_dot_eo 16.7
+GB/s or 33.5 billion weights a second, cpukern's q4_0 14.7 GB/s or 26.1 (a q4_0
+byte carries scales and is 1.78 weights). A whole Qwen3-0.6B token on four of
+its cores takes 10.5-10.7 ms with the codes and 10.3-10.5 ms with the Q4_0 file.
+llvm-mca puts the inner loops on a Cortex-A76 at 7.1 cycles for 64 weights and
+16.5 for 128, about 10.8 and 9.3 GB/s a core at 2.4 GHz in the cache, where the
+memory gives each of the four 6.5 (r508).
 
 ## Speed against llama.cpp and rknn-llm
 
