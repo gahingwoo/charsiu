@@ -32,6 +32,7 @@ EXCEPT="emit_same.sh:needs the git history of another commit; ci_r356x.sh runs i
 ci_r356x.sh:a CI runner script, its suites run by make test
 ci_r356x_break.sh:downloads models, for a CI runner
 ci_r356x_ppl.sh:downloads models, for a CI runner
+tmp_which.sh:throwaway
 arch_sanity.sh:needs a directory of models and built binaries
 chat_quality.sh:takes a model file and about 45 minutes
 eval_suite.sh:takes a model file and a directory of reference runs
