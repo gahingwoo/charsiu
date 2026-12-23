@@ -18,6 +18,61 @@ charsiu's and Mesa's own streams have never triggered it. Before treating
 timeouts on an RK3566 board as a charsiu bug, check whether anything else
 submitted to the NPU since the last reset.
 
+## The kernel
+
+Mainline `rocket` does not know this NPU. Midgy BALON's RK3568 series adds it:
+[PATCH v13](https://lore.kernel.org/all/20261222134433.120031-1-midgy971@gmail.com/)
+(2026-12-22), not merged. charsiu needs these fixes on top of the version Armbian
+took:
+
+- the command stream length counted in single entries (the RK356x counts what the
+  RK3588 counts in pairs), and an error returned when a job of a submit fails.
+  Both are in v13;
+- no 1 GHz kick at probe, the rate changed only between jobs, the v2 IOMMU
+  compatible, and an overlay with the 200-700 MHz table for the TaishanPi 1M.
+
+The command stream count and the 1 GHz kick were first
+[posted as an RFC](https://lore.kernel.org/all/20261214064554.3678160-1-gahing@gahingwoo.com/)
+on that series' thread. All of them are in
+[armbian/build#11860](https://github.com/armbian/build/pull/11860), merged on 14
+December 2026, so in Armbian's edge kernel from 7.3.9 (package 26.11.9). The CMAC
+enable is userspace's: charsiu's register stream and the vision runtime's
+libteflon-rk356x.
+
+On a TaishanPi 1M, Armbian's 7.3.9 with its own rocket.ko passes the checks
+kernel-preview-1 did (r588): the vendor 1x1 convolution 200/200, runtime PM 20/20,
+MobileNet V1 through Teflon with the CPU's top-5 (largest difference 2, 6.4 ms),
+and charsiu's classifier.
+
+[armbian/build#11995](https://github.com/armbian/build/pull/11995), merged on 22
+December 2026, turns the NPU on for more RK3566/RK3568 boards. It is newer than
+26.11.9, and charsiu has not been run on those boards.
+
+### Moving off kernel-preview-1
+
+[kernel-preview-1](https://github.com/gahingwoo/charsiu/releases/tag/kernel-preview-1)
+is Armbian edge 7.3.8 with #11860, built before the merge (r586). Its packages are
+numbered 27.02.0-trunk, above Armbian's 26.11.9, so `apt upgrade` keeps them. To
+move to Armbian's kernel:
+
+```
+sudo apt-mark unhold linux-image-edge-rockchip64 linux-dtb-edge-rockchip64
+sudo apt install --allow-downgrades \
+  linux-image-edge-rockchip64=26.11.9 linux-dtb-edge-rockchip64=26.11.9
+sudo reboot
+```
+
+An Armbian edge image that cannot move to 7.3.9 can still use it:
+
+```
+sha256sum -c SHA256SUMS
+sudo dpkg -i linux-image-edge-rockchip64_*.deb linux-dtb-edge-rockchip64_*.deb
+sudo apt-mark hold linux-image-edge-rockchip64 linux-dtb-edge-rockchip64
+```
+
+On a TaishanPi 1M it needs the same overlay as Armbian's kernel
+([README](../README.md#taishanpi-1m-turn-the-npu-on)).
+
 ## CPU decode against llama.cpp (2026-12-23)
 
 The four A55 decode, so this is the board's decode speed. src/cpukern.c

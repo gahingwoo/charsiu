@@ -1,7 +1,8 @@
 # Which RK3588 performance work carries to the RK3576
 
-2026-12-13, branch wf/port3576 (on wf/general 3778ada). Desk only: nothing
-here has run on a board yet.
+2026-12-13, branch wf/port3576 (on wf/general 3778ada). The ranking was made on
+the desk; the board rounds that followed (r507, r514, r517) are in the sections
+below it.
 
 The RK3576 path is src/npudev.c + src/npuquant.c + src/llama.c (int4 codes,
 fp16 activations, 2 cores, 16-bit task field, no simulator); the RK3588 path is
