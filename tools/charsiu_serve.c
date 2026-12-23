@@ -20,11 +20,9 @@
  * seconds, which is the whole reason a server is worth having: it is paid once
  * at startup and never again.
  *
- * WHAT THIS COSTS, SAID PLAINLY: the OpenAI API is stateless, so every
- * request carries the whole conversation and the whole conversation is fed
- * again. On this board a prompt token costs about what a generated one does, so
- * a long history is a real wait before the first new word. That is the contract,
- * not a defect, and a prefix cache is the fix if it ever matters.
+ * WHAT A REQUEST COSTS. The OpenAI API is stateless, so every request carries
+ * the whole conversation. Only the part the KV cache does not already hold is
+ * read, and it is read in batches, as charsiu_run reads a prompt (src/prompt.c).
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -59,11 +57,8 @@ static enum chat_fmt CHAT = CHAT_LLAMA3;   /* set from the vocabulary at load */
  * re-prefilled the nine turns before it. That is O(n^2) on exactly the workload
  * where prefill hurts, so it is made to happen once instead.
  *
- * THIS FEEDS THE PROMPT ONE TOKEN AT A TIME, AND DOES NOT SPECULATE. When this
- * was written batching had measured dead; charsiu_run has since shipped batched
- * prefill (llama_prefill_batch) and, on the RK3588, speculation on by default,
- * and neither reaches this file. So a long new prompt here, and decode on the
- * RK3588, are slower than the same thing through `charsiu`.
+ * THIS DOES NOT SPECULATE. charsiu_run does on the RK3588, so decode there is
+ * slower than the same thing through `charsiu`.
  */
 static int32_t *CACHED;
 static int CACHED_N, CACHED_MAX;
@@ -90,6 +85,16 @@ static const float *feed(int32_t tok)
 	return l;
 }
 static uint64_t SEED = 1234;
+
+static struct llama_state *new_state(void)
+{
+	struct llama_state *s = llama_state_new(&M, N_CTX);
+
+	/* one state for every conversation: each prompt picks its attention */
+	if (s)
+		s->mirror_again = 1;
+	return s;
+}
 
 /* ---- just enough JSON ---------------------------------------------------- */
 
@@ -644,6 +649,12 @@ static int client_gone(int fd)
 	return charsiu_peer_gone(fd);
 }
 
+/* the same question as llama_prompt_read asks it */
+static int hung_up(void *fd)
+{
+	return client_gone(*(const int *)fd);
+}
+
 /* Anthropic clients ask how big a conversation is before sending it. */
 static void count_tokens(FILE *f, const char *body, size_t blen)
 {
@@ -928,7 +939,7 @@ static void chat(FILE *f, int fd, const char *body, size_t blen, int anth)
 	}
 
 	if (!ST) {
-		ST = llama_state_new(&M, N_CTX);
+		ST = new_state();
 		CACHED_N = 0;
 	}
 	if (!ST) {
@@ -985,13 +996,25 @@ static void chat(FILE *f, int fd, const char *body, size_t blen, int anth)
 	llama_cache_truncate(ST, keep);
 	CACHED_N = keep;
 
-	const float *logits = NULL;
-	for (i = keep; i < n_ids; i++) {
-		if (((i - keep) & 31) == 31 && client_gone(fd)) {
-			fprintf(stderr, "  client hung up during the prompt\n");
-			return;
-		}
-		logits = feed(IDS[i]);
+	/*
+	 * THE NEW PART, IN CHUNKS, from wherever the cache ends. The hang-up
+	 * is asked about before each of them: a chunk is the least that can be
+	 * given up, 160 tokens at most on the RK3576 and 512 on the RK356x.
+	 * Whatever was read is in the cache, and is the next request's to keep.
+	 */
+	struct llama_prompt pr;
+	const float *logits;
+
+	llama_prompt_plan(ST, &M, n_ids - keep, &pr);
+	logits = llama_prompt_read(ST, &M, IDS + keep, n_ids - keep, hung_up,
+				   &fd, &pr);
+	CACHED_N = ST->pos;
+	memcpy(CACHED + keep, IDS + keep,
+	       (size_t)(CACHED_N - keep) * sizeof(*CACHED));
+	if (pr.stopped) {
+		fprintf(stderr, "  client hung up during the prompt, %d of %d "
+			"new tokens read\n", CACHED_N - keep, n_ids - keep);
+		return;
 	}
 	double t1 = now_s();
 
@@ -1050,8 +1073,9 @@ static void chat(FILE *f, int fd, const char *body, size_t blen, int anth)
 								 : "max_tokens")
 			       : (e.hit || hit_eog ? "stop" : "length");
 
-	fprintf(stderr, "  prompt %d tok (%d new) %.1f s, reply %d tok %.1f s, %s\n",
-		n_ids, n_ids - keep, t1 - t0, produced, t2 - t1,
+	fprintf(stderr, "  prompt %d tok (%d new, %d batched) %.2f s, "
+		"reply %d tok %.1f s, %s\n",
+		n_ids, n_ids - keep, pr.done, t1 - t0, produced, t2 - t1,
 		e.gone ? "client hung up" : why);
 	if (e.gone) { free(e.acc); return; }
 
@@ -1333,6 +1357,14 @@ int main(int argc, char **argv)
 	/* a client that hangs up mid-stream must not take the server with it */
 	signal(SIGPIPE, SIG_IGN);
 
+	/*
+	 * A SHORT PROMPT GETS SHORT BUFFERS. The RK3576's per call costs are
+	 * per byte owned, and here one long prompt has always been before: up
+	 * to 32 rows take the small bank (small_m in src/npudev.c). 12 rows on
+	 * Qwen3-0.6B, 0.10 -> 0.075 s; no value moves.
+	 */
+	setenv("CHARSIU_NPU_SMALL_M", "32", 0);
+
 	fprintf(stderr, "charsiu_serve: loading %s\n", path);
 	if (llama_load(&M, path) < 0) return 1;
 	CHAT = chat_format_of(M.tk);
@@ -1364,7 +1396,7 @@ int main(int argc, char **argv)
 		MODEL_NAME = name;
 	}
 	if (N_CTX <= 0) N_CTX = (int)M.n_ctx_train;
-	ST = llama_state_new(&M, N_CTX);
+	ST = new_state();
 	if (!ST) { fprintf(stderr, "charsiu_serve: no room for %d tokens\n", N_CTX); return 1; }
 
 	/* a prompt of N_CTX tokens is a few bytes a token; 64 is generous, and
@@ -1381,15 +1413,39 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	/* stage the NPU NOW, not on the first request. Twenty seconds of
-	 * silence is acceptable at startup and is not acceptable in a reply. */
+	/*
+	 * STAGE THE NPU NOW, not on the first request: twenty seconds of
+	 * silence is acceptable at startup and is not acceptable in a reply.
+	 *
+	 * AND KEEP THE STATE IT WAS STAGED IN. This used to free it and make a
+	 * new one, and the staged tensors live in the state, so the first
+	 * request staged them all again. Giving the positions back is enough.
+	 *
+	 * On an NPU that batches a whole chunk goes through, and a short one,
+	 * so the buffers of both exist too; on the CPU, and on the RK356x,
+	 * where a chunk is 512 tokens of work, a few tokens do. No
+	 * llama_prefill_hint: a hint would build the attention mirror for a
+	 * prompt nobody sent.
+	 */
 	{
-		int32_t warm[4];
-		int n = tokenizer_encode(M.tk, "hello", 1, warm, 4);
+		struct llama_prompt pr;
+		int n = tokenizer_encode(M.tk, "hello", 1, IDS, IDS_MAX), w = 4;
 
-		for (i = 0; i < n; i++) llama_forward(ST, warm[i], ST->pos);
-		llama_state_free(ST);
-		ST = llama_state_new(&M, N_CTX);
+		llama_prompt_plan(ST, &M, ST->n_ctx, &pr);
+		if (ST->pool.dev || ST->r88)
+			w = pr.chunk;
+		if (w > ST->n_ctx / 2)
+			w = ST->n_ctx / 2 & ~3;
+		if (n > 0) {
+			for (i = n; i < w; i++)
+				IDS[i] = IDS[i % n];
+			if (w >= 2 && !getenv("CHARSIU_NO_BATCH_PREFILL"))
+				llama_prefill_batch(ST, &M, IDS, w, 0);
+			if (w >= 64 && !getenv("CHARSIU_NO_BATCH_PREFILL"))
+				llama_prefill_batch(ST, &M, IDS, 32, 0);
+			llama_forward(ST, IDS[0], ST->pos);
+			llama_cache_truncate(ST, 0);
+		}
 	}
 	/*
 	 * THE QoS HOLD IS FOR A REQUEST, NOT FOR THE PROCESS. Opening the

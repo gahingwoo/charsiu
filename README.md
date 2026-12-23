@@ -143,9 +143,10 @@ record. Vision uses llama.cpp `mmproj` files, speech whisper.cpp files.
 
 `charsiu serve` listens on port 11434 (ollama's) on every network interface, with
 no password; `--host 127.0.0.1` keeps it on the board. It handles one request at
-a time. It reads the prompt one token at a time and does not speculate, so a long
-new prompt is slower than in `charsiu chat`. `charsiu serve --help` lists what a
-request may set.
+a time. It reads a prompt in batches, as `charsiu chat` does, and keeps the last
+conversation, so a follow-up only reads its new part. It does not speculate, so on
+the RK3588 its replies are slower than in `charsiu chat`. `charsiu serve --help`
+lists what a request may set.
 
 ### Switches
 

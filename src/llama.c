@@ -10385,8 +10385,32 @@ static struct attn_npu *attn_npu_get(struct llama_state *s)
 	unsigned hd, i, nbuf;
 	size_t mb;
 
-	if (s->anpu)
+	if (s->anpu) {
+		/*
+		 * A MIRROR ONE LONG PROMPT BUILT IS NOT THE NEXT SHORT ONE'S.
+		 * The threshold was only asked until a mirror existed, so in a
+		 * server every prompt after the first long one took this arm.
+		 * TaishanPi 3M, Qwen3-0.6B, new tokens at the position they
+		 * end at, mirror against CPU attention, seconds:
+		 *
+		 *    119 at  129   0.64  0.43      68 at 1387   0.64  1.18
+		 *     25 at  576   0.62  0.30     154 at 1536   1.44  2.84
+		 *     25 at 1339   1.03  0.52
+		 *
+		 * The CPU's side is rows times positions, so that is what is
+		 * asked: as much of it as a new prompt of the threshold's length
+		 * has. Building one still takes the length, below.
+		 */
+		if (s->mirror_again && s->prompt_total > 0 && m &&
+		    attn_npu_want_for(m->head_dim) == 2) {
+			uint64_t n = (uint64_t)s->prompt_total;
+			uint64_t t = attn_npu_min_for(m);
+
+			if (n * (2 * (uint64_t)s->prompt_pos + n) < t * t)
+				return NULL;
+		}
 		return s->anpu->off ? NULL : s->anpu;
+	}
 	/* the model FIRST, because `auto` is a decision about its head_dim
 	 * and there is nothing to decide without it */
 	if (!m)
@@ -14964,7 +14988,7 @@ int llama_prefill_chunk_cap(const struct llama_model *m)
  * (one chunk either way) the same. Even at 80 alone was slower. The width
  * law and the ceiling still clamp it (prefill_width, the cap). Below 1024
  * the old 80 stays: SmolLM2-135M (576) lost badly at 160 (the note in
- * tools/charsiu_run.c) and nothing since has measured a small model.
+ * src/prompt.c) and nothing since has measured a small model.
  */
 #define R356_CHUNK 512   /* about 35 MB of rows on Qwen3-0.6B, 70 on Llama-3.2-1B */
 
@@ -15004,8 +15028,10 @@ int llama_prefill_chunk_default(const struct llama_state *s,
 
 void llama_prefill_hint(struct llama_state *s, int total)
 {
-	if (s)
-		s->prompt_total = total;
+	if (!s)
+		return;
+	s->prompt_total = total;
+	s->prompt_pos = s->pos;
 }
 
 int llama_prefill_batch(struct llama_state *s, const struct llama_model *m,

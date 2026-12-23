@@ -701,7 +701,7 @@ size_t charsiu_acc_index(unsigned mi, unsigned ni, unsigned m, int w4wide)
  *
  * IT WAS WRITTEN OUT FOUR TIMES AND CHECKED IN ONE OF THEM. w4_width_
  * expressible in src/npudev.c spelt it `(m % 2) == 0`, prefill_width in
- * tools/charsiu_run.c spelt it `w &= ~1`, tools/acc_index_check.c spelt it
+ * src/prompt.c spelt it `w &= ~1`, tools/acc_index_check.c spelt it
  * `m % 2 == 0` again -- and that last one is the only one the sweep ever
  * compared against this function. So the checker asserted the map against a
  * COPY of the rule while the two decisions that actually reach the hardware

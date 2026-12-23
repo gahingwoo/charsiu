@@ -6608,7 +6608,7 @@ int charsiu_npu_part_end(struct charsiu_npu *g, int id, float *y)
  * says no to falls back to a row at a time, which is what int4 did before any
  * of the batched path existed and is correct. So the worst case of this
  * predicate being too narrow is SLOW, never wrong. What turns the law into
- * speed is the chunker in tools/charsiu_run.c, which only ever asks for widths
+ * speed is the chunker in src/prompt.c, which only ever asks for widths
  * this accepts; if the two ever fall out of step the result is a refused chunk
  * run a row at a time -- a slower prefill and the same text.
  */

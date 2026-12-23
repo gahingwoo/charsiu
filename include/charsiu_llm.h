@@ -1348,6 +1348,14 @@ struct llama_state {
 	 */
 	int prompt_total;
 	/*
+	 * THE FP16 MIRROR OUTLIVES THE PROMPT THAT BUILT IT. 0: every later
+	 * prompt uses it, whatever its length, as charsiu_run's next turn
+	 * does. 1: `auto` decides again for each (charsiu_serve, whose state
+	 * serves one conversation after another). See attn_npu_get.
+	 */
+	int mirror_again;
+	int prompt_pos;		/* where the prompt of prompt_total starts */
+	/*
 	 * SET WHILE A VERIFY PASS RUNS, AND IT KEEPS ATTENTION ON THE CPU. A
 	 * speculative pass must compute the token loop's bits, or which rows
 	 * a run happened to verify -- a timing decision under the auto policy
@@ -1619,6 +1627,37 @@ int llama_prefill_batch(struct llama_state *s, const struct llama_model *m,
 int llama_prefill_batch_keep(struct llama_state *s,
 			     const struct llama_model *m, const int32_t *toks,
 			     int n, int pos0, int keep);
+
+/*
+ * A WHOLE PROMPT, FROM WHEREVER THE CACHE ENDS (src/prompt.c): the chunk
+ * widths charsiu_run and charsiu_serve share. llama_prompt_plan picks the
+ * widest chunk for n_ids tokens; llama_prompt_read runs them at st->pos in
+ * chunks no wider than that, what no chunk takes a token at a time, and
+ * returns the last token's logits. The caller has checked that n_ids fit in
+ * the context.
+ *
+ * `stop`, when not NULL, is asked before every chunk and every 32 tokens of
+ * the token loop; when it says yes the read returns NULL with pr->stopped set
+ * and the cache holding what was read, st->pos tokens of it.
+ *
+ * CHARSIU_NO_BATCH_PREFILL (any value) is the token loop, the reference.
+ */
+struct llama_prompt {
+	int chunk, even;	/* the plan */
+	int done;		/* tokens the batched chunks took */
+	int npad;		/* pad rows they carried */
+	int stopped;
+	int w[6], n[6];		/* the widths that ran, and how often */
+	int used;
+	int over;		/* more distinct widths than the table holds */
+};
+void llama_prompt_plan(const struct llama_state *st, const struct llama_model *m,
+		       int n_ids, struct llama_prompt *pr);
+const float *llama_prompt_read(struct llama_state *st,
+			       const struct llama_model *m,
+			       const int32_t *ids, int n_ids,
+			       int (*stop)(void *), void *arg,
+			       struct llama_prompt *pr);
 
 /*
  * Move the end of the cache back to `pos` (never forward): s->pos, and every
