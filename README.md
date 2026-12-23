@@ -38,8 +38,8 @@ the CPU ([Quality](#quality-rk3576)).
 them in an earlier version. That is the kernel to use. Without NPU support in
 the kernel, charsiu runs on the CPU.
 
-v0.4.0 was checked on a TaishanPi 3M (RK3576) and a TaishanPi 1M (RK3566). No
-RK3588 has run it.
+v0.4.0 and v0.4.1 were checked on a TaishanPi 3M (RK3576) and a TaishanPi 1M
+(RK3566). No RK3588 has run either.
 
 Armbian edge also turns the NPU on for the DshanPi A1 and the NanoPi R76S
 (RK3576). charsiu has not been run on those two.
@@ -247,7 +247,7 @@ attached between jobs is in Armbian edge from 7.3.9. The 46.2-46.5 is from a tes
 build with that patch (r585), the other measured rows are one boot on 7.3.8
 without it (r572).
 
-These numbers are older than v0.4.0, which no RK3588 has run.
+These numbers are older than v0.4.0, and no RK3588 has run it or v0.4.1.
 
 On larger models charsiu wins one and loses one. charsiu ran with the IOMMU patch;
 the rows are from different days (r445, r468, r486):
@@ -349,7 +349,7 @@ interrupts are worth: [RK3576](docs/rk3576-notes.md#what-slows-a-measurement),
   [RK3588](docs/rk3588-notes.md). They hold the protocols and what was tried and lost.
 - A round number such as r573 names a board log in
   [linux-rockchip-npu/board-logs](https://github.com/gahingwoo/linux-rockchip-npu/tree/main/board-logs).
-  r585 is in r584's directory.
+  r585 is in r584's directory, r587 in r586's.
 - [docs/paper-evidence.md](docs/paper-evidence.md) is the RK3576 evidence pack of
   12 September 2026. The older lab notebook is in the git history.
 - The kernel and Mesa work is in
