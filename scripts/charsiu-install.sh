@@ -362,8 +362,8 @@ Install from dev?"
 path for it yet, so charsiu from it would run on the CPU only.
 
 The dev channel has it (the prompt of a Q8_0 file on the NPU, decode on the
-CPU), though the NPU also needs a kernel with rocket fixes that no
-distribution ships yet; without one dev runs on the CPU too. dev also
+CPU). The NPU also needs Armbian's edge kernel, 7.3.9 or newer;
+without it dev runs on the CPU too. dev also
 installs the hardware probes; 'charsiu update stable' switches back.
 
 Install from dev?"
