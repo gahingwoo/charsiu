@@ -214,7 +214,7 @@ board_line() {
 }
 runs_on() {
 	case "$(npu_state)" in
-	ready)   if [ "$(charsiu_soc)" = rk356x ]; then echo "the NPU for the prompt, the CPU for decode"
+	ready)   if [ "$(charsiu_soc)" = rk356x ]; then echo "the NPU for a Q8_0 file's prompt, the CPU for the rest"
 		 else echo "the NPU"; fi ;;
 	noperm)  echo "the CPU: this user cannot open the NPU (see Doctor)" ;;
 	missing) echo "the CPU: no NPU driver on this system (see Doctor)" ;;
@@ -639,7 +639,7 @@ issue() {
 	*"no config at"*)
 		echo "There is no settings file yet."; echo "Setup, below" ;;
 	*"not an RK3576"*|*"could not tell which SoC"*)
-		echo "Not an RK3576 or RK3588 board, so charsiu uses the CPU."; echo "" ;;
+		echo "Not an RK3576, RK3588, RK3566 or RK3568, so charsiu uses the CPU."; echo "" ;;
 	*)
 		echo "$_w" | cut -c1-66; echo "" ;;
 	esac
@@ -800,8 +800,8 @@ page_about() {
 	cat > "$t" <<ABOUT
 charsiu $(version)
 
-Runs AI chat models on the NPU of Rockchip RK3576 and RK3588 boards,
-offline. Everything stays on this board.
+Runs AI chat models on the NPU of Rockchip RK3576, RK3588 and
+RK3566/RK3568 boards, offline. Everything stays on this board.
 
 This board   $(board_line)
 Runs on      $(runs_on)

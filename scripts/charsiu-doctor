@@ -225,7 +225,7 @@ fi
 # its one core, for Q8_0 files (src/npu356x.c), anything else stays on the CPU.
 case "${SOC:-}" in
 rk3576) ok "the SoC is an RK3576: int4 on two NPU cores (Qwen3-0.6B Q8_0 with its step table keeps eight bits in ffn_down 0-6 and attention 14-27)" ;;
-rk3588) ok "the SoC is an RK3588: three NPU cores; int4 weights (W4A8) for Qwen3-0.6B and Qwen3-1.7B Q8_0 with their step table, w8a8 for every other model; speculation on" ;;
+rk3588) ok "the SoC is an RK3588: three NPU cores; int4 weights (W4A8) for Qwen3-0.6B and Qwen3-1.7B Q8_0 with their step table and for 4-bit files, w8a8 for every other model; speculation on" ;;
 # decode on the NPU would read twice the Q8_0 bytes as fp16 through a narrow
 # memory path, and the four A55s beat it, so the NPU takes the prompt only
 rk356x) ok "the SoC is an $SOCNAME: one NPU core runs the prompt of a Q8_0 file in int8, from 96 tokens up; decode, shorter prompts and every other file stay on the CPU, which is faster there (Qwen3-0.6B, 127 tokens: Q8_0 2.7 s on the NPU against 4.0; Q4_0 3.1 s on the CPU)" ;;
@@ -652,7 +652,7 @@ else
 		if [ "${CHARSIU_NPU3588_W4-}" = 0 ]; then
 			info "CHARSIU_NPU3588_W4=0: int8 weights (w8a8) whatever the model"
 		elif [ -f "$M.aclip" ]; then
-			ok "a step table is beside the model ($(basename "$M").aclip): on Qwen3-0.6B or Qwen3-1.7B Q8_0 it runs int4 weights (W4A8, ppl +7.5% / +2.6%, decode +29% / +46%, r486), on others w8a8"
+			ok "a step table is beside the model ($(basename "$M").aclip): on Qwen3-0.6B or Qwen3-1.7B Q8_0 it runs int4 weights (W4A8, ppl +7.5% / +2.6%, decode +29% / +46%, r486), and on a 4-bit file int4 too; other files run w8a8"
 		else
 			case "$(basename "$M")" in
 			Qwen3-0.6B-Q8_0.gguf|Qwen3-1.7B-Q8_0.gguf)
@@ -680,7 +680,13 @@ else
 		bad "on an RK3576 a Q4_0 file of a model this small loops or gives gibberish (int4 rounds it twice)"
 		fix "charsiu pull ${_q8:-the model's Q8_0 file}   (the Q8_0 file; the same speed)"
 	elif case "${SOC:-}:$_q8" in
-	     rk3588:llama3.2-1b-q8|rk3576:qwen3-0.6b-q8) true ;;
+	     rk3588:llama3.2-1b-q8) true ;;
+	     *) false ;;
+	     esac; then
+		info "the Q8_0 file of this model runs int8 weights (w8a8) on this NPU: better text than this Q4_0 file's int4, for more memory and a slower decode"
+		fix "charsiu pull $_q8"
+	elif case "${SOC:-}:$_q8" in
+	     rk3576:qwen3-0.6b-q8) true ;;
 	     *) false ;;
 	     esac; then
 		info "the Q8_0 file of this model gives better text on this NPU at the same speed, for more memory"
@@ -689,12 +695,12 @@ else
 	     rk3588:qwen3-0.6b-q8|rk3588:qwen3-1.7b-q8) true ;;
 	     *) false ;;
 	     esac; then
-		info "the Q8_0 file of this model runs int4 weights (W4A8) on this NPU with its step table: decode 1.29x w8a8 on 0.6B and 1.46x on 1.7B (r486); this Q4_0 file runs w8a8"
+		info "the Q8_0 file of this model runs int4 weights (W4A8) on this NPU with its step table: decode 1.29x w8a8 on 0.6B and 1.46x on 1.7B (r486); this Q4_0 file runs int4 too, rounded twice"
 		fix "charsiu pull $_q8"
 	elif [ "${SOC:-}:$_q8" = rk356x:qwen3-0.6b-q8 ]; then
 		# decode is the CPU's here, so the q4 file is faster; the q8 file
 		# is the one measured end to end on this chip
-		info "on an $SOCNAME this Q4_0 file runs on the CPU alone, prompt too: that is the faster way here, not a fault of the NPU. It decodes about 1.5x faster than the Q8_0 file, at about 27% more ppl; the Q8_0 file is the validated one (chat 29/30) and uses the NPU for its prompts"
+		info "on an $SOCNAME this Q4_0 file runs on the CPU alone, prompt too: that is the faster way here, not a fault of the NPU. It decodes about 1.7x faster than the Q8_0 file, at about 27% more ppl; the Q8_0 file is the validated one (chat 29/30) and uses the NPU for its prompts"
 		fix "charsiu pull $_q8   (for the validated file)"
 	fi
 	# Staging builds a second, requantised copy of every routed tensor, so
