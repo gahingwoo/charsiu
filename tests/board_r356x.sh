@@ -9,6 +9,8 @@
 #   speed   interleaved arms, REPS (3) rounds, a P-token prompt and -n N
 #   tiles   the time of one call per tile shape (the knobs of the pipeline)
 #   ppl     PPLN tokens of long.txt and long2.txt in CORPUS, per arm
+#           (in chunks of 80 rows: the arm "default" is the CPU there, unless
+#           CHARSIU_NPU356X_MIN=8 is in the environment)
 #   chat    tests/chat_quality.sh, for the arms in CHAT
 #   bench   llama.cpp's llama-bench, when LLAMA_BENCH names one (and LM a Q4_0)
 #   new     exact and tiles for WEIGHT_REUSE and tall tasks: register programs
