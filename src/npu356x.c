@@ -29,10 +29,11 @@
  * turns the backend off for the process and the caller takes the CPU path.
  *
  *   CHARSIU_NPU356X=0     off
- *   CHARSIU_NPU356X_MIN   the fewest rows a call takes (default 8)
+ *   CHARSIU_NPU356X_MIN   the fewest rows a call takes (default 96 in
+ *                         int8, and then of Q8_0 tensors alone; 8 in fp16)
  *
- * THE int8 ARM (CHARSIU_NPU356X_INT8=1, off by default until its ppl and
- * chat gates pass on a board): w8a8 with an fp16 output (rk3588_mm
+ * THE int8 ARM (the default; CHARSIU_NPU356X_INT8=0 is fp16, with k, v and up
+ * on the CPU, and CHARSIU_NPU356X_PIPE=0 implies it): w8a8 with an fp16 output (rk3588_mm
  * rk356x_out_f16, every shape exact on a TaishanPi 1M, r544), half the
  * weight bytes of the fp16 arm. Scales are per (row, K slice) on both
  * sides, which the K slicing gives for free: each slice is its own task
@@ -42,20 +43,21 @@
  * 1024-wide input, at four times the tasks). Codes are symmetric, in
  * [-127, 127]: no zero point, so the program needs no bias (f16o reads
  * none). The accumulator goes through OUT_CVT's shift before the fp16
- * conversion (r544: the shift applies first, an integer shift), so a cell
- * loses up to 2^shift of |acc| and overflows past 65504 * 2^shift. The
- * shift is CHARSIU_NPU356X_I8_SHIFT, default log2(kw / 64) for a slice of
- * kw (4 at 1024): |acc| up to about 1M, a loss of 16 against a typical
- * |acc| in the tens of thousands. A call with an inf or a NaN in its output
+ * conversion (r544: the shift applies first, an integer shift that rounds half
+ * to even), so a cell loses up to half of 2^shift of |acc| and overflows past 65504 * 2^shift. The
+ * shift is CHARSIU_NPU356X_I8_SHIFT, default log2(kw / 64) for a slice of kw
+ * plus CHARSIU_NPU356X_I8_GUARD (2): 6 at 1024, |acc| up to about 4M. At 4,
+ * what r545 ran, gemma-3-1b lost some 1300 rows of 512 tokens to overflow and
+ * Qwen3-0.6B 50; at 5 to 8 perplexity is the same and next to none. A call with an inf or a NaN in its output
  * is given back to the CPU (counted, not fatal).
  *
- * CHARSIU_NPU356X_KVUP=1 (off by default): llama.c names k, v and up as calls
+ * CHARSIU_NPU356X_KVUP (default 1 in int8, 0 in fp16): llama.c names k, v and up as calls
  * whose input is the previous call's (q's and gate's), and that entry never
  * reached this backend, so those three, a third of a layer's weights on
  * Qwen3-0.6B, ran on the CPU a row at a time in every measurement up to r545
  * (its 224 calls over two 28-layer prompts are 4 a layer: q, o, gate, down).
- * This sends them here too. It changes the text the way the backend itself
- * does, so it needs its own perplexity and chat run.
+ * 1 sends them here too, in the same arithmetic; 0 leaves them on the CPU. In
+ * fp16 that stopped paying once the CPU repacked its weights.
  *
  * CHARSIU_NPU356X_PIPE=1 (the default; 0 is the code above it): the same
  * tasks' arithmetic with the host side rewritten; see THE PIPELINE below. Same
@@ -94,6 +96,12 @@ struct cache_ent {
 	float *ws;               /* int8 arm: n * slices weight scales */
 };
 
+/* CHARSIU_NPU356X_I8_TOP: an activation the CPU multiplies */
+struct topx {
+	float x;                 /* 0: none */
+	unsigned c;              /* its column, then its index in ucol */
+};
+
 /* CHARSIU_NPU356X_PIPE: one chunk of channel tiles in flight */
 #define PIPE_RING 3
 struct pipe_slot {
@@ -103,6 +111,9 @@ struct pipe_slot {
 	struct charsiu_task *tasks;
 	unsigned taskcap;
 	const float *use_ws;
+	int8_t *wc;              /* CHARSIU_NPU356X_I8_TOP: [column][channel] codes */
+	size_t wccap;
+	int wc_done;
 	unsigned n0, n1;         /* the channels it computes */
 	int busy;
 };
@@ -127,7 +138,8 @@ struct npu356x {
 	double ms_dev, ms_pack;
 	int i8;                  /* CHARSIU_NPU356X_INT8 */
 	unsigned i8_kslice;
-	int i8_shift;            /* -1: log2(kw / 64) */
+	int i8_shift;            /* -1: log2(kw / 64) + i8_guard */
+	unsigned i8_guard;       /* CHARSIU_NPU356X_I8_GUARD */
 	float *ws;               /* int8 arm, uncached: this call's weight scales */
 	size_t wscap;
 	unsigned long ovf;       /* int8 calls given back for an inf or NaN */
@@ -144,9 +156,17 @@ struct npu356x {
 	size_t ascap;
 	const float *in_x;       /* what the input buffer holds, NULL: nothing */
 	unsigned in_m, in_k;
-	double ms_in, ms_out;
+	double ms_in, ms_out, ms_top;
+	unsigned long ucols;
 	unsigned long in_reused, wtasks;
 	int badrows;             /* CHARSIU_NPU356X_BADROWS */
+	int lean;                /* CHARSIU_NPU356X_LEAN */
+	unsigned top;            /* CHARSIU_NPU356X_I8_TOP */
+	struct topx *tx;         /* top of them a (row, slice) */
+	size_t txcap;
+	unsigned *ucol, nu;      /* the distinct columns among them */
+	int *umap;               /* column -> its index in ucol, or -1 */
+	unsigned ucap;
 	uint8_t *rowbad;         /* a flag per row of this call */
 	unsigned *badlist, nbad, rowbadcap;
 	unsigned long bad_total;
@@ -157,6 +177,32 @@ static int pipe_open(struct npu356x *r);
 static void pipe_close(struct npu356x *r);
 static int pipe_matmul(struct npu356x *r, const struct gguf_tensor *w,
 		       const float *X, unsigned m, float *Y, int same);
+
+/*
+ * WHICH PROMPTS int8 TAKES: those of a Q8_0 tensor, from 96 rows up. An F16
+ * one could go the same way and no board has run it. Packing costs the same for any number of rows, and the four A55 read
+ * Q4_0 at half the bytes. TaishanPi 1M, Qwen3-0.6B, a fresh process, the CPU
+ * against int8, seconds of prompt and (16 tokens decoded after it):
+ *     tokens   Q8_0                         Q4_0
+ *       28     1.59 (2.4)   1.19 (2.5)      1.02 (1.6)   1.13 (2.2)
+ *       46     2.17 (2.4)   1.50 (2.5)      1.42 (1.6)   1.44 (2.2)
+ *       82     3.08 (2.3)   2.05 (2.4)      2.17 (1.5)   2.01 (2.1)
+ *      127     4.25 (2.3)   2.75 (2.4)      3.12 (1.5)   2.68 (2.2)
+ *      300                                  7.21 (1.7)   6.54 (2.3)
+ * The CPU's prompt holds the repacking of its weights, 0.5 s in Q4_0 and 0.9 s
+ * in Q8_0, and an NPU prompt leaves that to decode. On Q4_0 it takes back what
+ * the prompt won, up to 300 tokens. On Q8_0 the first token comes sooner from
+ * 24 rows up, but with the 0.9 s out, as from the second turn of a chat on, the
+ * CPU takes 25 ms a token against int8's 0.72 s and 16 ms: level near 75.
+ * CHARSIU_NPU356X_MIN set by hand is the rule for every type this file packs
+ * (Q8_0, Q4_0, F16); the CPU has all others, Q6_K among them.
+ */
+#define I8_MIN_ROWS 96u
+
+int npu356x_takes(const struct npu356x *r, const struct gguf_tensor *w)
+{
+	return r && (!r->i8 || r->min_rows || w->type == GGML_Q8_0);
+}
 
 #define I8_NTILE 128u   /* int8 channels a task: the fp16 tile's weight bytes */
 
@@ -185,10 +231,13 @@ static float h2f(uint16_t u)
 	return (float)h;
 }
 
+static unsigned env_tile(const char *name, unsigned def, unsigned lo, unsigned hi, unsigned step);
+
 struct npu356x *npu356x_open(void)
 {
 	struct npu356x *r;
 	const char *e;
+	int pipe;
 
 	if (!charsiu_env_flag("CHARSIU_NPU356X", 1))
 		return NULL;
@@ -201,22 +250,27 @@ struct npu356x *npu356x_open(void)
 		return NULL;
 	}
 	e = getenv("CHARSIU_NPU356X_MIN");
-	r->min_rows = e && *e ? (unsigned)atoi(e) : 8;
+	r->min_rows = e && *e ? (unsigned)atoi(e) : 0;
 	r->cache = charsiu_env_flag("CHARSIU_NPU356X_CACHE", 0);
 	e = getenv("CHARSIU_NPU356X_KSLICE");
 	if (e && *e && atoi(e) >= 16 && atoi(e) % 16 == 0 && atoi(e) <= 1024)
 		KSLICE = (unsigned)atoi(e);
-	r->i8 = charsiu_env_flag("CHARSIU_NPU356X_INT8", 0);
+	pipe = charsiu_env_flag("CHARSIU_NPU356X_PIPE", 1);
+	r->i8 = charsiu_env_flag("CHARSIU_NPU356X_INT8", pipe);
 	r->i8_kslice = 1024;
 	e = getenv("CHARSIU_NPU356X_I8_KSLICE");
 	if (e && *e && atoi(e) >= 32 && atoi(e) % 32 == 0 && atoi(e) <= 1024)
 		r->i8_kslice = (unsigned)atoi(e);
 	r->i8_shift = -1;
+	r->i8_guard = env_tile("CHARSIU_NPU356X_I8_GUARD", 2, 0, 6, 1);
 	e = getenv("CHARSIU_NPU356X_I8_SHIFT");
 	if (e && *e && atoi(e) >= 0 && atoi(e) <= 15)
 		r->i8_shift = atoi(e);
-	r->kvup = charsiu_env_flag("CHARSIU_NPU356X_KVUP", 0);
-	if (charsiu_env_flag("CHARSIU_NPU356X_PIPE", 1) && pipe_open(r)) {
+	if (!r->min_rows && !r->i8)
+		r->min_rows = 8;
+	/* fp16 keeps what was measured with it: k, v and up on the CPU */
+	r->kvup = charsiu_env_flag("CHARSIU_NPU356X_KVUP", r->i8);
+	if (pipe && pipe_open(r)) {
 		npu356x_close(r);
 		return NULL;
 	}
@@ -598,7 +652,7 @@ static unsigned i8_shift(const struct npu356x *r, unsigned kw)
 		return (unsigned)r->i8_shift;
 	while ((64u << sh) < kw)
 		sh++;
-	return sh;
+	return sh + r->i8_guard;
 }
 
 static struct rk3588_mm i8_mm(const struct npu356x *r, unsigned mt, unsigned nt, unsigned kw)
@@ -971,6 +1025,18 @@ out:
  *                           shift overflows on a prompt's outlier tokens, one or
  *                           two rows of 144, and the whole call on the CPU cost
  *                           more than the NPU saved there
+ *   CHARSIU_NPU356X_I8_TOP  int8: the N (0..8, default 4) largest activations of
+ *                           every (row, K slice) leave the int8 code and are
+ *                           multiplied on the CPU in fp32, so the scale is the
+ *                           next one's. int8 has one scale for 1024 inputs, and
+ *                           a few outliers set it. The weights stay the pack's
+ *                           int8 codes and scales
+ *   CHARSIU_NPU356X_LEAN    1 (default 0): no PREP_BO before the CPU fills a
+ *                           buffer whole and no FINI_BO after it has only read
+ *                           one. Each walks every cache line of the buffer on
+ *                           one core. PREP_BO waits for writers only, so it
+ *                           never held back the packing of a buffer a job
+ *                           still reads; the order of this file does that
  *   CHARSIU_NPU356X_CACHE=1 keeps the packs, here too; _CACHE_MB caps them
  *                           (0: no cap), and what does not fit is packed a call
  *
@@ -1069,6 +1135,8 @@ static int pipe_open(struct npu356x *r)
 	r->cache_max = (size_t)env_tile("CHARSIU_NPU356X_CACHE_MB", 0, 0, 65536, 1) << 20;
 	r->wreuse = charsiu_env_flag("CHARSIU_NPU356X_WREUSE", 0);
 	r->badrows = charsiu_env_flag("CHARSIU_NPU356X_BADROWS", 1);
+	r->lean = charsiu_env_flag("CHARSIU_NPU356X_LEAN", 0);
+	r->top = r->i8 ? env_tile("CHARSIU_NPU356X_I8_TOP", 4, 0, 8, 1) : 0;
 	for (r->nt = nt; r->nt >= 16; r->nt -= 16) {
 		struct rk3588_mm mm = pipe_mm(r, r->mt, r->nt, r->ks);
 
@@ -1097,6 +1165,9 @@ static void pipe_close(struct npu356x *r)
 			"weights fetched by %lu of %lu tasks, %.0f MB cached, %lu rows given back\n",
 			r->mt, r->nt, r->ks, r->ms_dev, r->ms_pack, r->ms_in, r->ms_out,
 			r->in_reused, r->fetched / 1e6, r->wtasks, r->tasks, r->cache_now / 1e6, r->bad_total);
+	if (r->calls && r->top)
+		fprintf(stderr, "charsiu: rk356x NPU pipeline: the %u largest inputs a slice on the CPU: "
+			"%.0f ms gathering %lu weight columns\n", r->top, r->ms_top, r->ucols);
 	for (unsigned i = 0; i < r->npc; i++) {
 		bo_drop(r, &r->pc[i].bo);
 		free(r->pc[i].ws);
@@ -1109,8 +1180,12 @@ static void pipe_close(struct npu356x *r)
 		bo_drop(r, &sl->out);
 		bo_drop(r, &sl->reg);
 		free(sl->ws);
+		free(sl->wc);
 		free(sl->tasks);
 	}
+	free(r->tx);
+	free(r->ucol);
+	free(r->umap);
 	free(r->as);
 	free(r->rowbad);
 	free(r->badlist);
@@ -1142,39 +1217,61 @@ static inline int8x16_t codes16(float32x4_t a, float32x4_t b, float32x4_t c, flo
 }
 
 /*
- * Q8_0 straight from its blocks (fp16 scale, 32 codes) into the pack, without
+ * The 32 codes of a gguf block: Q8_0 (34 bytes) has them as they are, Q4_0
+ * (18) as nibbles plus 8, the first 16 in the low halves.
+ */
+#define Q8_BLK 34u
+#define Q4_BLK 18u
+static inline int8x16x2_t blk_codes(const uint8_t *b, unsigned bs)
+{
+	int8x16x2_t q;
+
+	if (bs == Q8_BLK) {
+		q.val[0] = vld1q_s8((const int8_t *)b + 2);
+		q.val[1] = vld1q_s8((const int8_t *)b + 18);
+	} else {
+		uint8x16_t v = vld1q_u8(b + 2);
+
+		q.val[0] = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(v, vdupq_n_u8(15))), vdupq_n_s8(8));
+		q.val[1] = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(v, 4)), vdupq_n_s8(8));
+	}
+	return q;
+}
+
+/*
+ * Q8_0 and Q4_0 straight from their blocks (fp16 scale, 32 codes) into the pack, without
  * the float row between: the same d * q that gguf_row_f32 rounds, then the
  * same conversion. The largest |d q| of a block is d times its largest |q|,
  * so int8's scale needs no product per weight. d32 is the step in bytes from
  * one 32-channel atom of a kernel to its next.
  */
-static float q8_pack_i8(uint8_t *out, size_t d32, const uint8_t *blk, unsigned nb)
+static float q8_pack_i8(uint8_t *out, size_t d32, const uint8_t *blk, unsigned nb, unsigned bs)
 {
 	float amax = 0, sc, inv;
 
 	for (unsigned b = 0; b < nb; b++) {
-		int8x16x2_t q = vld1q_s8_x2((const int8_t *)blk + b * 34 + 2);
+		int8x16x2_t q = blk_codes(blk + b * bs, bs);
 		/* vabs of -128 is 128 read unsigned */
 		unsigned mq = vmaxvq_u8(vmaxq_u8(vreinterpretq_u8_s8(vabsq_s8(q.val[0])),
 						 vreinterpretq_u8_s8(vabsq_s8(q.val[1]))));
 		uint16_t h;
 		float v;
 
-		memcpy(&h, blk + b * 34, 2);
+		memcpy(&h, blk + b * bs, 2);
 		v = fabsf(h2f(h) * (float)mq);
 		amax = v > amax ? v : amax;
 	}
 	sc = amax > 0 ? amax / 127.0f : 1.0f;
 	inv = 1.0f / sc;
 	for (unsigned b = 0; b < nb; b++) {
-		const int8_t *q = (const int8_t *)blk + b * 34 + 2;
+		int8x16x2_t q = blk_codes(blk + b * bs, bs);
 		uint16_t h;
 		float32x4_t d, vi = vdupq_n_f32(inv);
 
-		memcpy(&h, blk + b * 34, 2);
+		memcpy(&h, blk + b * bs, 2);
 		d = vdupq_n_f32(h2f(h));
 		for (unsigned i = 0; i < 32; i += 16) {
-			int8x16_t v = vld1q_s8(q + i);
+			int8x16_t v = q.val[i / 16];
 			int16x8_t lo = vmovl_s8(vget_low_s8(v)), hi = vmovl_high_s8(v);
 #define P356_F(e) vmulq_f32(vmulq_f32(d, vcvtq_f32_s32(e)), vi)
 			vst1q_s8((int8_t *)out + b * d32 + i,
@@ -1187,18 +1284,18 @@ static float q8_pack_i8(uint8_t *out, size_t d32, const uint8_t *blk, unsigned n
 }
 
 /* d16: the step in bytes from one 16-channel fp16 atom of a kernel to its next */
-static void q8_pack_f16(uint8_t *out, size_t d16, const uint8_t *blk, unsigned nb)
+static void q8_pack_f16(uint8_t *out, size_t d16, const uint8_t *blk, unsigned nb, unsigned bs)
 {
 	for (unsigned b = 0; b < nb; b++) {
-		const int8_t *q = (const int8_t *)blk + b * 34 + 2;
+		int8x16x2_t q = blk_codes(blk + b * bs, bs);
 		uint16_t h;
 		float32x4_t d;
 
-		memcpy(&h, blk + b * 34, 2);
+		memcpy(&h, blk + b * bs, 2);
 		d = vdupq_n_f32(h2f(h));
 		for (unsigned i = 0; i < 2; i++) {
 			uint16_t *o = (uint16_t *)(out + (b * 2 + i) * d16);
-			int8x16_t v = vld1q_s8(q + i * 16);
+			int8x16_t v = q.val[i];
 			int16x8_t lo = vmovl_s8(vget_low_s8(v)), hi = vmovl_high_s8(v);
 #define P356_F(e) vmulq_f32(d, vcvtq_f32_s32(e))
 			vst1q_u16(o, vreinterpretq_u16_f16(vcvt_high_f16_f32(
@@ -1256,8 +1353,32 @@ struct wpack_job {
 	unsigned n0, nch, k, kss, grp;
 	uint8_t *dst;
 	float *ws;               /* [slice][channel of the chunk] */
+	int8_t *wc;              /* the split-off columns too, or NULL */
 	int fail;
 };
+
+/*
+ * The split-off columns of channel c of a chunk of nch, read back from the
+ * int8 pack (rk3588_pack_weights' rk356x order: 16 kernels by 32 channels).
+ */
+static void row_cols(const struct npu356x *r, int8_t *wc, const uint8_t *pack,
+		     unsigned k, unsigned nch, unsigned c)
+{
+	unsigned t = c / r->nt, o = c % r->nt, s0 = ~0u, kw = 0;
+	const int8_t *d = NULL;
+
+	for (unsigned u = 0; u < r->nu; u++) {
+		unsigned s = r->ucol[u] / r->ks, i = r->ucol[u] % r->ks;
+
+		if (s != s0) {
+			s0 = s;
+			kw = pipe_kw(r, k, s);
+			d = (const int8_t *)pack + pipe_woff(r, k, nch, t, s) +
+			    (size_t)(o / 16) * 16 * kw + (size_t)(o % 16) * 32;
+		}
+		wc[(size_t)u * nch + c] = d[(size_t)(i / 32) * 512 + i % 32];
+	}
+}
 
 /* kernel groups g0 .. g0 + ng of the chunk */
 static void wpack_rows(void *ctx, uint64_t g0, uint64_t ng)
@@ -1276,23 +1397,27 @@ static void wpack_rows(void *ctx, uint64_t g0, uint64_t ng)
 		unsigned t = c / r->nt, o = c % r->nt;
 
 #ifdef P356_NEON
-		if (j->w->type == GGML_Q8_0 && r->ks % 32 == 0 && j->k % 32 == 0) {
+		if ((j->w->type == GGML_Q8_0 || j->w->type == GGML_Q4_0) &&
+		    r->ks % 32 == 0 && j->k % 32 == 0) {
+			const unsigned bs = j->w->type == GGML_Q8_0 ? Q8_BLK : Q4_BLK;
 			const uint8_t *blk = (const uint8_t *)j->w->data +
-					     ((size_t)j->n0 + c) * (j->k / 32) * 34;
+					     ((size_t)j->n0 + c) * (j->k / 32) * bs;
 
 			for (unsigned s = 0; s < j->kss; s++) {
 				unsigned kw = pipe_kw(r, j->k, s);
-				const uint8_t *b = blk + (size_t)s * (r->ks / 32) * 34;
+				const uint8_t *b = blk + (size_t)s * (r->ks / 32) * bs;
 				uint8_t *d = j->dst + pipe_woff(r, j->k, j->nch, t, s) +
 					     (size_t)(o / grp) * grp * kw * es +
 					     (size_t)(o % grp) * cg * es;
 
 				if (r->i8)
 					j->ws[(size_t)s * j->nch + c] =
-						q8_pack_i8(d, (size_t)grp * cg, b, kw / 32);
+						q8_pack_i8(d, (size_t)grp * cg, b, kw / 32, bs);
 				else
-					q8_pack_f16(d, (size_t)grp * cg * es, b, kw / 32);
+					q8_pack_f16(d, (size_t)grp * cg * es, b, kw / 32, bs);
 			}
+			if (j->wc)              /* while the row is in the cache */
+				row_cols(r, j->wc, j->dst, j->k, j->nch, c);
 			continue;
 		}
 #endif
@@ -1311,10 +1436,28 @@ static void wpack_rows(void *ctx, uint64_t g0, uint64_t ng)
 			for (unsigned b = 0; b < kw / cg; b++)
 				memcpy(d + (size_t)b * grp * cg * es, code + (size_t)b * cg * es, cg * es);
 		}
+		if (j->wc)
+			row_cols(r, j->wc, j->dst, j->k, j->nch, c);
 	}
 out:
 	free(row);
 	free(code);
+}
+
+/* the same alone, for a chunk whose pack was cached: channels c0 .. c0 + nc */
+struct wcol_job {
+	const struct npu356x *r;
+	const uint8_t *pack;     /* the job reads it too, nobody writes it */
+	unsigned k, nch;
+	int8_t *wc;
+};
+
+static void wcol_rows(void *ctx, uint64_t c0, uint64_t nc)
+{
+	struct wcol_job *j = ctx;
+
+	for (uint64_t c = c0; c < c0 + nc; c++)
+		row_cols(j->r, j->wc, j->pack, j->k, j->nch, (unsigned)c);
 }
 
 struct ipack_job {
@@ -1327,13 +1470,59 @@ struct ipack_job {
 	int fail;
 };
 
+/* the n largest |x| of a slice, out of x (zeroed there) and into t */
+static void row_top(float *x, unsigned kw, unsigned c0, unsigned n, struct topx *t)
+{
+	/* the largest of each 32: after the first pass only one block changes */
+	float bm[1024 / 32];
+	unsigned nb = kw / 32;
+
+	for (unsigned e = 0; e <= n; e++) {
+		float amax = 0;
+		unsigned at = 0, i;
+
+		for (unsigned b = e ? t[e - 1].c / 32 : 0; b < (e ? t[e - 1].c / 32 + 1 : nb); b++) {
+			const float *v = x + (size_t)b * 32;
+			float m = 0;
+#ifdef P356_NEON
+			float32x4_t mx = vdupq_n_f32(0);
+
+			for (i = 0; i < 32; i += 4)
+				mx = vmaxnmq_f32(mx, vabsq_f32(vld1q_f32(v + i)));
+			m = vmaxnmvq_f32(mx);
+#else
+			for (i = 0; i < 32; i++)
+				m = fabsf(v[i]) > m ? fabsf(v[i]) : m;
+#endif
+			bm[b] = m;
+		}
+		if (e == n)
+			break;
+		for (unsigned b = 0; b < nb; b++)
+			if (bm[b] > amax) {
+				amax = bm[b];
+				at = b * 32;
+			}
+		t[e] = (struct topx){ 0, 0 };
+		if (!(amax > 0) || isinf(amax))
+			continue;
+		for (i = at; fabsf(x[i]) != amax; i++)
+			;
+		t[e] = (struct topx){ x[i], i };
+		x[i] = 0;
+	}
+	for (unsigned e = 0; e < n; e++)
+		t[e].c += c0;
+}
+
 /* row blocks b0 .. b0 + nb; a tile's last block writes its padding pixels */
 static void ipack_rows(void *ctx, uint64_t b0, uint64_t nb)
 {
 	struct ipack_job *j = ctx;
 	const struct npu356x *r = j->r;
 	unsigned es = r->i8 ? 1 : 2, c2 = 8 / es;       /* 8-byte atoms */
-	uint8_t *code = malloc((size_t)ROWBLK * r->ks * es);
+	uint8_t *code = malloc((size_t)ROWBLK * r->ks * (es + sizeof(float)));
+	float *tmp = code ? (float *)(code + (size_t)ROWBLK * r->ks * es) : NULL;
 
 	if (!code) {
 		__atomic_store_n(&j->fail, 1, __ATOMIC_RELAXED);
@@ -1354,6 +1543,12 @@ static void ipack_rows(void *ctx, uint64_t b0, uint64_t nb)
 				const float *x = j->X + (size_t)(r0 + y) * j->k + (size_t)s * r->ks;
 				uint8_t *q = code + (size_t)y * kw * es;
 
+				if (r->i8 && r->top) {
+					memcpy(tmp, x, kw * sizeof(float));
+					row_top(tmp, kw, s * r->ks, r->top,
+						r->tx + ((size_t)(r0 + y) * j->kss + s) * r->top);
+					x = tmp;
+				}
 				if (r->i8)
 					j->as[(size_t)(r0 + y) * j->kss + s] =
 						row_quant((int8_t *)q, x, kw);
@@ -1434,10 +1629,61 @@ static void osum_rows(void *ctx, uint64_t b0, uint64_t nb)
 				}
 			}
 		}
+		for (unsigned y = 0; r->nu && y < nr; y++) {
+			const struct topx *t = r->tx + (size_t)(r0 + y) * j->kss * r->top;
+			float *o = j->Y + (size_t)(r0 + y) * j->n + sl->n0;
+
+
+			for (unsigned s = 0; s < j->kss; s++, t += r->top) {
+				const float *ws = sl->use_ws + (size_t)s * nch;
+				const int8_t *wc[8];
+				float tx[8];
+				unsigned ne = 0, c = 0;
+
+				for (unsigned e = 0; e < r->top; e++)
+					if (t[e].x != 0) {
+						wc[ne] = sl->wc + (size_t)t[e].c * nch;
+						tx[ne++] = t[e].x;
+					}
+				if (!ne)
+					continue;
+#ifdef P356_NEON
+				for (; c + 8 <= nch; c += 8) {
+					float32x4_t a = vdupq_n_f32(0), b = a;
+
+					for (unsigned i = 0; i < ne; i++) {
+						int16x8_t v = vmovl_s8(vld1_s8(wc[i] + c));
+
+						a = vaddq_f32(a, vmulq_n_f32(vcvtq_f32_s32(
+							vmovl_s16(vget_low_s16(v))), tx[i]));
+						b = vaddq_f32(b, vmulq_n_f32(vcvtq_f32_s32(
+							vmovl_high_s16(v)), tx[i]));
+					}
+					vst1q_f32(o + c, vaddq_f32(vld1q_f32(o + c),
+								   vmulq_f32(a, vld1q_f32(ws + c))));
+					vst1q_f32(o + c + 4, vaddq_f32(vld1q_f32(o + c + 4),
+								   vmulq_f32(b, vld1q_f32(ws + c + 4))));
+				}
+#endif
+				for (; c < nch; c++) {
+					float a = 0;
+
+					for (unsigned i = 0; i < ne; i++)
+						a = a + (float)wc[i][c] * tx[i];
+					o[c] = o[c] + a * ws[c];
+				}
+			}
+		}
 		for (unsigned y = 0; y < nr; y++)       /* a row is one worker's */
 			if (bad[y])
 				r->rowbad[r0 + y] = 1;
 	}
+}
+
+/* the CPU is about to fill bo, which no job writes and none still reads */
+static int pipe_fill(struct npu356x *r, struct charsiu_bo *bo)
+{
+	return r->lean ? 0 : charsiu_bo_prep(r->dev, bo, WAIT_NS);
 }
 
 /* the weights of chunk [n0, n0 + nch), cached or packed into the slot */
@@ -1501,9 +1747,13 @@ static struct charsiu_bo *pipe_weights(struct npu356x *r, struct pipe_slot *sl,
 		}
 		j.ws = sl->ws;
 	}
-	if (charsiu_bo_prep(r->dev, bo, WAIT_NS))
+	if (pipe_fill(r, bo))
 		goto fail;
 	j.dst = bo->map;
+	if (r->nu) {
+		j.wc = sl->wc;
+		sl->wc_done = 1;
+	}
 	charsiu_parallel_for(wpack_rows, &j, (nch + j.grp - 1) / j.grp);
 	charsiu_bo_fini(r->dev, bo);
 	if (j.fail)
@@ -1539,8 +1789,38 @@ static int pipe_finish(struct npu356x *r, struct pipe_slot *sl, const struct ggu
 	r->ms_dev += now_ms() - t0;
 	t0 = now_ms();
 	charsiu_parallel_for(osum_rows, &j, (m + ROWBLK - 1) / ROWBLK);
-	charsiu_bo_fini(r->dev, &sl->out);
+	if (!r->lean)            /* nothing here writes it */
+		charsiu_bo_fini(r->dev, &sl->out);
 	r->ms_out += now_ms() - t0;
+	return 0;
+}
+
+/* number the distinct columns the rows split off, and point the rows at them */
+static int top_columns(struct npu356x *r, size_t n, unsigned k)
+{
+	if (r->ucap < k) {
+		free(r->ucol);
+		free(r->umap);
+		r->ucol = malloc(k * sizeof(*r->ucol));
+		r->umap = malloc(k * sizeof(*r->umap));
+		r->ucap = r->ucol && r->umap ? k : 0;
+		if (!r->ucap)
+			return -1;
+	}
+	for (unsigned c = 0; c < k; c++)
+		r->umap[c] = -1;
+	r->nu = 0;
+	for (size_t i = 0; i < n; i++) {
+		unsigned c = r->tx[i].c;
+
+		if (r->tx[i].x == 0)
+			continue;
+		if (r->umap[c] < 0) {
+			r->umap[c] = (int)r->nu;
+			r->ucol[r->nu++] = c;
+		}
+		r->tx[i].c = (unsigned)r->umap[c];
+	}
 	return 0;
 }
 
@@ -1590,13 +1870,20 @@ static int pipe_matmul(struct npu356x *r, const struct gguf_tensor *w,
 			if (!r->as)
 				goto off;
 		}
-		if (charsiu_bo_prep(r->dev, &r->in, WAIT_NS))
+		if (r->top && r->txcap < (size_t)m * kss * r->top) {
+			free(r->tx);
+			r->tx = malloc((size_t)m * kss * r->top * sizeof(*r->tx));
+			r->txcap = r->tx ? (size_t)m * kss * r->top : 0;
+			if (!r->tx)
+				goto off;
+		}
+		if (pipe_fill(r, &r->in))
 			goto off;
 		j.dst = r->in.map;
 		j.as = r->as;
 		charsiu_parallel_for(ipack_rows, &j, (m + ROWBLK - 1) / ROWBLK);
 		charsiu_bo_fini(r->dev, &r->in);
-		if (j.fail)
+		if (j.fail || (r->top && top_columns(r, (size_t)m * kss * r->top, k)))
 			goto off;
 		r->in_x = X;
 		r->in_m = m;
@@ -1622,6 +1909,14 @@ static int pipe_matmul(struct npu356x *r, const struct gguf_tensor *w,
 		if (sl->busy && pipe_finish(r, sl, w, m, Y, out_tile))
 			goto off;
 		t0 = now_ms();
+		sl->wc_done = 0;
+		if (r->nu && sl->wccap < (size_t)r->nu * nch) {
+			free(sl->wc);
+			sl->wc = malloc((size_t)r->nu * nch);
+			sl->wccap = sl->wc ? (size_t)r->nu * nch : 0;
+			if (!sl->wc)
+				goto off;
+		}
 		wbo = pipe_weights(r, sl, w, n0, nch);
 		if (!wbo || grow(r, &sl->out, out_tile * ntask) ||
 		    grow(r, &sl->reg, (size_t)ntask * TASK_WORDS * 8))
@@ -1633,7 +1928,7 @@ static int pipe_matmul(struct npu356x *r, const struct gguf_tensor *w,
 			if (!sl->tasks)
 				goto off;
 		}
-		if (charsiu_bo_prep(r->dev, &sl->reg, WAIT_NS))
+		if (pipe_fill(r, &sl->reg))
 			goto off;
 		/* the row tiles of one weight tile back to back */
 		for (unsigned t = 0; t < nts; t++) {
@@ -1707,6 +2002,15 @@ static int pipe_matmul(struct npu356x *r, const struct gguf_tensor *w,
 		if (jl != jobs)
 			free(jl);
 		sl->busy = 1;
+		if (r->nu && !sl->wc_done) {     /* cached: while the job runs */
+			struct wcol_job j = { .r = r, .pack = wbo->map, .k = k, .nch = nch,
+					      .wc = sl->wc };
+
+			t0 = now_ms();
+			charsiu_parallel_for(wcol_rows, &j, nch);
+			r->ms_top += now_ms() - t0;
+		}
+		r->ucols += r->nu;
 		r->tasks += ntask;
 	}
 	for (unsigned c = nchunk > PIPE_RING ? nchunk - PIPE_RING : 0; c < nchunk; c++)
@@ -1744,7 +2048,8 @@ static int matmul_any(struct npu356x *r, const struct gguf_tensor *w,
 	if (!same)
 		r->in_x = NULL;
 	r->nbad = 0;
-	if (r->dead || m < r->min_rows || w->n_dims < 2)
+	if (r->dead || w->n_dims < 2 || m < (r->min_rows ? r->min_rows : I8_MIN_ROWS) ||
+	    !npu356x_takes(r, w))
 		return -1;
 	if (w->type != GGML_Q8_0 && w->type != GGML_Q4_0 && w->type != GGML_F16)
 		return -1;
@@ -1771,4 +2076,9 @@ unsigned npu356x_bad_rows(const struct npu356x *r, const unsigned **rows)
 {
 	*rows = r ? r->badlist : NULL;
 	return r ? r->nbad : 0;
+}
+
+int npu356x_wide(const struct npu356x *r)
+{
+	return r && !r->dead && r->pipe && r->i8;
 }

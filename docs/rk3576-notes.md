@@ -131,3 +131,86 @@ What was tried and lost. Chosen on KL over 1024 tokens of calibration text
 
 SmolLM2 can buy more with more bytes: all attention 16.0 / 13.1 / 14.8 for
 about 15% less decode, every layer 15.1 / 12.7 / 12.1 (speed not measured).
+
+## Int4 codes by error feedback on the ACLIP step: works, not enough to ship
+
+A solver (branch int4/quant, tools/w4_solve.c, not merged) keeps ACLIP's step and chooses the codes against calibration
+rows (CHARSIU_CALIB_ROWS): one Cholesky factor per 1024 inputs, each code
+cancelling the error already made, then coordinate descent, with the covariance
+shrunk halfway to ACLIP's own model (diagonal plus means; --rho 0.5). Same
+bytes, same jobs. SmolLM2-1.7B Q4_0, TaishanPi 3M, about 3800 calibration
+tokens from three texts, `charsiu_ppl --batch`. Default is k and v at eight
+bits with the self-made step table; "new rows" is ACLIP's own rounding with
+steps from the same 3800 tokens.
+
+| text | default | new rows | solved codes |
+|---|---|---|---|
+| cal-c, KL to the CPU | 0.296 | 0.240 | 0.149 |
+| cal-c | 22.54 | 22.33 | 20.74 |
+| long | 17.27 | 17.20 | 16.64 |
+| heldout3 | 13.61 | 14.75 | 13.91 |
+| wiki | 16.79 | 16.64 | 16.33 |
+
+The rule set before the first run was a geometric mean of 0.93 or less on the
+three evaluation texts with none worse. It is 0.986 with heldout3 2% worse, so
+it stops here. Against rounding on the same rows the codes win on every text
+(0.964). cal-c was not fitted, but it and cal-b are by one author, so its gain
+overstates what other text gets. The solve took 847 s on the board. Not
+measured: other models, chat, speed, more or broader calibration text.
+
+## Defaults that change the numbers
+
+Each was measured on a board before it was turned on. A logits hash from before
+one of them does not match one from after. The RK3588's own (attention on the
+NPU, int4 weights) are in [rk3588-notes.md](rk3588-notes.md).
+
+| Switch | Default | Measured |
+|---|---|---|
+| `CHARSIU_KV16=0`: fp32 KV cache for decode attention | an fp16 copy, on every chip | RK3576: decode +5% at 148 tokens and +16% at 520 on Qwen3-1.7B, the same text (r487). RK3588: +20% at 1754 and +29% at 3407 tokens, ppl +0.5..1.1%, chat 29/30 and 30/30 (r489) |
+| `CHARSIU_ATTN_PV_FMA=0`: the exact two-rounding attention values | fused on the RK3576 and the RK3588, exact elsewhere | RK3576: decode +8% at 520 tokens on Qwen3-0.6B, chat 29/30 (r500), 30/30 on 1.7B (r490). RK3588: 4-5% off a 127-token prompt, 17% off a 2049-token one, chat 30/30 on both (r488) |
+| `CHARSIU_CPU_HOLD=0`: leave the CPU clock to the governor | held at maximum on the RK3576 and the RK3588 while the NPU is open | exact; +2..8% decode (r487). As a user it needs `62-charsiu-cpufreq.rules`, which the installer and the `.deb` install |
+| `CHARSIU_NPU_INT8_LAYERS=`: all int4 | Qwen3-0.6B Q8_0 with its step table: `0-6:ffn_down,14-27:attn`. llama and gemma3: k and v ([above](#which-projections-stay-at-eight-bits)) | Qwen3-0.6B: ppl -7..-14%, chat 30/30 against 26/30, decode -10% (r487) |
+
+## What slows a measurement
+
+- **Deep idle.** The CPUs may sleep between NPU calls unless charsiu can open
+  `/dev/cpu_dma_latency` (`60-charsiu-cpu-dma-latency.rules`, group `render`).
+  Without it decode lost 6% on a TaishanPi 3M and 19% on a CM5 (r458). charsiu
+  says so at start.
+- **The governor.** Switching the CPU governor resets Armbian's boot tuning of
+  `ondemand` (`io_is_busy`, `up_threshold`, `sampling_down_factor`,
+  `sampling_rate`) to the kernel's defaults, which are slower. Compare arms within
+  one boot, interleaved.
+- **Heat.** A TaishanPi 3M without its fan reached 86-88 C and throttled its big
+  cores in most of a run. Thirty back-to-back runs went from about 26 to 18-22
+  tok/s (r458).
+
+## Image classification on the three chips
+
+`charsiu vision` runs MobileNet through TensorFlow Lite's C library and Mesa's
+Teflon delegate, which `charsiu pull mobilenet-v1` fetches with the model. The
+delegate is built per SoC: upstream Mesa for the RK3588, branches of it for the
+RK3576 and the RK3566/RK3568. Each file is checked against a sha256 in
+`scripts/charsiu-get`. With no NPU, or with `--cpu`, TensorFlow Lite runs the
+model on the CPU with XNNPACK. `--details` adds the libraries and how many
+operations the NPU took.
+
+A model uses the NPU only on a SoC where it was checked against the CPU on a board
+(a table in `tools/charsiu_classify.c`, by sha256). `--npu-anyway` skips the table,
+for testing. One picture, NPU against CPU:
+
+| Model | SoC | Outputs | NPU | CPU |
+|---|---|---|---:|---:|
+| MobileNet V1 | RK3576 (r534) | top-5 the same | 5.0 ms | 18.0 ms |
+| MobileNet V2 | RK3576 (r571) | top-1 the same, largest difference 3 of 255; 63 of 65 operations on the NPU | 6.4 ms | 14.8 ms |
+| MobileNet V1 | RK3588 (r580) | top-1 the same | 3.9 ms | 9.6 ms |
+| MobileNet V2 | RK3588 (r580) | top-1 the same | 4.9 ms | 7.1 ms |
+| MobileNet V1 | RK3566 (r580) | 999 of 1001 outputs equal | 6.1 ms | 18.1 ms |
+
+MobileNet V2 stays on the CPU on the RK3566/RK3568: its adds come out wrong on
+that NPU.
+
+`tools/vision_board.sh` puts the NPU against the CPU on one picture.
+`tools/vision_runtime_build.sh` rebuilds the runtime from the commits it names.
+Mesa and libdrm are MIT, TensorFlow Lite is Apache-2.0; the runtime carries their
+licences in `LICENSES`.

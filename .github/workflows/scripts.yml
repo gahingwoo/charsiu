@@ -46,3 +46,5 @@ jobs:
         run: sh tests/update_channels.sh
       - name: the RK3566/RK3568 in the installer, runner and SoC reading
         run: sh tests/rk356x_user.sh
+      - name: charsiu serve and charsiu give the engine the same settings
+        run: sh tests/serve_env.sh

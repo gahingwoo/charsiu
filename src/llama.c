@@ -6338,6 +6338,61 @@ again:
 	return 0;
 }
 
+/*
+ * THE PROMPT ON THE NPU, EVERY DECODED TOKEN ON THE CPU: the RK356x, and an
+ * RK3588 asked to (CHARSIU_NPU3588_DECODE_CPU). The CPU will multiply all of
+ * the weights, so they are repacked from here on in the background, and the
+ * first prompt or token stops it (cpukern_settle). In a chat that is while
+ * somebody types.
+ *
+ * NOT BEHIND THE NPU'S PROMPT, WHICH WAS TRIED FIRST: on the TaishanPi 1M it
+ * made decode 8.6 -> 11.2 tok/s at 24 tokens and the first token 7% later
+ * (3703 -> 3975 ms, 4356 -> 4665), because that prompt already uses the cores
+ * and the memory. What the background did not reach, decode repacks from its
+ * first token (cpukern_decode_here).
+ */
+static void repack_for_decode(const struct llama_state *s)
+{
+	const struct llama_model *m = s->m;
+	const struct gguf_tensor **w;
+	uint64_t avail, both = 0;
+	unsigned c = 0;
+
+	if (!s->r356 &&
+	    !(s->r88 && charsiu_env_flag("CHARSIU_NPU3588_DECODE_CPU", 0)))
+		return;
+	if (!charsiu_env_flag("CHARSIU_CPU_REPACK_BG", 1))
+		return;
+	w = malloc(((size_t)m->n_layer * 7 + 1) * sizeof(*w));
+	if (!w)
+		return;
+	w[c++] = m->output;
+	for (uint32_t l = 0; l < m->n_layer; l++) {
+		const struct llama_layer *L = &m->layers[l];
+		const struct gguf_tensor *t[7] = { L->wq, L->wk, L->wv, L->wo,
+						   L->gate, L->up, L->down };
+
+		for (int i = 0; i < 7; i++)
+			if (t[i])
+				w[c++] = t[i];
+	}
+	/*
+	 * SOONER ONLY WHERE THE FILE AND ITS COPY BOTH STAY IN MEMORY. The
+	 * layers are repacked over a few tokens, and until the last of them is
+	 * done every token still reads the rest from the file. gemma-3-1b in
+	 * Q8_0, 1.07 GB on a 2 GB TaishanPi 1M, lost those pages as the copy
+	 * grew and read them from the eMMC again: 15 s of repacking in one run
+	 * of two. There decode earns its repack as it always did.
+	 */
+	avail = charsiu_mem_available();
+	for (unsigned i = 0; i < c; i++)
+		both += w[i]->nbytes + (i ? cpukern_size(w[i]) : 0);
+	if (!avail || both + charsiu_mem_margin(avail) <= avail)
+		cpukern_decode_here(1, m->output);
+	cpukern_background(w, c);
+	free(w);
+}
+
 struct llama_state *llama_state_new(const struct llama_model *m, int n_ctx)
 {
 	struct llama_state *s = calloc(1, sizeof(*s));
@@ -6515,6 +6570,25 @@ struct llama_state *llama_state_new(const struct llama_model *m, int n_ctx)
 		 * no npu_tensor copies: the weights come from the gguf.
 		 */
 		s->r356 = npu356x_open();
+		/*
+		 * ONLY A Q8_0 MODEL GAINS FROM IT. Any other runs exactly as
+		 * with CHARSIU_NPU=0, repacking included (npu356x.c, WHICH
+		 * PROMPTS int8 TAKES), and says that this is meant.
+		 */
+		if (s->r356 && !npu356x_takes(s->r356, m->layers[0].gate)) {
+			const char *q = m->layers[0].gate->type == GGML_Q4_0 ? "Q4_0" : "not Q8_0";
+			char line[256];
+
+			snprintf(line, sizeof(line), "charsiu: this file's weights are %s, and "
+				 "the CPU reads their prompts at least as fast as this NPU: "
+				 "everything runs on the CPU. The NPU is fine; it takes the "
+				 "prompts of Q8_0 files", q);
+			charsiu_details_add("%s", line);
+			if (charsiu_diag())
+				fprintf(stderr, "%s\n", line);
+			npu356x_close(s->r356);
+			s->r356 = NULL;
+		}
 	} else if (charsiu_env_flag("CHARSIU_NPU", 0)) {
 		/* 262144, not 8192: see pool_maxn() in npupool.c. The two
 		 * defaults have to agree or the gate and the open disagree
@@ -6568,6 +6642,7 @@ struct llama_state *llama_state_new(const struct llama_model *m, int n_ctx)
 	/* after the pool has started: the quantising fans out over it */
 	if (s->r88 && charsiu_env_flag("CHARSIU_NPU3588_EAGER", 1))
 		r88_stage_all(s);
+	repack_for_decode(s);
 	charsiu_mem_report("after the load");
 	return s;
 }
@@ -14106,6 +14181,7 @@ static int batch_layers(struct llama_state *s, const struct llama_model *m,
 
 	if (n < 2 || !batch_ok(m))
 		return -1;
+	cpukern_settle();
 	cpukern_room((size_t)n * kv_row_bytes(s));
 	if (s->bx_n < (unsigned)n) {
 		free(s->bx); free(s->bxb); free(s->bhb);
@@ -14890,6 +14966,14 @@ int llama_prefill_chunk_cap(const struct llama_model *m)
  * the old 80 stays: SmolLM2-135M (576) lost badly at 160 (the note in
  * tools/charsiu_run.c) and nothing since has measured a small model.
  */
+#define R356_CHUNK 512   /* about 35 MB of rows on Qwen3-0.6B, 70 on Llama-3.2-1B */
+
+int llama_prefill_chunk_max(const struct llama_state *s, const struct llama_model *m)
+{
+	/* the ceiling below is the RK3576's surface; this backend tiles rows */
+	return s && npu356x_wide(s->r356) ? R356_CHUNK : llama_prefill_chunk_cap(m);
+}
+
 int llama_prefill_chunk_default(const struct llama_state *s,
 				const struct llama_model *m, int *even)
 {
@@ -14902,6 +14986,16 @@ int llama_prefill_chunk_default(const struct llama_state *s,
 		if (even)
 			*even = charsiu_env_flag("CHARSIU_PREFILL_EVEN", 1);
 		return 160;
+	}
+	/*
+	 * THE RK356x PACKS EVERY WEIGHT ONCE A CHUNK, so a chunk is as long as
+	 * its buffers may be. 564 tokens in chunks of 80 packed Qwen3-0.6B
+	 * eight times, 1.1 s each, and int8 only drew level with the CPU.
+	 */
+	if (s && npu356x_wide(s->r356)) {
+		if (even)
+			*even = charsiu_env_flag("CHARSIU_PREFILL_EVEN", 0);
+		return R356_CHUNK;
 	}
 	if (even)
 		*even = charsiu_env_flag("CHARSIU_PREFILL_EVEN", 0);
@@ -15150,6 +15244,7 @@ const float *llama_forward(struct llama_state *s, int32_t token, int pos)
 
 	if (pos >= s->n_ctx)
 		return NULL;
+	cpukern_settle();
 	cpukern_room(kv_row_bytes(s));
 
 	if (stage_on < 0)

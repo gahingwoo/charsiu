@@ -72,13 +72,32 @@ static struct gguf_tensor q8(unsigned k, unsigned n)
 	return t;
 }
 
+static struct gguf_tensor q4(unsigned k, unsigned n)
+{
+	struct gguf_tensor t = { .n_dims = 2, .ne = { k, n, 1, 1 }, .type = GGML_Q4_0 };
+	size_t blocks = (size_t)k / 32 * n;
+	uint8_t *d = malloc(blocks * 18);
+
+	for (size_t b = 0; b < blocks; b++) {
+		/* about 1e-2, and ggml's scale may be negative */
+		uint16_t s = (uint16_t)(0x2000 + rnd() % 0x400 + (rnd() & 1) * 0x8000);
+
+		memcpy(d + b * 18, &s, 2);
+		for (unsigned i = 0; i < 16; i++)
+			d[b * 18 + 2 + i] = (uint8_t)rnd();
+	}
+	t.data = d;
+	t.nbytes = blocks * 18;
+	return t;
+}
+
 static const char *const names[] = { "CHARSIU_NPU356X_PIPE", "CHARSIU_NPU356X_MTILE",
 	"CHARSIU_NPU356X_NTILE", "CHARSIU_NPU356X_WREUSE", "CHARSIU_NPU356X_CACHE",
-	"CHARSIU_NPU356X_CACHE_MB", "CHARSIU_NPU356X_CHUNK_KB" };
+	"CHARSIU_NPU356X_CACHE_MB", "CHARSIU_NPU356X_CHUNK_KB", "CHARSIU_NPU356X_LEAN" };
 
 struct arm {
 	const char *what;
-	const char *v[7];
+	const char *v[8];
 	int reuses;
 };
 
@@ -86,6 +105,7 @@ static const struct arm arms[] = {
 	{ "pipeline",             { "1" }, 0 },
 	{ "one tile a chunk",     { "1", 0, 0, 0, 0, 0, "64" }, 0 },
 	{ "cache",                { "1", 0, 0, 0, "1" }, 0 },
+	{ "lean",                 { "1", 0, 0, 0, 0, 0, "128", "1" }, 0 },
 	{ "cache of 1 MB",        { "1", 0, 0, 0, "1", "1", "256" }, 0 },
 	{ "weight reuse",         { "1", 0, 0, "1" }, 1 },
 	{ "64 rows",              { "1", "64" }, 0 },
@@ -99,7 +119,7 @@ static const struct arm arms[] = {
 
 static struct npu356x *open_arm(const struct arm *a, int i8)
 {
-	for (unsigned i = 0; i < 7; i++)
+	for (unsigned i = 0; i < 8; i++)
 		if (a && a->v[i])
 			setenv(names[i], a->v[i], 1);
 		else
@@ -130,9 +150,11 @@ int main(void)
 		{ 1024, 2048, 1024 }, { 1024, 3072, 3072 }, { 3072, 1024, 16 }, { 576, 1536, 192 },
 		{ 1600, 208, 80 }, { 32, 16, 16 },
 	};
-	static const unsigned ms[] = { 8, 13, 32, 80, 144, 161 };
+	static const unsigned ms[] = { 8, 13, 32, 80, 144, 517 };
 
 	setenv("CHARSIU_SOC", "rk356x", 1);
+	setenv("CHARSIU_NPU356X_MIN", "8", 1);
+	setenv("CHARSIU_NPU356X_I8_TOP", "0", 1);   /* the reference has none */
 	charsiu_threads_start(4);
 	for (int i8 = 0; i8 < 2; i8++)
 	for (unsigned q = 0; q < sizeof(sh) / sizeof(*sh); q++) {
@@ -144,7 +166,11 @@ int main(void)
 			continue;
 		struct gguf_tensor w[2] = { q8(k, sh[q].n), q8(k, sh[q].n2) };
 
-		if (q % 2) {                     /* the second matrix as F16 */
+		if (q == 0 || q == 2 || q == 4) { /* the second one Q4_0 */
+			free((void *)w[1].data);
+			w[1] = q4(k, sh[q].n2);
+		}
+		if (q % 2) {                     /* or F16 */
 			struct gguf_tensor f = as_f16(&w[1]);
 
 			free((void *)w[1].data);
@@ -199,7 +225,7 @@ int main(void)
 			/* 160 rows of 1024 halves are more than the whole CBUF */
 			int fits = i8 || !arms[a].v[1] || atoi(arms[a].v[1]) < 128;
 			struct npu356x *r = open_arm(&arms[a], i8);
-			float *got = malloc((size_t)161 * 3072 * 4);
+			float *got = malloc((size_t)517 * 3072 * 4);
 
 			check((r != NULL) == fits, "%s opens or not (k %u, %u %u)", arms[a].what, k, 0, 0);
 			if (!r) {
@@ -263,6 +289,68 @@ int main(void)
 		free((void *)w[0].data);
 		free((void *)w[1].data);
 	}
+	/*
+	 * CHARSIU_NPU356X_I8_TOP: with outliers planted, the split has to bring
+	 * the answer closer to the float dot, by a lot, and give the same bits
+	 * whatever the chunk, the tile and the pack cache.
+	 */
+	for (unsigned k = 1024; k <= 3072; k += 2048) {
+		static const struct arm v[] = {
+			{ "top, pipeline", { "1" }, 0 }, { "top, chunks", { "1", 0, 0, 0, 0, 0, "64" }, 0 },
+			{ "top, 96 rows, reuse, cache", { "1", "96", 0, "1", "1" }, 1 },
+		};
+		struct gguf_tensor w = q8(k, 512);
+		unsigned m = 141, n = 512;
+		float *X = malloc((size_t)m * k * 4), *Y[2], *Z = malloc((size_t)m * n * 4);
+		float *row = malloc(k * 4);
+		double err[2] = { 0, 0 };
+
+		for (size_t i = 0; i < (size_t)m * k; i++)
+			X[i] = (float)((int)(rnd() % 2001) - 1000) / 1000.0f;
+		for (unsigned y = 0; y < m; y++) {       /* two shared columns and one of its own */
+			X[(size_t)y * k + 7] = 60;
+			X[(size_t)y * k + k - 3] = -45;
+			X[(size_t)y * k + rnd() % k] = 30;
+		}
+		for (unsigned t = 0; t < 2; t++) {
+			struct npu356x *r;
+
+			setenv("CHARSIU_NPU356X_I8_TOP", t ? "3" : "0", 1);
+			r = open_arm(&v[0], 1);
+			Y[t] = malloc((size_t)m * n * 4);
+			check(!npu356x_matmul(r, &w, X, m, Y[t]), "%s refused k %u (%u %u)", "top", k, t, 0);
+			npu356x_close(r);
+			for (unsigned o = 0; o < n; o += 3) {
+				gguf_row_f32(&w, o, row);
+				for (unsigned y = 0; y < m; y += 5) {
+					double sum = 0;
+
+					for (unsigned c = 0; c < k; c++)
+						sum += (double)row[c] * X[(size_t)y * k + c];
+					sum -= Y[t][(size_t)y * n + o];
+					err[t] += sum * sum;
+				}
+			}
+		}
+		printf("int8 K %4u, outliers: squared error %.3g, with the 3 largest on the CPU %.3g\n",
+		       k, err[0], err[1]);
+		check(err[1] * 20 < err[0], "%s: no gain at k %u (%u %u)", "top", k, 0, 0);
+		for (unsigned a = 0; a < 3; a++) {
+			struct npu356x *r = open_arm(&v[a], 1);
+
+			for (unsigned p = 0; p < 2; p++) {
+				check(!npu356x_matmul(r, &w, X, m, Z), "%s refused k %u (%u %u)", v[a].what, k, p, 0);
+				check(!memcmp(Z, Y[1], (size_t)m * n * 4), "%s differs k %u (%u %u)", v[a].what, k, p, 0);
+				memset(Z, 0, (size_t)m * n * 4);
+				check(!npu356x_matmul_same(r, &w, X, m, Z), "%s refused k %u (%u %u)", v[a].what, k, p, 1);
+				check(!memcmp(Z, Y[1], (size_t)m * n * 4), "%s differs k %u (%u %u)", v[a].what, k, p, 1);
+			}
+			npu356x_close(r);
+		}
+		free((void *)w.data);
+		free(X); free(Y[0]); free(Y[1]); free(Z); free(row);
+	}
+	setenv("CHARSIU_NPU356X_I8_TOP", "0", 1);
 	/* an overflowing fp16 row is reported, and the backend stays on */
 	{
 		struct npu356x *r = open_arm(&arms[0], 0);
@@ -288,13 +376,81 @@ int main(void)
 		check(!npu356x_matmul(r, &w, X, 32, Y) && !npu356x_bad_rows(r, &bad),
 		      "%s %u%u%u", "off after an inf", 0, 0, 0);
 		npu356x_close(r);
-		unsetenv("CHARSIU_NPU356X_KVUP");
+		setenv("CHARSIU_NPU356X_KVUP", "0", 1);
 		r = npu356x_open();
-		check(npu356x_matmul_same(r, &w, X, 32, Y) != 0, "%s %u%u%u", "KVUP is not off by default", 0, 0, 0);
+		check(npu356x_matmul_same(r, &w, X, 32, Y) != 0, "%s %u%u%u", "KVUP=0 did not refuse", 0, 0, 0);
 		npu356x_close(r);
 		free((void *)w.data);
 		free(X);
 		free(Y);
+	}
+	/*
+	 * THE DEFAULTS are int8 with four out and k, v and up on the NPU;
+	 * CHARSIU_NPU356X_INT8=0 is fp16 with those three on the CPU.
+	 */
+	{
+		static const char *const all[] = { "CHARSIU_NPU356X_INT8", "CHARSIU_NPU356X_I8_TOP",
+			"CHARSIU_NPU356X_KVUP", "CHARSIU_NPU356X_PIPE" };
+		static const char *const spelt[2][4] = { { "1", "4", "1", "1" }, { "0", "0", "0", "1" } };
+		struct gguf_tensor w = q8(1024, 256);
+		unsigned m = 144, k = 1024;
+		size_t b = (size_t)m * 256 * 4;
+		float *X = malloc((size_t)m * k * 4), *Y[4];
+
+		for (size_t i = 0; i < (size_t)m * k; i++)
+			X[i] = (float)((int)(rnd() % 2001) - 1000) / 500.0f * (rnd() % 200 ? 1 : 9);
+		for (unsigned i = 0; i < 7; i++)
+			unsetenv(names[i]);
+		for (unsigned a = 0; a < 4; a++) {       /* default, spelt out, INT8=0, spelt out */
+			struct npu356x *r;
+
+			for (unsigned i = 0; i < 4; i++)
+				if (a & 1)
+					setenv(all[i], spelt[a / 2][i], 1);
+				else
+					unsetenv(all[i]);
+			if (a == 2)
+				setenv("CHARSIU_NPU356X_INT8", "0", 1);
+			r = npu356x_open();
+			Y[a] = malloc(b);
+			check(!npu356x_matmul(r, &w, X, m, Y[a]), "%s refused (%u %u %u)", "defaults", a, 0, 0);
+			check((npu356x_matmul_same(r, &w, X, m, Y[a]) == 0) == (a < 2),
+			      "%s: k, v and up on the wrong side (%u %u %u)", "defaults", a, 0, 0);
+			npu356x_close(r);
+		}
+		check(!memcmp(Y[0], Y[1], b), "%s: not int8 with four out (%u %u %u)", "defaults", 0, 0, 0);
+		check(!memcmp(Y[2], Y[3], b), "%s: INT8=0 is not fp16 (%u %u %u)", "defaults", 0, 0, 0);
+		check(memcmp(Y[0], Y[2], b) != 0, "%s: int8 and fp16 are the same (%u %u %u)", "defaults", 0, 0, 0);
+		/* with no CHARSIU_NPU356X_MIN: 96 rows, Q8_0 only; Q4_0 in fp16 */
+		{
+			struct gguf_tensor w4 = q4(1024, 256);
+			struct npu356x *r;
+
+			unsetenv("CHARSIU_NPU356X_MIN");
+			unsetenv("CHARSIU_NPU356X_INT8");
+			r = npu356x_open();
+			check(npu356x_matmul(r, &w, X, 95, Y[0]) != 0, "%s: 95 rows taken (%u %u %u)", "defaults", 0, 0, 0);
+			check(!npu356x_matmul(r, &w, X, 96, Y[0]), "%s: 96 rows refused (%u %u %u)", "defaults", 0, 0, 0);
+			{
+				struct gguf_tensor wf = as_f16(&w);
+
+				check(!npu356x_takes(r, &wf), "%s: F16 taken (%u %u %u)", "defaults", 0, 0, 0);
+				free((void *)wf.data);
+			}
+			check(npu356x_matmul(r, &w4, X, m, Y[0]) != 0 && !npu356x_takes(r, &w4) &&
+			      npu356x_takes(r, &w), "%s: Q4_0 taken (%u %u %u)", "defaults", 0, 0, 0);
+			npu356x_close(r);
+			setenv("CHARSIU_NPU356X_INT8", "0", 1);
+			r = npu356x_open();
+			check(!npu356x_matmul(r, &w4, X, 8, Y[0]) && npu356x_takes(r, &w4),
+			      "%s: Q4_0 refused in fp16 (%u %u %u)", "defaults", 0, 0, 0);
+			npu356x_close(r);
+			free((void *)w4.data);
+		}
+		for (unsigned a = 0; a < 4; a++)
+			free(Y[a]);
+		free(X);
+		free((void *)w.data);
 	}
 	printf("npu356x_host: %s\n", fails ? "FAIL" : "PASS");
 	return fails != 0;

@@ -1496,6 +1496,8 @@ int llama_batch_probe(struct llama_state *s, const struct llama_model *m,
  * 163840 / min(widest K, KMAX). A clamp, not a default.
  */
 int llama_prefill_chunk_cap(const struct llama_model *m);
+/* the same for the backend this state opened: more than the cap on the RK356x */
+int llama_prefill_chunk_max(const struct llama_state *s, const struct llama_model *m);
 
 /*
  * The prompt chunk a caller gets when CHARSIU_PREFILL_CHUNK is unset, and

@@ -885,6 +885,7 @@ test: $(BUILD)/charsiu_classify $(BUILD)/vision_shim.so $(BUILD)/vision_sha $(BU
 	sh ./tests/serve_writes.sh
 	./tests/doctor_fake_root.sh
 	./tests/rk356x_user.sh
+	./tests/serve_env.sh
 	./tests/profile_hint.sh
 #
 # A HOMOGLYPH IN AN IDENTIFIER IS ALWAYS A BUG. npuquant.c declared
@@ -1106,6 +1107,11 @@ $(BUILD)/pool_bench.aarch64: tools/pool_bench.c src/vision.c src/image.c $(LLM) 
 # The RK356x prompt backend with src/npu356x_sim.c in place of the device: the
 # per-tensor proof, in `make test`.
 $(BUILD)/npu356x_host: tests/npu356x_host.c src/npu356x_sim.c $(LLM) | $(BUILD)
+	$(CC) $(CFLAGS) -DCHARSIU_RK356X_SIM -o $@ $^ -lm -lpthread
+
+# The same end to end, run by hand: CHARSIU_SOC=rk356x CHARSIU_NPU=1. Its int8
+# arithmetic is the board's; its fp16 sums are fp32 rounded once.
+$(BUILD)/charsiu_ppl_r356sim: tools/charsiu_ppl.c src/npu356x_sim.c $(LLM) | $(BUILD)
 	$(CC) $(CFLAGS) -DCHARSIU_RK356X_SIM -o $@ $^ -lm -lpthread
 
 # The RK356x prompt backend against the CPU, one tensor at a time, on the

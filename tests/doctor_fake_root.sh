@@ -204,7 +204,7 @@ for soc in rk3566 rk3568; do
 	SN=$(echo "$soc" | tr a-z A-Z)
 	mk "$T/$soc" "$soc"
 	o=$(run "$T/$soc")
-	has "$o" "the SoC is an $SN: one NPU core runs the prompt in fp16, decode stays on the CPU" "$soc"
+	has "$o" "the SoC is an $SN: one NPU core runs the prompt of a Q8_0 file in int8" "$soc"
 	has "$o" "the NPU core is bound (fde40000.npu)" "$soc"
 	has "$o" "charsiu leaves this clock to the governor on an $SN" "$soc"
 	has "$o" "echo 700000000 | sudo tee $T/$soc/sys/class/devfreq/fde40000.npu/min_freq" "$soc"
