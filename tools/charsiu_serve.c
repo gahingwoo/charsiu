@@ -676,7 +676,7 @@ static void count_tokens(FILE *f, const char *body, size_t blen)
 		return;
 	}
 	if (rc == P_OK)
-		n = tokenizer_encode(M.tk, PROMPT, 1, IDS, IDS_MAX);
+		n = tokenizer_encode(M.tk, PROMPT, -1, IDS, IDS_MAX);
 	if (rc == P_TOO_LONG || n < 0) {
 		send_err(f, "400 Bad Request", 1, "invalid_request_error", NULL,
 			 "the conversation is longer than the %d-token context",
@@ -950,7 +950,8 @@ static void chat(FILE *f, int fd, const char *body, size_t blen, int anth)
 	charsiu_npu_idle(ST->pool.dev, 0);   /* the hold is back before the first token */
 	npu3588_idle(ST->r88, 0);
 
-	int n_ids = rc == P_OK ? tokenizer_encode(M.tk, PROMPT, 1, IDS, IDS_MAX) : -1;
+	/* -1: the file says whether a prompt begins with the start token */
+	int n_ids = rc == P_OK ? tokenizer_encode(M.tk, PROMPT, -1, IDS, IDS_MAX) : -1;
 	if (n_ids < 1 || n_ids + 8 >= ST->n_ctx) {
 		char what[96];
 

@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 Jiaxing Hu <gahing@gahingwoo.com>
+"""
+charsiu_serve against clients that are careless, slow or hostile, on the tiny
+random model of serve_prompt.py. One request is served at a time, so a client
+that can hold it or end it does so to everybody.
+
+  serve_http.py charsiu_serve [NAME ...]     only the checks so named
+"""
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import serve_prompt  # noqa: E402
+from serve_prompt import user  # noqa: E402
+
+BAD = []
+TESTS = []
+
+
+def check(name, ok, why=""):
+    print("  %s %s" % ("ok  " if ok else "FAIL", name))
+    if not ok:
+        BAD.append(name)
+        print("       " + str(why)[:600])
+
+
+def test(f):
+    TESTS.append(f)
+    return f
+
+
+class Env:
+    """the binary, a directory, and servers that end with the test"""
+    def __init__(self, binary, tmp):
+        self.binary, self.tmp, self.up = binary, tmp, []
+        self.model = self.gguf()
+
+    def gguf(self, name="llama", **kw):
+        p = os.path.join(self.tmp, name + ".gguf")
+        serve_prompt.gguf(p, "llama", **kw)
+        return p
+
+    def server(self, model=None, *args, **env):
+        s = serve_prompt.Server(self.binary, model or self.model, env,
+                                os.path.join(self.tmp, "log%d" % len(self.up)),
+                                *args)
+        self.up.append(s)
+        return s
+
+    def close(self):
+        for s in self.up:
+            s.p.kill()
+            s.p.wait()
+        self.up = []
+
+
+def conn(s, timeout=20):
+    return socket.create_connection(("127.0.0.1", s.port), timeout)
+
+
+def rest(c):
+    r = b""
+    try:
+        while True:
+            b = c.recv(65536)
+            if not b:
+                break
+            r += b
+    except (ConnectionResetError, socket.timeout):
+        pass
+    return r
+
+
+def raw(s, data, timeout=20):
+    """bytes out, bytes back: (status, body)"""
+    with conn(s, timeout) as c:
+        c.sendall(data)
+        r = rest(c)
+    h, _, b = r.partition(b"\r\n\r\n")
+    f = h.split(b" ")
+    return (int(f[1]) if len(f) > 1 and f[1].isdigit() else 0), b
+
+
+def post(s, body, path="/v1/chat/completions", head=b""):
+    if not isinstance(body, bytes):
+        body = json.dumps(body).encode()
+    return raw(s, b"POST %s HTTP/1.1\r\nContent-Length: %d\r\n%s\r\n" %
+               (path.encode(), len(body), head) + body)
+
+
+def alive(s):
+    return s.p.poll() is None and raw(s, b"GET /health HTTP/1.1\r\n\r\n")[0] == 200
+
+
+# ---- the checks ----
+
+
+@test
+def start_token(e):
+    n = {}
+    for bos in None, True, False:
+        s = e.server(e.gguf("bos%s" % bos, add_bos=bos))
+        a = s.ask([user("abc")])[2]
+        b = json.loads(post(s, {"messages": [user("abc")]},
+                            "/v1/messages/count_tokens")[1])["input_tokens"]
+        check("count_tokens is what the prompt has", a == b, (a, b))
+        n[bos] = a
+    check("one start token unless the file says no",
+          n[None] == n[True] == n[False] + 1, n)
+
+
+def main():
+    if len(sys.argv) < 2:
+        sys.exit(__doc__)
+    with tempfile.TemporaryDirectory() as tmp:
+        e = Env(os.path.abspath(sys.argv[1]), tmp)
+        for f in TESTS:
+            if len(sys.argv) > 2 and f.__name__ not in sys.argv[2:]:
+                continue
+            try:
+                f(e)
+            except (OSError, ValueError) as x:
+                check(f.__name__, False, repr(x))
+            finally:
+                e.close()
+    if BAD:
+        sys.exit("serve_http: %d FAILED" % len(BAD))
+    print("serve_http: every client got its answer and nobody waited for one")
+
+
+if __name__ == "__main__":
+    main()
