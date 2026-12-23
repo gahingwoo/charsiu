@@ -326,6 +326,17 @@ def log_bytes(e):
           not any(c < 32 and c != 10 for c in log), log)
 
 
+@test
+def seeds(e):
+    s = e.server()
+    talk = [user("abc def")]
+    plain = s.ask(talk, temperature=0)[0]
+    for seed in 1, 2**64 - 1, 2**70:
+        x = [s.ask(talk, temperature=50, top_p=1, seed=seed)[0] for _ in "ab"]
+        check("seed %d samples, and repeats" % seed,
+              x[0] == x[1] != plain, (x, plain))
+
+
 def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
