@@ -316,6 +316,16 @@ def content_length(e):
     check("and the server is there", alive(s))
 
 
+@test
+def log_bytes(e):
+    s = e.server()
+    raw(s, b"G\x1b[2J /\x1b]0;title\x07 HTTP/1.1\r\n\r\n")
+    post(s, {"messages": []}, "/v1/chat/completions/\x1b[31m")
+    log = open(s.log, "rb").read()
+    check("no control byte of a request in the log", b"404" in log and
+          not any(c < 32 and c != 10 for c in log), log)
+
+
 def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)

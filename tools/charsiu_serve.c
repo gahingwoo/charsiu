@@ -1243,6 +1243,11 @@ static void serve_one(int fd)
 	if (r == -1) goto too_long;
 	if (r < 0) goto too_slow;
 	sscanf(line, "%15s %255s", method, path);
+	/* both are printed to the terminal the server runs in */
+	for (char *q = method; *q; q++)
+		if (*q <= 0x20 || *q >= 0x7f) *q = '?';
+	for (char *q = path; *q; q++)
+		if (*q <= 0x20 || *q >= 0x7f) *q = '?';
 	while ((r = rd_line(fd, line, sizeof(line), until))) {
 		if (r == -1) goto too_long;
 		if (r < 0) goto too_slow;
