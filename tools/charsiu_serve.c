@@ -1534,7 +1534,18 @@ int main(int argc, char **argv)
 	for (;;) {
 		int c = accept(s, NULL, NULL);
 
-		if (c < 0) { if (errno == EINTR) continue; break; }
+		if (c < 0) {
+			if (errno == EBADF || errno == EINVAL ||
+			    errno == ENOTSOCK) {
+				perror("charsiu_serve: accept");
+				return 1;
+			}
+			/* one connection's error, or a shortage that passes:
+			 * neither is a reason to stop serving */
+			if (errno != EINTR && errno != ECONNABORTED)
+				usleep(100000);
+			continue;
+		}
 		serve_one(c);
 		/* the request is answered: let the CPUs sleep until the next */
 		if (ST) { charsiu_npu_idle(ST->pool.dev, 1); npu3588_idle(ST->r88, 1); }

@@ -234,6 +234,20 @@ def slow_reader(e):
           "client hung up" in log, "%s after %.0f s\n%s" % (st, took, log[-300:]))
 
 
+@test
+def accept_errors(e):
+    s = e.server(None, LD_PRELOAD=shim(e, "accept", """
+	static const int e[] = { ECONNABORTED, EMFILE, EPROTO };
+	static int n;
+	if (n < 3) { errno = e[n++]; return -1; }
+	return real(s, a, l);"""))
+    try:
+        ok = alive(s)
+    except OSError as x:
+        ok, s.why = False, repr(x)
+    check("a failed accept does not end the server", ok, s.p.poll())
+
+
 def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
