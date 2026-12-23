@@ -55,8 +55,8 @@ which group. Every figure here names its md5.
 
 **One board.** Everything measured on hardware is a single ROCK 4D. That
 separates voltage from clock, and it does not separate this board from the
-part, so a leakage bin cannot be ruled out. The ArmSoM CM5 is RK3588S and
-cannot test this rail at all.
+part, so a leakage bin cannot be ruled out. The project's other RK3576
+board, an ArmSoM CM5-IO, ran none of these rounds.
 
 ---
 
