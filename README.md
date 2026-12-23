@@ -138,8 +138,7 @@ a board on record. Vision uses llama.cpp `mmproj` files, speech whisper.cpp file
   charsiu says so when it starts.
 - On the RK3576, charsiu keeps the prepared weights under `~/.cache/charsiu`, so
   later starts are faster. They take about 1.2 times the size of the gguf, 4 GB
-  at most over all models. `CHARSIU_WCACHE=0` turns this off. `charsiu serve` does not
-  use them and prepares the weights at every start.
+  at most over all models. `CHARSIU_WCACHE=0` turns this off.
 
 ### The endpoint
 

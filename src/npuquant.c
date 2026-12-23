@@ -473,6 +473,18 @@ static void wcache_commit(void)
 	wc.writing = 0;
 }
 
+/*
+ * A PROCESS THAT DOES NOT EXIT KEEPS ITS CACHE TOO. A server ends on a signal,
+ * which runs no atexit handler: what it wrote stayed a .tmp file, and the next
+ * start wrote another. Only a cache being written is finished here; one being
+ * read stays open, npudev's packed cache is read beside it.
+ */
+void npu_wcache_done(void)
+{
+	if (wc.writing)
+		wcache_commit();
+}
+
 static void wcache_atexit(void)
 {
 	wcache_commit();

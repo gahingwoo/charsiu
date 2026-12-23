@@ -402,6 +402,7 @@ unsigned npu_wcache_hits(void);
 int npu_wcache_state(void);
 const void *npu_wcache_ident(size_t *len);
 void npu_wcache_advise_random(void);
+void npu_wcache_done(void);
 /*
  * y[r] += W[r][oi[j]] * ov[j] over the j < no outliers charsiu_act_q1 took out
  * of an activation, for rows row0 .. row0 + nrows of t, with W as t holds it
@@ -1292,6 +1293,11 @@ long long charsiu_cache_prune(const char *keep, unsigned long long cap);
 int charsiu_cache_room(const char *keep, unsigned long long need,
 		       unsigned long long floor);
 void charsiu_cache_touch(const char *keep);
+/* the language model's weight cache, before and after its load (npupool.c) */
+const char *charsiu_model_cache(const char *model, const char *cache);
+void charsiu_model_cache_prune(const char *cache);
+/* every tensor is staged: a cache being written is whole, keep it now */
+void charsiu_model_cache_done(void);
 
 extern double charsiu_pool_stage_ms;
 extern double charsiu_pool_quant_ms, charsiu_pool_add_ms, charsiu_pool_prewarm_ms;

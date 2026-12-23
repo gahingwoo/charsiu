@@ -1367,7 +1367,11 @@ int main(int argc, char **argv)
 	setenv("CHARSIU_NPU_SMALL_M", "32", 0);
 
 	fprintf(stderr, "charsiu_serve: loading %s\n", path);
+	/* CHARSIU_WCACHE=1, as in charsiu_run */
+	const char *wcache = charsiu_model_cache(path, NULL);
+
 	if (llama_load(&M, path) < 0) return 1;
+	charsiu_model_cache_prune(wcache);
 	CHAT = chat_format_of(M.tk);
 	fprintf(stderr, "  chat format: %s\n",
 		CHAT == CHAT_PHI3  ? "phi3"  :
@@ -1446,6 +1450,9 @@ int main(int argc, char **argv)
 				llama_prefill_batch(ST, &M, IDS, 32, 0);
 			llama_forward(ST, IDS[0], ST->pos);
 			llama_cache_truncate(ST, 0);
+			/* every tensor has been through a forward pass, and
+			 * the signal that ends a server runs no atexit */
+			charsiu_model_cache_done();
 		}
 	}
 	/*

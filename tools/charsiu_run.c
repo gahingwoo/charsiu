@@ -342,8 +342,6 @@ int main(int argc, char **argv)
 	 * conversation. The model and the staged NPU tensors stay put.
 	 */
 	int repeat = 1;
-	char cachepath[1024];
-	int wcache_cap = 0;
 	double t_load, t0, t_prompt, stage0 = 0.0;
 	double temp_start = 0.0, t_half = 0.0;
 	int i;
@@ -439,83 +437,15 @@ int main(int argc, char **argv)
 	}
 
 	t0 = now_ms();
-	/*
-	 * CHARSIU_WCACHE=1: the same cache with no flag, under XDG_CACHE_HOME
-	 * (charsiu_cache_path) rather than beside the model, so a runner can
-	 * turn it on from the environment. Opt in for the same reason as
-	 * --cache: it writes 0.36 GB (Qwen3-0.6B) to 0.9 GB (1.7B) unasked.
-	 */
-	if (!cache && path && charsiu_env_flag("CHARSIU_WCACHE", 0)) {
-		const char *cp = charsiu_cache_path(path, cachepath,
-						    sizeof(cachepath));
-		struct stat cs, ms;
-
-		if (cp && !stat(cp, &cs)) {
-			charsiu_cache_touch(cp);
-			cache = cp;
-		} else if (cp && !stat(path, &ms)) {
-			/*
-			 * A FIRST START WRITES IT, AND SAYS SO ONCE. The codes
-			 * and the packed slices together come to about 1.1 to
-			 * 1.2 times the gguf; a filesystem that would keep less
-			 * than 1 GB free after that does not get one.
-			 */
-			unsigned long long need =
-				(unsigned long long)ms.st_size / 5 * 6;
-
-			if (charsiu_cache_room(cp, need, 1ull << 30)) {
-				fprintf(stderr, "charsiu: keeping this model's "
-					"prepared weights in %s (about %llu MB, "
-					"once; later starts skip the preparation; "
-					"CHARSIU_WCACHE=0 turns this off)\n", cp,
-					need >> 20);
-				cache = cp;
-			} else {
-				fprintf(stderr, "charsiu: not caching the "
-					"prepared weights: under 1 GB would be "
-					"left free\n");
-			}
-		}
-		wcache_cap = 1;
-	}
-	if (cache) {
-		struct stat sb;
-		char stamp[64];
-
-		if (!*cache) {
-			snprintf(cachepath, sizeof(cachepath), "%s.wcache",
-				 path ? path : "model");
-			cache = cachepath;
-		}
-		/*
-		 * The stamp is the model's size and mtime. A cache whose header
-		 * does not match it is rebuilt rather than trusted: the failure
-		 * mode of a stale cache is a slightly wrong sentence, which is
-		 * far worse than a slow start.
-		 */
-		if (path && !stat(path, &sb))
-			snprintf(stamp, sizeof(stamp), "%llu:%llu",
-				 (unsigned long long)sb.st_size,
-				 (unsigned long long)sb.st_mtime);
-		else
-			snprintf(stamp, sizeof(stamp), "nostat");
-		setenv("CHARSIU_NPU_CACHE", cache, 1);
-		setenv("CHARSIU_NPU_CACHE_STAMP", stamp, 1);
-	}
+	/* --cache, --cache-at or CHARSIU_WCACHE=1 (npupool.c) */
+	const char *wcache = charsiu_model_cache(path, cache);
 
 	enum chat_fmt fmt = CHAT_LLAMA3;
 
 	if (llama_load(&m, path) < 0)
 		return 1;
 	t_load = now_ms() - t0;
-	/* CHARSIU_WCACHE_MAX_MB (default 4096): the directory's ceiling */
-	if (wcache_cap && cache) {
-		const char *mx = getenv("CHARSIU_WCACHE_MAX_MB");
-		unsigned long long cap = (mx && *mx ? strtoull(mx, NULL, 10)
-					  : 4096ull) << 20;
-
-		charsiu_cache_prune(cache, cap);
-	}
+	charsiu_model_cache_prune(wcache);
 	fmt = chat_format_of(m.tk);
 
 	/*

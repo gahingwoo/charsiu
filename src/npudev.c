@@ -4060,6 +4060,12 @@ static void pk_atexit(void)
 	pk.mode = 0;
 }
 
+void charsiu_model_cache_done(void)
+{
+	pk_atexit();
+	npu_wcache_done();
+}
+
 static void pk_init(void)
 {
 	const char *cache = getenv("CHARSIU_NPU_CACHE");
