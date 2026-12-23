@@ -35,6 +35,7 @@ ci_r356x_ppl.sh:downloads models, for a CI runner
 ci_aclip_tables.sh:downloads models, for a CI runner
 arch_sanity.sh:needs a directory of models and built binaries
 chat_quality.sh:takes a model file and about 45 minutes
+cm5_rkllm_dry.sh:needs the header of Rockchip's runtime; tools/cm5_rkllm/ci_kit.sh fetches it and runs this
 eval_suite.sh:takes a model file and a directory of reference runs
 fake_charsiu_run.sh:a stand-in binary that board_arms.sh runs, not a test
 get_stall.sh:run by .github/workflows/scripts.yml, which installs every wget it needs
