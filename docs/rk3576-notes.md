@@ -186,6 +186,27 @@ of three worse; Qwen3-0.6B Q8_0 42.8 / 35.7 / 29.8 against 44.2 / 37.9 / 30.3,
 better, but its validated mix reads 38.8 / 34.7 / 28.6 (those three with the
 outlier split on; the shipped default runs it off).
 
+When memory is short, a context nobody chose is shortened before the eight bits
+go (src/membudget.c, charsiu_mem_kv8). Without `-c`, charsiu_run takes the
+largest context that keeps every weight on the NPU with k and v at eight bits,
+if it is 2048 or more, or at least three quarters of what all int4 would get
+(never under 1024). Otherwise, and whenever the caller gave a context (`-c`,
+config.ini, charsiu_serve), the context stays as it is and k and v go to int4
+first. A model's validated mix and a caller's `CHARSIU_NPU_INT8_LAYERS` are not
+taken back. On an RK3576 with 3.5 GB available, SmolLM2-1.7B now runs at 3328
+with them; it ran all int4 at 3584, and the chat check says 28/30 against 26/30
+(the 28/30 was run with the projections named by hand).
+
+The price is about n_embd / 12 tokens of context, whatever else the model is:
+the eight bits add n_layer x n_embd x kv_dim bytes, and a token of context is
+n_layer x kv_dim x 12 (the float KV and its fp16 copy). That is 171 tokens on
+SmolLM2 and 256 at n_embd 3072, and rounding to 256 can add one step. 2048 is
+what config.ini and charsiu_serve run by default. By the plan's arithmetic on
+the shapes of the zoo's llama and gemma3 files (tests/mem_budget.c, no board),
+three change with 3.5 GB available: SmolLM2-1.7B 3584 -> 3328, Llama-3.2-3B
+3328 -> 3072 and gemma-3-4b 1280 -> 1024. With 7.3 GB none does. The chat and
+perplexity of the last two were not measured with or without the eight bits.
+
 What was tried and lost. Chosen on KL over 1024 tokens of calibration text
 (all int4: SmolLM2 0.464, gemma 0.410, Llama Q8_0 0.347; k and v: 0.334, 0.371,
 0.240):

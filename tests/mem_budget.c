@@ -8,7 +8,9 @@
  * CHARSIU_MEM_BUDGET=0 opt-out). And what a person is shown instead of the
  * technical line: the sizes and their units, the context that would fit the
  * whole model, the plain sentences, and the technical line kept for /details
- * and printed only to whoever asked for it.
+ * and printed only to whoever asked for it. And which goes first on an RK3576
+ * short of memory, eight-bit k and v or the context: the rule on figures, then
+ * llama_state_new itself on files with a real model's shapes and no weights.
  *
  * The model is Phi-3.5-mini as the planner sees it on an RK3588 in w8a8 at
  * -c 2048, with the figures charsiu_run printed for it on the desk
@@ -319,6 +321,390 @@ static int has(const char *s, const char *what)
 	return strstr(s, what) != NULL;
 }
 
+/*
+ * SmolLM2-1.7B on a TaishanPi 3M (4 GB) as the plan prices it at 4096 tokens:
+ * all int4, and with k and v at eight bits (another 4 MB a layer). One token
+ * is 24 layers * 2048 * 12 bytes and 32 heads of scratch.
+ */
+#define SMOL_PER_CTX (24ull * 2048 * 12 + 32 * 4)
+
+static void smol(struct charsiu_mem_in *in, struct charsiu_mem_unit *u, int kv8,
+		 uint64_t avail_mb, unsigned n_ctx)
+{
+	memset(in, 0, sizeof(*in));
+	u[0] = (struct charsiu_mem_unit){ 51 * MiB, 0, MiB / 2, 53 * MiB };
+	for (unsigned i = 1; i < 25; i++)
+		u[i] = (struct charsiu_mem_unit){ (kv8 ? 42 : 38) * MiB, 0,
+						  MiB / 3, 37 * MiB };
+	in->unit = u;
+	in->nunit = 25;
+	in->per_ctx = SMOL_PER_CTX;
+	in->n_ctx = n_ctx;
+	in->fixed = 65 * MiB + SMOL_PER_CTX * n_ctx;
+	in->npu_fixed = 112 * MiB;
+	in->avail = avail_mb * MiB;
+	in->margin = charsiu_mem_margin(in->avail);
+}
+
+static void test_kv8(void)
+{
+	static struct charsiu_mem_unit u8[25], u4[25];
+	struct charsiu_mem_in k, w, out;
+	struct charsiu_mem_plan p;
+	unsigned c8, c4;
+
+	/* the board's case: 3584 all int4, 3328 with k and v at eight bits.
+	 * The order before this gave the eight bits up here */
+	smol(&k, u8, 1, 3511, 4096);
+	smol(&w, u4, 0, 3511, 4096);
+	charsiu_mem_plan(&k, &p);
+	CHECK(p.mode == CHARSIU_MEM_LAYERS || p.mode == CHARSIU_MEM_CPU,
+	      "smol at 4096: %s", charsiu_mem_mode_name(p.mode));
+	CHECK(charsiu_mem_ctx_npu(&w, 1024, NULL) == 3584, "smol int4: %u",
+	      charsiu_mem_ctx_npu(&w, 1024, NULL));
+	CHECK(charsiu_mem_kv8(&k, &w, 1, &out) == 1 && out.n_ctx == 3328 &&
+	      out.unit == u8 && out.fixed == k.fixed - SMOL_PER_CTX * (4096 - 3328),
+	      "smol, no -c: eight bits at %u", out.n_ctx);
+	charsiu_mem_plan(&out, &p);
+	CHECK(p.mode == CHARSIU_MEM_FULL && p.units == 25, "smol at 3328: %s",
+	      charsiu_mem_mode_name(p.mode));
+	/* -c 4096 is the caller's: the context stays and the eight bits go */
+	CHECK(charsiu_mem_kv8(&k, &w, 0, &out) == 0, "smol -c 4096: all int4");
+	/* what fits is kept as it is, chosen or not */
+	smol(&k, u8, 1, 3511, 2048);
+	smol(&w, u4, 0, 3511, 2048);
+	CHECK(charsiu_mem_kv8(&k, &w, 0, &out) == 1 && out.n_ctx == 2048,
+	      "smol -c 2048: eight bits");
+	CHECK(charsiu_mem_kv8(&k, &w, 1, &out) == 1 && out.n_ctx == 2048,
+	      "smol trained at 2048: eight bits");
+
+	/* from nothing fitting to all of it: the limit, and nothing but
+	 * a context that fits comes out */
+	for (unsigned mb = 1000; mb <= 5000; mb += 17) {
+		int keep, fits4;
+
+		smol(&k, u8, 1, mb, 4096);
+		smol(&w, u4, 0, mb, 4096);
+		keep = charsiu_mem_kv8(&k, &w, 1, &out);
+		charsiu_mem_plan(&w, &p);
+		fits4 = p.mode == CHARSIU_MEM_FULL;
+		c4 = fits4 ? 4096 : charsiu_mem_ctx_npu(&w, 1024, NULL);
+		charsiu_mem_plan(&k, &p);
+		c8 = p.mode == CHARSIU_MEM_FULL ? 4096
+						: charsiu_mem_ctx_npu(&k, 1024, NULL);
+		CHECK(keep == (c8 && (c8 >= 2048 || 4 * c8 >= 3 * c4)),
+		      "%u MB: keep %d, %u against %u", mb, keep, c8, c4);
+		CHECK(c8 + 512 >= c4 || !c8, "%u MB: costs %u tokens", mb, c4 - c8);
+		if (!keep)
+			continue;
+		charsiu_mem_plan(&out, &p);
+		CHECK(out.n_ctx == c8 && p.mode == CHARSIU_MEM_FULL,
+		      "%u MB: %u does not fit", mb, out.n_ctx);
+	}
+
+	/* under 2048 a third of the context is too much: 1024 against 1536 */
+	for (unsigned i = 1; i < 25; i++)
+		u8[i].dev = 46 * MiB;
+	smol(&w, u4, 0, 2300, 4096);
+	k = w;
+	k.unit = u8;
+	c4 = charsiu_mem_ctx_npu(&w, 1024, NULL);
+	c8 = charsiu_mem_ctx_npu(&k, 1024, NULL);
+	CHECK(c4 == 1536 && c8 == 1024, "2300 MB: %u and %u", c4, c8);
+	CHECK(charsiu_mem_kv8(&k, &w, 1, &out) == 0, "1024 for 1536: all int4");
+}
+
+/*
+ * A gguf with a model's shapes and none of its weights: the header, and a hole
+ * where the tensors are. The plan reads the shapes and nothing multiplies.
+ */
+struct shape {
+	const char *name, *arch;
+	unsigned layers, embd, heads, kv, hd, ff, vocab, train, tied, type;
+};
+
+static void w32(FILE *f, uint32_t v) { fwrite(&v, 4, 1, f); }
+static void w64(FILE *f, uint64_t v) { fwrite(&v, 8, 1, f); }
+static void wstr(FILE *f, const char *s)
+{
+	w64(f, strlen(s));
+	fwrite(s, 1, strlen(s), f);
+}
+
+static uint64_t tensor(FILE *f, const char *name, unsigned type, uint64_t k,
+		       uint64_t n, uint64_t off)
+{
+	uint64_t b = k * n;
+
+	b = type == GGML_F32 ? b * 4 : type == GGML_Q8_0 ? b / 32 * 34 :
+	    type == GGML_Q4_1 ? b / 32 * 20 : b / 32 * 18;
+	wstr(f, name);
+	w32(f, 2);
+	w64(f, k);
+	w64(f, n);
+	w32(f, type);
+	w64(f, off);
+	return (off + b + 31) & ~31ull;
+}
+
+static int hollow_gguf(const char *path, const struct shape *m)
+{
+	const char *key[] = { "embedding_length", "block_count",
+		"attention.head_count", "attention.head_count_kv",
+		"attention.key_length", "feed_forward_length", "context_length",
+		"rope.dimension_count" };
+	uint32_t val[] = { m->embd, m->layers, m->heads, m->kv, m->hd, m->ff,
+			   m->train, m->hd };
+	uint64_t off = 0, q = (uint64_t)m->heads * m->hd, kv = (uint64_t)m->kv * m->hd;
+	int gem = !strcmp(m->arch, "gemma3"), phi3 = !strcmp(m->arch, "phi3");
+	char nm[96];
+	FILE *f = fopen(path, "wb");
+
+	if (!f)
+		return -1;
+	fwrite("GGUF", 1, 4, f);
+	w32(f, 3);
+	w64(f, 2 + !m->tied + (uint64_t)m->layers * (gem ? 13 : phi3 ? 6 : 9));
+	w64(f, 8 + 4 + gem);
+	wstr(f, "general.architecture"); w32(f, 8); wstr(f, m->arch);
+	wstr(f, "tokenizer.ggml.model"); w32(f, 8); wstr(f, "llama");
+	wstr(f, "tokenizer.ggml.tokens"); w32(f, 9); w32(f, 8); w64(f, m->vocab);
+	for (unsigned i = 0; i < m->vocab; i++) {
+		snprintf(nm, sizeof(nm), "t%u", i);
+		wstr(f, nm);
+	}
+	wstr(f, "tokenizer.ggml.scores"); w32(f, 9); w32(f, 6); w64(f, m->vocab);
+	for (unsigned i = 0; i < m->vocab; i++)
+		w32(f, 0);
+	for (unsigned i = 0; i < 8; i++) {
+		snprintf(nm, sizeof(nm), "%s.%s", m->arch, key[i]);
+		wstr(f, nm); w32(f, 4); w32(f, val[i]);
+	}
+	if (gem) {
+		wstr(f, "gemma3.attention.sliding_window"); w32(f, 4); w32(f, 512);
+	}
+	off = tensor(f, "token_embd.weight", m->type, m->embd, m->vocab, off);
+	if (!m->tied)
+		off = tensor(f, "output.weight", m->type, m->embd, m->vocab, off);
+	off = tensor(f, "output_norm.weight", GGML_F32, m->embd, 1, off);
+	for (unsigned l = 0; l < m->layers; l++) {
+#define T(name, type, k, n) do { snprintf(nm, sizeof(nm), "blk.%u." name ".weight", l); \
+		off = tensor(f, nm, type, k, n, off); } while (0)
+		T("attn_norm", GGML_F32, m->embd, 1);
+		T("ffn_norm", GGML_F32, m->embd, 1);
+		T("attn_output", m->type, q, m->embd);
+		T("ffn_down", m->type, m->ff, m->embd);
+		if (phi3) {
+			T("attn_qkv", m->type, m->embd, q + 2 * kv);
+			T("ffn_up", m->type, m->embd, 2ull * m->ff);
+			continue;
+		}
+		T("attn_q", m->type, m->embd, q);
+		T("attn_k", m->type, m->embd, kv);
+		T("attn_v", m->type, m->embd, kv);
+		T("ffn_gate", m->type, m->embd, m->ff);
+		T("ffn_up", m->type, m->embd, m->ff);
+		if (gem) {
+			T("attn_q_norm", GGML_F32, m->hd, 1);
+			T("attn_k_norm", GGML_F32, m->hd, 1);
+			T("post_attention_norm", GGML_F32, m->embd, 1);
+			T("post_ffw_norm", GGML_F32, m->embd, 1);
+		}
+#undef T
+	}
+	fflush(f);
+	off += (uint64_t)((ftell(f) + 31) & ~31l);
+	if (ftruncate(fileno(f), (off_t)off)) {
+		fclose(f);
+		return -1;
+	}
+	return fclose(f);
+}
+
+static int recorded(const char *what)
+{
+	for (unsigned i = 0; i < charsiu_details_count(); i++)
+		if (has(charsiu_details_line(i), what))
+			return 1;
+	return 0;
+}
+
+#define KV8 "0-999:attn_k+attn_v"
+
+/*
+ * What llama_state_new decides for one model: the context, or 0 when a layer
+ * went to the CPU, and in *kv8 whether k and v are at eight bits. `mix` is the
+ * caller's own CHARSIU_NPU_INT8_LAYERS. said gets what it wrote to stderr.
+ */
+static unsigned decide(const struct shape *sh, unsigned avail_mb, int ctx,
+		       const char *mix, int *kv8, char *said, size_t max)
+{
+	char path[] = "/tmp/mem_budget_gguf.XXXXXX", err[] = "/tmp/mem_budget.XXXXXX";
+	char mb[16];
+	struct llama_model m;
+	struct llama_state *s = NULL;
+	const char *e;
+	unsigned got = 0;
+	int fd = mkstemp(path), efd = mkstemp(err), keep;
+	ssize_t n;
+
+	*kv8 = 0;
+	said[0] = 0;
+	close(fd);
+	if (hollow_gguf(path, sh)) {
+		CHECK(0, "%s: cannot write %s", sh->name, path);
+		unlink(path);
+		return 0;
+	}
+	unsetenv("CHARSIU_ATTN_NPU_MB");
+	unsetenv("CHARSIU_NPU_ASPLIT");
+	setenv("CHARSIU_NPU_KMAX", "1024", 1);
+	setenv("CHARSIU_NPU_W4_GROUP", "1024", 1);
+	if (mix)
+		setenv("CHARSIU_NPU_INT8_LAYERS", mix, 1);
+	else
+		unsetenv("CHARSIU_NPU_INT8_LAYERS");
+	snprintf(mb, sizeof(mb), "%u", avail_mb);
+	setenv("CHARSIU_MEM_AVAIL_MB", mb, 1);
+	charsiu_details_clear();
+	memset(&m, 0, sizeof(m));
+	fflush(stderr);
+	keep = dup(2);
+	dup2(efd, 2);
+	if (!llama_load(&m, path)) {
+		/* no calibration, nor the md5 of a file that is a hole */
+		m.selfcal[0] = '\0';
+		s = llama_state_new(&m, ctx);
+		e = getenv("CHARSIU_NPU_INT8_LAYERS");
+		*kv8 = e && !strcmp(e, KV8);
+		if (s && !recorded("on the CPU"))
+			got = (unsigned)s->n_ctx;
+		/* a restarted conversation decides for itself again */
+		if (s)
+			CHECK(llama_env_ours("CHARSIU_NPU_INT8_LAYERS=" KV8) ==
+			      (*kv8 && !mix), "%s: whose INT8_LAYERS", sh->name);
+	}
+	fflush(stderr);
+	dup2(keep, 2);
+	close(keep);
+	lseek(efd, 0, SEEK_SET);
+	n = read(efd, said, max - 1);
+	said[n > 0 ? n : 0] = 0;
+	close(efd);
+	CHECK(s != NULL, "%s: did not load: %s", sh->name, said);
+	if (s) {
+		llama_state_free(s);
+		llama_free(&m);
+	}
+	unlink(path);
+	unlink(err);
+	return got;
+}
+
+/*
+ * The zoo's llama and gemma3 files, whose k and v are the default's, and
+ * Phi-3.5, which has one matrix for q, k and v and no eight bits to give up.
+ * ctx and kv8 with no -c at 3511 MB available (a 4 GB board) and 7300 (8 GB);
+ * 0 is a layer or more on the CPU.
+ */
+static const struct zoo {
+	struct shape m;
+	unsigned ctx[2];
+	int kv8[2];
+} zoo[] = {
+	{ { "smollm2-135m", "llama", 30, 576, 9, 3, 64, 1536, 49152, 8192, 1, GGML_Q4_0 },
+	  { 4096, 4096 }, { 1, 1 } },
+	{ { "smollm2-360m", "llama", 32, 960, 15, 5, 64, 2560, 49152, 8192, 1, GGML_Q4_0 },
+	  { 4096, 4096 }, { 1, 1 } },
+	{ { "smollm2-1.7b", "llama", 24, 2048, 32, 32, 64, 8192, 49152, 8192, 1, GGML_Q4_0 },
+	  { 3328, 4096 }, { 1, 1 } },
+	{ { "tinyllama-1.1b", "llama", 22, 2048, 32, 4, 64, 5632, 32000, 2048, 0, GGML_Q4_0 },
+	  { 2048, 2048 }, { 1, 1 } },
+	{ { "llama3.2-1b-q4", "llama", 16, 2048, 32, 8, 64, 8192, 128256, 131072, 1, GGML_Q4_0 },
+	  { 4096, 4096 }, { 1, 1 } },
+	{ { "llama3.2-1b-q8", "llama", 16, 2048, 32, 8, 64, 8192, 128256, 131072, 1, GGML_Q8_0 },
+	  { 4096, 4096 }, { 1, 1 } },
+	{ { "llama3.2-3b", "llama", 28, 3072, 24, 8, 128, 8192, 128256, 131072, 1, GGML_Q4_0 },
+	  { 3072, 4096 }, { 1, 1 } },
+	{ { "gemma3-270m", "gemma3", 18, 640, 4, 1, 256, 2048, 262144, 32768, 1, GGML_Q8_0 },
+	  { 4096, 4096 }, { 1, 1 } },
+	{ { "gemma3-1b", "gemma3", 26, 1152, 4, 1, 256, 6912, 262144, 32768, 1, GGML_Q4_0 },
+	  { 4096, 4096 }, { 1, 1 } },
+	{ { "gemma3-4b", "gemma3", 34, 2560, 8, 4, 256, 10240, 262208, 131072, 1, GGML_Q4_0 },
+	  { 1024, 4096 }, { 1, 1 } },
+	{ { "phi3.5-mini", "phi3", 32, 3072, 32, 32, 96, 8192, 32064, 131072, 0, GGML_Q4_0 },
+	  { 0, 3840 }, { 0, 0 } },
+};
+
+static void test_state(int show)
+{
+	static const char *const env[] = { "CHARSIU_NPU", "CHARSIU_NPU_QUANT",
+					   "CHARSIU_NPU_W4V" };
+	const struct shape *smollm = &zoo[2].m;
+	char said[4096];
+	int kv8;
+	unsigned c;
+
+	setenv("CHARSIU_SOC", "rk3576", 1);
+	for (unsigned i = 0; i < 3; i++)
+		setenv(env[i], "1", 1);
+
+	for (unsigned i = 0; i < sizeof(zoo) / sizeof(zoo[0]); i++) {
+		const struct zoo *z = &zoo[i];
+
+		for (unsigned b = 0; b < 2; b++) {
+			c = decide(&z->m, b ? 7300 : 3511, 0, NULL, &kv8, said,
+				   sizeof(said));
+			if (show) {
+				int w4;
+				unsigned c4 = decide(&z->m, b ? 7300 : 3511, 0, "",
+						     &w4, said, sizeof(said));
+
+				printf("%-16s %u MB: context %4u, k and v %s; "
+				       "all int4 %u\n", z->m.name, b ? 7300 : 3511,
+				       c, kv8 ? "int8" : "int4", c4);
+			}
+			CHECK(c == z->ctx[b] && kv8 == z->kv8[b],
+			      "%s, %u MB: context %u kv8 %d, want %u %d", z->m.name,
+			      b ? 7300 : 3511, c, kv8, z->ctx[b], z->kv8[b]);
+		}
+	}
+
+	/* the board's model again, and what a person is told */
+	c = decide(smollm, 3511, 0, NULL, &kv8, said, sizeof(said));
+	CHECK(c == 3328 && kv8, "smol, no -c: %u, kv8 %d", c, kv8);
+	CHECK(has(said, "can hold 3328 tokens instead of 4096") &&
+	      !has(said, "memory: "), "smol, no -c, said: %s", said);
+	CHECK(recorded("context 3328 instead of 4096") &&
+	      !recorded("every layer is int4"), "smol, no -c: details");
+	c = decide(smollm, 3511, 4096, NULL, &kv8, said, sizeof(said));
+	CHECK(!kv8 && recorded("every layer is int4") &&
+	      !recorded("instead of 4096"), "smol -c 4096: %u, kv8 %d", c, kv8);
+	c = decide(smollm, 3760, 4096, NULL, &kv8, said, sizeof(said));
+	CHECK(c == 4096 && !kv8 && has(said, "answers may be worse; -c 3840 avoids"),
+	      "smol -c 4096, 3760 MB: %u, kv8 %d, %s", c, kv8, said);
+	c = decide(smollm, 3511, 2048, NULL, &kv8, said, sizeof(said));
+	CHECK(c == 2048 && kv8 && !has(said, "tokens"), "smol -c 2048: %u, kv8 %d",
+	      c, kv8);
+	/* the caller's own: never taken back, the context gives way or a layer */
+	c = decide(smollm, 3511, 0, KV8, &kv8, said, sizeof(said));
+	CHECK(c == 3328 && kv8, "smol, INT8_LAYERS named: %u, kv8 %d", c, kv8);
+	c = decide(smollm, 3511, 4096, KV8, &kv8, said, sizeof(said));
+	CHECK(c == 0 && kv8, "smol, INT8_LAYERS and -c: %u, kv8 %d", c, kv8);
+	c = decide(smollm, 3511, 0, "", &kv8, said, sizeof(said));
+	CHECK(c == 3584 && !kv8, "smol, INT8_LAYERS= : %u, kv8 %d", c, kv8);
+
+	unsetenv("CHARSIU_SOC");
+	unsetenv("CHARSIU_MEM_AVAIL_MB");
+	unsetenv("CHARSIU_NPU_INT8_LAYERS");
+	unsetenv("CHARSIU_NPU_KMAX");
+	unsetenv("CHARSIU_NPU_W4_GROUP");
+	unsetenv("CHARSIU_ATTN_NPU_MB");
+	for (unsigned i = 0; i < 3; i++)
+		unsetenv(env[i]);
+	charsiu_details_clear();
+}
+
 static int ascii(const char *s)
 {
 	for (; *s; s++)
@@ -504,7 +890,7 @@ static void test_details(void)
 	charsiu_details_clear();
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
 	/* the commentary off, as a conversation has it, before anything reads it */
 	setenv("CHARSIU_DIAG", "0", 1);
@@ -514,8 +900,10 @@ int main(void)
 	test_sizes();
 	test_ctx_fit();
 	test_ctx_npu();
+	test_kv8();
 	test_plain();
 	test_details();
+	test_state(argc > 1 && !strcmp(argv[1], "--show"));
 	if (fails) {
 		fprintf(stderr, "mem_budget: %d failed\n", fails);
 		return 1;

@@ -4558,6 +4558,20 @@ int charsiu_model_md5(const char *path, char out[33])
 /* CHARSIU_NPU_INT8_LAYERS is R76_INT8_KV, set by r76_int8_auto: the memory
  * plan may take it back (mem_budget) */
 static int r76_int8_ours;
+/* CHARSIU_ATTN_NPU_MB is what mem_budget found left on the RK3576 */
+static int r76_mirror_ours;
+
+/*
+ * A conversation that starts this program again (/set context, /model) hands
+ * its environment on, and there these two would read as the caller's: k and v
+ * at eight bits that the plan may not take back, on whatever model, and a
+ * mirror held to what the old context left.
+ */
+int llama_env_ours(const char *entry)
+{
+	return (r76_int8_ours && !strncmp(entry, "CHARSIU_NPU_INT8_LAYERS=", 24)) ||
+	       (r76_mirror_ours && !strncmp(entry, "CHARSIU_ATTN_NPU_MB=", 20));
+}
 
 /*
  * The RK3576's eight-bit layers (charsiu_r76_int8_default), on the NPU only:
@@ -6118,8 +6132,27 @@ static int state_ctx_shrink(struct llama_state *s, int n_ctx)
 	return 0;
 }
 
-/* the smallest context the budget lowers an unchosen one to */
-#define MEM_CTX_FLOOR 1024u
+/*
+ * ON THE RK3576 THE HOST CODES ARE DROPPED WHATEVER THE BUDGET SAYS.
+ * npudev packs them into its own buffers (the CPU share, when there is
+ * one, into its own cq) and reads only the scales after; the copy was
+ * kept for a CPU fallback, which multiplies the gguf now. Phi-3.5:
+ * 1.8 GB of a 4 GB board. CHARSIU_MEM_RELEASE=0 keeps them. Returns the bytes
+ * dropped.
+ */
+static uint64_t mem_drop_host(struct charsiu_mem_in *in, struct charsiu_mem_unit *u)
+{
+	uint64_t dropped = 0;
+
+	for (unsigned i = 0; i < in->nunit; i++) {
+		dropped += u[i].host;
+		u[i].host = 0;
+	}
+	in->npu_fixed += in->transient;
+	in->transient = 0;
+	in->can_release = 0;
+	return dropped;
+}
 
 /*
  * Before anything is quantised or staged: what fits, and the one line that
@@ -6138,6 +6171,8 @@ static int mem_budget(struct llama_state *s)
 	const char *cf = getenv("CHARSIU_NPU3588_CPU_FRAC");
 	char what[160], wname[64];
 	int cpu = 0, mirror_off = 0;
+	int kv8 = 0;                    /* 1 kept by a smaller context, -1 given up */
+	unsigned kv8_ctx = 0, kv8_was = 0;
 
 	/* which weights the model runs, read off its last layer: an
 	 * INT8_LAYERS default keeps the first ones at eight bits */
@@ -6150,7 +6185,8 @@ static int mem_budget(struct llama_state *s)
 	/* the RK3576 path's K slice is chosen by the model; choose it now */
 	if (!r88)
 		llama_auto_kmax(m);
-	u = calloc(m->n_layer + 1, sizeof(*u));
+	/* two sets: the second prices all int4 beside eight-bit k and v */
+	u = calloc(2 * ((size_t)m->n_layer + 1), sizeof(*u));
 	if (!u)
 		return 0;
 again:
@@ -6166,50 +6202,69 @@ again:
 		selfcal_once(m);
 		return 0;          /* no /proc/meminfo: nothing to judge by */
 	}
-	/*
-	 * ON THE RK3576 THE HOST CODES ARE DROPPED WHATEVER THE BUDGET SAYS.
-	 * npudev packs them into its own buffers (the CPU share, when there is
-	 * one, into its own cq) and reads only the scales after; the copy was
-	 * kept for a CPU fallback, which multiplies the gguf now. Phi-3.5:
-	 * 1.8 GB of a 4 GB board. CHARSIU_MEM_RELEASE=0 keeps them.
-	 */
+	/* only the RK3576 path: see mem_drop_host */
 	if (!r88 && charsiu_env_flag("CHARSIU_MEM_RELEASE", 1)) {
-		for (unsigned i = 0; i < in.nunit; i++) {
-			host_dropped += u[i].host;
-			u[i].host = 0;
-		}
-		in.npu_fixed += in.transient;
-		in.transient = 0;
-		in.can_release = 0;
+		host_dropped = mem_drop_host(&in, u);
 		s->pool.release = 1;
 	}
 	charsiu_mem_plan(&in, &p);
 	/*
-	 * THE EIGHT-BIT K AND V GO BEFORE ANYTHING ELSE DOES. Where they are
-	 * what pushes a layer to the CPU or shortens the context, the model
-	 * runs all int4, as it did before they were the default.
+	 * THE EIGHT-BIT K AND V GO BEFORE A LAYER DOES, OR A CONTEXT SOMEBODY
+	 * CHOSE; A CONTEXT NOBODY CHOSE GOES BEFORE THEM (charsiu_mem_kv8 has
+	 * the limit and why). Only where they are this runtime's own default:
+	 * a validated mix or the caller's INT8_LAYERS is not taken back.
 	 */
 	if (!r88 && r76_int8_ours &&
 	    (p.mode == CHARSIU_MEM_LAYERS || p.mode == CHARSIU_MEM_CPU)) {
-		r76_int8_ours = 0;
+		struct charsiu_mem_unit *u4 = u + m->n_layer + 1;
+		struct charsiu_mem_in w4, t;
+		uint64_t mirror4, dropped4 = 0;
+		int was = s->n_ctx;
+
+		/* npu_weight_bits reads the environment, so all int4 is
+		 * priced with the default taken out of it */
 		unsetenv("CHARSIU_NPU_INT8_LAYERS");
-		charsiu_mem_tell("charsiu: memory: no room for eight-bit k and v "
-			"projections; every layer is int4\n");
-		host_dropped = 0;
-		goto again;
+		mem_inputs(m, s->n_ctx, r88, &w4, u4, &mirror4);
+		w4.avail = in.avail;
+		w4.margin = in.margin;
+		w4.can_release = in.can_release;
+		if (charsiu_env_flag("CHARSIU_MEM_RELEASE", 1))
+			dropped4 = mem_drop_host(&w4, u4);
+		if (charsiu_mem_kv8(&in, &w4, s->ctx_auto, &t) &&
+		    !state_ctx_shrink(s, (int)t.n_ctx)) {
+			setenv("CHARSIU_NPU_INT8_LAYERS", R76_INT8_KV, 1);
+			in = t;
+			mirror = mirror / (unsigned)was * t.n_ctx;
+			kv8 = 1;
+			kv8_ctx = t.n_ctx;
+			kv8_was = (unsigned)was;
+			charsiu_mem_tell("charsiu: memory: context %u instead of "
+				"%d, so every weight stays on the NPU with k and v "
+				"at eight bits; -c chooses it\n", t.n_ctx, was);
+		} else {
+			kv8 = -1;
+			kv8_ctx = charsiu_mem_ctx_npu(&in, CHARSIU_MEM_CTX_FLOOR, NULL);
+			r76_int8_ours = 0;
+			in = w4;
+			mirror = mirror4;
+			host_dropped = dropped4;
+			charsiu_mem_tell("charsiu: memory: no room for eight-bit "
+				"k and v projections; every layer is int4\n");
+		}
+		charsiu_mem_plan(&in, &p);
 	}
 	/*
 	 * A CONTEXT NOBODY CHOSE DOES NOT PUSH THE MODEL OFF THE NPU. With no
 	 * -c the context is the model's (at most CHARSIU_DEFAULT_CTX), and its
 	 * float KV is priced in full; when that alone leaves no plan with
 	 * every weight on the NPU, the largest context that does (at least
-	 * MEM_CTX_FLOOR) is taken instead, out loud. r513: Phi-3.5-mini at
+	 * CHARSIU_MEM_CTX_FLOOR) is taken instead, out loud. r513: Phi-3.5-mini at
 	 * 4096 ran on the CPU alone (a 558-token prompt 90 s). A -c the
 	 * caller gave is kept, and the plain sentence offers the context.
 	 */
 	if (s->ctx_auto && (p.mode == CHARSIU_MEM_LAYERS || p.mode == CHARSIU_MEM_CPU)) {
 		struct charsiu_mem_in t;
-		unsigned c = charsiu_mem_ctx_npu(&in, MEM_CTX_FLOOR, &t);
+		unsigned c = charsiu_mem_ctx_npu(&in, CHARSIU_MEM_CTX_FLOOR, &t);
 		int was = s->n_ctx;
 
 		if (c && !state_ctx_shrink(s, (int)c)) {
@@ -6249,10 +6304,10 @@ again:
 
 		host = host_dropped;
 		for (unsigned i = 0; i < in.nunit; i++) {
-			dev += u[i].dev;
-			host += u[i].host;
-			keep += u[i].keep;
-			gg += u[i].gguf;
+			dev += in.unit[i].dev;
+			host += in.unit[i].host;
+			keep += in.unit[i].keep;
+			gg += in.unit[i].gguf;
 		}
 		snprintf(line, sizeof(line), "charsiu: memory plan %s: device %.0f MB, host codes "
 			"%.0f MB%s, host scales %.0f MB, gguf of the projections %.0f MB, "
@@ -6325,12 +6380,21 @@ again:
 			snprintf(buf, sizeof(buf), "%llu",
 				 (unsigned long long)(left >> 20));
 			setenv("CHARSIU_ATTN_NPU_MB", buf, 1);
+			r76_mirror_ours = 1;
 			/* not printed, as before: recorded for /details */
 			charsiu_details_add("charsiu: memory: the fp16 attention "
 				"mirror (%.0f MB at -c %d) is held to the %s MB left "
 				"beside the weights (CHARSIU_ATTN_NPU_MB)",
 				mirror / 1048576.0, s->n_ctx, buf);
 		}
+	}
+	/* a layer on the CPU is the bigger news, and has its own sentence */
+	if (kv8 && p.mode == CHARSIU_MEM_FULL && !charsiu_mem_technical()) {
+		char l[512];
+
+		charsiu_mem_plain_kv8(kv8 > 0, kv8_ctx, kv8_was,
+				      charsiu_details_in_chat(), l, sizeof(l));
+		fprintf(stderr, "%s\n", l);
 	}
 	mem_plain(&in, &p, m->n_layer, mirror_off);
 	free(u);

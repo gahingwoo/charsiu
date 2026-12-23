@@ -12,7 +12,7 @@
  * and says so. Switching the model is the same restart, for the same reason.
  */
 
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE     /* environ, execvpe */
 
 #include "chatcmd.h"
 #include "charsiu.h"
@@ -362,7 +362,8 @@ static int takes_value(const char *a)
 /*
  * THE SAME PROGRAM, THE SAME ENVIRONMENT, ANOTHER MODEL OR CONTEXT. The
  * runner computed the environment from config.ini and none of it depends on
- * the model, so starting this binary again with the model swapped is exactly
+ * the model (what this process chose for this one and its memory is left out,
+ * llama_env_ours), so starting this binary again with the model swapped is exactly
  * what `charsiu run NAME` would have done -- stdin, stdout and the runner's
  * progress pipe on stderr all carry over. The first question, a picture and
  * a tower given for the old model do not.
@@ -372,9 +373,20 @@ static void restart(struct chat *c, const char *model, int ctx)
 	char **nv = calloc((size_t)c->argc + 16, sizeof(*nv));
 	char cbuf[32], tbuf[32], pbuf[32];
 	int i, k = 0, seen_path = 0;
+	size_t ne = 0, e = 0;
+	char **env;
 
-	if (!nv)
+	while (environ[ne])
+		ne++;
+	env = calloc(ne + 1, sizeof(*env));
+	if (!nv || !env) {
+		free(nv);
+		free(env);
 		return;
+	}
+	for (size_t j = 0; j < ne; j++)
+		if (!llama_env_ours(environ[j]))
+			env[e++] = environ[j];
 	nv[k++] = c->argv[0];
 	nv[k++] = (char *)(model ? model : c->path);
 	for (i = 1; i < c->argc; i++) {
@@ -434,10 +446,11 @@ static void restart(struct chat *c, const char *model, int ctx)
 	fflush(stdout);
 	fflush(stderr);
 	le_restore();
-	execv("/proc/self/exe", nv);
-	execvp(c->argv[0], nv);
+	execve("/proc/self/exe", nv, env);
+	execvpe(c->argv[0], nv, env);
 	printf("[could not start again: %s]\n", strerror(errno));
 	free(nv);
+	free(env);
 }
 
 /* ------------------------------------------------------------------ */
