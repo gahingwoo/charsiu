@@ -29,8 +29,9 @@
  * turns the backend off for the process and the caller takes the CPU path.
  *
  *   CHARSIU_NPU356X=0     off
- *   CHARSIU_NPU356X_MIN   the fewest rows a call takes (default i8_min_rows
- *                         in int8, 8 in fp16); a shorter chunk is the CPU's
+ *   CHARSIU_NPU356X_MIN   the fewest rows a call takes (default 24 in
+ *                         int8, where a Q4_0 tensor is the CPU's at any
+ *                         length, and 8 in fp16)
  *
  * THE int8 ARM (the default; CHARSIU_NPU356X_INT8=0 is fp16, with k, v and up
  * on the CPU, and CHARSIU_NPU356X_PIPE=0 implies it): w8a8 with an fp16 output (rk3588_mm
@@ -179,18 +180,27 @@ static int pipe_matmul(struct npu356x *r, const struct gguf_tensor *w,
 		       const float *X, unsigned m, float *Y, int same);
 
 /*
- * The rows from which int8 beats the four A55 with their repacked weights.
- * Packing costs the same for any number of rows, so there is one, and it is
- * later for a Q4_0 tensor, which the CPU reads at half the bytes. TaishanPi 1M,
- * Qwen3-0.6B, seconds of prompt, the CPU against int8:
- *            28 tokens       46          82          127
- *   Q4_0  1.12   1.12   1.66  1.44   2.61  1.97   3.93  2.78
- *   Q8_0  1.64   1.16                             4.86  2.86
+ * WHICH PROMPTS int8 TAKES: not those of a Q4_0 tensor, and of any other from
+ * 24 rows up. Packing costs the same for any number of rows, and the four A55
+ * read Q4_0 at half the bytes. TaishanPi 1M, Qwen3-0.6B, a fresh process, the
+ * CPU against int8, seconds of prompt and (16 tokens decoded after it):
+ *     tokens   Q8_0                         Q4_0
+ *       28     1.59 (2.4)   1.19 (2.5)      1.02 (1.6)   1.13 (2.2)
+ *       46     2.17 (2.4)   1.50 (2.5)      1.42 (1.6)   1.44 (2.2)
+ *       82     3.08 (2.3)   2.05 (2.4)      2.17 (1.5)   2.01 (2.1)
+ *      127     4.25 (2.3)   2.75 (2.4)      3.12 (1.5)   2.68 (2.2)
+ *      300                                  7.21 (1.7)   6.54 (2.3)
+ * Decode starts later behind an NPU prompt: the CPU has not repacked its
+ * weights yet. On Q4_0 that takes back what the prompt won, up to 300 tokens.
+ * CHARSIU_NPU356X_MIN set by hand is the rule for every type.
  */
-static unsigned i8_min_rows(const struct gguf_tensor *w)
+#define I8_MIN_ROWS 24u
+
+int npu356x_takes(const struct npu356x *r, const struct gguf_tensor *w)
 {
-	return w->type == GGML_Q4_0 ? 36 : 24;
+	return r && (!r->i8 || r->min_rows || w->type != GGML_Q4_0);
 }
+
 #define I8_NTILE 128u   /* int8 channels a task: the fp16 tile's weight bytes */
 
 static double now_ms(void)
@@ -2035,7 +2045,8 @@ static int matmul_any(struct npu356x *r, const struct gguf_tensor *w,
 	if (!same)
 		r->in_x = NULL;
 	r->nbad = 0;
-	if (r->dead || w->n_dims < 2 || m < (r->min_rows ? r->min_rows : i8_min_rows(w)))
+	if (r->dead || w->n_dims < 2 || m < (r->min_rows ? r->min_rows : I8_MIN_ROWS) ||
+	    !npu356x_takes(r, w))
 		return -1;
 	if (w->type != GGML_Q8_0 && w->type != GGML_Q4_0 && w->type != GGML_F16)
 		return -1;

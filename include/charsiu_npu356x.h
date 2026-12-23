@@ -23,6 +23,8 @@ void npu356x_close(struct npu356x *r);
  */
 int npu356x_matmul(struct npu356x *r, const struct gguf_tensor *w,
 		   const float *X, unsigned m, float *Y);
+/* 0 for a tensor whose prompts are faster on the CPU whatever their length */
+int npu356x_takes(const struct npu356x *r, const struct gguf_tensor *w);
 /* 1 when a chunk of any number of rows is one call here: the int8 pipeline */
 int npu356x_wide(const struct npu356x *r);
 /*

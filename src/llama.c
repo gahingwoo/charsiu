@@ -6557,6 +6557,19 @@ struct llama_state *llama_state_new(const struct llama_model *m, int n_ctx)
 		 * no npu_tensor copies: the weights come from the gguf.
 		 */
 		s->r356 = npu356x_open();
+		/*
+		 * A Q4_0 MODEL IS THE CPU'S, prompt and all: without the
+		 * backend it runs exactly as with CHARSIU_NPU=0, repacking
+		 * included (npu356x.c, WHICH PROMPTS int8 TAKES).
+		 */
+		if (s->r356 && !npu356x_takes(s->r356, m->layers[0].gate)) {
+			if (charsiu_diag())
+				fprintf(stderr, "charsiu: a Q4_0 prompt is faster on this "
+					"CPU than on the RK356x NPU, so the NPU is left "
+					"alone (CHARSIU_NPU356X_MIN=1 uses it)\n");
+			npu356x_close(s->r356);
+			s->r356 = NULL;
+		}
 	} else if (charsiu_env_flag("CHARSIU_NPU", 0)) {
 		/* 262144, not 8192: see pool_maxn() in npupool.c. The two
 		 * defaults have to agree or the gate and the open disagree
