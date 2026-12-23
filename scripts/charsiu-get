@@ -177,13 +177,13 @@ rec_names() {
 	# tests/chat_quality.sh 30/30 there with its step table (r481), where the
 	# 0.6B, table and all, missed 4 of 30 answers. The 0.6B stays, the fast one.
 	rk3576) echo "qwen3-1.7b-q8 qwen3-0.6b-q8 llama3.2-1b-q8" ;;
-	# THE RK3566/RK3568: the NPU runs the prompt in fp16, the four A55s the
-	# decode. Qwen3-0.6B Q8_0 is the one measured there end to end (r536:
-	# prompt 12.6 tok/s, decode 7.07, ppl +0.4% against the CPU, chat 29/30),
-	# so it is the top row on every board it fits (2 GB and up). The 1.7B
+	# THE RK3566/RK3568: the NPU runs a Q8_0 file's prompt in int8, the four
+	# A55s the decode and every other file. Qwen3-0.6B Q8_0 is the one measured
+	# there end to end (docs/rk356x-notes.md: 127 tokens of prompt in 2.7 s,
+	# decode 6.6 tok/s, chat 29/30), so it is the top row on every board it fits (2 GB and up). The 1.7B
 	# comes second where it fits (a 4 GB board), and not as its q4: see
 	# rec_fit. Its Q4_0 sibling of the 0.6B is an option, not a default
-	# (decode 1.33x, ppl +27%, chat 5/5 on 5 prompts only), so it is only
+	# (decode 1.5x, ppl +27%, chat 5/5 on 5 prompts only), so it is only
 	# the fallback for a board the q8 does not fit.
 	rk356x) echo "qwen3-0.6b-q8 qwen3-1.7b-q8" ;;
 	*)      echo "" ;;

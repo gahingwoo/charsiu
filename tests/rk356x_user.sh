@@ -147,7 +147,7 @@ r="$T/i66ok"; machine "$r" rk3566; npu_node "$r" okay
 mkdir -p "$r/dev/accel" "$r/sys/class/devfreq/fde40000.npu"; : > "$r/dev/accel/accel0"
 o=$(inst "$r" --no-build --no-model --no-demo)
 has "$o" "so this kernel already drives the NPU" install-ok
-has "$o" "the RK3566 NPU runs the prompt in fp16; decode stays on the CPU" install-ok
+has "$o" "the RK3566 NPU runs the prompts of Q8_0 files" install-ok
 has "$o" "the NPU clock is left to its governor" install-ok
 hasnt "$o" "kernel-preview-1" install-ok
 echo "ok  charsiu-install.sh: the RK356x kernel note, no kernel offered, the four ways the NPU is missing, and a working one"

@@ -221,14 +221,14 @@ fi
 # WHICH CHIP. The runtime reads the same two places (charsiu_soc_detect in
 # src/device.c): the RK3576 runs int4 on two cores, the RK3588 its own
 # backend on three (int4 W4A8 for the models validated on it, with their step
-# table, w8a8 for the rest), the RK3566/RK3568 a prompt-only fp16 backend on
-# its one core (src/npu356x.c), anything else stays on the CPU.
+# table, w8a8 for the rest), the RK3566/RK3568 a prompt-only int8 backend on
+# its one core, for Q8_0 files (src/npu356x.c), anything else stays on the CPU.
 case "${SOC:-}" in
 rk3576) ok "the SoC is an RK3576: int4 on two NPU cores (Qwen3-0.6B Q8_0 with its step table keeps eight bits in ffn_down 0-6 and attention 14-27)" ;;
 rk3588) ok "the SoC is an RK3588: three NPU cores; int4 weights (W4A8) for Qwen3-0.6B and Qwen3-1.7B Q8_0 with their step table, w8a8 for every other model; speculation on" ;;
 # decode on the NPU would read twice the Q8_0 bytes as fp16 through a narrow
 # memory path, and the four A55s beat it, so the NPU takes the prompt only
-rk356x) ok "the SoC is an $SOCNAME: one NPU core runs the prompt in fp16, decode stays on the CPU, which is faster per token on this chip (r536, Qwen3-0.6B Q8_0, NPU at 700 MHz: prompt 12.6 tok/s against the CPU's 10.3, decode 7.1 on the CPU)" ;;
+rk356x) ok "the SoC is an $SOCNAME: one NPU core runs the prompt of a Q8_0 file in int8, from 96 tokens up; decode, shorter prompts and every other file stay on the CPU, which is faster there (Qwen3-0.6B, 127 tokens: Q8_0 2.7 s on the NPU against 4.0; Q4_0 3.1 s on the CPU)" ;;
 "")     warn "could not tell which SoC this is (no rocket core and no /proc/device-tree); charsiu will not use the NPU" ;;
 *)      bad "the SoC is ${SOC}, not an RK3576, RK3588, RK3566 or RK3568: charsiu runs on the CPU here whatever [npu] enable says" ;;
 esac
@@ -352,8 +352,8 @@ fi
 # THE RK3566/RK3568 NPU CLOCK. The lckfb-tspi-1m-npu overlay (Armbian edge 7.3.9+, #11860)
 # gives rocket a 200-700 MHz devfreq device. charsiu does NOT raise its
 # min_freq on this chip (src/npu356x.c leaves the clock alone, so the udev
-# rule does not cover it), and the measured prompt rates (r536) are with
-# min_freq pinned at 700 MHz by hand. Only said when there is an NPU to clock.
+# rule does not cover it), and the prompt rates in docs/rk356x-notes.md are
+# with the governor. Only said when there is an NPU to clock.
 DEVF356="$R/sys/class/devfreq/fde40000.npu"
 if [ "${SOC:-}" = rk356x ] && [ -e "$ACCEL" ]; then
 	if [ ! -d "$DEVF356" ]; then
@@ -364,7 +364,7 @@ if [ "${SOC:-}" = rk356x ] && [ -e "$ACCEL" ]; then
 		if [ -n "$_max" ] && [ "$_min" = "$_max" ]; then
 			ok "NPU DVFS is present and held at its maximum, $(( ${_max:-0} / 1000000 )) MHz"
 		else
-			info "NPU DVFS is present (governor ${_gov:-?}, max $(( ${_max:-0} / 1000000 )) MHz); charsiu leaves this clock to the governor on an $SOCNAME, and the measured prompt rates (r536) are with it held at 700 MHz"
+			info "NPU DVFS is present (governor ${_gov:-?}, max $(( ${_max:-0} / 1000000 )) MHz); charsiu leaves this clock to the governor on an $SOCNAME, which is how the prompt rates in docs/rk356x-notes.md were measured"
 			fix "echo ${_max:-700000000} | sudo tee $DEVF356/min_freq (until reboot)"
 		fi
 	fi
@@ -694,7 +694,7 @@ else
 	elif [ "${SOC:-}:$_q8" = rk356x:qwen3-0.6b-q8 ]; then
 		# decode is the CPU's here, so the q4 file is faster; the q8 file
 		# is the one measured end to end on this chip
-		info "on an $SOCNAME this Q4_0 file decodes about 1.33x faster than the Q8_0 one, at about 27% more ppl; the Q8_0 file is the validated one (chat 29/30, r536), the Q4_0 file was checked on 5 prompts only"
+		info "on an $SOCNAME this Q4_0 file runs on the CPU alone, prompt too: that is the faster way here, not a fault of the NPU. It decodes about 1.5x faster than the Q8_0 file, at about 27% more ppl; the Q8_0 file is the validated one (chat 29/30) and uses the NPU for its prompts"
 		fix "charsiu pull $_q8   (for the validated file)"
 	fi
 	# Staging builds a second, requantised copy of every routed tensor, so

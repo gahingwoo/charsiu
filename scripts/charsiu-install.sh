@@ -361,7 +361,7 @@ Install from dev?"
 		_q="This board is an RK3566 or RK3568. The $_BOOT_CH channel has no NPU
 path for it yet, so charsiu from it would run on the CPU only.
 
-The dev channel has it (the prompt in fp16 on the NPU, decode on the
+The dev channel has it (the prompt of a Q8_0 file on the NPU, decode on the
 CPU), though the NPU also needs a kernel with rocket fixes that no
 distribution ships yet; without one dev runs on the CPU too. dev also
 installs the hardware probes; 'charsiu update stable' switches back.
@@ -1518,7 +1518,7 @@ if [ "$SOC" = rk356x ] && [ ! -f "$SRC/src/npu356x.c" ]; then
 	ui_warn "this source ($CHANNEL) has no RK3566/RK3568 NPU path, so charsiu will run on the CPU here"
 	ui_info "to fix it, after this install:  charsiu update dev"
 elif [ "$SOC" = rk356x ] && [ "$NPU_OK" = 1 ]; then
-	ui_ok "the $SOCNAME NPU runs the prompt in fp16; decode stays on the CPU, which is faster per token on this chip"
+	ui_ok "the $SOCNAME NPU runs the prompts of Q8_0 files; decode and other files stay on the CPU, which is faster there"
 	# NOT HELD BY charsiu ON THIS CHIP (src/npu356x.c leaves devfreq alone,
 	# so 61-charsiu-npu-devfreq.rules does not cover it); the measured
 	# prompt rates had min_freq pinned at 700 MHz by hand

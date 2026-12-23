@@ -6558,15 +6558,21 @@ struct llama_state *llama_state_new(const struct llama_model *m, int n_ctx)
 		 */
 		s->r356 = npu356x_open();
 		/*
-		 * A Q4_0 MODEL IS THE CPU'S, prompt and all: without the
-		 * backend it runs exactly as with CHARSIU_NPU=0, repacking
-		 * included (npu356x.c, WHICH PROMPTS int8 TAKES).
+		 * ONLY A Q8_0 MODEL GAINS FROM IT. Any other runs exactly as
+		 * with CHARSIU_NPU=0, repacking included (npu356x.c, WHICH
+		 * PROMPTS int8 TAKES), and says that this is meant.
 		 */
 		if (s->r356 && !npu356x_takes(s->r356, m->layers[0].gate)) {
+			const char *q = m->layers[0].gate->type == GGML_Q4_0 ? "Q4_0" : "not Q8_0";
+			char line[256];
+
+			snprintf(line, sizeof(line), "charsiu: this file's weights are %s, and "
+				 "the CPU reads their prompts at least as fast as this NPU: "
+				 "everything runs on the CPU. The NPU is fine; it takes the "
+				 "prompts of Q8_0 files", q);
+			charsiu_details_add("%s", line);
 			if (charsiu_diag())
-				fprintf(stderr, "charsiu: a Q4_0 prompt is faster on this "
-					"CPU than on the RK356x NPU, so the NPU is left "
-					"alone (CHARSIU_NPU356X_MIN=1 uses it)\n");
+				fprintf(stderr, "%s\n", line);
 			npu356x_close(s->r356);
 			s->r356 = NULL;
 		}

@@ -30,8 +30,7 @@
  *
  *   CHARSIU_NPU356X=0     off
  *   CHARSIU_NPU356X_MIN   the fewest rows a call takes (default 96 in
- *                         int8, where a Q4_0 tensor is the CPU's at any
- *                         length, and 8 in fp16)
+ *                         int8, and then of Q8_0 tensors alone; 8 in fp16)
  *
  * THE int8 ARM (the default; CHARSIU_NPU356X_INT8=0 is fp16, with k, v and up
  * on the CPU, and CHARSIU_NPU356X_PIPE=0 implies it): w8a8 with an fp16 output (rk3588_mm
@@ -180,8 +179,8 @@ static int pipe_matmul(struct npu356x *r, const struct gguf_tensor *w,
 		       const float *X, unsigned m, float *Y, int same);
 
 /*
- * WHICH PROMPTS int8 TAKES: none of a Q4_0 tensor, and of any other from 96
- * rows up. Packing costs the same for any number of rows, and the four A55 read
+ * WHICH PROMPTS int8 TAKES: those of a Q8_0 tensor, from 96 rows up. An F16
+ * one could go the same way and no board has run it. Packing costs the same for any number of rows, and the four A55 read
  * Q4_0 at half the bytes. TaishanPi 1M, Qwen3-0.6B, a fresh process, the CPU
  * against int8, seconds of prompt and (16 tokens decoded after it):
  *     tokens   Q8_0                         Q4_0
@@ -195,13 +194,14 @@ static int pipe_matmul(struct npu356x *r, const struct gguf_tensor *w,
  * the prompt won, up to 300 tokens. On Q8_0 the first token comes sooner from
  * 24 rows up, but with the 0.9 s out, as from the second turn of a chat on, the
  * CPU takes 25 ms a token against int8's 0.72 s and 16 ms: level near 75.
- * CHARSIU_NPU356X_MIN set by hand is the rule for every type.
+ * CHARSIU_NPU356X_MIN set by hand is the rule for every type this file packs
+ * (Q8_0, Q4_0, F16); the CPU has all others, Q6_K among them.
  */
 #define I8_MIN_ROWS 96u
 
 int npu356x_takes(const struct npu356x *r, const struct gguf_tensor *w)
 {
-	return r && (!r->i8 || r->min_rows || w->type != GGML_Q4_0);
+	return r && (!r->i8 || r->min_rows || w->type == GGML_Q8_0);
 }
 
 #define I8_NTILE 128u   /* int8 channels a task: the fp16 tile's weight bytes */
