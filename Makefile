@@ -890,6 +890,7 @@ test: $(BUILD)/charsiu_classify $(BUILD)/vision_shim.so $(BUILD)/vision_sha $(BU
 	./tests/host_checks.sh
 	sh ./tests/serve_writes.sh
 	python3 -P tests/serve_prompt.py $(BUILD)/charsiu_serve
+	python3 -P tests/run_bos.py $(BUILD)/charsiu_run
 	./tests/doctor_fake_root.sh
 	./tests/rk356x_user.sh
 	./tests/serve_env.sh

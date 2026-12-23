@@ -286,4 +286,5 @@ def main():
     print("serve_prompt: batched and token loop replies are the same bytes")
 
 
-main()
+if __name__ == "__main__":
+    main()

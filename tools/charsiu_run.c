@@ -718,10 +718,9 @@ int main(int argc, char **argv)
 	 * A PIPE IS DEV'S CONVERSATION, BYTE FOR BYTE. Board harnesses feed
 	 * -i through a pipe and diff its stdout, so with stdin not a terminal
 	 * every turn runs exactly as before the editor came: 64 tokens unless
-	 * -n says otherwise, the template and BOS keyed on the loop counter,
-	 * /quit and /exit the only words it reads, and a full context ends
-	 * the run. Slash commands, replies until done and starting over are
-	 * for a person at a terminal.
+	 * -n says otherwise, /quit and /exit the only words it reads, and a
+	 * full context ends the run. Slash commands, replies until done and
+	 * starting over are for a person at a terminal.
 	 */
 	int piped = interactive && !isatty(0);
 
@@ -824,7 +823,7 @@ int main(int argc, char **argv)
 
 		/* turn two onwards has to close the reply the model just gave:
 		 * generation stops AT the end marker without emitting it. */
-		if ((piped ? turn : conv) > 0) {
+		if (conv > 0) {
 			k = chat_close(turnbuf, turnbuf_n, fmt);
 		} else {
 			k = chat_turn(turnbuf, turnbuf_n, fmt, "system", sys);
@@ -859,7 +858,14 @@ int main(int argc, char **argv)
 		cc.next_conv0 = conv;
 	}
 
-	/* add_bos only once: a second one mid-conversation is a new document */
+	/*
+	 * add_bos only once: a second one mid-conversation is a new document.
+	 * ASKED OF conv AND NOT OF THE LOOP COUNTER, and the picture below too:
+	 * a --repeat pass starts from an empty cache but the counter goes on,
+	 * so from the second pass the token (and the picture) was missing; a
+	 * pipe whose first line was empty lost it the same way, and the system
+	 * message with it.
+	 */
 	/*
 	 * WHERE THE PICTURE GOES IS PART OF THE PROMPT. Every family spells
 	 * its placeholder differently and puts it somewhere different in its
@@ -870,9 +876,9 @@ int main(int argc, char **argv)
 	 * seen puts it -- and it says so rather than doing it quietly.
 	 */
 	n_img_at = -1;
-	if (img_embd && (interactive && !piped ? cc.img_pending : turn == 0)) {
+	if (img_embd && (interactive && !piped ? cc.img_pending : conv == 0)) {
 		/* a BOS only at the start of a conversation */
-		int bos = interactive && !piped && conv > 0 ? 0 : add_bos;
+		int bos = conv > 0 ? 0 : add_bos;
 
 		const char *mk = strstr(feed, "<image>");
 
@@ -903,9 +909,8 @@ int main(int argc, char **argv)
 					"prompt, so the picture goes first\n");
 		}
 	} else {
-		n_ids = tokenizer_encode(m.tk, feed,
-					 (interactive && !piped ? conv : turn) == 0
-					 ? add_bos : 0, ids, max_ids);
+		n_ids = tokenizer_encode(m.tk, feed, conv > 0 ? 0 : add_bos,
+					 ids, max_ids);
 	}
 	/* a loaded conversation too long to tokenize: drop it, keep going */
 	if (n_ids < 0 && interactive && cc.replay) {
