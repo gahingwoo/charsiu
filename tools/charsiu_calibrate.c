@@ -143,6 +143,8 @@ static void desk_env(void)
 	setenv("CHARSIU_KV16", "0", 1);
 	setenv("CHARSIU_ATTN_PV_FMA", "0", 1);
 	setenv("CHARSIU_NPU3588_LATTN", "0", 1);
+	/* the outlier split is the eight bit activation's; this is A16 */
+	setenv("CHARSIU_NPU_ASPLIT", "0", 1);
 	/* and nothing beside the model decides for it: llama_load would
 	 * otherwise take a <model>.gguf.aclip or .awq it finds there */
 	setenv("CHARSIU_NPU_W4_ACLIP", "0", 1);
