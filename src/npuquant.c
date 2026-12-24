@@ -623,6 +623,14 @@ static int fnv_file(uint64_t *h, const char *path, long cap)
 	return 0;
 }
 
+/* CHARSIU_NPU_W4_GROUP_FIT: 0 off, 1 every K, 2 only a K the width does not divide */
+static int w4_group_fit(void)
+{
+	const char *e = getenv("CHARSIU_NPU_W4_GROUP_FIT");
+
+	return e && !strcmp(e, "2") ? 2 : charsiu_env_flag("CHARSIU_NPU_W4_GROUP_FIT", 0);
+}
+
 /* CHARSIU_NPU_W4_ACLIP is on: set, not empty, not "0" */
 static const char *aclip_env(void)
 {
@@ -782,8 +790,8 @@ static void wcache_setup(unsigned bits, uint64_t grp)
 	 * per tensor. */
 	want.group = grp | (midrise_grid() ? (1ull << 63) : 0)
 			 | (npu_q_packed() ? (1ull << 62) : 0)
-			 | (charsiu_env_flag("CHARSIU_NPU_W4_GROUP_FIT", 0)
-			    ? (1ull << 61) : 0)
+			 | (w4_group_fit() ? (1ull << 61) : 0)
+			 | (w4_group_fit() == 2 ? (1ull << 59) : 0)
 			 | (charsiu_env_flag("CHARSIU_NPU_W4_GROUP_TAIL", 0)
 			    ? (1ull << 60) : 0);
 	{
@@ -1791,7 +1799,10 @@ int npu_tensor_build(struct npu_tensor *t, const struct gguf_tensor *w)
 	 * has the board's side of that trade and it runs from +3% to -12% of
 	 * decode depending on the model.
 	 */
-	if (charsiu_env_flag("CHARSIU_NPU_W4_GROUP_FIT", 0) && k > 1) {
+	/* 2 fits only a K the width does not divide, whose row would otherwise
+	 * be one scale; 1 also halves a K equal to the width, which made
+	 * Qwen3-0.6B worse (docs/paper-evidence.md) */
+	if (w4_group_fit() && k > 1 && (w4_group_fit() == 1 || k % grp)) {
 		/*
 		 * The widest PROPER divisor of k that is no wider than the
 		 * width asked for. Proper matters: a group exactly as wide as

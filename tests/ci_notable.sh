@@ -37,6 +37,20 @@ if [ "${ROUND:-1}" = 2 ]; then
 	done
 	exit 0
 fi
+if [ "${ROUND:-1}" = 3 ]; then
+	# fit only where 1024 does not divide; then more tensors at eight bits
+	while read -r n l; do
+		G="$A CHARSIU_NPU_W4_GROUP_FIT=2 CHARSIU_NPU_INT8_LAYERS=$l"
+		arm $n $G
+		CQ_PASSES=greedy CQ_MISS_MAX=99 CQ_OUT=$O/cq$n sh tests/chat_quality.sh "$M" $G > "$O/cq$n.txt" 2>&1
+		grep -E 'FAIL|MISS' "$O/cq$n.txt" | sed "s/^/CQ $n /" || true
+	done <<'Q'
+need.kv 0-999:attn_k+attn_v
+need.attn 0-999:attn
+need.kvdown 0-999:attn_k+attn_v+ffn_down
+Q
+	exit 0
+fi
 /usr/bin/time -v build/charsiu_calibrate "$M" -o "$O/t.aclip" --keep "$O/keep" > "$O/cal.log" 2>&1 || { tail -5 "$O/cal.log"; exit 1; }
 grep -hE 'took|Maximum resident' "$O/cal.log"; T=$PWD/$O/t.aclip S=$PWD/$O/keep/cal.sq
 arm cpu CHARSIU_NPU=0
