@@ -344,6 +344,7 @@ int main(int argc, char **argv)
 	int repeat = 1;
 	double t_load, t0, t_prompt, stage0 = 0.0;
 	double temp_start = 0.0, t_half = 0.0;
+	int n_half = 0;         /* tokens produced when t_half was taken */
 	int i;
 
 	for (i = 1; i < argc; i++) {
@@ -1363,6 +1364,7 @@ int main(int argc, char **argv)
 		 * token that is not printed still costs a forward pass. */
 		if (!t_half && produced * 2 >= n_gen_turn) {
 			t_half = now_ms();
+			n_half = produced;
 			/*
 			 * AND THE STAGE TABLE FOR THIS HALF, while it still
 			 * describes only this half.
@@ -1533,8 +1535,10 @@ next:
 		 * than that alongside a temperature that climbed.
 		 */
 		if (!interactive && produced >= 8 && t_half > 0.0 &&
-		    charsiu_diag()) {
-			int h = produced / 2;
+		    produced - n_half >= 4 && charsiu_diag()) {
+			/* where the clock was read, half the LIMIT: a reply
+			 * that ended early has fewer after it, not as many */
+			int h = n_half;
 			double first = t_half - t0;
 			double second = t_gen - first;
 
