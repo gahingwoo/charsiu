@@ -3999,6 +3999,10 @@ static int pk_env_skip(const char *e)
 		"CHARSIU_MODEL=", "CHARSIU_CONFIG=", "CHARSIU_LIB=",
 		"CHARSIU_HOME=", "CHARSIU_POOL_CPUS=", "CHARSIU_SPEC=",
 		"CHARSIU_NPU_SMALL_M=",
+		/* the device layers' counters, this one's and the Windows
+		 * port's: a run that only counts must start as the run it
+		 * is compared with does, from the same file */
+		"CHARSIU_DEV_STATS=", "CHARSIU_RKNPU_STATS=",
 	};
 
 	for (size_t i = 0; i < sizeof(skip) / sizeof(skip[0]); i++)
