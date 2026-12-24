@@ -1,0 +1,30 @@
+name: notable
+on: push
+permissions:
+  contents: read
+jobs:
+  m:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {r: Qwen/Qwen2.5-1.5B-Instruct-GGUF, f: qwen2.5-1.5b-instruct-q4_0.gguf}
+          - {r: bartowski/Qwen2.5-1.5B-Instruct-GGUF, f: Qwen2.5-1.5B-Instruct-Q4_0.gguf}
+          - {r: ggml-org/Qwen3-0.6B-GGUF, f: Qwen3-0.6B-Q4_0.gguf}
+          - {r: bartowski/Llama-3.2-1B-Instruct-GGUF, f: Llama-3.2-1B-Instruct-Q4_0.gguf}
+          - {r: unsloth/gemma-3-1b-it-GGUF, f: gemma-3-1b-it-Q4_0.gguf}
+          - {r: bartowski/SmolLM2-360M-Instruct-GGUF, f: SmolLM2-360M-Instruct-Q4_0.gguf}
+    steps:
+      - uses: actions/checkout@v4
+      - run: make -j4 build/charsiu_run build/charsiu_ppl build/charsiu_calibrate
+      - run: ROUND=5 bash tests/ci_notable.sh ${{ matrix.r }} ${{ matrix.f }} 2>&1 | tee run.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: log-${{ matrix.f }}
+          path: |
+            run.log
+            build/notable/*.txt
+            build/notable/*.log
