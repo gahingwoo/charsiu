@@ -3406,6 +3406,68 @@ static void r88_stage_all(struct llama_state *s)
 }
 
 /*
+ * CHARSIU_NPU_WARM=M (default 0, off): once everything is staged, every tensor
+ * multiplies M rows of ones and the answer is thrown away. The first use of a
+ * tensor costs more than the later ones -- TaishanPi 3M under Windows, one
+ * 37 token prompt three times in one process: 762, 242, 281 ms, and with
+ * k and v at eight bits 1026, 252, 267 -- and this puts it in the load, where
+ * nobody is waiting for a token. What the first use pays for is not known, so
+ * M is a number to try: 2, the fewest the batched path takes, reaches the
+ * weights, a chunk's width the batch too.
+ */
+static void rk3576_warm(struct llama_state *s)
+{
+	const char *e = getenv("CHARSIU_NPU_WARM");
+	int m = e ? atoi(e) : 0;
+	float *X, *Y, *y;
+	size_t mk = 0, mn = 0;
+	unsigned ran = 0, bad = 0;
+	double t0 = now_ms(), z;
+
+	if (m < 2 || m > 256)
+		return;
+	for (unsigned i = 0; i < s->pool.n; i++) {
+		if (s->pool.id[i] < 0)
+			continue;
+		mk = s->pool.t[i].k > mk ? s->pool.t[i].k : mk;
+		mn = s->pool.t[i].n > mn ? s->pool.t[i].n : mn;
+	}
+	/* a head is asked for one or two rows, never for a chunk */
+	X = malloc(mk * (size_t)m * sizeof(*X));
+	y = malloc(mn * 2 * sizeof(*y));
+	Y = malloc((size_t)32768 * (size_t)m * sizeof(*Y));
+	if (!X || !y || !Y)
+		goto out;
+	for (size_t i = 0; i < mk * (size_t)m; i++)
+		X[i] = 1.0f;
+	for (unsigned i = 0; i < s->pool.n; i++) {
+		int big = s->pool.t[i].n > 32768;
+
+		if (s->pool.id[i] < 0)
+			continue;
+		charsiu_npu_new_input(s->pool.dev);
+		if (charsiu_npu_matmul(s->pool.dev, s->pool.id[i], X,
+				       big && m > 2 ? 2 : (unsigned)m, big ? y : Y))
+			bad++;
+		else
+			ran++;
+	}
+	/* the report is about the prompt, not about this */
+	charsiu_npu_batch_split(s->pool.dev, &z, &z, &z, &z, 1);
+	charsiu_npu_batch_pack_split(s->pool.dev, &z, &z, 1);
+	charsiu_npu_batch_prep(s->pool.dev, 1);
+	charsiu_npu_batch_scale(s->pool.dev, 1);
+	charsiu_npu_batch_alloc(s->pool.dev, NULL, 1);
+	charsiu_npu_batch_wall(s->pool.dev, 1);
+	charsiu_pool_stage_ms += now_ms() - t0; /* load, not prompt */
+	if (charsiu_diag())
+		fprintf(stderr, "charsiu: rk3576 NPU warmed: %u tensors at %d rows in "
+			"%.0f ms, %u refused\n", ran, m, now_ms() - t0, bad);
+out:
+	free(X); free(Y); free(y);
+}
+
+/*
  * EVERY PROJECTION STAGED BEFORE THE FIRST PROMPT'S FIRST JOB, on the RK3576.
  *
  * Lazily, each tensor was quantised the first time the prompt reached it, so
@@ -3458,6 +3520,7 @@ static void rk3576_stage_all(struct llama_state *s)
 		}
 	}
 	charsiu_pool_prewarm_m = keep_m;
+	rk3576_warm(s);
 	/*
 	 * WHERE THE STAGING GOES, because the RK3588's 5.7x (r467) came from
 	 * knowing: its line split quantise from pack and the pack was the
