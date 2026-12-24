@@ -617,6 +617,21 @@ void charsiu_pool_report_batch(const struct charsiu_npu_pool *p, FILE *out)
 		other > pack || other > read
 		? "LARGER THAN A SHARE WORTH OPTIMISING -- name it first"
 		: "unaccounted");
+	if (charsiu_npu_batch_alt(p->dev)) {
+		struct charsiu_npu *a = charsiu_npu_batch_alt(p->dev);
+		double inval, gib;
+		unsigned calls;
+
+		charsiu_npu_batch_split(a, &pack, &sub, &fence, &read, 0);
+		prep = charsiu_npu_batch_prep(a, 0);
+		scale = charsiu_npu_batch_scale(a, 0);
+		charsiu_npu_batch_fence_split(a, &inval, &gib, &calls, 0);
+		fprintf(out, "    of all that, the int8 device: %.1f ms: prep %.1f, "
+			"pack %.1f, sub %.1f, fence %.1f (%.1f of it %u "
+			"invalidates of %.3f GiB), read %.1f, scale %.1f\n",
+			charsiu_npu_batch_wall(a, 0), prep, pack, sub, fence,
+			inval, calls, gib, read, scale);
+	}
 	if (nbuf)
 		fprintf(out, "    (%u batch buffer allocations, %.1f ms, inside "
 			"prep -- a pool that quietly reallocates is the old "

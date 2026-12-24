@@ -882,6 +882,8 @@ void charsiu_npu_batch_split(struct charsiu_npu *g, double *pack, double *sub,
 /* inside the pack: the gather out of X, and the packer call itself */
 void charsiu_npu_batch_gather_split(struct charsiu_npu *g, double *gather,
 				    double *packcall, int reset);
+/* the int8 device of a layer mix, whose shares the calls above include; or NULL */
+struct charsiu_npu *charsiu_npu_batch_alt(const struct charsiu_npu *g);
 double charsiu_npu_batch_prep(struct charsiu_npu *g, int reset);
 double charsiu_npu_batch_scale(struct charsiu_npu *g, int reset);
 double charsiu_npu_batch_wall(struct charsiu_npu *g, int reset);
