@@ -6197,15 +6197,17 @@ again:
 	/* on the RK3588 the host codes are what the CPU's decode share reads:
 	 * a share the caller asked for keeps them */
 	in.can_release = !r88 || !cf || atof(cf) <= 0.0;
+	/* only the RK3576 path: see mem_drop_host. Before the return below: it
+	 * does not depend on the budget, and a port without /proc/meminfo
+	 * (Windows) kept every code twice, 0.8 GB for a 1.5B at int4 */
+	if (!r88 && charsiu_env_flag("CHARSIU_MEM_RELEASE", 1)) {
+		host_dropped = mem_drop_host(&in, u);
+		s->pool.release = 1;
+	}
 	if (!in.avail) {
 		free(u);
 		selfcal_once(m);
 		return 0;          /* no /proc/meminfo: nothing to judge by */
-	}
-	/* only the RK3576 path: see mem_drop_host */
-	if (!r88 && charsiu_env_flag("CHARSIU_MEM_RELEASE", 1)) {
-		host_dropped = mem_drop_host(&in, u);
-		s->pool.release = 1;
 	}
 	charsiu_mem_plan(&in, &p);
 	/*
