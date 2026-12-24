@@ -5933,17 +5933,14 @@ again:
 	/* on the RK3588 the host codes are what the CPU's decode share reads:
 	 * a share the caller asked for keeps them */
 	in.can_release = !r88 || !cf || atof(cf) <= 0.0;
-	if (!in.avail) {
-		free(u);
-		selfcal_once(m);
-		return 0;          /* no /proc/meminfo: nothing to judge by */
-	}
 	/*
 	 * ON THE RK3576 THE HOST CODES ARE DROPPED WHATEVER THE BUDGET SAYS.
 	 * npudev packs them into its own buffers (the CPU share, when there is
 	 * one, into its own cq) and reads only the scales after; the copy was
 	 * kept for a CPU fallback, which multiplies the gguf now. Phi-3.5:
 	 * 1.8 GB of a 4 GB board. CHARSIU_MEM_RELEASE=0 keeps them.
+	 * Before the return below: a port without /proc/meminfo (Windows) kept
+	 * every code twice.
 	 */
 	if (!r88 && charsiu_env_flag("CHARSIU_MEM_RELEASE", 1)) {
 		for (unsigned i = 0; i < in.nunit; i++) {
@@ -5954,6 +5951,11 @@ again:
 		in.transient = 0;
 		in.can_release = 0;
 		s->pool.release = 1;
+	}
+	if (!in.avail) {
+		free(u);
+		selfcal_once(m);
+		return 0;          /* no /proc/meminfo: nothing to judge by */
 	}
 	charsiu_mem_plan(&in, &p);
 	/*
