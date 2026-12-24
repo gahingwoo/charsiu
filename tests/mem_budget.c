@@ -531,6 +531,9 @@ static int recorded(const char *what)
 
 #define KV8 "0-999:attn_k+attn_v"
 
+/* the last decide(): the RK3576 frees the host codes it has staged */
+static int freed;
+
 /*
  * What llama_state_new decides for one model: the context, or 0 when a layer
  * went to the CPU, and in *kv8 whether k and v are at eight bits. `mix` is the
@@ -579,6 +582,7 @@ static unsigned decide(const struct shape *sh, unsigned avail_mb, int ctx,
 		*kv8 = e && !strcmp(e, KV8);
 		if (s && !recorded("on the CPU"))
 			got = (unsigned)s->n_ctx;
+		freed = s && s->pool.release;
 		/* a restarted conversation decides for itself again */
 		if (s)
 			CHECK(llama_env_ours("CHARSIU_NPU_INT8_LAYERS=" KV8) ==
@@ -686,6 +690,10 @@ static void test_state(int show)
 	c = decide(smollm, 3511, 2048, NULL, &kv8, said, sizeof(said));
 	CHECK(c == 2048 && kv8 && !has(said, "tokens"), "smol -c 2048: %u, kv8 %d",
 	      c, kv8);
+	/* no number to plan with (Windows has no /proc/meminfo): nothing is
+	 * decided, and the codes are still not held twice */
+	c = decide(smollm, 0, 4096, NULL, &kv8, said, sizeof(said));
+	CHECK(c == 4096 && freed, "smol, free memory unknown: %u, freed %d", c, freed);
 	/* the caller's own: never taken back, the context gives way or a layer */
 	c = decide(smollm, 3511, 0, KV8, &kv8, said, sizeof(said));
 	CHECK(c == 3328 && kv8, "smol, INT8_LAYERS named: %u, kv8 %d", c, kv8);
