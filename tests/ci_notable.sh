@@ -51,6 +51,14 @@ need.kvdown 0-999:attn_k+attn_v+ffn_down
 Q
 	exit 0
 fi
+if [ "${ROUND:-1}" = 5 ]; then
+	# rounds 1 and 3 together: every K fitted, k, v and ffn_down at eight bits
+	G="$A CHARSIU_NPU_W4_GROUP_FIT=1 CHARSIU_NPU_INT8_LAYERS=0-999:attn_k+attn_v+ffn_down"
+	arm fit1.kvdown $G
+	CQ_MISS_MAX=99 CQ_OUT=$O/cq sh tests/chat_quality.sh "$M" $G > "$O/cq.txt" 2>&1
+	grep -E 'FAIL|MISS' "$O/cq.txt" | sed "s/^/CQ fit1.kvdown /" || true
+	exit 0
+fi
 if [ "${ROUND:-1}" = 4 ]; then
 	# whose statistics: the model's own (with and without the mean), or a
 	# published imatrix (IREPO IFILE), its head plain or with our own
