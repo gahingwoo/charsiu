@@ -26,6 +26,17 @@ arm() { # NAME VAR=VALUE...
 Q
 	echo "($n took $((SECONDS-t)) s)"
 }
+if [ "${ROUND:-1}" = 2 ]; then
+	# the winner of round 1 against narrower groups, with the chat check
+	for g in 1024 512 256; do
+		G="$A $K CHARSIU_NPU_W4_GROUP_FIT=1 CHARSIU_NPU_KMAX=$g CHARSIU_NPU_W4_GROUP=$g"
+		arm fit$g $G
+		CQ_PASSES=greedy CQ_MISS_MAX=99 CQ_OUT=$O/cq$g sh tests/chat_quality.sh "$M" $G > "$O/cq$g.txt" 2>&1
+		grep -E 'FAIL|MISS' "$O/cq$g.txt" | sed "s/^/CQ fit$g /" || true
+		tail -1 "$O/cq$g.txt" | sed "s/^/CQ fit$g: /"
+	done
+	exit 0
+fi
 /usr/bin/time -v build/charsiu_calibrate "$M" -o "$O/t.aclip" --keep "$O/keep" > "$O/cal.log" 2>&1 || { tail -5 "$O/cal.log"; exit 1; }
 grep -hE 'took|Maximum resident' "$O/cal.log"; T=$PWD/$O/t.aclip S=$PWD/$O/keep/cal.sq
 arm cpu CHARSIU_NPU=0
@@ -36,4 +47,4 @@ arm fitkv8 $A $K CHARSIU_NPU_W4_GROUP_FIT=1
 arm g256kv8 $A $K CHARSIU_NPU_KMAX=256 CHARSIU_NPU_W4_GROUP=256
 arm T.kv8 $A $K CHARSIU_NPU_W4_ACLIP="$T"
 arm T.fitkv8 $A $K CHARSIU_NPU_W4_GROUP_FIT=1 CHARSIU_NPU_W4_ACLIP="$S" CHARSIU_NPU_W4_ACLIP_MEAN=1
-rm -rf "$O/keep"; grep -c . "$O"/*.err | head -0; exit 0
+rm -rf "$O/keep"
