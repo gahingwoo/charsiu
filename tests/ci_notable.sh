@@ -59,6 +59,35 @@ if [ "${ROUND:-1}" = 5 ]; then
 	grep -E 'FAIL|MISS' "$O/cq.txt" | sed "s/^/CQ fit1.kvdown /" || true
 	exit 0
 fi
+if [ "${ROUND:-1}" = 9 ]; then
+	# with a table (calib.txt, 400 tokens), how few eight-bit tensors stop
+	# the loops? They cost decode speed on the board.
+	# Counted over forty replies an arm, tests/ci_loops.py. Fixed before
+	# the run: an arm passes with at most one loop more than the CPU
+	A=$(echo "$A" | sed -e 's/CHARSIU_NPU_A16=1/CHARSIU_NPU_A16=0 CHARSIU_NPU_A16_W4=1/' -e 's/CHARSIU_NPU_ASPLIT=0/CHARSIU_NPU_ASPLIT=1/')
+	build/charsiu_calibrate "$M" -o "$O/x.aclip" --keep "$O/k" > "$O/cal.log" 2>&1 || { echo "FAIL calibration"; exit 1; }
+	for fit in 0 1; do
+		env $A CHARSIU_NPU_W4_GROUP_FIT=$fit CHARSIU_NPU_W4_ACLIP=$O/k/cal.sq CHARSIU_NPU_W4_ACLIP_MEAN=1 CHARSIU_NPU_W4_ACLIP_DUMP="$PWD/$O/t$fit.aclip" \
+			build/charsiu_run "$M" -n 1 --temp 0 -p Hi > /dev/null 2> "$O/search$fit.err"
+		[ -s "$O/t$fit.aclip" ] || { echo "FAIL search $fit"; exit 1; }
+	done
+	python3 -P tests/ci_loops.py build/charsiu_serve "$M" cpu "$O" CHARSIU_NPU=0
+	while read -r n fit t l; do
+		G="$A CHARSIU_NPU_W4_GROUP_FIT=$fit"; [ "$l" = - ] || G="$G CHARSIU_NPU_INT8_LAYERS=$l"
+		[ "$t" = - ] || G="$G CHARSIU_NPU_W4_ACLIP=$PWD/$O/t$fit.aclip"
+		python3 -P tests/ci_loops.py build/charsiu_serve "$M" $n "$O" $G || echo "FAIL $n"
+	done <<Q
+plain 0 - -
+D 1 - 0-999:attn_k+attn_v+ffn_down
+T.i4 0 t -
+T.fit 1 t -
+T.down7 0 t 0-6:ffn_down
+T.l01 0 t 0-1:attn+ffn
+T.v 0 t 0-999:attn_v
+T.kv 0 t 0-999:attn_k+attn_v
+Q
+	rm -rf "$O/k" "$O"/*.aclip; exit 0
+fi
 if [ "${ROUND:-1}" = 8 ]; then
 	# which text makes the table. Round 7's came from eval-qa.txt, which
 	# has two of chat_quality.sh's questions in it; these share none with
