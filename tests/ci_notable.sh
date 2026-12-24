@@ -59,6 +59,42 @@ if [ "${ROUND:-1}" = 5 ]; then
 	grep -E 'FAIL|MISS' "$O/cq.txt" | sed "s/^/CQ fit1.kvdown /" || true
 	exit 0
 fi
+if [ "${ROUND:-1}" = 8 ]; then
+	# which text makes the table. Round 7's came from eval-qa.txt, which
+	# has two of chat_quality.sh's questions in it; these share none with
+	# any check here. en: English prose; mix: English, Chinese and code of
+	# about the same length; mix2: twice that
+	A=$(echo "$A" | sed -e 's/CHARSIU_NPU_A16=1/CHARSIU_NPU_A16=0 CHARSIU_NPU_A16_W4=1/' -e 's/CHARSIU_NPU_ASPLIT=0/CHARSIU_NPU_ASPLIT=1/')
+	head -c 450 tests/corpus/calib.txt > work/en
+	cat > work/mix <<'Q'
+How do I keep bread fresh for longer? Store it in a paper bag at room
+temperature, and freeze what you will not eat within two days.
+怎样才能让面包保存得更久？把面包放在纸袋里，室温保存；两天内吃不完的部分可以切片冷冻，吃之前再烤一下。
+for (i = 0; i < n; i++)
+	total += price[i] * count[i];
+Q
+	{ cat work/mix; cat <<'Q'
+The train leaves at half past six, so we should be at the station by six.
+If you miss it, the next one runs an hour later and stops at every village.
+请把下面这句话改得更礼貌一些：“把文件发给我。”可以改成：“麻烦您方便的时候把文件发给我，谢谢。”
+SELECT name, city FROM customers WHERE orders > 10 ORDER BY name;
+Q
+	} > work/mix2
+	G="$A CHARSIU_NPU_W4_GROUP_FIT=1 CHARSIU_NPU_INT8_LAYERS=0-999:attn_k+attn_v+ffn_down"
+	for c in en mix mix2; do
+		build/charsiu_calibrate "$M" --text work/$c -o "$O/x.aclip" --keep "$O/k" > "$O/cal$c.log" 2>&1 || { echo "FAIL calibration $c"; exit 1; }
+		tr '\r' '\n' < "$O/cal$c.log" | grep tokens | tail -1
+		env $G CHARSIU_NPU_W4_ACLIP=$O/k/cal.sq CHARSIU_NPU_W4_ACLIP_MEAN=1 CHARSIU_NPU_W4_ACLIP_DUMP="$PWD/$O/$c.aclip" \
+			build/charsiu_run "$M" -n 1 --temp 0 -p Hi > /dev/null 2> "$O/$c.search"
+		[ -s "$O/$c.aclip" ] || { echo "FAIL search $c"; exit 1; }
+		T="$G CHARSIU_NPU_W4_ACLIP=$PWD/$O/$c.aclip"
+		arm $c $T
+		CQ_PASSES=greedy CQ_MISS_MAX=99 CQ_OUT=$O/cq$c sh tests/chat_quality.sh "$M" $T > "$O/cq$c.txt" 2>&1
+		grep -E 'FAIL|MISS' "$O/cq$c.txt" | sed "s/^/CQ $c /" || true
+		rm -rf "$O/k"
+	done
+	rm -f "$O"/*.aclip; exit 0
+fi
 if [ "${ROUND:-1}" = 7 ]; then
 	# rounds 1 to 6 gave the eight-bit tensors a 16-bit activation too. The
 	# RK3576's int8 device has eight bits and the outlier split: A16_W4
