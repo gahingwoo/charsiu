@@ -59,6 +59,43 @@ if [ "${ROUND:-1}" = 5 ]; then
 	grep -E 'FAIL|MISS' "$O/cq.txt" | sed "s/^/CQ fit1.kvdown /" || true
 	exit 0
 fi
+if [ "${ROUND:-1}" = 6 ]; then
+	# statistics and eight-bit ffn_down together: the model's own at 400 and
+	# about 100 tokens, a published imatrix with the head's from about 100
+	# and 50; and with no statistics, a quarter of 28 layers' ffn_down
+	IM=work/im; curl -sfL --retry 3 -A "charsiu-ci/1.0" "https://huggingface.co/$3/resolve/main/$4" -o $IM || { echo "FAIL imatrix"; exit 1; }
+	head -c 400 tests/corpus/eval-qa.txt > work/c100; head -c 200 tests/corpus/eval-qa.txt > work/c50
+	D="0-999:attn_k+attn_v+ffn_down" V="0-999:attn_k+attn_v"
+	build/charsiu_calibrate "$M" -o "$O/a.aclip" --keep "$O/k400" > "$O/cal400.log" 2>&1 || exit 1
+	for c in 100 50; do
+		build/charsiu_calibrate "$M" --text work/c$c -o "$O/b$c.aclip" --keep "$O/k$c" > "$O/cal$c.log" 2>&1 || { echo "calibration $c failed"; exit 1; }
+		tr '\r' '\n' < "$O/cal$c.log" | grep 'tokens' | tail -1
+		python3 -P tools/imatrix_sq.py $IM work/im$c.sq "$O/k$c/cal.sq"
+	done
+	while read -r n sq mean l; do
+		G="$A CHARSIU_NPU_W4_GROUP_FIT=1 CHARSIU_NPU_INT8_LAYERS=$l"
+		if [ "$sq" != - ]; then
+			T=$PWD/$O/$n.aclip t=$SECONDS
+			env $G CHARSIU_NPU_W4_ACLIP=$sq CHARSIU_NPU_W4_ACLIP_MEAN=$mean CHARSIU_NPU_W4_ACLIP_DUMP="$T" \
+				build/charsiu_run "$M" -n 1 --temp 0 -p Hi > /dev/null 2> "$O/$n.search" || echo "$n: search failed"
+			echo "SEARCH $n $((SECONDS-t)) s, table $(stat -c %s "$T" 2>/dev/null) bytes"
+			G="$G CHARSIU_NPU_W4_ACLIP=$T"
+		else
+			case $F in *wen2.5-1.5b*|*wen2.5-1.5B*|*Qwen3-0.6B*) ;; *) continue ;; esac
+		fi
+		arm $n $G
+		CQ_PASSES=greedy CQ_MISS_MAX=99 CQ_OUT=$O/cq$n sh tests/chat_quality.sh "$M" $G > "$O/cq$n.txt" 2>&1
+		grep -E 'FAIL|MISS' "$O/cq$n.txt" | sed "s/^/CQ $n /" || true
+	done <<Q
+own400.D $O/k400/cal.sq 1 $D
+own100.D $O/k100/cal.sq 1 $D
+imh100.D work/im100.sq 0 $D
+imh50.D work/im50.sq 0 $D
+first7 - 0 $V,0-6:ffn_down
+spread7 - 0 $V,0-0:ffn_down,4-4:ffn_down,8-8:ffn_down,12-12:ffn_down,16-16:ffn_down,20-20:ffn_down,24-24:ffn_down
+Q
+	rm -rf "$O"/k[0-9]* "$O"/*.aclip; exit 0
+fi
 if [ "${ROUND:-1}" = 4 ]; then
 	# whose statistics: the model's own (with and without the mean), or a
 	# published imatrix (IREPO IFILE), its head plain or with our own
