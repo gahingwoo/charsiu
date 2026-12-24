@@ -7075,6 +7075,22 @@ void charsiu_npu_batch_split(struct charsiu_npu *g, double *pack, double *sub,
 	*read = g->bread_us / 1e3;
 	if (reset)
 		g->bpack_us = g->bsub_us = g->bfence_us = g->bread_us = 0.0;
+	/* the wall below has alt's calls in it, so the shares have them too:
+	 * without this an int8 layer mix read as half the entry unaccounted */
+	if (g->alt) {
+		double p, u, f, r;
+
+		charsiu_npu_batch_split(g->alt, &p, &u, &f, &r, reset);
+		*pack += p;
+		*sub += u;
+		*fence += f;
+		*read += r;
+	}
+}
+
+struct charsiu_npu *charsiu_npu_batch_alt(const struct charsiu_npu *g)
+{
+	return g ? g->alt : NULL;
 }
 
 /*
@@ -7088,6 +7104,13 @@ void charsiu_npu_batch_pack_split(struct charsiu_npu *g, double *emit,
 	*fini = g->bpack_fini_us / 1e3;
 	if (reset)
 		g->bpack_emit_us = g->bpack_fini_us = 0.0;
+	if (g->alt) {
+		double e, f;
+
+		charsiu_npu_batch_pack_split(g->alt, &e, &f, reset);
+		*emit += e;
+		*fini += f;
+	}
 }
 
 double charsiu_npu_batch_wall(struct charsiu_npu *g, int reset)
@@ -7103,7 +7126,8 @@ double charsiu_npu_batch_wall(struct charsiu_npu *g, int reset)
 
 double charsiu_npu_batch_prep(struct charsiu_npu *g, int reset)
 {
-	double v = g->bprep_us / 1e3;
+	double v = g->bprep_us / 1e3
+		 + (g->alt ? charsiu_npu_batch_prep(g->alt, reset) : 0.0);
 
 	if (reset)
 		g->bprep_us = 0.0;
@@ -7113,7 +7137,8 @@ double charsiu_npu_batch_prep(struct charsiu_npu *g, int reset)
 /* the tail per channel scale an ungrouped tensor pays; see bscale_us */
 double charsiu_npu_batch_scale(struct charsiu_npu *g, int reset)
 {
-	double v = g->bscale_us / 1e3;
+	double v = g->bscale_us / 1e3
+		 + (g->alt ? charsiu_npu_batch_scale(g->alt, reset) : 0.0);
 
 	if (reset)
 		g->bscale_us = 0.0;
@@ -7129,10 +7154,12 @@ double charsiu_npu_batch_prewarmed(const struct charsiu_npu *g, unsigned *n)
 
 double charsiu_npu_batch_alloc(struct charsiu_npu *g, unsigned *n, int reset)
 {
-	double v = g->balloc_us / 1e3;
+	unsigned an = 0;
+	double v = g->balloc_us / 1e3
+		 + (g->alt ? charsiu_npu_batch_alloc(g->alt, &an, reset) : 0.0);
 
 	if (n)
-		*n = g->balloc_n;
+		*n = g->balloc_n + an;
 	if (reset) {
 		g->balloc_us = 0.0;
 		g->balloc_n = 0;
