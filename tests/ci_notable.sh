@@ -59,6 +59,36 @@ if [ "${ROUND:-1}" = 5 ]; then
 	grep -E 'FAIL|MISS' "$O/cq.txt" | sed "s/^/CQ fit1.kvdown /" || true
 	exit 0
 fi
+if [ "${ROUND:-1}" = 7 ]; then
+	# rounds 1 to 6 gave the eight-bit tensors a 16-bit activation too. The
+	# RK3576's int8 device has eight bits and the outlier split: A16_W4
+	# keeps A16 for the int4 tensors alone, and the split is on
+	A=$(echo "$A" | sed -e 's/CHARSIU_NPU_A16=1/CHARSIU_NPU_A16=0 CHARSIU_NPU_A16_W4=1/' -e 's/CHARSIU_NPU_ASPLIT=0/CHARSIU_NPU_ASPLIT=1/')
+	head -c 400 tests/corpus/eval-qa.txt > work/c100
+	D="0-999:attn_k+attn_v+ffn_down"
+	build/charsiu_calibrate "$M" --text work/c100 -o "$O/b.aclip" --keep "$O/k100" > "$O/cal100.log" 2>&1 || exit 1
+	arm cpu CHARSIU_NPU=0
+	while read -r n l fit sq; do
+		G="$A CHARSIU_NPU_W4_GROUP_FIT=$fit"; [ "$l" = - ] || G="$G CHARSIU_NPU_INT8_LAYERS=$l"
+		if [ "$sq" != - ]; then
+			env $G CHARSIU_NPU_W4_ACLIP=$sq CHARSIU_NPU_W4_ACLIP_MEAN=1 CHARSIU_NPU_W4_ACLIP_DUMP="$PWD/$O/$n.aclip" \
+				build/charsiu_run "$M" -n 1 --temp 0 -p Hi > /dev/null 2> "$O/$n.search" || echo "$n: search failed"
+			G="$G CHARSIU_NPU_W4_ACLIP=$PWD/$O/$n.aclip"
+		fi
+		arm $n $G
+		CQ_PASSES=greedy CQ_MISS_MAX=99 CQ_OUT=$O/cq$n sh tests/chat_quality.sh "$M" $G > "$O/cq$n.txt" 2>&1
+		grep -E 'FAIL|MISS' "$O/cq$n.txt" | sed "s/^/CQ $n /" || true
+	done <<Q
+b.plain - 0 -
+b.kv8 0-999:attn_k+attn_v 0 -
+b.fit - 1 -
+b.fitkv8 0-999:attn_k+attn_v 1 -
+b.D $D 1 -
+b.own100.D $D 1 $O/k100/cal.sq
+b.own100.fit - 1 $O/k100/cal.sq
+Q
+	rm -rf "$O/k100" "$O"/*.aclip; exit 0
+fi
 if [ "${ROUND:-1}" = 6 ]; then
 	# statistics and eight-bit ffn_down together: the model's own at 400 and
 	# about 100 tokens, a published imatrix with the head's from about 100
