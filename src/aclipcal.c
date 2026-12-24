@@ -191,8 +191,14 @@ int charsiu_aclip_selfcal(const char *model)
 	}
 	fflush(stderr);
 	pid = fork();
-	if (pid < 0)
+	if (pid < 0) {
+		/* a port with no fork() ends here on every model: say so, the
+		 * plain steps are what loops in a chat */
+		fprintf(stderr, "charsiu: the int4 calibration could not start "
+			"(%s): plain int4 steps, which can loop in a chat; put "
+			"this model's step table at %s\n", strerror(errno), out);
 		return -1;
+	}
 	if (pid == 0)
 		exec_calibrator(model, out);
 	while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
