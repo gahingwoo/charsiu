@@ -51,6 +51,33 @@ need.kvdown 0-999:attn_k+attn_v+ffn_down
 Q
 	exit 0
 fi
+if [ "${ROUND:-1}" = 4 ]; then
+	# whose statistics: the model's own (with and without the mean), or a
+	# published imatrix (IREPO IFILE), its head plain or with our own
+	IM=work/im; curl -sfL --retry 3 -A "charsiu-ci/1.0" "https://huggingface.co/$3/resolve/main/$4" -o $IM || { echo "FAIL imatrix"; exit 1; }
+	build/charsiu_calibrate "$M" -o "$O/t.aclip" --keep "$O/keep" > "$O/cal.log" 2>&1 || exit 1
+	S=$O/keep/cal.sq
+	python3 -P tools/imatrix_sq.py $IM work/im.sq && python3 -P tools/imatrix_sq.py $IM work/imhead.sq "$S"
+	while read -r n sq mean fit chat; do
+		D=$PWD/$O/$n.aclip; t=$SECONDS
+		env $A $K CHARSIU_NPU_W4_GROUP_FIT=$fit CHARSIU_NPU_W4_ACLIP=$sq CHARSIU_NPU_W4_ACLIP_MEAN=$mean CHARSIU_NPU_W4_ACLIP_DUMP="$D" \
+			build/charsiu_run "$M" -n 1 --temp 0 -p Hi > /dev/null 2> "$O/$n.search" || echo "$n: search failed"
+		echo "SEARCH $n $((SECONDS-t)) s, table $(stat -c %s "$D" 2>/dev/null) bytes"
+		G="$A $K CHARSIU_NPU_W4_GROUP_FIT=$fit CHARSIU_NPU_W4_ACLIP=$D"
+		arm $n $G
+		[ "$chat" = 1 ] || continue
+		CQ_PASSES=greedy CQ_MISS_MAX=99 CQ_OUT=$O/cq$n sh tests/chat_quality.sh "$M" $G > "$O/cq$n.txt" 2>&1
+		grep -E 'FAIL|MISS' "$O/cq$n.txt" | sed "s/^/CQ $n /" || true
+	done <<Q
+own $S 1 0 0
+own.nomean $S 0 0 0
+own.fit2 $S 1 2 1
+im work/im.sq 0 0 0
+im.fit2 work/im.sq 0 2 1
+imhead.fit2 work/imhead.sq 0 2 1
+Q
+	rm -rf "$O/keep" "$O"/*.aclip; exit 0
+fi
 /usr/bin/time -v build/charsiu_calibrate "$M" -o "$O/t.aclip" --keep "$O/keep" > "$O/cal.log" 2>&1 || { tail -5 "$O/cal.log"; exit 1; }
 grep -hE 'took|Maximum resident' "$O/cal.log"; T=$PWD/$O/t.aclip S=$PWD/$O/keep/cal.sq
 arm cpu CHARSIU_NPU=0
