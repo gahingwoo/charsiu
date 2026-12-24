@@ -884,6 +884,7 @@ test: $(BUILD)/charsiu_classify $(BUILD)/vision_shim.so $(BUILD)/vision_sha $(BU
 	./$(BUILD)/vision_sha
 	./tests/vision_cpu.sh $(BUILD)
 	sh ./tests/get_models.sh
+	sh ./tests/get_mirror.sh
 	./tests/tui_plain.sh
 	python3 -P tests/slash_menu.py $(BUILD)
 	./tests/update_check.sh

@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Jiaxing Hu <gahing@gahingwoo.com>
 # SPDX-License-Identifier: GPL-2.0
 #
-# charsiu-get: get a model charsiu can actually run, from Hugging Face or a URL.
+# charsiu-get: get a model charsiu can actually run, from Hugging Face, ModelScope or a URL.
 #
 #   charsiu-get                       the zoo: models verified to load
 #   charsiu-get llama3.2-1b-q4        fetch one of them
@@ -37,7 +37,8 @@
 # Only the contents decide. That is the whole point.
 #
 # Env: CHARSIU_MODELS_DIR (default /opt/charsiu/models), CHARSIU_CHECK (path to
-#      charsiu_check), HF_ENDPOINT (default https://huggingface.co).
+#      charsiu_check), CHARSIU_MODEL_SOURCE (auto, huggingface or modelscope;
+#      see SOURCES below), HF_ENDPOINT (a Hugging Face mirror: only it is used).
 set -eu
 CHARSIU_HERE=$(dirname "$0")
 for _l in ${CHARSIU_LIB:+"$CHARSIU_LIB/charsiu-lib.sh"} \
@@ -52,6 +53,8 @@ command -v ini_get >/dev/null 2>&1 \
 
 MODELS_DIR="${CHARSIU_MODELS_DIR:-/opt/charsiu/models}"
 HF="${HF_ENDPOINT:-https://huggingface.co}"
+HF="${HF%/}"
+MS=https://modelscope.cn
 
 if [ -t 1 ]; then
 	C_C=$(printf '\033[1;36m'); C_R=$(printf '\033[1;31m')
@@ -125,6 +128,55 @@ clip-b32|mys/ggml_clip-vit-base-patch32|clip-vit-base-patch32_ggml-model-q4_0.gg
 whisper-tiny.en|ggerganov/whisper.cpp|ggml-tiny.en.bin|75|HEARS: charsiu_whisper --transcribe. English only
 whisper-base.en|ggerganov/whisper.cpp|ggml-base.en.bin|142|HEARS, and gets more of it right than tiny
 ZOO
+}
+
+# ---------------------------------------------------------------------------
+# SOURCES. huggingface.co cannot be reached from mainland China, ModelScope
+# can. With no choice made (auto) Hugging Face is asked first, and when it does
+# not answer (no DNS, no connection, a reset; NOT a 404) ModelScope is used.
+#
+#   CHARSIU_MODEL_SOURCE=auto|huggingface|modelscope, or [pull] source in the
+#   config. HF_ENDPOINT wins over both: that server and no other.
+#
+# These are the zoo files ModelScope has with the same size and sha256
+# (compared with Hugging Face on 2026-12-24; `charsiu-get --verify` repeats
+# it). One that is not in the list, or any other repository, is used from
+# ModelScope only if the same repository there has the same file. clip-b32 was
+# found nowhere on ModelScope.
+#
+#   repo | file | bytes | sha256 | repo on ModelScope, when it has another name
+# ---------------------------------------------------------------------------
+mirrors() {
+cat <<'MIRRORS'
+bartowski/SmolLM2-135M-Instruct-GGUF|SmolLM2-135M-Instruct-Q4_0.gguf|91893088|bcc3af2849ad6095af57e9b5cd43775256efdc66e306acb529172f92d0c04b03
+bartowski/SmolLM2-135M-Instruct-GGUF|SmolLM2-135M-Instruct-Q8_0.gguf|144811360|5a1395716f7913741cc51d98581b9b1228d80987a9f7d3664106742eb06bba83
+bartowski/SmolLM2-360M-Instruct-GGUF|SmolLM2-360M-Instruct-Q4_0.gguf|229733280|c3608933eb6e5763b87f769bda40c204dc158333668c7af214644fe39da58627
+bartowski/SmolLM2-1.7B-Instruct-GGUF|SmolLM2-1.7B-Instruct-Q4_0.gguf|993874912|99b866e77adee858930244229afa833dbe3372a7bf122905ea506119c6911ae8
+TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF|tinyllama-1.1b-chat-v1.0.Q4_0.gguf|637699456|da3087fb14aede55fde6eb81a0e55e886810e43509ec82ecdc7aa5d62a03b556
+bartowski/Llama-3.2-1B-Instruct-GGUF|Llama-3.2-1B-Instruct-Q4_0.gguf|773025920|fa0390e7c043f89ae1847bd6682d748041a99d4ef3de0e0b27d33b6af97a8be8
+bartowski/Llama-3.2-1B-Instruct-GGUF|Llama-3.2-1B-Instruct-Q8_0.gguf|1321083008|432f310a77f4650a88d0fd59ecdd7cebed8d684bafea53cbff0473542964f0c3
+unsloth/Llama-3.2-1B-Instruct-GGUF|Llama-3.2-1B-Instruct-Q4_1.gguf|831746080|a8bfc798acebfbadf78fb90f21ab5e6464f652dca08f32e188ef03c8b96003e9
+bartowski/Llama-3.2-3B-Instruct-GGUF|Llama-3.2-3B-Instruct-Q4_0.gguf|1921909280|4d491003bf6b470e4d04233824c5c939b76d6c81974ba17a3ff207343e1d8e85
+bartowski/Qwen2.5-1.5B-Instruct-GGUF|Qwen2.5-1.5B-Instruct-Q4_0.gguf|937535744|a5ab77ebbd1d6d70250ff415339935bebac619b7acc508f71545f08231369dc1
+bartowski/Qwen2.5-Coder-1.5B-Instruct-GGUF|Qwen2.5-Coder-1.5B-Instruct-Q4_0.gguf|937535776|1165e56fbe4751906354a065e0d1d84e7db0352750929d6fe508fd0565f650a4
+bartowski/Phi-3.5-mini-instruct-GGUF|Phi-3.5-mini-instruct-Q4_0.gguf|2182468896|6e0a4c93fe5db9408348cd2cbd15eee6f448efe6f91255a208c2d28701259b1d
+unsloth/SmolLM3-3B-GGUF|SmolLM3-3B-Q4_0.gguf|1811456544|7077558daebcbb2b598aef526e420f82517d766084aff0e03950c56b86429622
+ggml-org/Qwen3-0.6B-GGUF|Qwen3-0.6B-Q4_0.gguf|428970080|da2572f16c06133561ce56accaa822216f2391ef4d37fba427801cd6736417d4
+ggml-org/Qwen3-0.6B-GGUF|Qwen3-0.6B-Q8_0.gguf|804753632|361cc68159042c36ebff7715dc5a2e4612153e88f3e9c9c234820849d6dc9e1d
+unsloth/Qwen3-1.7B-GGUF|Qwen3-1.7B-Q4_0.gguf|1056782912|c876f159707a4e4f70e045106c69db15bfc935a4981706fd4f65c6e7ea1e81c5
+unsloth/Qwen3-1.7B-GGUF|Qwen3-1.7B-Q8_0.gguf|1834426944|0becaa825564295d82e9af4d008bca5f8b7f5f73bf1c6a0b58f7c53ef26b47fd
+unsloth/Qwen3-4B-Instruct-2507-GGUF|Qwen3-4B-Instruct-2507-Q4_0.gguf|2375773280|e0ba675d86ab277c61701c6793659b2ae801d95e3be791464c321e6fbf613be2
+unsloth/gemma-3-270m-it-GGUF|gemma-3-270m-it-Q8_0.gguf|291546144|d156a5159f2f79c1b1d53c7c1cc20f1ff28ab8d00f17a292620aad13399b9698
+unsloth/gemma-3-1b-it-GGUF|gemma-3-1b-it-Q4_0.gguf|721918496|27ee88e03be02e9ba73def9a819d570d8ad73716e50769e87f374ae394b0276e
+unsloth/gemma-3-4b-it-GGUF|gemma-3-4b-it-Q4_0.gguf|2370065536|a3aa2db653fc95923d76e5d9039861d56f10dfb3c906afe6bcf8f72340ef2cbf
+ggml-org/gemma-4-E2B-it-GGUF|gemma-4-E2B-it-Q4_0.gguf|2841481184|8e30dff3ac4c8434c49a7036fa15564bdbb6044e42bf04550bf1a096ad7e6a52
+ggml-org/SmolVLM-256M-Instruct-GGUF|SmolVLM-256M-Instruct-Q8_0.gguf|175054528|2a31195d3769c0b0fd0a4906201666108834848db768af11de1d2cef7cd35e65
+ggml-org/SmolVLM-256M-Instruct-GGUF|mmproj-SmolVLM-256M-Instruct-Q8_0.gguf|103769856|7e943f7c53f0382a6fc41b6ee0c2def63ba4fded9ab8ed039cc9e2ab905e0edd
+ggml-org/SmolVLM-500M-Instruct-GGUF|SmolVLM-500M-Instruct-Q8_0.gguf|436806912|9d4612de6a42214499e301494a3ecc2be0abdd9de44e663bda63f1152fad1bf4
+ggml-org/SmolVLM-500M-Instruct-GGUF|mmproj-SmolVLM-500M-Instruct-Q8_0.gguf|108783360|d1eb8b6b23979205fdf63703ed10f788131a3f812c7b1f72e0119d5d81295150
+ggerganov/whisper.cpp|ggml-tiny.en.bin|77704715|921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f|cjc1887415157/whisper.cpp
+ggerganov/whisper.cpp|ggml-base.en.bin|147964211|a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002|cjc1887415157/whisper.cpp
+MIRRORS
 }
 
 # Families that are NOT runnable, listed on purpose so the answer is instant
@@ -330,7 +382,7 @@ fetcher() {
 	echo ""
 }
 
-# GET url outfile. Resumable, because a gigabyte over a board's link is not
+# GET url outfile [give-up seconds]. Resumable, because a gigabyte over a board's link is not
 # a single uninterrupted event.
 #
 # A CONNECTION THAT STOPS DELIVERING NEVER ENDS BY ITSELF. curl's --retry
@@ -361,7 +413,7 @@ get_url() {
 	_gu_secs=${CHARSIU_STALL_SECS:-30}
 	_gu_dry=0; _gu_try=1
 	_gu_prev=$(file_bytes "$2")
-	_gu_giveup=${CHARSIU_GET_GIVEUP_SECS:-300}; _gu_cap=${CHARSIU_GET_BACKOFF_SECS:-20}
+	_gu_giveup=${3:-${CHARSIU_GET_GIVEUP_SECS:-300}}; _gu_cap=${CHARSIU_GET_BACKOFF_SECS:-20}
 	_gu_since=$(date +%s)
 	while :; do
 		_gu_rc=0
@@ -403,28 +455,134 @@ get_url() {
 	done
 }
 
+# GNU wget tries 20 times unless told otherwise; busybox wget has no such option.
+wget_once() { wget --version 2>/dev/null | grep -q 'GNU Wget' && echo "-t 1"; return 0; }
+
 api() {
 	case "$(fetcher)" in
-	curl) curl -fsL --connect-timeout 15 --max-time 120 "$1" ;;
-	wget) wget -qO- -T 30 "$1" ;;
+	curl) curl -fsL --connect-timeout 10 --max-time 120 "$1" ;;
+	wget) wget -qO- -T 30 $(wget_once) "$1" ;;
 	*)    die "neither curl nor wget is installed" ;;
 	esac
 }
 
 free_mb() { df -Pm "$1" 2>/dev/null | awk 'NR==2 {print $4}'; }
 
-# remote_head URL: "STATUS BYTES" of the final response after redirects, or
-# " " when the server could not be asked. Never fatal: a server that refuses
-# HEAD still gets a GET.
+# remote_head URL: "STATUS BYTES SHA256" of the final response after redirects,
+# or blanks when the server could not be asked. A status of 3xx means the
+# redirect led to a server that did not answer. The sha256 is the one Hugging
+# Face sends along with a large file. Never fatal: a server that refuses HEAD
+# still gets a GET.
 remote_head() {
 	case "$(fetcher)" in
-	curl) curl -sIL --connect-timeout 15 --max-time 30 "$1" 2>/dev/null ;;
-	wget) wget --spider -S -T 30 "$1" 2>&1 ;;
+	curl) curl -sIL --connect-timeout 10 --max-time 30 "$1" 2>/dev/null ;;
+	wget) wget --spider -S -T 15 $(wget_once) "$1" 2>&1 ;;
 	esac | tr -d '\r' | awk '
 		{ sub(/^[ \t]+/, "") }
 		/^HTTP\// { st = $2; n = "" }
 		tolower($1) == "content-length:" { n = $2 }
-		END { print st " " n }'
+		tolower($1) == "x-linked-etag:" { e = $2; gsub(/"/, "", e) }
+		END { if (e !~ /^[0-9a-f]+$/ || length(e) != 64) e = ""; print st " " n " " e }'
+}
+
+# source_pref: SRC_PREF is what the user chose: endpoint (HF_ENDPOINT), auto,
+# huggingface or modelscope.
+source_pref() {
+	if [ -n "${HF_ENDPOINT:-}" ]; then SRC_PREF=endpoint; return 0; fi
+	SRC_PREF=${CHARSIU_MODEL_SOURCE:-$(ini_get pull source)}
+	case "$SRC_PREF" in
+	""|auto) SRC_PREF=auto ;;
+	huggingface|modelscope) ;;
+	*) die "CHARSIU_MODEL_SOURCE (or [pull] source) is '$SRC_PREF'; it takes auto, huggingface or modelscope" ;;
+	esac
+}
+
+# ms_api REPO: ModelScope's file list. 0 with the JSON in _msj, 1 when there is
+# no such repository, 2 when ModelScope does not answer.
+ms_api() {
+	_msrc=0
+	_msj=$(api "$MS/api/v1/models/$1/repo/files?Revision=master" 2>/dev/null) || _msrc=$?
+	case "$(fetcher):$_msrc" in
+	*:0) return 0 ;;
+	curl:22|wget:8) return 1 ;;
+	*) return 2 ;;
+	esac
+}
+
+# ms_find REPO FILE: where ModelScope has that file. 0 with _msurl, _mssize and
+# _mssha set, 1 when it does not have it, 2 when it does not answer. For a file
+# in the mirrors list the sha256 has to be the one listed there.
+ms_find() {
+	_msrow=$(mirrors | awk -F'|' -v r="$1" -v f="$2" '$1 == r && $2 == f')
+	_msrepo=$(echo "$_msrow" | cut -d'|' -f5); _msrepo=${_msrepo:-$1}
+	_mspin=$(echo "$_msrow" | cut -d'|' -f4)
+	ms_api "$_msrepo" || return $?
+	_msl=$(printf '%s\n' "$_msj" | tr '{' '\n' | grep -F "\"Path\":\"$2\"" | head -n 1)
+	_mssha=$(echo "$_msl" | sed -n 's/.*"Sha256":"\([0-9a-f]\{64\}\)".*/\1/p')
+	_mssize=$(echo "$_msl" | sed -n 's/.*"Size":\([0-9][0-9]*\).*/\1/p')
+	[ -n "$_mssha" ] || return 1
+	if [ -n "$_mspin" ] && [ "$_mspin" != "$_mssha" ]; then
+		warn "ModelScope's $2 is not the file charsiu lists (sha256 $_mssha); not used"
+		return 1
+	fi
+	_msurl="$MS/models/$_msrepo/resolve/master/$2"
+	return 0
+}
+
+no_source() {
+	die "no model source can be reached: neither huggingface.co nor modelscope.cn answers.
+  Check the network and run the same command again. A model file you already
+  have works too: charsiu run FILE.gguf"
+}
+
+# choose_source: where $url comes from. A Hugging Face file may turn into
+# ModelScope's; sets url, _src (what to call the source, empty for a plain
+# URL), _sha (the sha256 to expect, if known) and _st, _tb as remote_head does.
+choose_source() {
+	_src=""; _sha=""; _st=""; _tb=""; _repo=""; _why=""
+	case "$url" in
+	"$HF"/*/resolve/main/*) _repo=${url#"$HF"/}; _repo=${_repo%%/resolve/main/*}; source_pref ;;
+	*) SRC_PREF="" ;;
+	esac
+	if [ "$SRC_PREF" != modelscope ]; then
+		_h=$(remote_head "$url")
+		_st=${_h%% *}; _h=${_h#* }; _tb=${_h%% *}; _sha=${_h#* }
+		[ -n "$_repo" ] || { _sha=""; return 0; }
+		_src="Hugging Face"
+		[ "$SRC_PREF" = endpoint ] && _src=$HF
+		case "$SRC_PREF:$_st" in
+		auto:|auto:3??) _why=", because Hugging Face does not answer" ;;
+		*) say "source: $_src"; return 0 ;;
+		esac
+	fi
+	_msrc=0; ms_find "$_repo" "$base" || _msrc=$?
+	case "$_msrc" in
+	0) ;;
+	2) [ -n "$_why" ] && no_source
+	   die "modelscope.cn cannot be reached (CHARSIU_MODEL_SOURCE=auto tries Hugging Face too)" ;;
+	*) die "ModelScope has no $_repo/$base that charsiu can use${_why}; there is no other source for this one" ;;
+	esac
+	_src=ModelScope; url=$_msurl; _st=200; _tb=$_mssize; _sha=$_mssha
+	say "source: ModelScope (modelscope.cn)$_why"
+}
+
+# get_model URL OUT: get_url, and in auto mode a Hugging Face download that has
+# brought nothing new for a minute goes on from ModelScope, where the part
+# stopped. Only when both publish the same sha256: two different files would
+# make one broken one.
+get_model() {
+	if [ "$_src" != "Hugging Face" ] || [ "$SRC_PREF" != auto ] || [ -z "$_sha" ]; then
+		get_url "$1" "$2"; return $?
+	fi
+	_gm_g=${CHARSIU_GET_GIVEUP_SECS:-300}; [ "$_gm_g" -gt 60 ] && _gm_g=60
+	_gm_rc=0; get_url "$1" "$2" "$_gm_g" || _gm_rc=$?
+	# done, or something another server does not mend: a refusal, a full disk
+	case "$(fetcher):$_gm_rc" in *:0|curl:22|curl:23|wget:3|wget:8) return "$_gm_rc" ;; esac
+	if ms_find "$_repo" "$base" && [ "$_mssha" = "$_sha" ]; then
+		say "source: ModelScope (modelscope.cn), because Hugging Face stopped sending"
+		get_url "$_msurl" "$2"; return $?
+	fi
+	get_url "$1" "$2"
 }
 
 # take_lock DIR NAME: hold DIR until this process exits.
@@ -489,14 +647,15 @@ list_zoo() {
 
 # --verify: ask the server about every zoo file, download nothing. A row whose
 # file was renamed or deleted upstream fails here instead of on somebody's
-# board, and a size that drifted is named. Exit 1 if any row is wrong.
+# board, and a size that drifted is named. The same for the mirrors list on
+# ModelScope, by sha256. Exit 1 if any row is wrong.
 verify_zoo() {
 	_bad=0
 	zoo | while IFS='|' read -r n repo file mb note mmp mmb; do
 		for _fm in "$file:$mb" ${mmp:+"$mmp:$mmb"}; do
 			_f=${_fm%:*}; _m=${_fm##*:}
 			_h=$(remote_head "$HF/$repo/resolve/main/$_f")
-			_st=${_h%% *}; _b=${_h#* }
+			_st=${_h%% *}; _b=${_h#* }; _b=${_b%% *}
 			case "$_b" in ''|*[!0-9]*) _b=0 ;; esac
 			_got=$(( (_b + 1048575) / 1048576 ))
 			if [ "$_st" != 200 ]; then
@@ -511,11 +670,42 @@ verify_zoo() {
 		done
 	done | { while IFS= read -r l; do [ "$l" = bad ] && _bad=1 || printf '%s\n' "$l"; done; return $_bad; }
 }
+verify_mirrors() {
+	_vm=0
+	while IFS='|' read -r _r _f _b _s _o; do
+		if ms_find "$_r" "$_f" && [ "$_mssize" = "$_b" ]; then printf '  ok   ModelScope %s/%s\n' "${_o:-$_r}" "$_f"
+		else printf '  %sFAIL%s ModelScope %s/%s\n' "$C_R" "$C_0" "${_o:-$_r}" "$_f"; _vm=1; fi
+	done <<MIREOF
+$(mirrors)
+MIREOF
+	return $_vm
+}
 
 # list the gguf files in an arbitrary repo
 list_repo() {
-	say "listing $1"
-	api "$HF/api/models/$1/tree/main" | tr ',' '\n' | grep -o '"path":"[^"]*\.gguf"' \
+	source_pref
+	_lj=""; _lrc=0
+	if [ "$SRC_PREF" != modelscope ]; then
+		_lj=$(api "$HF/api/models/$1/tree/main" 2>/dev/null) || _lrc=$?
+		case "$SRC_PREF:$(fetcher):$_lrc" in
+		*:0) say "listing $1" ;;
+		*:curl:22|*:wget:8) die "could not list $1: no such repo, or a gated or private one" ;;
+		auto:*) ;;
+		*) die "could not list $1: $HF cannot be reached" ;;
+		esac
+	fi
+	if [ "$SRC_PREF" = modelscope ] || [ "$_lrc" != 0 ]; then
+		_lrc=0; ms_api "$1" || _lrc=$?
+		case "$SRC_PREF:$_lrc" in
+		*:0) ;;
+		auto:2) no_source ;;
+		*:2) die "modelscope.cn cannot be reached" ;;
+		*) die "ModelScope has no repo $1" ;;
+		esac
+		_lj=$_msj
+		say "listing $1 on ModelScope (modelscope.cn)"
+	fi
+	printf '%s\n' "$_lj" | tr ',' '\n' | grep -o '"[Pp]ath":"[^"]*\.gguf"' \
 		| sed 's/.*:"//;s/"$//' | sort | while read -r f; do
 		printf '  %s\n' "$f"
 	done
@@ -622,9 +812,9 @@ fetch_and_gate() {
 	# check had nothing to go on), says 404 before anything is written, and
 	# tells a finished .part (interrupted during the gate) from a partial
 	# one: curl -C - on a complete file asks for a range past the end.
+	# choose_source asks, and picks ModelScope when Hugging Face is not there.
 	_tot=""
-	_h=$(remote_head "$url")
-	_st=${_h%% *}; _tb=${_h#* }
+	choose_source
 	case "$_st" in
 	404|410) die "nothing at $url (HTTP $_st); check the name" ;;
 	# huggingface.co answers 401 for a repo that does not exist as well as
@@ -671,7 +861,7 @@ fetch_and_gate() {
 	if [ "$_have" -gt 0 ] && [ -n "$_tot" ] && [ "$_have" -eq "$_tot" ]; then
 		say "the whole file is already here; checking it"
 	elif [ "$want_mb" -gt 0 ] && [ "${CTUI:-plain}" = whiptail ]; then
-		get_url "$url" "$part" >/dev/null 2>&1 &
+		get_model "$url" "$part" >/dev/null 2>&1 &
 		_gpid=$!
 		{
 			while kill -0 "$_gpid" 2>/dev/null; do
@@ -697,7 +887,7 @@ about ${want_mb} MB"
 		_gpid=""
 	else
 		if [ "$want_mb" -gt 0 ]; then say "fetching $base ($want_mb MB)"; else say "fetching $base"; fi
-		_dlrc=0; get_url "$url" "$part" || _dlrc=$?
+		_dlrc=0; get_model "$url" "$part" || _dlrc=$?
 	fi
 	[ "$_dlrc" = 0 ] || _dlfail=1
 	trap - INT TERM HUP
@@ -725,6 +915,14 @@ about ${want_mb} MB"
   (curl -C - / wget -c). On a board's link that is normal, not a fault."
 	fi
 
+	if [ -n "$_sha" ] && _gsha=$(sha_of "$part") && [ -n "$_gsha" ]; then
+		if [ "$_gsha" != "$_sha" ]; then
+			rm -f "$part"
+			die "sha256 of $base is $_gsha, and $_src publishes $_sha.
+  The download was deleted; running the same command again fetches it fresh."
+		fi
+		say "sha256 matches what $_src publishes ($(echo "$_sha" | cut -c1-12)...)"
+	fi
 	say "checking what actually came down"
 	"$CK" "$part" || _grc=$?
 	_grc=${_grc:-0}
@@ -1020,7 +1218,7 @@ verify_vision() {
 case "${1:-}" in
 ""|--list|list) list_zoo; list_vision; echo; exit 0 ;;
 --wizard)       wizard; exit $? ;;
---verify)       _vz=0; verify_zoo || _vz=1; verify_vision || _vz=1; exit $_vz ;;
+--verify)       _vz=0; verify_zoo || _vz=1; verify_mirrors || _vz=1; verify_vision || _vz=1; exit $_vz ;;
 -h|--help)      sed -n '4,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 --vision-file)  # NAME -> the .tflite file it stands for (charsiu-vision asks)
 	_vf=$(vision_zoo | grep "^${2:-}|" | cut -d'|' -f3)
