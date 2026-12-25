@@ -365,6 +365,7 @@ uint64_t charsiu_mem_available(void);
 uint64_t charsiu_mem_margin(uint64_t avail);
 uint64_t charsiu_mem_need(const struct charsiu_mem_in *in, unsigned units, int release);
 void charsiu_mem_plan(const struct charsiu_mem_in *in, struct charsiu_mem_plan *p);
+int charsiu_mem_tight(const struct charsiu_mem_in *in, struct charsiu_mem_plan *p);
 const char *charsiu_mem_mode_name(int mode);
 void charsiu_mem_say(const struct charsiu_mem_in *in, const struct charsiu_mem_plan *p,
 		     unsigned n_layer, const char *what);
@@ -1446,6 +1447,9 @@ int llama_npu_is_rk3588(const struct llama_state *s);
 int  llama_load(struct llama_model *m, const char *path);
 void llama_free(struct llama_model *m);
 
+/* n_ctx > 0 is the caller's choice and is kept. 0 is the model's context, at
+ * most CHARSIU_DEFAULT_CTX, and -N the same at most N: the memory budget may
+ * lower those two, so read s->n_ctx after. */
 struct llama_state *llama_state_new(const struct llama_model *m, int n_ctx);
 void llama_state_free(struct llama_state *s);
 

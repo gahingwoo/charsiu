@@ -314,6 +314,67 @@ static void test_ctx_npu(void)
 	CHECK(charsiu_mem_ctx_npu(&in, 1024, NULL) == 0, "per_ctx 0: none");
 }
 
+/*
+ * Qwen3-0.6B Q8_0 at -c 2048 on a 4 GB RK3576 under Windows, in the figures it
+ * printed: 1306 MB on the NPU, 1341 on the CPU, 1310 available.
+ */
+static void qwen(struct charsiu_mem_in *in, uint64_t avail_mb)
+{
+	memset(in, 0, sizeof(*in));
+	for (unsigned i = 0; i < 29; i++)
+		unit[i] = (struct charsiu_mem_unit){ 15 * MiB, 0, 0, 20 * MiB };
+	in->unit = unit;
+	in->nunit = 29;
+	in->fixed = 761 * MiB;
+	in->npu_fixed = 110 * MiB;
+	in->n_ctx = 2048;
+	in->per_ctx = 28ull * 1024 * 12 + 16 * 4;
+	in->avail = avail_mb * MiB;
+	in->margin = charsiu_mem_margin(in->avail);
+}
+
+static void test_tight(void)
+{
+	struct charsiu_mem_in in, t;
+	struct charsiu_mem_plan p;
+	unsigned c;
+
+	/* a chosen context: neither fits, the NPU needs less and is available */
+	qwen(&in, 1310);
+	charsiu_mem_plan(&in, &p);
+	CHECK(p.mode == CHARSIU_MEM_CPU && p.need_cpu > p.room && p.need_full == 1306 * MiB,
+	      "1310 MB: mode %s", charsiu_mem_mode_name(p.mode));
+	CHECK(charsiu_mem_tight(&in, &p) == 1 && p.mode == CHARSIU_MEM_FULL &&
+	      p.units == 29 && p.need == p.need_full, "1310 MB: the NPU");
+	/* one nobody chose gives way first, and then there is nothing to do */
+	c = charsiu_mem_ctx_npu(&in, 1024, &t);
+	CHECK(c >= 1024 && c < 2048, "1310 MB: context %u", c);
+	charsiu_mem_plan(&t, &p);
+	CHECK(p.mode == CHARSIU_MEM_FULL && !charsiu_mem_tight(&t, &p),
+	      "%u fits as it is", c);
+	/* more than there is: still the CPU */
+	qwen(&in, 1300);
+	charsiu_mem_plan(&in, &p);
+	CHECK(!charsiu_mem_tight(&in, &p) && p.mode == CHARSIU_MEM_CPU,
+	      "1300 MB: the CPU");
+	/* the NPU needs more than the CPU: the CPU, though both are over */
+	qwen(&in, 1310);
+	in.npu_fixed += 60 * MiB;
+	in.fixed -= 60 * MiB;
+	charsiu_mem_plan(&in, &p);
+	CHECK(!charsiu_mem_tight(&in, &p) && p.mode == CHARSIU_MEM_CPU,
+	      "the CPU needs less: the CPU");
+	/* a CPU plan that fits is kept */
+	phi(&in, 4950);
+	in.can_release = 0;
+	for (unsigned i = 0; i < 33; i++)
+		unit[i].dev = 400 * MiB;
+	charsiu_mem_plan(&in, &p);
+	CHECK(p.mode == CHARSIU_MEM_CPU && p.need_cpu <= p.room &&
+	      !charsiu_mem_tight(&in, &p), "a CPU plan that fits stays: %s",
+	      charsiu_mem_mode_name(p.mode));
+}
+
 static int has(const char *s, const char *what)
 {
 	return strstr(s, what) != NULL;
@@ -514,6 +575,7 @@ int main(void)
 	test_sizes();
 	test_ctx_fit();
 	test_ctx_npu();
+	test_tight();
 	test_plain();
 	test_details();
 	if (fails) {

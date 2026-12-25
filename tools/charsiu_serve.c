@@ -47,6 +47,8 @@ static struct llama_model M;
 static struct llama_state *ST;
 static const char *MODEL_NAME = "charsiu";
 static int N_CTX = 2048, N_THREADS = 4;
+/* no -c: the memory budget may lower the default (llama_state_new) */
+static int CTX_AUTO = 1;
 static float TEMP = 0.0f, TOP_P = 0.9f;
 static enum chat_fmt CHAT = CHAT_LLAMA3;   /* set from the vocabulary at load */
 
@@ -928,7 +930,7 @@ static void chat(FILE *f, int fd, const char *body, size_t blen, int anth)
 	}
 
 	if (!ST) {
-		ST = llama_state_new(&M, N_CTX);
+		ST = llama_state_new(&M, CTX_AUTO ? -N_CTX : N_CTX);
 		CACHED_N = 0;
 	}
 	if (!ST) {
@@ -1249,7 +1251,8 @@ static void usage(FILE *o)
 "  --port N      the port (default 11434, ollama's, so its clients just work)\n"
 "  --host ADDR   the address to listen on (default 0.0.0.0, every interface;\n"
 "                127.0.0.1 answers only on this machine)\n"
-"  -c CTX        context in tokens, prompt and reply together (default 2048)\n"
+"  -c CTX        context in tokens, prompt and reply together (default 2048,\n"
+"                or less when that keeps the whole model on the NPU)\n"
 "  -t THREADS    read and NOT used: CHARSIU_THREADS sets the CPU threads,\n"
 "                and without it every CPU is used\n"
 "  --name NAME   the model name clients see (default: the file's name)\n"
@@ -1299,7 +1302,7 @@ int main(int argc, char **argv)
 		}
 		if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--host") && i + 1 < argc) host = argv[++i];
-		else if (!strcmp(argv[i], "-c") && i + 1 < argc) N_CTX = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "-c") && i + 1 < argc) { N_CTX = atoi(argv[++i]); CTX_AUTO = 0; }
 		else if (!strcmp(argv[i], "-t") && i + 1 < argc) N_THREADS = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--name") && i + 1 < argc) MODEL_NAME = argv[++i];
 		else if (argv[i][0] != '-' && !path) path = argv[i];
@@ -1364,8 +1367,9 @@ int main(int argc, char **argv)
 		MODEL_NAME = name;
 	}
 	if (N_CTX <= 0) N_CTX = (int)M.n_ctx_train;
-	ST = llama_state_new(&M, N_CTX);
+	ST = llama_state_new(&M, CTX_AUTO ? -N_CTX : N_CTX);
 	if (!ST) { fprintf(stderr, "charsiu_serve: no room for %d tokens\n", N_CTX); return 1; }
+	N_CTX = ST->n_ctx;     /* what the budget left of it */
 
 	/* a prompt of N_CTX tokens is a few bytes a token; 64 is generous, and
 	 * a larger request is refused as too long, never cut */
@@ -1389,7 +1393,8 @@ int main(int argc, char **argv)
 
 		for (i = 0; i < n; i++) llama_forward(ST, warm[i], ST->pos);
 		llama_state_free(ST);
-		ST = llama_state_new(&M, N_CTX);
+		ST = llama_state_new(&M, CTX_AUTO ? -N_CTX : N_CTX);
+		if (ST) N_CTX = ST->n_ctx;
 	}
 	/*
 	 * THE QoS HOLD IS FOR A REQUEST, NOT FOR THE PROCESS. Opening the
