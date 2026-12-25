@@ -352,6 +352,22 @@ static void test_tight(void)
 	charsiu_mem_plan(&t, &p);
 	CHECK(p.mode == CHARSIU_MEM_FULL && !charsiu_mem_tight(&t, &p),
 	      "%u fits as it is", c);
+	/* 1200 MB: 944 after the margin, 970 needed at the floor. No context
+	 * fits, and the floor on the NPU is still better than the CPU */
+	qwen(&in, 1200);
+	CHECK(charsiu_mem_ctx_npu(&in, 1024, NULL) == 0, "1200 MB: none fits");
+	CHECK(charsiu_mem_ctx_tight(&in, 1024, &t) == 1 && t.n_ctx == 1024 &&
+	      t.fixed == in.fixed - in.per_ctx * 1024, "1200 MB: the floor");
+	charsiu_mem_plan(&t, &p);
+	CHECK(charsiu_mem_tight(&t, &p) == 1 && p.mode == CHARSIU_MEM_FULL &&
+	      p.need <= t.avail, "1200 MB: the NPU at 1024");
+	/* 900 MB: not even that is there */
+	qwen(&in, 900);
+	CHECK(charsiu_mem_ctx_tight(&in, 1024, &t) == 0, "900 MB: the CPU");
+	/* a context at the floor already has nothing to give */
+	qwen(&in, 1200);
+	in.n_ctx = 1024;
+	CHECK(charsiu_mem_ctx_tight(&in, 1024, &t) == 0, "at the floor: none");
 	/* more than there is: still the CPU */
 	qwen(&in, 1300);
 	charsiu_mem_plan(&in, &p);

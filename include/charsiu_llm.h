@@ -378,6 +378,8 @@ unsigned charsiu_mem_ctx_fit(const struct charsiu_mem_in *in, uint64_t extra,
 			     uint64_t extra_per);
 unsigned charsiu_mem_ctx_npu(const struct charsiu_mem_in *in, unsigned floor,
 			     struct charsiu_mem_in *out);
+int charsiu_mem_ctx_tight(const struct charsiu_mem_in *in, unsigned floor,
+			  struct charsiu_mem_in *out);
 unsigned charsiu_mem_plain(const struct charsiu_mem_plan *p, unsigned n_layer,
 			   int mirror_off, unsigned ctx_fit, int chat,
 			   char *l1, char *l2, size_t max);

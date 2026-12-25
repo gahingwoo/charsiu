@@ -5972,6 +5972,9 @@ again:
 		unsigned c = charsiu_mem_ctx_npu(&in, MEM_CTX_FLOOR, &t);
 		int was = s->n_ctx;
 
+		if (!c && p.mode == CHARSIU_MEM_CPU &&
+		    charsiu_mem_ctx_tight(&in, MEM_CTX_FLOOR, &t))
+			c = MEM_CTX_FLOOR;
 		if (c && !state_ctx_shrink(s, (int)c)) {
 			in = t;
 			mirror = mirror / (unsigned)was * c;
