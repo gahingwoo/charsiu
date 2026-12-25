@@ -399,6 +399,8 @@ int charsiu_mem_kv8(const struct charsiu_mem_in *kv8, const struct charsiu_mem_i
 		    int ctx_auto, struct charsiu_mem_in *out);
 void charsiu_mem_plain_kv8(int kept, unsigned ctx, unsigned was, int chat,
 			   char *out, size_t max);
+int charsiu_mem_ctx_tight(const struct charsiu_mem_in *in, unsigned floor,
+			  struct charsiu_mem_in *out);
 unsigned charsiu_mem_plain(const struct charsiu_mem_plan *p, unsigned n_layer,
 			   int mirror_off, unsigned ctx_fit, int chat,
 			   char *l1, char *l2, size_t max);
