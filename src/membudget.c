@@ -452,6 +452,31 @@ int charsiu_mem_kv8(const struct charsiu_mem_in *kv8, const struct charsiu_mem_i
 	return 4 * c8 >= 3 * c4;
 }
 
+/*
+ * WHEN NOT EVEN THE FLOOR FITS, for a context nobody chose: 1 when the whole
+ * model on the NPU at `floor` tokens is the tight plan (charsiu_mem_tight),
+ * with *out priced there. The same Qwen3-0.6B with 1200 MB available: 944
+ * after the margin, 970 needed at 1024 tokens, and 1005 on the CPU. The floor
+ * and not the most that fits, since it leaves the most of the margin.
+ */
+int charsiu_mem_ctx_tight(const struct charsiu_mem_in *in, unsigned floor,
+			  struct charsiu_mem_in *out)
+{
+	struct charsiu_mem_plan p;
+	uint64_t less;
+
+	if (!in->per_ctx || !in->nunit || in->n_ctx <= floor)
+		return 0;
+	less = in->per_ctx * (uint64_t)(in->n_ctx - floor);
+	if (less > in->fixed)
+		return 0;
+	*out = *in;
+	out->fixed -= less;
+	out->n_ctx = floor;
+	charsiu_mem_plan(out, &p);
+	return charsiu_mem_tight(out, &p);
+}
+
 static const char *details_hint(int chat)
 {
 	return chat ? "/details shows why." : "Run with --details to see why.";
