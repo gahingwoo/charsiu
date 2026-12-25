@@ -253,6 +253,43 @@ it stops here. Against rounding on the same rows the codes win on every text
 overstates what other text gets. The solve took 847 s on the board. Not
 measured: other models, chat, speed, more or broader calibration text.
 
+## Int4 without a step table (2026-12-25)
+
+A model with no table beside it runs with `CHARSIU_NPU_W4_GROUP_FIT=1` (every
+tensor's group is the widest divisor of its K) and
+`CHARSIU_NPU_INT8_LAYERS=0-999:attn_k+attn_v+ffn_down`. Before, it made its own
+table on the first run, which took minutes, and a small model could still loop.
+
+Replies that loop, of 40 greedy questions, half of them Chinese, at most 110
+tokens each (tests/ci_loops.py; the CPU in the NPU's
+configuration, not a board). An arm passed with at most one more than the CPU,
+fixed before the run:
+
+| arm | Qwen2.5-1.5B | Qwen3-0.6B | Llama-3.2-1B | gemma-3-1b |
+|---|---|---|---|---|
+| the gguf on the CPU | 1 | 0 | 1 | 1 |
+| plain int4 | 19 | 6 | 5 | 7 |
+| **no table, the default** | **0** | **0** | **1** | **1** |
+| own table, all int4 | 10 | 0 | 3 | 0 |
+| own table, fitted groups | 3 | 0 | 3 | 0 |
+| own table, ffn_down 0-6 at eight bits | 6 | 0 | 2 | 1 |
+| own table, layers 0-1 at eight bits | 4 | 0 | 2 | 0 |
+| own table, v at eight bits | 8 | 0 | 0 | 0 |
+| own table, k and v at eight bits | 8 | 0 | 0 | 0 |
+
+All four are Q4_0 files. Qwen2.5 is the only one a table does not help enough, so
+qwen2 takes this default even with a table beside it. The others keep their
+table, with k and v at eight bits on llama and gemma3. Only loops were counted;
+in the few replies read, int4 got more facts wrong than the CPU did. A table
+together with this mix was not tried.
+
+Decode on a TaishanPi 3M (Windows port, not Linux): Qwen2.5-1.5B 12.4-12.6 tok/s
+plain, 10.4-10.7 with this, about 6 on the CPU; Qwen3-0.6B Q4_0 23.8, 19.4 and
+18.9. Llama and gemma were not timed.
+
+`CHARSIU_ACLIP_SELFCAL=1` (`[npu] aclip_selfcal = yes`) makes and uses the
+model's own table as before, and `CHARSIU_NPU_W4_ACLIP=0` is plain int4.
+
 ## Defaults that change the numbers
 
 Each was measured on a board before it was turned on. A logits hash from before
@@ -264,7 +301,7 @@ NPU, int4 weights) are in [rk3588-notes.md](rk3588-notes.md).
 | `CHARSIU_KV16=0`: fp32 KV cache for decode attention | an fp16 copy, on every chip | RK3576: decode +5% at 148 tokens and +16% at 520 on Qwen3-1.7B, the same text (r487). RK3588: +20% at 1754 and +29% at 3407 tokens, ppl +0.5..1.1%, chat 29/30 and 30/30 (r489) |
 | `CHARSIU_ATTN_PV_FMA=0`: the exact two-rounding attention values | fused on the RK3576 and the RK3588, exact elsewhere | RK3576: decode +8% at 520 tokens on Qwen3-0.6B, chat 29/30 (r500), 30/30 on 1.7B (r490). RK3588: 4-5% off a 127-token prompt, 17% off a 2049-token one, chat 30/30 on both (r488) |
 | `CHARSIU_CPU_HOLD=0`: leave the CPU clock to the governor | held at maximum on the RK3576 and the RK3588 while the NPU is open | exact; +2..8% decode (r487). As a user it needs `62-charsiu-cpufreq.rules`, which the installer and the `.deb` install |
-| `CHARSIU_NPU_INT8_LAYERS=`: all int4 | Qwen3-0.6B Q8_0 with its step table: `0-6:ffn_down,14-27:attn`. llama and gemma3: k and v ([above](#which-projections-stay-at-eight-bits)) | Qwen3-0.6B: ppl -7..-14%, chat 30/30 against 26/30, decode -10% (r487) |
+| `CHARSIU_NPU_INT8_LAYERS=`: all int4 | Qwen3-0.6B Q8_0 with its step table: `0-6:ffn_down,14-27:attn`. llama and gemma3 with a table: k and v ([above](#which-projections-stay-at-eight-bits)). No table, or qwen2: k, v and ffn_down ([above](#int4-without-a-step-table-2026-12-25)) | Qwen3-0.6B: ppl -7..-14%, chat 30/30 against 26/30, decode -10% (r487) |
 
 ## What slows a measurement
 

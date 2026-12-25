@@ -14,7 +14,9 @@ M=SmolVLM-256M-Instruct-Q8_0.gguf
 for f in "$M" "mmproj-$M"; do curl -fsSL --retry 3 -o "$D/$f" "$U/$f"; done
 IMG=third_party/vision/grace_hopper.jpg
 Q="Describe this picture."
-export CHARSIU_NPU=0
+# the half precision KV cache is read by decode and not by a batch: off, so that
+# charsiu_run's token loop and the server's chunks round alike
+export CHARSIU_NPU=0 CHARSIU_KV16=0 CHARSIU_ATTN_PV_FMA=0
 "$B/charsiu_run" "$D/$M" --image $IMG --chat --sys "" -q -n 60 --spec 0 \
 	-p "<image>
 $Q" > "$D/run.txt" 2> "$D/run.err"
@@ -24,7 +26,7 @@ rc=0
 python3 -P - "$IMG" "$Q" "$D/run.txt" <<'PY' || rc=$?
 import base64, json, sys, time, urllib.request
 img = base64.b64encode(open(sys.argv[1], "rb").read()).decode()
-q, run = sys.argv[2], open(sys.argv[3]).read().strip()
+q, run = sys.argv[2], open(sys.argv[3]).read().split("\n[load")[0].strip()
 
 
 def ask(path, msgs):

@@ -1616,6 +1616,12 @@ void charsiu_r88_w4_pick(int table, const char *md5, int src4,
 const char *charsiu_r76_int8_default(const char *md5, const char *arch,
 				     int *ours);
 /*
+ * The eight-bit layers of int4 without a step table on the RK3576, or NULL to
+ * use a table: the one beside the model (`table` is a CHARSIU_ACLIP_TABLE_*),
+ * except on qwen2, or the model's own with CHARSIU_ACLIP_SELFCAL=1.
+ */
+const char *charsiu_r76_notable(int table, const char *arch);
+/*
  * 0 when the same table's entry for this gguf runs its int8 mix without the
  * activation outlier split (CHARSIU_NPU_ASPLIT=0). 1 leaves it alone: another
  * model, whose split is on, or a caller who set the variable, whose value

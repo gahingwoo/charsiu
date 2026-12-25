@@ -55,6 +55,7 @@ for soc in rk3576 rk3588 rk356x; do
 		echo "FAIL [$soc]: serve turns the NPU on without a device"; FAIL=1; }
 done
 got rk3576 "$T/accel0" "aclip_selfcal = no"; same selfcal; set_ CHARSIU_ACLIP_SELFCAL=0 selfcal
+got rk3576 "$T/accel0" "aclip_selfcal = yes"; same selfcal; set_ CHARSIU_ACLIP_SELFCAL=1 selfcal
 got rk3576 "$T/accel0" "group_fit = yes"; same group_fit; set_ CHARSIU_NPU_W4_GROUP_FIT=1 group_fit
 TH=2; got rk3576 "$T/accel0" ""; same CHARSIU_THREADS; set_ threads=2 CHARSIU_THREADS
 [ "$FAIL" = 0 ] && echo "serve_env: serve and run give the same NPU settings and threads"

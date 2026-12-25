@@ -607,13 +607,15 @@ static int recorded(const char *what)
 }
 
 #define KV8 "0-999:attn_k+attn_v"
+#define KVD KV8 "+ffn_down"
 
 /* the last decide(): the RK3576 frees the host codes it has staged */
 static int freed;
 
 /*
  * What llama_state_new decides for one model: the context, or 0 when a layer
- * went to the CPU, and in *kv8 whether k and v are at eight bits. `mix` is the
+ * went to the CPU, and in *kv8 whether k and v are at eight bits, 2 when
+ * ffn_down is too (int4 without a step table). `mix` is the
  * caller's own CHARSIU_NPU_INT8_LAYERS. said gets what it wrote to stderr.
  */
 static unsigned decide(const struct shape *sh, unsigned avail_mb, int ctx,
@@ -625,7 +627,7 @@ static unsigned decide(const struct shape *sh, unsigned avail_mb, int ctx,
 	struct llama_state *s = NULL;
 	const char *e;
 	unsigned got = 0;
-	int fd = mkstemp(path), efd = mkstemp(err), keep;
+	int fd = mkstemp(path), efd = mkstemp(err), keep, ours8 = 0, oursfit = 0;
 	ssize_t n;
 
 	*kv8 = 0;
@@ -638,6 +640,7 @@ static unsigned decide(const struct shape *sh, unsigned avail_mb, int ctx,
 	}
 	unsetenv("CHARSIU_ATTN_NPU_MB");
 	unsetenv("CHARSIU_NPU_ASPLIT");
+	unsetenv("CHARSIU_NPU_W4_GROUP_FIT");
 	setenv("CHARSIU_NPU_KMAX", "1024", 1);
 	setenv("CHARSIU_NPU_W4_GROUP", "1024", 1);
 	if (mix)
@@ -656,14 +659,12 @@ static unsigned decide(const struct shape *sh, unsigned avail_mb, int ctx,
 		m.selfcal[0] = '\0';
 		s = llama_state_new(&m, ctx);
 		e = getenv("CHARSIU_NPU_INT8_LAYERS");
-		*kv8 = e && !strcmp(e, KV8);
+		*kv8 = !e ? 0 : !strcmp(e, KV8) ? 1 : !strcmp(e, KVD) ? 2 : 0;
 		if (s && !recorded("on the CPU"))
 			got = (unsigned)s->n_ctx;
 		freed = s && s->pool.release;
-		/* a restarted conversation decides for itself again */
-		if (s)
-			CHECK(llama_env_ours("CHARSIU_NPU_INT8_LAYERS=" KV8) ==
-			      (*kv8 && !mix), "%s: whose INT8_LAYERS", sh->name);
+		ours8 = llama_env_ours("CHARSIU_NPU_INT8_LAYERS=" KV8);
+		oursfit = llama_env_ours("CHARSIU_NPU_W4_GROUP_FIT=1");
 	}
 	fflush(stderr);
 	dup2(keep, 2);
@@ -673,6 +674,10 @@ static unsigned decide(const struct shape *sh, unsigned avail_mb, int ctx,
 	said[n > 0 ? n : 0] = 0;
 	close(efd);
 	CHECK(s != NULL, "%s: did not load: %s", sh->name, said);
+	/* a restarted conversation decides for itself again */
+	CHECK(!*kv8 || ours8 == !mix, "%s: whose INT8_LAYERS", sh->name);
+	CHECK(oursfit == !charsiu_env_flag("CHARSIU_ACLIP_SELFCAL", 0),
+	      "%s: whose GROUP_FIT", sh->name);
 	if (s) {
 		llama_state_free(s);
 		llama_free(&m);
@@ -717,6 +722,18 @@ static const struct zoo {
 	  { 0, 3840 }, { 0, 0 } },
 };
 
+/* no table: -c 2048 at 3511 MB, as charsiu's config has it, and no -c at 7300 */
+static const struct zoo notable[] = {
+	{ { "qwen2.5-1.5b", "qwen2", 28, 1536, 12, 2, 128, 8960, 151936, 32768, 1, GGML_Q4_0 },
+	  { 2048, 4096 }, { 2, 2 } },
+	{ { "smollm2-1.7b", "llama", 24, 2048, 32, 32, 64, 8192, 49152, 8192, 1, GGML_Q4_0 },
+	  { 2048, 4096 }, { 2, 2 } },
+	{ { "llama3.2-3b", "llama", 28, 3072, 24, 8, 128, 8192, 128256, 131072, 1, GGML_Q4_0 },
+	  { 2048, 4096 }, { 2, 2 } },
+	{ { "phi3.5-mini", "phi3", 32, 3072, 32, 32, 96, 8192, 32064, 131072, 0, GGML_Q4_0 },
+	  { 0, 3584 }, { 0, 2 } },
+};
+
 static void test_state(int show)
 {
 	static const char *const env[] = { "CHARSIU_NPU", "CHARSIU_NPU_QUANT",
@@ -729,6 +746,29 @@ static void test_state(int show)
 	setenv("CHARSIU_SOC", "rk3576", 1);
 	for (unsigned i = 0; i < 3; i++)
 		setenv(env[i], "1", 1);
+
+	/* without a step table, k, v and ffn_down: ffn_down goes first */
+	for (unsigned i = 0; i < sizeof(notable) / sizeof(notable[0]); i++)
+		for (unsigned b = 0; b < 2; b++) {
+			const struct zoo *z = &notable[i];
+
+			c = decide(&z->m, b ? 7300 : 3511, b ? 0 : 2048, NULL,
+				   &kv8, said, sizeof(said));
+			if (show)
+				printf("%-16s %u MB, no table: context %4u, "
+				       "eight bits %s\n", z->m.name,
+				       b ? 7300 : 3511, c, kv8 == 2 ?
+				       "k, v, ffn_down" : kv8 ? "k, v" : "none");
+			CHECK(c == z->ctx[b] && kv8 == z->kv8[b],
+			      "%s, %u MB, no table: context %u kv8 %d, want %u %d",
+			      z->m.name, b ? 7300 : 3511, c, kv8, z->ctx[b],
+			      z->kv8[b]);
+		}
+	c = decide(smollm, 3511, 0, KV8, &kv8, said, sizeof(said));
+	CHECK(kv8 == 1, "no table, INT8_LAYERS named: kv8 %d", kv8);
+
+	/* the rest is the rule beside a table: k and v alone */
+	setenv("CHARSIU_ACLIP_SELFCAL", "1", 1);
 
 	for (unsigned i = 0; i < sizeof(zoo) / sizeof(zoo[0]); i++) {
 		const struct zoo *z = &zoo[i];
@@ -780,6 +820,8 @@ static void test_state(int show)
 	CHECK(c == 3584 && !kv8, "smol, INT8_LAYERS= : %u, kv8 %d", c, kv8);
 
 	unsetenv("CHARSIU_SOC");
+	unsetenv("CHARSIU_ACLIP_SELFCAL");
+	unsetenv("CHARSIU_NPU_W4_GROUP_FIT");
 	unsetenv("CHARSIU_MEM_AVAIL_MB");
 	unsetenv("CHARSIU_NPU_INT8_LAYERS");
 	unsetenv("CHARSIU_NPU_KMAX");

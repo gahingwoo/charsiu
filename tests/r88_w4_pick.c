@@ -198,6 +198,34 @@ int main(void)
 		}
 		clear();
 	}
+	/* int4 without a table: every file that has none, and qwen2 */
+	{
+		static const char d[] = "0-999:attn_k+attn_v+ffn_down";
+		static const char *arch[] = { "llama", "gemma3", "qwen3",
+					      "phi3", "", NULL };
+		int wrong = 0;
+
+		for (int c = 0; c < 2; c++) {   /* 0 only keeps it from making one */
+			for (size_t a = 0; a < sizeof(arch) / sizeof(arch[0]); a++) {
+				const char *n = charsiu_r76_notable(NONE, arch[a]);
+				const char *o = charsiu_r76_notable(
+						CHARSIU_ACLIP_TABLE_OTHER, arch[a]);
+
+				wrong |= !n || strcmp(n, d) || !o || strcmp(o, d) ||
+					 charsiu_r76_notable(MATCH, arch[a]);
+			}
+			wrong |= !charsiu_r76_notable(MATCH, "qwen2") ||
+				 !charsiu_r76_notable(NONE, "qwen2");
+			setenv("CHARSIU_ACLIP_SELFCAL", "0", 1);
+		}
+		setenv("CHARSIU_ACLIP_SELFCAL", "1", 1);
+		wrong |= charsiu_r76_notable(NONE, "llama") ||
+			 charsiu_r76_notable(MATCH, "qwen2");
+		unsetenv("CHARSIU_ACLIP_SELFCAL");
+		printf("  %s rk3576: no table is k, v and ffn_down at eight bits\n",
+		       wrong ? "FAIL" : "ok  ");
+		bad += wrong;
+	}
 	/* and the outlier split: off for that same entry, on for the rest */
 	if (charsiu_r76_asplit_default(Q06) || !charsiu_r76_asplit_default(Q17) ||
 	    !charsiu_r76_asplit_default(L1B) ||

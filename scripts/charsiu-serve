@@ -64,7 +64,7 @@ KSLICE=$(ini_get npu kslice);    : "${KSLICE:=1024}"
 MAXN=$(ini_get npu maxn);        : "${MAXN:=262144}"
 COEF=$(ini_get npu coef_elems);  : "${COEF:=65536}"
 GFIT=$(ini_get npu group_fit);   : "${GFIT:=no}"
-SELFCAL=$(ini_get npu aclip_selfcal); : "${SELFCAL:=yes}"
+SELFCAL=$(ini_get npu aclip_selfcal)   # not set: the engine decides
 
 E=""
 INHERITED=""
@@ -114,6 +114,7 @@ yes|1|true|on)
 	esac
 	case "$SELFCAL" in
 	no|0|false|off) env_default CHARSIU_ACLIP_SELFCAL 0 ;;
+	yes|1|true|on) env_default CHARSIU_ACLIP_SELFCAL 1 ;;
 	esac ;;
 esac
 [ -n "$CPUS" ] && env_default CHARSIU_CPUS "$CPUS"

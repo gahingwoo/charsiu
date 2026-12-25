@@ -314,7 +314,7 @@ fetch_aclip() {
 		say "and its int4 step table: $_a"
 	else
 		rm -f "$_a.part"
-		warn "no int4 step table came down for $1; on the RK3576 the first run makes it, which takes minutes"
+		warn "no int4 step table came down for $1; it runs without one, slower on the RK3576"
 	fi
 	return 0
 }

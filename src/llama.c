@@ -4555,22 +4555,49 @@ int charsiu_model_md5(const char *path, char out[33])
 	return model_md5(path, out);
 }
 
-/* CHARSIU_NPU_INT8_LAYERS is R76_INT8_KV, set by r76_int8_auto: the memory
- * plan may take it back (mem_budget) */
+/* CHARSIU_NPU_INT8_LAYERS is a rule's (R76_INT8_KV, R76_INT8_NOTABLE), set by
+ * r76_int8_auto: the memory plan may take it back (mem_budget) */
 static int r76_int8_ours;
-/* CHARSIU_ATTN_NPU_MB is what mem_budget found left on the RK3576 */
-static int r76_mirror_ours;
 
 /*
- * A conversation that starts this program again (/set context, /model) hands
- * its environment on, and there these two would read as the caller's: k and v
- * at eight bits that the plan may not take back, on whatever model, and a
- * mirror held to what the old context left.
+ * WHAT THIS PROCESS CHOSE FOR THIS MODEL AND ITS MEMORY. A conversation that
+ * starts this program again (/set context, /model) hands its environment on,
+ * and there these would read as the caller's: k and v at eight bits that the
+ * plan may not take back, on whatever model, a mirror held to what the old
+ * context left, or the last model's step table, which fits any tensor of the
+ * same name and shape.
  */
+static const char *env_ours[16];
+
+static int env_is_ours(const char *name)
+{
+	for (size_t i = 0; i < sizeof(env_ours) / sizeof(env_ours[0]); i++)
+		if (env_ours[i] && !strcmp(env_ours[i], name))
+			return 1;
+	return 0;
+}
+
+/* `name` is a literal. One the caller set stays the caller's. */
+static void env_choose(const char *name, const char *value)
+{
+	if (!getenv(name) && !env_is_ours(name))
+		for (size_t i = 0; i < sizeof(env_ours) / sizeof(env_ours[0]); i++)
+			if (!env_ours[i]) {
+				env_ours[i] = name;
+				break;
+			}
+	setenv(name, value, 1);
+}
+
 int llama_env_ours(const char *entry)
 {
-	return (r76_int8_ours && !strncmp(entry, "CHARSIU_NPU_INT8_LAYERS=", 24)) ||
-	       (r76_mirror_ours && !strncmp(entry, "CHARSIU_ATTN_NPU_MB=", 20));
+	for (size_t i = 0; i < sizeof(env_ours) / sizeof(env_ours[0]); i++) {
+		size_t n = env_ours[i] ? strlen(env_ours[i]) : 0;
+
+		if (n && !strncmp(entry, env_ours[i], n) && entry[n] == '=')
+			return 1;
+	}
+	return 0;
 }
 
 /*
@@ -4590,7 +4617,7 @@ static const char *r76_int8_auto(const struct llama_model *m, const char *md5)
 	gguf_get_str(&m->gguf, "general.architecture", arch, sizeof(arch));
 	mix = charsiu_r76_int8_default(md5, arch, &ours);
 	if (mix)
-		setenv("CHARSIU_NPU_INT8_LAYERS", mix, 1);
+		env_choose("CHARSIU_NPU_INT8_LAYERS", mix);
 	r76_int8_ours = mix && ours;
 	if (r76_int8_ours)
 		charsiu_details_say("charsiu: k and v projections at eight bits "
@@ -4598,6 +4625,55 @@ static const char *r76_int8_auto(const struct llama_model *m, const char *md5)
 			"most for their size; CHARSIU_NPU_INT8_LAYERS= (empty) "
 			"for all int4\n");
 	return mix;
+}
+
+/*
+ * INT4 WITHOUT A STEP TABLE ON THE RK3576: every tensor's group is the widest
+ * divisor of its K (CHARSIU_NPU_W4_GROUP_FIT), and k, v and ffn_down stay at
+ * eight bits. One plain step for up to 8960 weights is what made a small model
+ * loop, and this is the only set of those tried that does not.
+ *
+ * Forty greedy questions, half of them Chinese, 110 tokens each, the CPU in
+ * the board's configuration (tests/ci_loops.py); replies that loop:
+ *
+ *                          the CPU  plain int4  this  own table  table, k and v
+ *   Qwen2.5-1.5B Q4_0         1        19        0       10            8
+ *   Qwen3-0.6B Q4_0           0         6        0        0            0
+ *   Llama-3.2-1B Q4_0         1         5        1        3            0
+ *   gemma-3-1b Q4_0           1         7        1        0            0
+ *
+ * So a table is not made on the first run any more, which took minutes, and
+ * qwen2 does not use one that is there; the rest keep theirs, with k and v at
+ * eight bits on llama and gemma3. It costs decode: TaishanPi 3M under Windows,
+ * Qwen2.5-1.5B 12.5 -> 10.5 tok/s, Qwen3-0.6B 23.8 -> 19.4.
+ *
+ * CHARSIU_ACLIP_SELFCAL=1 is the old way: this model's own table, made once.
+ * CHARSIU_NPU_W4_ACLIP=0 is the plain steps. Returns 1 when it is chosen.
+ */
+static int r76_notable_auto(const struct llama_model *m, int table)
+{
+	const char *mix;
+	char arch[64] = "";
+
+	if (!charsiu_env_flag("CHARSIU_NPU", 0) ||
+	    charsiu_soc(NULL, 0) != CHARSIU_SOC_RK3576)
+		return 0;
+	gguf_get_str(&m->gguf, "general.architecture", arch, sizeof(arch));
+	mix = charsiu_r76_notable(table, arch);
+	if (!mix)
+		return 0;
+	if (!getenv("CHARSIU_NPU_W4_GROUP_FIT"))
+		env_choose("CHARSIU_NPU_W4_GROUP_FIT", "1");
+	if (!getenv("CHARSIU_NPU_INT8_LAYERS")) {
+		env_choose("CHARSIU_NPU_INT8_LAYERS", mix);
+		r76_int8_ours = 1;
+	}
+	charsiu_details_say("charsiu: int4 without a step table: %s%s"
+		"CHARSIU_NPU_W4_ACLIP=0 for plain int4\n",
+		charsiu_env_flag("CHARSIU_NPU_W4_GROUP_FIT", 0) ?
+		"groups that divide every row; " : "",
+		r76_int8_ours ? "k, v and ffn_down at eight bits; " : "");
+	return 1;
 }
 
 /*
@@ -4615,14 +4691,15 @@ static const char *r76_int8_auto(const struct llama_model *m, const char *md5)
  * any other value is what the caller asked for. A table for some other gguf is
  * declined out loud. Only an int4 run reads it at all.
  *
- * With no table beside the model, a run on the NPU uses the model's own table
- * from the cache, made once by charsiu_calibrate (src/aclipcal.c,
- * CHARSIU_ACLIP_SELFCAL=0 to keep the plain steps instead).
+ * With no table beside the model the RK3576 does without (r76_notable_auto).
+ * The RK3588, and the RK3576 with CHARSIU_ACLIP_SELFCAL=1, use the model's own
+ * table from the cache, made once by charsiu_calibrate (src/aclipcal.c).
  */
 static void aclip_auto(struct llama_model *m, const char *path)
 {
 	const char *w4 = getenv("CHARSIU_NPU_W4V"), *w4b = getenv("CHARSIU_NPU_W4");
 	char sib[1100], md5[33];
+	int table;
 
 	if (getenv("CHARSIU_NPU_W4_ACLIP"))
 		return;
@@ -4631,7 +4708,16 @@ static void aclip_auto(struct llama_model *m, const char *path)
 		return;
 	if (!((w4 && *w4 && *w4 != '0') || (w4b && *w4b && *w4b != '0')))
 		return;
-	switch (aclip_table_state(path, sib, md5)) {
+	table = aclip_table_state(path, sib, md5);
+	if (table == CHARSIU_ACLIP_TABLE_BAD)
+		fprintf(stderr, "charsiu: %s is not a charsiu calibration "
+			"file, so it is not used\n", sib);
+	else if (table == CHARSIU_ACLIP_TABLE_OTHER)
+		fprintf(stderr, "charsiu: %s was recorded on another file, so "
+			"it is not used\n", sib);
+	if (r76_notable_auto(m, table))
+		return;
+	switch (table) {
 	case CHARSIU_ACLIP_TABLE_NONE:
 		/* no published table: this model's own (src/aclipcal.c). It
 		 * sets only the int4 steps, never the RK3588 W4 decision or
@@ -4642,22 +4728,17 @@ static void aclip_auto(struct llama_model *m, const char *path)
 		r76_int8_auto(m, NULL);
 		return;
 	case CHARSIU_ACLIP_TABLE_BAD:
-		fprintf(stderr, "charsiu: %s is not a charsiu calibration "
-			"file; the int4 steps stay plain\n", sib);
-		return;
 	case CHARSIU_ACLIP_TABLE_OTHER:
-		fprintf(stderr, "charsiu: %s was recorded on another file; "
-			"the int4 steps stay plain\n", sib);
-		return;
+		return;                 /* plain steps */
 	}
-	setenv("CHARSIU_NPU_W4_ACLIP", sib, 1);
+	env_choose("CHARSIU_NPU_W4_ACLIP", sib);
 	{
 		const char *mix = r76_int8_auto(m, md5);
 
 		if (charsiu_env_flag("CHARSIU_NPU", 0) &&
 		    charsiu_soc(NULL, 0) == CHARSIU_SOC_RK3576 &&
 		    !charsiu_r76_asplit_default(md5))
-			setenv("CHARSIU_NPU_ASPLIT", "0", 1);
+			env_choose("CHARSIU_NPU_ASPLIT", "0");
 		if (mix && !r76_int8_ours) {
 			charsiu_details_say("charsiu: int4 steps chosen by "
 				"calibration (%s), eight bits on %s; "
@@ -4800,6 +4881,17 @@ const char *charsiu_r76_int8_default(const char *md5, const char *arch,
 		return NULL;
 	*ours = 1;
 	return R76_INT8_KV;
+}
+
+#define R76_INT8_NOTABLE "0-999:attn_k+attn_v+ffn_down"
+
+const char *charsiu_r76_notable(int table, const char *arch)
+{
+	if (charsiu_env_flag("CHARSIU_ACLIP_SELFCAL", 0))
+		return NULL;
+	if (table == CHARSIU_ACLIP_TABLE_MATCH && (!arch || strcmp(arch, "qwen2")))
+		return NULL;
+	return R76_INT8_NOTABLE;
 }
 
 int charsiu_r76_asplit_default(const char *md5)
@@ -5024,7 +5116,7 @@ static void r88_weights_auto(const struct gguf *g, const char *path)
 		int mi = model_defaults_find(md5);
 
 		if (mi >= 0 && !model_defaults[mi].r88_asplit) {
-			setenv("CHARSIU_NPU_ASPLIT", "0", 1);
+			env_choose("CHARSIU_NPU_ASPLIT", "0");
 			fprintf(stderr, "charsiu: rk3588 int8 activation outlier split "
 				"off for %s (validated without it); "
 				"CHARSIU_NPU_ASPLIT=1 turns it on\n",
@@ -5050,19 +5142,20 @@ static void r88_weights_auto(const struct gguf *g, const char *path)
 				"%s; CHARSIU_NPU3588_W4=1 for int4\n", p.why);
 		return;
 	}
-	setenv("CHARSIU_NPU3588_W4", "1", 0);
-	setenv("CHARSIU_NPU_W4V", "1", 1);
+	if (!getenv("CHARSIU_NPU3588_W4"))
+		env_choose("CHARSIU_NPU3588_W4", "1");
+	env_choose("CHARSIU_NPU_W4V", "1");
 	setenv("CHARSIU_NPU_W4_GROUP", "1024", 0);
 	setenv("CHARSIU_NPU_KMAX", "1024", 0);
 	if (p.table && !getenv("CHARSIU_NPU_W4_ACLIP") &&
 	    !(getenv("CHARSIU_W4_FILE") && *getenv("CHARSIU_W4_FILE")))
-		setenv("CHARSIU_NPU_W4_ACLIP", sib, 1);
+		env_choose("CHARSIU_NPU_W4_ACLIP", sib);
 	if (p.int8_layers)
-		setenv("CHARSIU_NPU_INT8_LAYERS", p.int8_layers, 1);
+		env_choose("CHARSIU_NPU_INT8_LAYERS", p.int8_layers);
 	if (p.selfcal) {
 		r88_w4_selfcal = 1;
-		if (gguf_ragged_k(g))
-			setenv("CHARSIU_NPU_W4_GROUP_TAIL", "1", 0);
+		if (gguf_ragged_k(g) && !getenv("CHARSIU_NPU_W4_GROUP_TAIL"))
+			env_choose("CHARSIU_NPU_W4_GROUP_TAIL", "1");
 		charsiu_details_say("charsiu: rk3588 int4 weights (W4A8): %s; "
 			"CHARSIU_NPU3588_W4=0 for int8\n", p.why);
 		return;
@@ -5120,6 +5213,9 @@ int llama_load(struct llama_model *m, const char *path)
 		}
 	}
 
+	/* what an earlier load left in the environment is this one's caller's */
+	memset(env_ours, 0, sizeof(env_ours));
+	r76_int8_ours = 0;
 	r88_weights_auto(&m->gguf, path);
 	aclip_auto(m, path);
 
@@ -6058,7 +6154,16 @@ static void selfcal_once(const struct llama_model *m)
 		return;
 	memcpy(path, m->selfcal, sizeof(path));
 	((struct llama_model *)m)->selfcal[0] = '\0';
-	if (charsiu_aclip_selfcal(path) < 0 && r88_w4_selfcal) {
+	if (!charsiu_aclip_selfcal(path)) {
+		/* it set the table's path: from here on that is ours too */
+		char *t = getenv("CHARSIU_NPU_W4_ACLIP");
+
+		if (t && (t = strdup(t))) {
+			unsetenv("CHARSIU_NPU_W4_ACLIP");
+			env_choose("CHARSIU_NPU_W4_ACLIP", t);
+			free(t);
+		}
+	} else if (r88_w4_selfcal) {
 		/* int4 for a 4-bit gguf only on its own steps: without
 		 * them, int8, as before (r88_weights_auto) */
 		r88_w4_selfcal = 0;
@@ -6185,8 +6290,8 @@ static int mem_budget(struct llama_state *s)
 	/* the RK3576 path's K slice is chosen by the model; choose it now */
 	if (!r88)
 		llama_auto_kmax(m);
-	/* two sets: the second prices all int4 beside eight-bit k and v */
-	u = calloc(2 * ((size_t)m->n_layer + 1), sizeof(*u));
+	/* three sets: what runs, and up to two with fewer eight-bit tensors */
+	u = calloc(3 * ((size_t)m->n_layer + 1), sizeof(*u));
 	if (!u)
 		return 0;
 again:
@@ -6211,21 +6316,29 @@ again:
 	}
 	charsiu_mem_plan(&in, &p);
 	/*
-	 * THE EIGHT-BIT K AND V GO BEFORE A LAYER DOES, OR A CONTEXT SOMEBODY
-	 * CHOSE; A CONTEXT NOBODY CHOSE GOES BEFORE THEM (charsiu_mem_kv8 has
-	 * the limit and why). Only where they are this runtime's own default:
-	 * a validated mix or the caller's INT8_LAYERS is not taken back.
+	 * THE EIGHT BITS GO BEFORE A LAYER DOES, OR A CONTEXT SOMEBODY CHOSE;
+	 * A CONTEXT NOBODY CHOSE GOES BEFORE THEM (charsiu_mem_kv8 has the
+	 * limit and why). ffn_down first, which is most of them, then k and v.
+	 * Only where they are this runtime's own default: a validated mix or
+	 * the caller's INT8_LAYERS is not taken back.
 	 */
-	if (!r88 && r76_int8_ours &&
-	    (p.mode == CHARSIU_MEM_LAYERS || p.mode == CHARSIU_MEM_CPU)) {
-		struct charsiu_mem_unit *u4 = u + m->n_layer + 1;
+	for (unsigned set = 1; !r88 && r76_int8_ours && set < 3 &&
+	     (p.mode == CHARSIU_MEM_LAYERS || p.mode == CHARSIU_MEM_CPU); set++) {
+		const char *e = getenv("CHARSIU_NPU_INT8_LAYERS");
+		int down = e && !strcmp(e, R76_INT8_NOTABLE);
+		const char *more = down ? R76_INT8_NOTABLE : R76_INT8_KV;
+		const char *bits = down ? "k, v and ffn_down" : "k and v";
+		struct charsiu_mem_unit *u4 = u + set * ((size_t)m->n_layer + 1);
 		struct charsiu_mem_in w4, t;
 		uint64_t mirror4, dropped4 = 0;
 		int was = s->n_ctx;
 
-		/* npu_weight_bits reads the environment, so all int4 is
-		 * priced with the default taken out of it */
-		unsetenv("CHARSIU_NPU_INT8_LAYERS");
+		/* npu_weight_bits reads the environment, so the next step down
+		 * is priced with it set there */
+		if (down)
+			setenv("CHARSIU_NPU_INT8_LAYERS", R76_INT8_KV, 1);
+		else
+			unsetenv("CHARSIU_NPU_INT8_LAYERS");
 		mem_inputs(m, s->n_ctx, r88, &w4, u4, &mirror4);
 		w4.avail = in.avail;
 		w4.margin = in.margin;
@@ -6234,25 +6347,30 @@ again:
 			dropped4 = mem_drop_host(&w4, u4);
 		if (charsiu_mem_kv8(&in, &w4, s->ctx_auto, &t) &&
 		    !state_ctx_shrink(s, (int)t.n_ctx)) {
-			setenv("CHARSIU_NPU_INT8_LAYERS", R76_INT8_KV, 1);
+			setenv("CHARSIU_NPU_INT8_LAYERS", more, 1);
 			in = t;
 			mirror = mirror / (unsigned)was * t.n_ctx;
 			kv8 = 1;
 			kv8_ctx = t.n_ctx;
 			kv8_was = (unsigned)was;
 			charsiu_mem_tell("charsiu: memory: context %u instead of "
-				"%d, so every weight stays on the NPU with k and v "
-				"at eight bits; -c chooses it\n", t.n_ctx, was);
-		} else {
-			kv8 = -1;
-			kv8_ctx = charsiu_mem_ctx_npu(&in, CHARSIU_MEM_CTX_FLOOR, NULL);
-			r76_int8_ours = 0;
-			in = w4;
-			mirror = mirror4;
-			host_dropped = dropped4;
-			charsiu_mem_tell("charsiu: memory: no room for eight-bit "
-				"k and v projections; every layer is int4\n");
+				"%d, so every weight stays on the NPU with %s "
+				"at eight bits; -c chooses it\n", t.n_ctx, was,
+				bits);
+			charsiu_mem_plan(&in, &p);
+			break;
 		}
+		if (!kv8)
+			kv8_ctx = charsiu_mem_ctx_npu(&in, CHARSIU_MEM_CTX_FLOOR, NULL);
+		kv8 = -1;
+		r76_int8_ours = down;
+		in = w4;
+		mirror = mirror4;
+		host_dropped = dropped4;
+		charsiu_mem_tell(down ? "charsiu: memory: no room for eight-bit "
+				"ffn_down projections; they are int4\n"
+			      : "charsiu: memory: no room for eight-bit "
+				"k and v projections; every layer is int4\n");
 		charsiu_mem_plan(&in, &p);
 	}
 	/*
@@ -6391,8 +6509,7 @@ again:
 
 			snprintf(buf, sizeof(buf), "%llu",
 				 (unsigned long long)(left >> 20));
-			setenv("CHARSIU_ATTN_NPU_MB", buf, 1);
-			r76_mirror_ours = 1;
+			env_choose("CHARSIU_ATTN_NPU_MB", buf);
 			/* not printed, as before: recorded for /details */
 			charsiu_details_add("charsiu: memory: the fp16 attention "
 				"mirror (%.0f MB at -c %d) is held to the %s MB left "

@@ -133,10 +133,9 @@ a board on record. Vision uses llama.cpp `mmproj` files, speech whisper.cpp file
 
 ### The first run
 
-- A model without a published step table calibrates once: any model on the RK3576,
-  a 4-bit one on the RK3588. `charsiu pull` fetches the table for most models it
-  lists. Without it gemma-3-1b took about five minutes on the RK3576 (r498).
-  charsiu says so when it starts.
+- On the RK3588 a 4-bit file without a published step table calibrates once, on
+  its first run, which takes minutes. The RK3576 does without a table
+  ([Quality](#quality-rk3576)).
 - On the RK3576, charsiu keeps the prepared weights under `~/.cache/charsiu`, so
   later starts are faster. They take about 1.2 times the size of the gguf, 4 GB
   at most over all models. `CHARSIU_WCACHE=0` turns this off.
@@ -167,7 +166,8 @@ variables change them:
 | `CHARSIU_NPU3588_W4=0` / `=1` | RK3588: int8 / int4 weights on any model |
 | `CHARSIU_NPU356X=0` | RK3566/RK3568: the prompt on the CPU too |
 | `CHARSIU_NPU356X_INT8=0` | RK3566/RK3568: every prompt on the NPU in fp16, as in v0.4.0 |
-| `CHARSIU_ACLIP_SELFCAL=0` | no calibration on the first run; a 4-bit file then runs int8 on the RK3588, and with plain steps on the RK3576, where a small model can loop |
+| `CHARSIU_ACLIP_SELFCAL=0` / `=1` | RK3588: no calibration on the first run, a 4-bit file then runs int8. RK3576: `=1` calibrates once and uses that table |
+| `CHARSIU_NPU_W4_ACLIP=0` | RK3576: plain int4, no table and nothing at eight bits; faster, and a small model can loop |
 | `CHARSIU_SPEC=0` | speculation off. It is on for greedy output only (`-p "..."`, `--temp 0`) and does not change the text; a chat samples and does not use it |
 | `CHARSIU_CPU_HOLD=0` | RK3576 and RK3588: leave the CPU clock to the governor (default: held at its maximum while the NPU is open) |
 
@@ -327,14 +327,21 @@ has one for 32, and that costs quality against the same file on the CPU.
 | Qwen3-0.6B Q8_0 | 34.5 / 29.7 / 26.6 | 38.7 / 35.2 / 28.3 | 44.2 / 37.9 / 30.3 |
 | Qwen3-1.7B Q8_0 | 21.1 / 23.2 / 18.8 | 21.9 / 26.8 / 20.3 | the default |
 
-- llama and gemma3 models keep the k and v projections of every layer in int8
-  by default. It costs 5% of decode on Llama-3.2-1B and gemma-3-1b and 11% on
+- A model without a step table keeps k, v and ffn_down of every layer in int8,
+  and its int4 groups divide the row. So does every Qwen2.5 file, with a table or
+  without. Of 40 greedy questions, Qwen2.5-1.5B Q4_0 looped on 19 in plain int4,
+  on 10 with its own table and on none with this (one on the CPU). That was
+  counted on the CPU in the NPU's arithmetic. It costs 15-20% of decode against
+  plain int4: 10.5 instead of 12.5 tok/s on that model.
+- llama and gemma3 models with a table keep the k and v projections of every
+  layer in int8. It costs 5% of decode on Llama-3.2-1B and gemma-3-1b and 11% on
   SmolLM2-1.7B, and 4-12% of prompt time. gemma-3-1b and SmolLM2-1.7B fail the
   chat check in all int4 and pass it with this default.
 - Qwen3-0.6B Q8_0 with its published step table has its own mix, Qwen3-1.7B Q8_0
-  with its table is all int4, and so are other Qwen3 files and every other
-  architecture, where the k and v default lost or was not measured.
-- `CHARSIU_NPU_INT8_LAYERS=` (empty) runs everything in int4.
+  with its table is all int4, and so are other Qwen3 files with a table and every
+  other architecture with one, where the k and v default lost or was not measured.
+- `CHARSIU_NPU_INT8_LAYERS=` (empty) runs everything in int4. When memory is short
+  the eight bits are given up first, ffn_down before k and v.
 - For Qwen3-0.6B take the Q8_0 file (`charsiu pull qwen3-0.6b-q8`): the NPU
   rounds a Q4_0 file a second time.
 
