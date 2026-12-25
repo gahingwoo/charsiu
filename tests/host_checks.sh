@@ -34,6 +34,7 @@ ci_r356x_break.sh:downloads models, for a CI runner
 ci_r356x_ppl.sh:downloads models, for a CI runner
 ci_aclip_tables.sh:downloads models, for a CI runner
 ci_serve_prompt.sh:a CI runner script; make test runs tests/serve_prompt.py itself
+ci_serve_images.sh:downloads a model, for a CI runner; make test runs tests/serve_images.py itself
 ci_aclip_recipe.sh:downloads models, for a CI runner
 ci_aclip_tables_4b.sh:downloads models, for a CI runner
 ci_steps_chat.sh:downloads models, for a CI runner

@@ -351,8 +351,8 @@ $(BUILD)/charsiu_check.aarch64: tools/charsiu_check.c src/gguf.c | $(BUILD)
 
 # An OpenAI compatible endpoint, so every chat front end that already exists
 # works against this board without anyone writing a GUI first.
-$(BUILD)/charsiu_serve: tools/charsiu_serve.c $(LLM) src/peergone.h | $(BUILD)
-	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^) -lm -lpthread
+$(BUILD)/charsiu_serve: tools/charsiu_serve.c src/vision.c src/image.c $(LLM) src/peergone.h | $(BUILD)
+	$(CC) $(CFLAGS) -Ithird_party -o $@ $(filter %.c,$^) -lm -lpthread
 
 $(BUILD)/bench_batch: tools/bench_batch.c $(LLM) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ -lm -lpthread
@@ -707,10 +707,10 @@ $(BUILD)/charsiu_run_r88sim: tools/charsiu_run.c tools/chatcmd.c tools/lineedit.
 	$(CC) $(CFLAGS) -Ithird_party -DCHARSIU_RK3588_SIM -o $@ $^ -lm -lpthread
 
 # charsiu_serve on either simulator, by hand, for tests/serve_prompt.py
-$(BUILD)/charsiu_serve_r88sim: tools/charsiu_serve.c src/npu3588_sim.c $(LLM) | $(BUILD)
-	$(CC) $(CFLAGS) -DCHARSIU_RK3588_SIM -o $@ $^ -lm -lpthread
-$(BUILD)/charsiu_serve_r356sim: tools/charsiu_serve.c src/npu356x_sim.c $(LLM) | $(BUILD)
-	$(CC) $(CFLAGS) -DCHARSIU_RK356X_SIM -o $@ $^ -lm -lpthread
+$(BUILD)/charsiu_serve_r88sim: tools/charsiu_serve.c src/vision.c src/image.c src/npu3588_sim.c $(LLM) | $(BUILD)
+	$(CC) $(CFLAGS) -Ithird_party -DCHARSIU_RK3588_SIM -o $@ $^ -lm -lpthread
+$(BUILD)/charsiu_serve_r356sim: tools/charsiu_serve.c src/vision.c src/image.c src/npu356x_sim.c $(LLM) | $(BUILD)
+	$(CC) $(CFLAGS) -Ithird_party -DCHARSIU_RK356X_SIM -o $@ $^ -lm -lpthread
 
 # NO $(LLM). This one links nothing: it is the two arms of one loop lifted
 # out of npudev.c so a rewrite of them can be proved identical without a
@@ -762,8 +762,8 @@ $(BUILD)/bench_gather.aarch64: tools/bench_gather.c $(SRC) | $(BUILD)
 $(BUILD)/tokenizer_roundtrip: tools/tokenizer_roundtrip.c $(LLM) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ -lm -lpthread
 
-$(BUILD)/charsiu_serve.aarch64: tools/charsiu_serve.c $(LLM) | $(BUILD)
-	$(CROSS)gcc $(CFLAGS) -static -o $@ $^ -lm -lpthread
+$(BUILD)/charsiu_serve.aarch64: tools/charsiu_serve.c src/vision.c src/image.c $(LLM) | $(BUILD)
+	$(CROSS)gcc $(CFLAGS) -Ithird_party -static -o $@ $^ -lm -lpthread
 
 test: $(BUILD)/charsiu_classify $(BUILD)/vision_shim.so $(BUILD)/vision_sha $(BUILD)/pack_int4 $(BUILD)/reuse_key $(BUILD)/argmax_fused $(BUILD)/sample_fast $(BUILD)/spec_sample $(BUILD)/overlap_guard $(BUILD)/cpu_hold $(BUILD)/pack_stride $(BUILD)/even_ks $(BUILD)/pack_f16w $(BUILD)/pack_w8 $(BUILD)/patch_waddr $(BUILD)/softmax_half $(BUILD)/pack_f16run $(BUILD)/sentinel $(BUILD)/coef_scales $(BUILD)/fp16_plan $(BUILD)/fp16_regrow $(BUILD)/fp16_regrow_fuzz $(BUILD)/pack_groups $(BUILD)/pack2 $(BUILD)/axpy8 $(BUILD)/attn_two_thresholds $(BUILD)/dattn_exact $(BUILD)/attn_tile $(BUILD)/acc_index_check $(BUILD)/vattn_bench $(BUILD)/charsiu_run_scalar $(BUILD)/soc_guard $(BUILD)/rk3588_i32_host $(BUILD)/rk3588_int8_host $(BUILD)/rk3588_pack_group $(BUILD)/rk3588_f16_host $(BUILD)/npu3588_host $(BUILD)/lattn_host $(BUILD)/npu3588_w4_host $(BUILD)/r88_w4_pick $(BUILD)/rk3588_gemm_bench_sim $(BUILD)/rk3588_w4_probe_sim $(BUILD)/act_q1_neon $(BUILD)/quant8_neon $(BUILD)/row_f32_neon $(BUILD)/gguf_bounds $(BUILD)/llama_shapes $(BUILD)/sdot_exact $(BUILD)/act_blocks_neon $(BUILD)/lineedit_drive $(BUILD)/charsiu_run $(BUILD)/charsiu_serve $(BUILD)/peer_gone $(BUILD)/npu_lock $(BUILD)/aclip_selfcal $(BUILD)/charsiu_calibrate $(BUILD)/mem_budget $(BUILD)/osplit_release $(BUILD)/cpu_rows_pool $(BUILD)/cache_prune $(BUILD)/wcache_remap $(BUILD)/pk_cache $(BUILD)/sched_unit $(BUILD)/sched_pool $(BUILD)/sched_r88 $(BUILD)/exact8_tiles $(BUILD)/npu356x_host $(BUILD)/cpukern_exact
 #
@@ -894,6 +894,7 @@ test: $(BUILD)/charsiu_classify $(BUILD)/vision_shim.so $(BUILD)/vision_sha $(BU
 	python3 -P tests/run_bos.py $(BUILD)/charsiu_run
 	python3 -P tests/serve_start.py $(BUILD)/charsiu_serve $(BUILD)/charsiu_run
 	python3 -P tests/serve_http.py $(BUILD)/charsiu_serve
+	python3 -P tests/serve_images.py $(BUILD)/charsiu_serve $(BUILD)/charsiu_run
 	./tests/doctor_fake_root.sh
 	./tests/rk356x_user.sh
 	./tests/serve_env.sh

@@ -40,6 +40,7 @@
 #include <sys/socket.h>
 #include "charsiu_llm.h"
 #include "charsiu_npu3588.h"
+#include "charsiu_vision.h"
 #include "../src/peergone.h"
 
 static struct llama_model M;
@@ -88,6 +89,22 @@ static const float *feed(int32_t tok)
 	return l;
 }
 static uint64_t SEED = 1234;
+
+/*
+ * THE NPU'S HOLD ON THE CPUs, for the model and the tower together: dropped
+ * between requests, back before the first token (see main).
+ */
+static struct charsiu_vision VIS;
+static int SEES;                       /* VIS is open and fits this model */
+static void npu_idle(int idle)
+{
+	if (SEES)
+		charsiu_npu_idle(VIS.pool.dev, idle);
+	if (ST) {
+		charsiu_npu_idle(ST->pool.dev, idle);
+		npu3588_idle(ST->r88, idle);
+	}
+}
 
 static struct llama_state *new_state(void)
 {
@@ -166,6 +183,7 @@ static unsigned j_hex4(const char *p, const char *end)
  * request instead of answering a question that was cut off half way.
  */
 static int J_TRUNC;
+#define PIC_MARK ((char)0xff)
 static size_t j_str(const char *p, const char *end, char *dst, size_t max)
 {
 	size_t n = 0;
@@ -231,8 +249,271 @@ static size_t j_str(const char *p, const char *end, char *dst, size_t max)
 	}
 	if (p < end && *p != '"')
 		J_TRUNC = 1;
+	/* PIC_MARK stands for a picture in the prompt, and only this server
+	 * writes it; the byte is in no utf-8 text */
+	for (size_t i = 0; i < n; i++)
+		if (dst[i] == PIC_MARK) dst[i] = '?';
 	dst[n] = 0;
 	return n;
+}
+
+/* ---- pictures ------------------------------------------------------------ */
+
+static const char *jv_str(const char *p, const char *e);
+static const char *jv_val(const char *p, const char *e, int depth);
+
+#define N_PIC 8                         /* the most one request may carry */
+
+/* the pictures of the request being read: base64, still in its body */
+static struct { const char *p, *end; } REQ_PIC[N_PIC];
+static int REQ_N;
+static char PIC_ERR[640];               /* why this request's cannot be used */
+static char NO_SIGHT[512];              /* why no picture can, when !SEES */
+static unsigned IMG_TOK;                /* the tokens each one is */
+
+/* does the string value at p say `want`? */
+static int j_is(const char *p, const char *want)
+{
+	size_t n = strlen(want);
+
+	return p && *p == '"' && !strncmp(p + 1, want, n) && p[n + 1] == '"';
+}
+
+/* the value of `key` in the object at p, or NULL */
+static const char *j_in(const char *p, const char *end, const char *key)
+{
+	const char *stop = p && *p == '{' ? jv_val(p, end, 0) : NULL;
+
+	return stop ? j_find(p, stop, key) : NULL;
+}
+
+/*
+ * Is this content block a picture? 0 no, 1 yes and its base64 is REQ_PIC's
+ * next, -1 yes and PIC_ERR says why it cannot be used.
+ *
+ *   OpenAI     {"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}
+ *   Anthropic  {"type":"image","source":{"type":"base64","data":"..."}}
+ *
+ * A PICTURE IS NEVER SKIPPED. It was, and the model then answered a question
+ * about a picture it had not been given, with nothing to tell the client so.
+ *
+ * AND NEVER FETCHED. An http address would have this board ask for any page
+ * its own network can reach, on behalf of whoever can reach the board.
+ */
+static int pic_block(const char *obj, const char *end)
+{
+	const char *type = j_find(obj, end, "type");
+	const char *v = j_find(obj, end, "image_url"), *q;
+
+	if (!v && !j_is(type, "image") && !j_is(type, "image_url") &&
+	    !j_is(type, "input_image"))
+		return 0;
+	if (PIC_ERR[0])
+		return -1;              /* the first reason is the one given */
+	if (!SEES) {
+		snprintf(PIC_ERR, sizeof(PIC_ERR), "%s", NO_SIGHT);
+		return -1;
+	}
+	if (REQ_N == N_PIC) {
+		snprintf(PIC_ERR, sizeof(PIC_ERR), "at most %d pictures in a "
+			 "conversation", N_PIC);
+		return -1;
+	}
+	if (v) {
+		if (*v == '{')
+			v = j_in(v, end, "url");
+		if (!v || *v != '"')
+			goto shape;
+		q = v + 1;
+		v = NULL;
+		if (!strncasecmp(q, "data:", 5)) {
+			const char *stop = jv_str(q - 1, end);
+			const char *c = stop ? memchr(q, ',', (size_t)(stop - q)) : NULL;
+
+			if (c && c - q >= 7 && !strncasecmp(c - 7, ";base64", 7))
+				v = c + 1;
+		}
+	} else {
+		v = j_find(obj, end, "source");
+		if (v && *v == '{' && !j_is(j_in(v, end, "type"), "base64"))
+			v = NULL;
+		else
+			v = j_in(v, end, "data");
+		if (v)
+			v = *v == '"' ? v + 1 : NULL;
+	}
+	if (!v)
+		goto shape;
+	REQ_PIC[REQ_N].p = v;
+	REQ_PIC[REQ_N].end = jv_str(v - 1, end) - 1;
+	REQ_N++;
+	return 1;
+shape:
+	snprintf(PIC_ERR, sizeof(PIC_ERR), "a picture has to come in the "
+		 "request itself, as base64 (OpenAI: image_url with a "
+		 "data:image/...;base64, URL; Anthropic: a base64 source); "
+		 "this server does not download one");
+	return -1;
+}
+
+/*
+ * base64 out of a JSON string: / may be spelled \/ and + may be \u002b (.NET
+ * does), and line breaks are allowed. The length, or 0 if it is not base64.
+ */
+static size_t b64(const char *p, const char *end, unsigned char *dst)
+{
+	size_t n = 0;
+	unsigned acc = 0, bits = 0, pad = 0, digits = 0;
+
+	while (p < end) {
+		unsigned c = (unsigned char)*p++, d;
+
+		if (c == '\\' && p < end) {
+			c = (unsigned char)*p++;
+			if (c == 'n' || c == 'r' || c == 't')
+				continue;
+			if (c == 'u') {
+				c = j_hex4(p, end);
+				p += 4;
+			}
+		}
+		if (c == ' ')
+			continue;
+		if (c == '=') {
+			pad++;
+			continue;
+		}
+		if (c >= 'A' && c <= 'Z') d = c - 'A';
+		else if (c >= 'a' && c <= 'z') d = c - 'a' + 26;
+		else if (c >= '0' && c <= '9') d = c - '0' + 52;
+		else if (c == '+' || c == '-') d = 62;
+		else if (c == '/' || c == '_') d = 63;
+		else return 0;
+		if (pad)
+			return 0;
+		digits++;
+		acc = acc << 6 | d;
+		bits += 6;
+		if (bits >= 8) {
+			bits -= 8;
+			dst[n++] = (unsigned char)(acc >> bits);
+		}
+	}
+	return digits % 4 == 1 || pad > 2 ? 0 : n;
+}
+
+/*
+ * WHAT THE TOWER MADE OF A PICTURE, KEPT. The client sends the whole
+ * conversation every turn, its pictures too, and the tower takes seconds. Each
+ * has a number of its own, never used again, and minus that number stands for
+ * its tokens in IDS and CACHED: so the KV cache keeps a picture as it keeps
+ * text, and another picture in the same place never matches.
+ */
+static struct pic {
+	uint64_t h1, h2;
+	size_t len;
+	int32_t id;                     /* negative; 0 is an empty slot */
+	unsigned long used;
+	float *e;                       /* IMG_TOK rows of n_embd */
+} PICS[N_PIC];
+
+static const float *pic_rows(int32_t id)
+{
+	for (int i = 0; i < N_PIC; i++)
+		if (PICS[i].id == id)
+			return PICS[i].e;
+	return NULL;
+}
+
+/*
+ * The pictures of this request through the tower, those it has not seen.
+ * ids[k] is what stands for picture k. 0, or -1 with PIC_ERR (a bad picture),
+ * -2 the client is gone, -3 with PIC_ERR (this end's fault).
+ */
+static int pics_encode(int32_t *ids, int (*gone)(void *), void *arg)
+{
+	static unsigned long tick;
+	static int32_t last;
+	unsigned long first = tick + 1;
+
+	for (int k = 0; k < REQ_N; k++) {
+		const char *p = REQ_PIC[k].p, *end = REQ_PIC[k].end;
+		unsigned char *raw = malloc((size_t)(end - p) / 4 * 3 + 4);
+		struct pic *s = NULL;
+		uint64_t h1 = 0xcbf29ce484222325u, h2 = 0x9e3779b97f4a7c15u;
+		size_t len;
+		char name[32];
+		float *px;
+		int rc;
+
+		snprintf(name, sizeof(name), "picture %d", k + 1);
+		if (!raw)
+			goto no_mem;
+		len = b64(p, end, raw);
+		if (!len) {
+			snprintf(PIC_ERR, sizeof(PIC_ERR), "%s is not base64", name);
+			free(raw);
+			return -1;
+		}
+		for (size_t i = 0; i < len; i++) {
+			h1 = (h1 ^ raw[i]) * 0x100000001b3u;
+			h2 = (h2 + raw[i]) * 0xff51afd7ed558ccdu;
+			h2 ^= h2 >> 32;
+		}
+		for (int i = 0; i < N_PIC; i++)
+			if (PICS[i].id && PICS[i].h1 == h1 &&
+			    PICS[i].h2 == h2 && PICS[i].len == len)
+				s = &PICS[i];
+		if (s) {
+			free(raw);
+			s->used = ++tick;
+			ids[k] = s->id;
+			continue;
+		}
+		if (gone(arg)) {
+			free(raw);
+			return -2;
+		}
+		/* the oldest: there are as many slots as a request may fill, so
+		 * never one of this request's */
+		s = &PICS[0];
+		for (int i = 1; i < N_PIC; i++)
+			if (PICS[i].used < s->used)
+				s = &PICS[i];
+		if (s->used >= first) {
+			free(raw);
+			goto no_mem;    /* cannot happen */
+		}
+		px = charsiu_image_load_mem(raw, len, name, VIS.image_size,
+					    PIC_ERR, sizeof(PIC_ERR));
+		free(raw);
+		if (!px)
+			return -1;
+		if (!s->e)
+			s->e = malloc((size_t)IMG_TOK * M.n_embd * sizeof(float));
+		s->id = 0;
+		if (!s->e) {
+			free(px);
+			goto no_mem;
+		}
+		charsiu_vision_normalise(&VIS, px);
+		rc = charsiu_vision_encode(&VIS, px, s->e);
+		free(px);
+		if (rc) {
+			snprintf(PIC_ERR, sizeof(PIC_ERR), "the vision tower "
+				 "would not run on %s", name);
+			return -3;
+		}
+		s->h1 = h1;
+		s->h2 = h2;
+		s->len = len;
+		s->used = ++tick;
+		ids[k] = s->id = --last;
+	}
+	return 0;
+no_mem:
+	snprintf(PIC_ERR, sizeof(PIC_ERR), "no memory for the pictures");
+	return -3;
 }
 
 /*
@@ -241,12 +522,13 @@ static size_t j_str(const char *p, const char *end, char *dst, size_t max)
  * OPENAI SENDS A STRING, ANTHROPIC SENDS EITHER. Its content is often an
  * array of typed blocks, and reading that with j_str() returns nothing at all,
  * so the turn arrives empty and the model answers a question nobody asked.
- * Take the text out of every text block and ignore the rest: an image or a
- * tool_result is not something this can run.
+ * Take the text out of every text block, a PIC_MARK for every picture (on a
+ * line of its own, as charsiu_run puts it), and ignore the rest: a tool_result
+ * is not something this can run.
  */
 static size_t j_content(const char *p, const char *end, char *dst, size_t max)
 {
-	int depth = 0, instr = 0;
+	int depth = 0, instr = 0, was_pic = 0;
 	const char *obj = NULL;
 	size_t n = 0;
 
@@ -265,12 +547,21 @@ static size_t j_content(const char *p, const char *end, char *dst, size_t max)
 		if (*p == '}') {
 			if (--depth == 0 && obj) {
 				const char *t = j_find(obj, p + 1, "text");
+				int pic = pic_block(obj, p + 1);
 
-				if (t && *t == '"') {
-					if (n + 8 < max)
-						n += j_str(t, p + 1, dst + n, max - n);
-					else
-						J_TRUNC = 1;
+				if (n + 8 >= max) {
+					if (pic || (t && *t == '"')) J_TRUNC = 1;
+				} else if (pic) {
+					if (n && dst[n - 1] != '\n')
+						dst[n++] = '\n';
+					if (pic > 0)
+						dst[n++] = PIC_MARK;
+					was_pic = 1;
+				} else if (t && *t == '"' && t[1] != '"') {
+					if (was_pic)
+						dst[n++] = '\n';
+					was_pic = 0;
+					n += j_str(t, p + 1, dst + n, max - n);
 				}
 			}
 			continue;
@@ -542,7 +833,8 @@ static int j_valid(const char *b, const char *e)
 
 /* ---- the prompt ---------------------------------------------------------- */
 
-enum { P_OK = 0, P_NO_MESSAGES = -1, P_TOO_LONG = -2, P_EMPTY = -3 };
+enum { P_OK = 0, P_NO_MESSAGES = -1, P_TOO_LONG = -2, P_EMPTY = -3,
+       P_PICTURE = -4 /* PIC_ERR says what */ };
 
 /*
  * Turn the messages array into the model's own conversation format.
@@ -559,11 +851,15 @@ static int build_prompt(const char *body, const char *end, char *out, size_t max
 			size_t *plen)
 {
 	const char *msgs = j_find(body, end, "messages");
+	static const char pic_role[] = "a picture goes in a user message, not "
+				       "in the system prompt";
 	size_t n = 0, k;
 	int turns = 0;
 
 	*plen = 0;
 	J_TRUNC = 0;
+	REQ_N = 0;
+	PIC_ERR[0] = 0;
 	if (!msgs || *msgs != '[') return P_NO_MESSAGES;
 
 #define ADD(expr) do { k = (expr); if (k >= max - n) return P_TOO_LONG; \
@@ -576,6 +872,9 @@ static int build_prompt(const char *body, const char *end, char *out, size_t max
 	const char *sys = j_find(body, end, "system");
 	if (sys && j_content(sys, end, CONTENT, PROMPT_MAX) > 0)
 		ADD(chat_turn(out + n, max - n, CHAT, "system", CONTENT));
+	/* some formats have no system turn, and the picture would go with it */
+	if (REQ_N && !PIC_ERR[0])
+		snprintf(PIC_ERR, sizeof(PIC_ERR), "%s", pic_role);
 
 	const char *p = msgs + 1;
 	int depth = 0, instr = 0;
@@ -592,12 +891,17 @@ static int build_prompt(const char *body, const char *end, char *out, size_t max
 		if (*p == '}') {
 			if (--depth == 0 && obj) {
 				char role[32] = "user";
+				int had = REQ_N;
 				const char *r = j_find(obj, p + 1, "role");
 				const char *c = j_find(obj, p + 1, "content");
 
 				if (r) j_str(r, p + 1, role, sizeof(role));
 				CONTENT[0] = 0;
 				if (c) j_content(c, p + 1, CONTENT, PROMPT_MAX);
+				if (REQ_N > had && !strcmp(role, "system") &&
+				    !PIC_ERR[0])
+					snprintf(PIC_ERR, sizeof(PIC_ERR), "%s",
+						 pic_role);
 				if (CONTENT[0] && strcmp(role, "system"))
 					turns++;
 				ADD(chat_turn(out + n, max - n, CHAT, role, CONTENT));
@@ -606,12 +910,88 @@ static int build_prompt(const char *body, const char *end, char *out, size_t max
 		}
 		if (*p == ']' && depth == 0) break;
 	}
+	if (PIC_ERR[0]) return P_PICTURE;
 	if (J_TRUNC) return P_TOO_LONG;
 	if (!turns) return P_EMPTY;
 	ADD(chat_open(out + n, max - n, CHAT, "assistant"));
 #undef ADD
 	*plen = n;
 	return P_OK;
+}
+
+/*
+ * PROMPT as tokens in IDS, which takes it apart: the text between the pictures
+ * is tokenized a piece at a time, and -1 - k stands IMG_TOK times for picture
+ * k. The count, or -1 when it does not fit.
+ */
+static int prompt_ids(void)
+{
+	char *p = PROMPT;
+	/* -1: the file says whether a prompt begins with the start token */
+	int n = 0, bos = -1;
+
+	for (int k = 0; ; k++) {
+		char *mark = strchr(p, PIC_MARK);
+		int c;
+
+		if (mark) *mark = 0;
+		c = tokenizer_encode(M.tk, p, bos, IDS + n, IDS_MAX - n);
+		if (c < 0) return -1;
+		n += c;
+		if (!mark) return n;
+		if (IMG_TOK > (unsigned)(IDS_MAX - n)) return -1;
+		for (unsigned u = 0; u < IMG_TOK; u++)
+			IDS[n++] = -1 - k;
+		bos = 0;
+		p = mark + 1;
+	}
+}
+
+/*
+ * Read IDS[from..n) in: the text in chunks (llama_prompt_read), a picture's
+ * rows one at a time, since a chunk's rows are looked up by token.
+ */
+static const float *read_prompt(int from, int n, int (*gone)(void *), void *arg,
+				struct llama_prompt *all)
+{
+	const float *l = NULL;
+	int i = from;
+
+	memset(all, 0, sizeof(*all));
+	while (i < n) {
+		int j = i;
+
+		if (IDS[i] >= 0) {
+			struct llama_prompt pr;
+
+			while (j < n && IDS[j] >= 0) j++;
+			llama_prompt_plan(ST, &M, j - i, &pr);
+			l = llama_prompt_read(ST, &M, IDS + i, j - i, gone, arg, &pr);
+			all->done += pr.done;
+			all->stopped = pr.stopped;
+		} else {
+			const float *rows = pic_rows(IDS[i]);
+			int s = i;
+
+			while (s > 0 && IDS[s - 1] == IDS[i]) s--;
+			while (j < n && IDS[j] == IDS[i]) j++;
+			for (; i < j && rows; i++) {
+				size_t u = (size_t)(i - s) % IMG_TOK;
+
+				if (!(u & 15) && gone(arg)) {
+					all->stopped = 1;
+					break;
+				}
+				l = llama_forward_embd(ST, rows + u * M.n_embd,
+						       ST->pos);
+				if (!l) break;
+			}
+			if (!rows) l = NULL;
+		}
+		if (all->stopped || !l) return NULL;
+		i = j;
+	}
+	return l;
 }
 
 /* ---- http ---------------------------------------------------------------- */
@@ -692,8 +1072,8 @@ static void send_models(FILE *f, const char *path)
 static void send_health(FILE *f)
 {
 	hdr(f, "application/json");
-	out_printf(f, "{\"status\":\"ok\",\"model\":\"%s\",\"context\":%d}\n",
-		MODEL_NAME, N_CTX);
+	out_printf(f, "{\"status\":\"ok\",\"model\":\"%s\",\"context\":%d,"
+		   "\"images\":%s}\n", MODEL_NAME, N_CTX, SEES ? "true" : "false");
 }
 
 /* end of file is a half-close, not a hang-up: see src/peergone.h */
@@ -728,8 +1108,13 @@ static void count_tokens(FILE *f, const char *body, size_t blen)
 					     : "messages has no text in it");
 		return;
 	}
+	if (rc == P_PICTURE) {
+		send_err(f, "400 Bad Request", 1, "invalid_request_error", NULL,
+			 "%s", PIC_ERR);
+		return;
+	}
 	if (rc == P_OK)
-		n = tokenizer_encode(M.tk, PROMPT, -1, IDS, IDS_MAX);
+		n = prompt_ids();
 	if (rc == P_TOO_LONG || n < 0) {
 		send_err(f, "400 Bad Request", 1, "invalid_request_error", NULL,
 			 "the conversation is longer than the %d-token context",
@@ -982,6 +1367,11 @@ static void chat(FILE *f, int fd, const char *body, size_t blen, int anth)
 					     : "messages has no text in it");
 		return;
 	}
+	if (rc == P_PICTURE) {
+		send_err(f, "400 Bad Request", anth, "invalid_request_error", NULL,
+			 "%s", PIC_ERR);
+		return;
+	}
 
 	if (!ST) {
 		ST = new_state();
@@ -992,11 +1382,9 @@ static void chat(FILE *f, int fd, const char *body, size_t blen, int anth)
 			 "no memory for a %d-token context", N_CTX);
 		return;
 	}
-	charsiu_npu_idle(ST->pool.dev, 0);   /* the hold is back before the first token */
-	npu3588_idle(ST->r88, 0);
+	npu_idle(0);                     /* the hold is back before the first token */
 
-	/* -1: the file says whether a prompt begins with the start token */
-	int n_ids = rc == P_OK ? tokenizer_encode(M.tk, PROMPT, -1, IDS, IDS_MAX) : -1;
+	int n_ids = rc == P_OK ? prompt_ids() : -1;
 	if (n_ids < 1 || n_ids + 8 >= ST->n_ctx) {
 		char what[96];
 
@@ -1014,6 +1402,27 @@ static void chat(FILE *f, int fd, const char *body, size_t blen, int anth)
 		return;
 	}
 	if (n_ids + n_gen >= ST->n_ctx) n_gen = ST->n_ctx - n_ids - 1;
+
+	/* after the length is known to fit: the tower takes seconds */
+	if (REQ_N) {
+		int32_t pid[N_PIC];
+
+		rc = pics_encode(pid, hung_up, &fd);
+		if (rc == -2) {
+			fprintf(stderr, "  client hung up during the pictures\n");
+			return;
+		}
+		if (rc) {
+			send_err(f, rc == -1 ? "400 Bad Request"
+					     : "500 Internal Server Error", anth,
+				 rc == -1 ? "invalid_request_error" : "api_error",
+				 NULL, "%s", PIC_ERR);
+			return;
+		}
+		for (i = 0; i < n_ids; i++)
+			if (IDS[i] < 0) IDS[i] = pid[-1 - IDS[i]];
+	}
+	double tp = now_s();
 
 	/*
 	 * COMPARE THE TOKENS, DO NOT TRUST THE HISTORY. The client may edit,
@@ -1051,15 +1460,19 @@ static void chat(FILE *f, int fd, const char *body, size_t blen, int anth)
 	struct llama_prompt pr;
 	const float *logits;
 
-	llama_prompt_plan(ST, &M, n_ids - keep, &pr);
-	logits = llama_prompt_read(ST, &M, IDS + keep, n_ids - keep, hung_up,
-				   &fd, &pr);
+	logits = read_prompt(keep, n_ids, hung_up, &fd, &pr);
 	CACHED_N = ST->pos;
 	memcpy(CACHED + keep, IDS + keep,
 	       (size_t)(CACHED_N - keep) * sizeof(*CACHED));
 	if (pr.stopped) {
 		fprintf(stderr, "  client hung up during the prompt, %d of %d "
 			"new tokens read\n", CACHED_N - keep, n_ids - keep);
+		return;
+	}
+	if (!logits) {
+		send_err(f, "500 Internal Server Error", anth, "api_error", NULL,
+			 "the model stopped after %d of %d prompt tokens",
+			 CACHED_N, n_ids);
 		return;
 	}
 	double t1 = now_s();
@@ -1119,6 +1532,9 @@ static void chat(FILE *f, int fd, const char *body, size_t blen, int anth)
 								 : "max_tokens")
 			       : (e.hit || hit_eog ? "stop" : "length");
 
+	if (REQ_N)
+		fprintf(stderr, "  %d picture%s, %.2f s in the tower\n", REQ_N,
+			REQ_N == 1 ? "" : "s", tp - t0);
 	fprintf(stderr, "  prompt %d tok (%d new, %d batched) %.2f s, "
 		"reply %d tok %.1f s, %s\n",
 		n_ids, n_ids - keep, pr.done, t1 - t0, produced, t2 - t1,
@@ -1378,7 +1794,7 @@ static void usage(FILE *o)
 {
 	fprintf(o,
 "usage: charsiu_serve MODEL.gguf [--port N] [--host ADDR] [-c CTX] [-t THREADS]\n"
-"                     [--name NAME]\n"
+"                     [--name NAME] [--mmproj FILE]\n"
 "\n"
 "  --port N      the port (default 11434, ollama's, so its clients just work)\n"
 "  --host ADDR   the address to listen on (default 0.0.0.0, every interface;\n"
@@ -1389,6 +1805,8 @@ static void usage(FILE *o)
 "                one per CPU of the fast cluster on a big.LITTLE board, or\n"
 "                one per CPU if CHARSIU_CPUS is set\n"
 "  --name NAME   the model name clients see (default: the file's name)\n"
+"  --mmproj FILE the vision tower, for a model that sees pictures (default:\n"
+"                mmproj-MODEL.gguf beside the model, if there is one)\n"
 "\n"
 "endpoints\n"
 "  POST /v1/chat/completions      OpenAI\n"
@@ -1397,8 +1815,12 @@ static void usage(FILE *o)
 "  GET  /v1/models  /v1/models/NAME  /health  /\n"
 "\n"
 "what a request may set\n"
-"  messages        system, user and assistant turns; the text parts of a\n"
-"                  content array (images and tool results are skipped)\n"
+"  messages        system, user and assistant turns; the text and pictures\n"
+"                  of a content array (tool results are skipped)\n"
+"  pictures        up to 8, jpeg, png, bmp or gif, as base64 in the request:\n"
+"                  OpenAI's image_url with a data: URL, Anthropic's image with\n"
+"                  a base64 source. A model without a vision tower, or an\n"
+"                  http URL, is answered with a 400\n"
 "  system          Anthropic's top-level system prompt\n"
 "  stream          true: server-sent events, in either dialect\n"
 "  max_tokens      default 512, at most 4096 (max_completion_tokens too)\n"
@@ -1414,6 +1836,47 @@ static void usage(FILE *o)
 "conversation only runs its new part through the model.\n");
 }
 
+/*
+ * The vision tower: the file named, or mmproj-MODEL.gguf beside the model as
+ * charsiu_run looks for it. A named one that cannot be used ends the start; a
+ * found one is said and the server answers text, with NO_SIGHT for a picture.
+ */
+static int open_tower(const char *model, const char *named)
+{
+	const char *b = strrchr(model, '/'), *w = strrchr(model, '\\'), *why;
+	char guess[1024], width[128];
+	const char *file = named ? named : guess;
+
+	if (w && (!b || w > b)) b = w;
+	b = b ? b + 1 : model;
+	snprintf(guess, sizeof(guess), "%.*smmproj-%s", (int)(b - model), model, b);
+	if (!named && access(guess, R_OK)) {
+		snprintf(NO_SIGHT, sizeof(NO_SIGHT), "%s does not see pictures: "
+			 "it has no vision tower (mmproj-%s) beside it",
+			 MODEL_NAME, b);
+		return 0;
+	}
+	if (charsiu_vision_open(&VIS, file)) {
+		why = charsiu_vision_why_not(&VIS);
+		if (!why) why = "it cannot be used";
+	} else if (charsiu_vision_width(&VIS) != M.n_embd) {
+		snprintf(width, sizeof(width), "it makes %u wide embeddings and "
+			 "the model takes %u, so it belongs to another model",
+			 charsiu_vision_width(&VIS), M.n_embd);
+		why = width;
+	} else {
+		SEES = 1;
+		IMG_TOK = charsiu_vision_tokens(&VIS);
+		fprintf(stderr, "  sees pictures: %u tokens each\n", IMG_TOK);
+		return 0;
+	}
+	fprintf(stderr, "charsiu_serve: the vision tower %s: %s\n", file, why);
+	snprintf(NO_SIGHT, sizeof(NO_SIGHT), "%s cannot see pictures here: its "
+		 "vision tower did not load", MODEL_NAME);
+	charsiu_vision_close(&VIS);
+	return named ? -1 : 0;
+}
+
 int main(int argc, char **argv)
 {
 	/* before any positional argument is read: several of these tools take
@@ -1424,7 +1887,7 @@ int main(int argc, char **argv)
 		printf("%s\n", CHARSIU_BUILD);
 		return 0;
 	}
-	const char *path = NULL;
+	const char *path = NULL, *mmproj = NULL;
 	int port = 11434, i;   /* ollama's port, so existing clients just work */
 	const char *host = "0.0.0.0";
 
@@ -1442,6 +1905,7 @@ int main(int argc, char **argv)
 				setenv("CHARSIU_THREADS", argv[i], 1);
 		}
 		else if (!strcmp(argv[i], "--name") && i + 1 < argc) MODEL_NAME = argv[++i];
+		else if (!strcmp(argv[i], "--mmproj") && i + 1 < argc) mmproj = argv[++i];
 		else if (argv[i][0] != '-' && !path) path = argv[i];
 		else {
 			fprintf(stderr, "charsiu_serve: %s is not an option here\n\n",
@@ -1516,6 +1980,8 @@ int main(int argc, char **argv)
 		MODEL_NAME = name;
 	}
 	if (N_CTX <= 0) N_CTX = (int)M.n_ctx_train;
+	/* before the state, whose memory plan then counts what the tower took */
+	if (open_tower(path, mmproj)) return 1;
 	ST = new_state();
 	if (!ST) { fprintf(stderr, "charsiu_serve: no room for %d tokens\n", N_CTX); return 1; }
 	N_CTX = ST->n_ctx;     /* what the budget left of it */
@@ -1579,7 +2045,7 @@ int main(int argc, char **argv)
 	 * an idle board that cannot idle is a heater. Dropped here and around
 	 * every request below; the hold is back before the first token.
 	 */
-	if (ST) { charsiu_npu_idle(ST->pool.dev, 1); npu3588_idle(ST->r88, 1); }
+	npu_idle(1);
 
 	int s = socket(AF_INET, SOCK_STREAM, 0);
 	int one = 1;
@@ -1617,7 +2083,7 @@ int main(int argc, char **argv)
 		}
 		serve_one(c);
 		/* the request is answered: let the CPUs sleep until the next */
-		if (ST) { charsiu_npu_idle(ST->pool.dev, 1); npu3588_idle(ST->r88, 1); }
+		npu_idle(1);
 	}
 	return 0;
 }

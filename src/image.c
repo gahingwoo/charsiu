@@ -85,22 +85,13 @@ static void resize_bilinear(const unsigned char *src, int sw, int sh, int comp,
  * it is written here so that when a caption is subtly wrong about a very tall
  * photograph, this is a line to read rather than a thing to guess.
  */
-float *charsiu_image_load(const char *path, unsigned side, char *err,
-			  size_t errlen)
+static float *to_square(unsigned char *px, int w, int h, const char *name,
+			unsigned side, char *err, size_t errlen)
 {
-	int w = 0, h = 0, comp = 0;
-	unsigned char *px;
 	float *out;
 
-	px = stbi_load(path, &w, &h, &comp, 0);
 	if (!px) {
-		snprintf(err, errlen, "%s: %s", path, stbi_failure_reason());
-		return NULL;
-	}
-	if (comp < 1 || w < 1 || h < 1) {
-		stbi_image_free(px);
-		snprintf(err, errlen, "%s: %dx%d with %d channels", path, w, h,
-			 comp);
+		snprintf(err, errlen, "%s: %s", name, stbi_failure_reason());
 		return NULL;
 	}
 	out = malloc((size_t)3 * side * side * sizeof(float));
@@ -109,7 +100,43 @@ float *charsiu_image_load(const char *path, unsigned side, char *err,
 		snprintf(err, errlen, "%u x %u will not allocate", side, side);
 		return NULL;
 	}
-	resize_bilinear(px, w, h, comp, out, (int)side, (int)side);
+	resize_bilinear(px, w, h, 3, out, (int)side, (int)side);
 	stbi_image_free(px);
 	return out;
+}
+
+/* three channels asked for: a gray png with alpha has two, and its second one
+ * is not green */
+float *charsiu_image_load(const char *path, unsigned side, char *err,
+			  size_t errlen)
+{
+	int w = 0, h = 0, comp = 0;
+	unsigned char *px = stbi_load(path, &w, &h, &comp, 3);
+
+	return to_square(px, w, h, path, side, err, errlen);
+}
+
+/*
+ * The same from memory, for a picture somebody sent. The size is read before
+ * the pixels are: a few kilobytes of png can ask for gigabytes.
+ */
+float *charsiu_image_load_mem(const void *buf, size_t len, const char *name,
+			      unsigned side, char *err, size_t errlen)
+{
+	int w = 0, h = 0, comp = 0;
+	unsigned char *px;
+
+	if (len > 0x7fffffff ||
+	    !stbi_info_from_memory(buf, (int)len, &w, &h, &comp)) {
+		snprintf(err, errlen, "%s is not a jpeg, png, bmp or gif this "
+			 "can read", name);
+		return NULL;
+	}
+	if ((uint64_t)w * (uint64_t)h > CHARSIU_IMAGE_MAX_PIXELS) {
+		snprintf(err, errlen, "%s is %d x %d; the most is %u million "
+			 "pixels", name, w, h, CHARSIU_IMAGE_MAX_PIXELS / 1000000u);
+		return NULL;
+	}
+	px = stbi_load_from_memory(buf, (int)len, &w, &h, &comp, 3);
+	return to_square(px, w, h, name, side, err, errlen);
 }

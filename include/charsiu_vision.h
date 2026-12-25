@@ -229,4 +229,9 @@ void charsiu_vision_normalise(const struct charsiu_vision *v, float *px);
 float *charsiu_image_load(const char *path, unsigned side, char *err,
 			  size_t errlen);
 
+/* the same from memory; `name` is what `err` calls it */
+#define CHARSIU_IMAGE_MAX_PIXELS 50000000u
+float *charsiu_image_load_mem(const void *buf, size_t len, const char *name,
+			      unsigned side, char *err, size_t errlen);
+
 #endif /* CHARSIU_VISION_H */

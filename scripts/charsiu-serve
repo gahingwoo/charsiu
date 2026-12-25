@@ -30,7 +30,7 @@ BIN=$(find_bin charsiu_serve)
 for a in "$@"; do
 	case "$a" in
 	-h|--help)
-		echo "usage: charsiu serve [--port N] [--host ADDR] [-c CTX] [--name NAME]"
+		echo "usage: charsiu serve [--port N] [--host ADDR] [-c CTX] [--name NAME] [--mmproj FILE]"
 		echo "  the model and context come from config.ini; -c here overrides"
 		echo "  the context, CHARSIU_MODEL=FILE serves another file, and"
 		echo "  CHARSIU_THREADS overrides the config's threads."

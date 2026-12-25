@@ -150,6 +150,11 @@ board. It handles one request at a time. It reads a prompt in batches, as
 its new part. It does not speculate, so on the RK3588 its replies are slower
 than in `charsiu chat`. `charsiu serve --help` lists what a request may set.
 
+A model with its vision tower beside it (`charsiu pull` marks those SEES
+PICTURES) takes pictures too, as base64 in the request: OpenAI's `image_url`
+with a `data:` URL, or Anthropic's `image`. A model without one answers a
+picture with a 400.
+
 ### Switches
 
 charsiu picks the defaults for the board and the model. These environment
