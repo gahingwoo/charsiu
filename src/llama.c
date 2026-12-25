@@ -6279,6 +6279,13 @@ again:
 				"chooses it\n", c, was, was);
 		}
 	}
+	if (charsiu_mem_tight(&in, &p))
+		charsiu_mem_tell("charsiu: memory: neither the NPU nor the CPU "
+			"leaves the margin free at -c %d; the NPU needs less "
+			"(%.0f MB, the CPU %.0f) and fits in the %.0f MB "
+			"available, so it is all on the NPU\n", s->n_ctx,
+			p.need / 1048576.0, p.need_cpu / 1048576.0,
+			in.avail / 1048576.0);
 	/*
 	 * THE INT4 OF A 4-BIT GGUF NEEDS ITS STEP TABLE BEFORE THE PLAN IS
 	 * FINAL: the weights are int8 when the calibration does not finish,
@@ -6476,8 +6483,9 @@ struct llama_state *llama_state_new(const struct llama_model *m, int n_ctx)
 	 * works until it is measured somewhere real.
 	 */
 	s->n_ctx = n_ctx > 0 ? n_ctx : (int)m->n_ctx_train;
-	if (n_ctx <= 0 && s->n_ctx > CHARSIU_DEFAULT_CTX)
-		s->n_ctx = CHARSIU_DEFAULT_CTX;
+	/* negative: a front end's own default, which nobody chose either */
+	if (n_ctx <= 0 && s->n_ctx > (n_ctx ? -n_ctx : CHARSIU_DEFAULT_CTX))
+		s->n_ctx = n_ctx ? -n_ctx : CHARSIU_DEFAULT_CTX;
 	s->ctx_auto = n_ctx <= 0;
 	s->pos = 0;
 

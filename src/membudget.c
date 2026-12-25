@@ -175,6 +175,29 @@ void charsiu_mem_plan(const struct charsiu_mem_in *in, struct charsiu_mem_plan *
 	p->need = p->need_cpu;
 }
 
+/*
+ * THE CPU PLAN IS THE LAST RESORT, NOT A FIT. When it does not fit either, and
+ * the whole model on the NPU needs no more than it and still fits in what is
+ * available (the margin is what it eats into), the NPU is the better of the
+ * two. Qwen3-0.6B Q8_0 at -c 2048 on a 4 GB board: 1306 MB on the NPU, 1341 on
+ * the CPU, 1310 available, 1054 after the margin; it ran on the CPU at under
+ * half the speed. Called after a context nobody chose had its chance to give
+ * way. Returns 1 when it changed the plan.
+ */
+int charsiu_mem_tight(const struct charsiu_mem_in *in, struct charsiu_mem_plan *p)
+{
+	uint64_t need = charsiu_mem_need(in, in->nunit, in->can_release);
+
+	if (p->mode != CHARSIU_MEM_CPU || p->need_cpu <= p->room ||
+	    need > p->need_cpu || need > in->avail)
+		return 0;
+	p->mode = in->can_release ? CHARSIU_MEM_RELEASE : CHARSIU_MEM_FULL;
+	p->release = in->can_release;
+	p->units = in->nunit;
+	p->need = need;
+	return 1;
+}
+
 const char *charsiu_mem_mode_name(int mode)
 {
 	switch (mode) {
