@@ -55,7 +55,8 @@ fi
 [ -n "$MODEL" ] || { echo "charsiu serve: no model set. Try: charsiu setup" >&2; exit 1; }
 [ -f "$MODEL" ] || { echo "charsiu serve: $MODEL does not exist (charsiu pull)" >&2; exit 1; }
 
-CTX=$(ini_get run context);      : "${CTX:=2048}"
+# no context in the config: the engine's default, which it may lower to fit
+CTX=$(ini_get run context)
 THREADS=${CHARSIU_THREADS:-$(ini_get run threads)}; : "${THREADS:=4}"
 CPUS=$(ini_get run cpus)
 NPU=$(ini_get npu enable);       : "${NPU:=yes}"
@@ -147,4 +148,4 @@ if [ -n "$ip" ]; then
 fi
 
 # shellcheck disable=SC2086
-exec env $E "$BIN" "$MODEL" -c "$CTX" -t "$THREADS" "$@"
+exec env $E "$BIN" "$MODEL" ${CTX:+-c "$CTX"} -t "$THREADS" "$@"
