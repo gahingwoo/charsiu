@@ -297,8 +297,8 @@ every NPU model, gemma-3-1b included.
 
 ### Qwen3-0.6B, 127 tokens
 
-rknn-llm's published benchmark cites 199 ms for a 128-token prompt (not run
-here). charsiu: r482 203-205 ms (w8a8, Q4_0 file, pipelined, 4 reps), r486
+rknn-llm v1.3.1's benchmark cites 199 ms for a 128-token prompt, RKLLM 2.0.0's
+105 ms (not run here). charsiu: r482 203-205 ms (w8a8, Q4_0 file, pipelined, 4 reps), r486
 196-200 ms (W4A8, Q8_0 file).
 
 Where a 127-token w8a8 prompt goes (r482, stage table of the unsplit,
@@ -446,11 +446,12 @@ The NPU wins the prompt on every model (2.2x at 0.6B, 2.9x at 1B, 3.3x at 1.7B).
 llama.cpp's Q4_0 decodes 1.3x to 1.6x faster than int8: int8 weights are twice
 Q4_0's bytes.
 
-Against Rockchip's published Qwen3-0.6B w8a8 row (32.9 tok/s, 128 tokens in 199
-ms; cited, not run here) charsiu's int8 decode is about 5% ahead with the IOMMU
-patch (34.7, r468) and about 5% behind without it (31.2, r572). 127 tokens take
-201-204 ms (198-200 in a second check), 99% of the vendor's rate per token (r476,
-with the patch), and 225-228 ms without it (r572).
+Rockchip's published Qwen3-0.6B w8a8 row (cited, not run here) is 40.0 tok/s and
+105 ms for 128 tokens with RKLLM 2.0.0 (22 December 2026). It was 32.9 and 199 ms
+with v1.3.1, which charsiu's int8 matched: 34.7 with the IOMMU patch (r468), 31.2
+without it (r572), and 127 tokens in 201-204 ms (r476, with the patch) or 225-228
+ms (r572). Against 2.0.0 charsiu's int8 decode is 13% behind with the patch. In
+int4 it is 46.2-46.5 (r585) against RKLLM's 54.5.
 
 On an RK3588 the NPU gives exactly the logits of charsiu's own CPU w8a8 path on
 one, two and three cores (`CHARSIU_NPU3588_CORES`; the front door uses three).

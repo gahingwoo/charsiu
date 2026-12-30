@@ -18,7 +18,8 @@ How fast it is, on Qwen3-0.6B:
   four big cores. The one comparison with Rockchip's own runtime is from v0.2.0
   ([RK3576](#rk3576-against-the-vendor)).
 - **RK3588:** llama.cpp on the four big cores decodes faster, 53.9 tok/s against
-  46.2-46.5. charsiu reads the prompt about twice as fast
+  46.2-46.5, and so does Rockchip's own runtime (54.5 in its table). charsiu
+  reads the prompt about twice as fast as llama.cpp
   ([RK3588](#rk3588-against-the-vendor)).
 - **RK3566:** the NPU reads the prompt of a Q8_0 file; the CPU does the rest
   ([RK3566 / RK3568](#rk3566--rk3568)).
@@ -242,14 +243,18 @@ speculation off. llama.cpp (648018d) ran on the four Cortex-A76.
 
 | | Decode tok/s | Prompt |
 |---|---:|---:|
-| llama.cpp Q4_0 | **53.9** | 128 tokens in 418 ms |
+| llama.cpp Q4_0 | 53.9 | 128 tokens in 418 ms |
 | llama.cpp Q8_0 | 31.4 | 128 tokens in 507 ms |
 | charsiu, int4 (the default), kernel that keeps the IOMMU attached | 46.2 - 46.5 | not in that round |
 | charsiu, int4, kernel with DVFS only | 41.0 | 127 tokens in 212-218 ms |
 | charsiu, int8, kernel with DVFS only | 31.2 | 127 tokens in 225-228 ms |
-| Rockchip's rknn-llm, int8 (its benchmark.md, not run here) | 32.9 | 128 tokens in 199 ms |
+| Rockchip's RKLLM 2.0.0, int4 with an int8 output layer (its benchmark.md, not run here) | **54.5** | 128 tokens in 142 ms |
+| Rockchip's RKLLM 2.0.0, int8 (the same table) | 40.0 | 128 tokens in 105 ms |
 
-**llama.cpp decodes faster on either kernel.** The patch that keeps the IOMMU
+**Rockchip's runtime and llama.cpp both decode faster on either kernel.** The
+rows for Rockchip are from
+[its table of 22 December 2026](https://github.com/airockchip/rknn-llm/blob/main/benchmark.md);
+v1.3.1 had 32.9 tok/s and 199 ms for int8. The patch that keeps the IOMMU
 attached between jobs is in Armbian edge from 7.3.9. The 46.2-46.5 is from a test
 build with that patch (r585), the other measured rows are one boot on 7.3.8
 without it (r572).
