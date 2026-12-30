@@ -3996,6 +3996,11 @@ static int pk_env_skip(const char *e)
 		"CHARSIU_MODEL=", "CHARSIU_CONFIG=", "CHARSIU_LIB=",
 		"CHARSIU_HOME=", "CHARSIU_POOL_CPUS=", "CHARSIU_SPEC=",
 		"CHARSIU_NPU_SMALL_M=",
+		/* what mem_budget found free for the attention mirror: another
+		 * number at every start on a board short of memory */
+		"CHARSIU_ATTN_NPU_MB=",
+		/* a front door's; what it stands for is in INT8_LAYERS */
+		"CHARSIU_ACCURATE=",
 	};
 
 	for (size_t i = 0; i < sizeof(skip) / sizeof(skip[0]); i++)

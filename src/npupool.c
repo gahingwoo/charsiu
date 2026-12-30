@@ -706,6 +706,19 @@ const char *charsiu_cache_path(const char *model, char *buf, size_t max)
  * 0 when the filesystem would have less than `floor` bytes free after the
  * worst case of `need` bytes, which is the case a full SD card makes.
  */
+/* the last separator: Windows' file names come with either */
+static const char *last_slash(const char *p)
+{
+	const char *s = strrchr(p, '/');
+#ifdef _WIN32
+	const char *b = strrchr(p, '\\');
+
+	if (b && (!s || b > s))
+		s = b;
+#endif
+	return s;
+}
+
 static int cache_name(const char *n)
 {
 	size_t l = strlen(n);
@@ -725,7 +738,7 @@ static size_t cache_stem(const char *n)
 long long charsiu_cache_prune(const char *keep, unsigned long long cap)
 {
 	char dir[1024], kname[512], path[1600];
-	const char *slash = strrchr(keep, '/');
+	const char *slash = last_slash(keep);
 	long long total;
 
 	if (!slash || (size_t)(slash - keep) >= sizeof(dir))
@@ -789,7 +802,7 @@ int charsiu_cache_room(const char *keep, unsigned long long need,
 		       unsigned long long floor)
 {
 	char dir[1024];
-	const char *slash = strrchr(keep, '/');
+	const char *slash = last_slash(keep);
 	struct statvfs v;
 	unsigned long long avail;
 
