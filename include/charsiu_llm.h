@@ -335,6 +335,10 @@ void npu_tensor_free(struct npu_tensor *t);
 void npu_tensor_release_q(struct npu_tensor *t);
 /* the width npu_tensor_build gives a tensor of this name, 4 or 8 */
 unsigned npu_weight_bits(const char *name);
+/* CHARSIU_NPU_INT8_LAYERS as the runtime reads it: NULL for no eight-bit
+ * layers, which is unset, empty or "none". Windows PowerShell cannot pass an
+ * empty value on. Whether the caller chose at all is still getenv's answer. */
+const char *npu_int8_layers(void);
 /* bytes of host codes (npu_tensor q) held, live and at the most */
 extern size_t charsiu_hostq_bytes_live, charsiu_hostq_bytes_peak;
 void charsiu_hostq_count(long long delta);

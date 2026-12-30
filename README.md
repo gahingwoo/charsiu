@@ -158,7 +158,7 @@ variables change them:
 | Switch | Effect |
 |---|---|
 | `CHARSIU_NPU=0` | CPU only |
-| `CHARSIU_NPU_INT8_LAYERS=` | RK3576: all int4 (default: see [Quality](#quality-rk3576)) |
+| `CHARSIU_NPU_INT8_LAYERS=none` | RK3576: all int4 (default: see [Quality](#quality-rk3576)) |
 | `CHARSIU_NPU3588_W4=0` / `=1` | RK3588: int8 / int4 weights on any model |
 | `CHARSIU_NPU356X=0` | RK3566/RK3568: the prompt on the CPU too |
 | `CHARSIU_NPU356X_INT8=0` | RK3566/RK3568: every prompt on the NPU in fp16, as in v0.4.0 |
@@ -329,7 +329,7 @@ has one for 32, and that costs quality against the same file on the CPU.
 - Qwen3-0.6B Q8_0 with its published step table has its own mix, Qwen3-1.7B Q8_0
   with its table is all int4, and so are other Qwen3 files and every other
   architecture, where the k and v default lost or was not measured.
-- `CHARSIU_NPU_INT8_LAYERS=` (empty) runs everything in int4.
+- `CHARSIU_NPU_INT8_LAYERS=none` (or empty) runs everything in int4.
 - For Qwen3-0.6B take the Q8_0 file (`charsiu pull qwen3-0.6b-q8`): the NPU
   rounds a Q4_0 file a second time.
 
