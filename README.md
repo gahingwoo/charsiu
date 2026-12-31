@@ -131,6 +131,24 @@ charsiu loads llama, qwen2, qwen3, gemma3, gemma4, phi3 and smollm3 files, with
 weights in f32, f16, Q4_0, Q4_1, Q8_0 or Q6_K. There is no run of smollm3 on
 a board on record. Vision uses llama.cpp `mmproj` files, speech whisper.cpp files.
 
+### Where models come from
+
+`charsiu pull` downloads from Hugging Face. When huggingface.co does not answer,
+as in mainland China, it downloads the same file from ModelScope (modelscope.cn),
+says so, and checks its sha256. To choose the source yourself:
+
+```sh
+CHARSIU_MODEL_SOURCE=modelscope charsiu pull qwen3-0.6b-q8   # or huggingface
+```
+
+`source = modelscope` under `[pull]` in the config keeps the choice.
+`HF_ENDPOINT` names a Hugging Face mirror; then only that server is used.
+`clip-b32` is only on Hugging Face.
+
+中文：在中国大陆无法访问 Hugging Face 时，`charsiu pull` 会自动改从魔搭
+（ModelScope）下载同一个文件，并校验 sha256。想固定用魔搭，在配置文件的 `[pull]`
+下写 `source = modelscope`，或设置环境变量 `CHARSIU_MODEL_SOURCE=modelscope`。
+
 ### The first run
 
 - A model without a published step table calibrates once: any model on the RK3576,
