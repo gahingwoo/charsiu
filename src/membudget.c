@@ -198,6 +198,31 @@ int charsiu_mem_tight(const struct charsiu_mem_in *in, struct charsiu_mem_plan *
 	return 1;
 }
 
+/*
+ * WHERE THE SYSTEM PAGES OTHER PROGRAMS OUT FOR A MODEL (Windows), what is
+ * available now is not all there is. A plan that would take weights off the
+ * NPU is changed to the whole model on it when that needs at most `more`
+ * bytes beyond what is available (CHARSIU_MEM_PAGEABLE_MB, 0 by default).
+ * SmolLM2-1.7B on a TaishanPi 3M with Windows needs 1444 MB: with 600 to 1500
+ * free it ran at 7 to 12 tokens a second whole on the NPU, at 3 on the CPU.
+ * Only this one decision counts on it: every other reader of the available
+ * memory takes what is there. Returns 1 when it changed the plan.
+ */
+int charsiu_mem_paged(const struct charsiu_mem_in *in, struct charsiu_mem_plan *p,
+		      uint64_t more)
+{
+	uint64_t need = charsiu_mem_need(in, in->nunit, in->can_release);
+
+	if (!more || (p->mode != CHARSIU_MEM_LAYERS && p->mode != CHARSIU_MEM_CPU) ||
+	    need > in->avail + more)
+		return 0;
+	p->mode = in->can_release ? CHARSIU_MEM_RELEASE : CHARSIU_MEM_FULL;
+	p->release = in->can_release;
+	p->units = in->nunit;
+	p->need = need;
+	return 1;
+}
+
 const char *charsiu_mem_mode_name(int mode)
 {
 	switch (mode) {

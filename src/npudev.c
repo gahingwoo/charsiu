@@ -4001,6 +4001,7 @@ static int pk_env_skip(const char *e)
 		"CHARSIU_ATTN_NPU_MB=",
 		/* a front door's; what it stands for is in INT8_LAYERS */
 		"CHARSIU_ACCURATE=",
+		"CHARSIU_MEM_PAGEABLE_MB=",
 	};
 
 	for (size_t i = 0; i < sizeof(skip) / sizeof(skip[0]); i++)
