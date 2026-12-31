@@ -196,6 +196,20 @@ int main(void)
 		} else {
 			printf("  ok   rk3576: the caller's INT8_LAYERS wins\n");
 		}
+		/* "none" is the empty value for a caller that cannot pass one */
+		setenv("CHARSIU_NPU_W4V", "1", 1);
+		setenv("CHARSIU_NPU_INT8_LAYERS", "none", 1);
+		wrong = charsiu_r76_int8_default(Q06, "qwen3", &ours) ||
+			charsiu_r76_int8_default(L1B, "llama", &ours) || ours ||
+			npu_int8_layers() ||
+			npu_weight_bits("blk.0.ffn_down.weight") != 4;
+		setenv("CHARSIU_NPU_INT8_LAYERS", "0-1", 1);
+		wrong |= !npu_int8_layers() ||
+			 npu_weight_bits("blk.0.ffn_down.weight") != 8 ||
+			 npu_weight_bits("blk.2.ffn_down.weight") != 4;
+		printf("  %s rk3576: INT8_LAYERS=none is all int4\n",
+		       wrong ? "FAIL" : "ok  ");
+		bad += wrong;
 		clear();
 	}
 	/* and the outlier split: off for that same entry, on for the rest */

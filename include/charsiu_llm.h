@@ -335,6 +335,10 @@ void npu_tensor_free(struct npu_tensor *t);
 void npu_tensor_release_q(struct npu_tensor *t);
 /* the width npu_tensor_build gives a tensor of this name, 4 or 8 */
 unsigned npu_weight_bits(const char *name);
+/* CHARSIU_NPU_INT8_LAYERS as the runtime reads it: NULL for no eight-bit
+ * layers, which is unset, empty or "none". Windows PowerShell cannot pass an
+ * empty value on. Whether the caller chose at all is still getenv's answer. */
+const char *npu_int8_layers(void);
 /* bytes of host codes (npu_tensor q) held, live and at the most */
 extern size_t charsiu_hostq_bytes_live, charsiu_hostq_bytes_peak;
 void charsiu_hostq_count(long long delta);
@@ -378,6 +382,10 @@ uint64_t charsiu_mem_available(void);
 uint64_t charsiu_mem_margin(uint64_t avail);
 uint64_t charsiu_mem_need(const struct charsiu_mem_in *in, unsigned units, int release);
 void charsiu_mem_plan(const struct charsiu_mem_in *in, struct charsiu_mem_plan *p);
+int charsiu_mem_tight(const struct charsiu_mem_in *in, struct charsiu_mem_plan *p);
+int charsiu_mem_shared(const struct charsiu_mem_in *in, struct charsiu_mem_plan *p,
+		       uint64_t total, unsigned share);
+uint64_t charsiu_mem_total(void);
 const char *charsiu_mem_mode_name(int mode);
 void charsiu_mem_say(const struct charsiu_mem_in *in, const struct charsiu_mem_plan *p,
 		     unsigned n_layer, const char *what);
@@ -398,6 +406,8 @@ int charsiu_mem_kv8(const struct charsiu_mem_in *kv8, const struct charsiu_mem_i
 		    int ctx_auto, struct charsiu_mem_in *out);
 void charsiu_mem_plain_kv8(int kept, unsigned ctx, unsigned was, int chat,
 			   char *out, size_t max);
+int charsiu_mem_ctx_tight(const struct charsiu_mem_in *in, unsigned floor,
+			  struct charsiu_mem_in *out);
 unsigned charsiu_mem_plain(const struct charsiu_mem_plan *p, unsigned n_layer,
 			   int mirror_off, unsigned ctx_fit, int chat,
 			   char *l1, char *l2, size_t max);
@@ -1258,6 +1268,7 @@ struct charsiu_npu_pool {
 	/* the backstop: no new tensor is staged once MemAvailable is under
 	 * this (0 = off), whatever the plan predicted */
 	uint64_t mem_floor;
+	unsigned mem_wait_ms;   /* how long to wait above it for the system to page out */
 	int mem_stopped;
 };
 
@@ -1485,6 +1496,9 @@ int llama_npu_is_rk3588(const struct llama_state *s);
 int  llama_load(struct llama_model *m, const char *path);
 void llama_free(struct llama_model *m);
 
+/* n_ctx > 0 is the caller's choice and is kept. 0 is the model's context, at
+ * most CHARSIU_DEFAULT_CTX, and -N the same at most N: the memory budget may
+ * lower those two, so read s->n_ctx after. */
 struct llama_state *llama_state_new(const struct llama_model *m, int n_ctx);
 /* is this environ entry ("NAME=value") a default the RK3576's memory plan may
  * change, set by this process and not by its caller? */

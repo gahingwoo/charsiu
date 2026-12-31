@@ -147,6 +147,9 @@ static int spec_sample_mode(void)
 	return 0;
 }
 
+/* the longest answer to one question, when -n does not say */
+#define ANSWER_MAX 1024
+
 static void usage(void)
 {
 	fprintf(stderr,
@@ -155,8 +158,10 @@ static void usage(void)
 "  -f FILE       read the prompt from a file\n"
 "  --chat        wrap the prompt in the chat template the file asks for\n"
 "  --sys TEXT    the system message, with --chat\n"
-"  -n N          how many tokens to generate (default 64; in a\n"
-"                 conversation, until the reply ends or the context does)\n"
+"  -n N          how many tokens to generate (default 64; with --chat\n"
+"                 until the reply ends, 1024 at most and what the context\n"
+"                 has room for; in a conversation, until the reply ends\n"
+"                 or the context does)\n"
 "  -c N          context, in tokens (default: the model's training context,\n"
 "                 at most 4096, and less when the memory is short)\n"
 "  -t N          threads (default: one per CPU of the fast cluster on a\n"
@@ -892,10 +897,19 @@ int main(int argc, char **argv)
 	{
 		int used = st->pos + n_ids +
 			   (int)(n_img_at >= 0 ? img_tok : 0);
-		int want = interactive && !piped && !n_gen_set ? 16 : n_gen;
+		int whole = !n_gen_set && (interactive ? !piped : chat);
+		int want = whole ? 16 : n_gen;
 
-		n_gen_turn = interactive && !piped && !n_gen_set
-			   ? st->n_ctx - used - 1 : n_gen;
+		n_gen_turn = whole ? st->n_ctx - used - 1 : n_gen;
+		/*
+		 * A QUESTION GETS A WHOLE ANSWER. One asked with --chat, which
+		 * is what the front doors do with `charsiu "..."`, stopped at 64
+		 * tokens, and a model that thinks first had not answered by then.
+		 * A small model that loops never ends its reply, so there is a
+		 * limit a loop meets in under a minute.
+		 */
+		if (whole && !interactive && n_gen_turn > ANSWER_MAX)
+			n_gen_turn = ANSWER_MAX;
 		if (used + want >= st->n_ctx) {
 			if (piped) {
 				printf("\n[the %d token context is full -- /quit and start again]\n",
@@ -1460,6 +1474,14 @@ next:
 			fclose(pf);
 		}
 
+		/* cut, not finished: say so, or half an answer looks like one */
+		if (!interactive && chat && !n_gen_set && !ignore_eos &&
+		    produced >= n_gen_turn)
+			fprintf(stderr, "\ncharsiu: the answer was cut off at %d "
+				"tokens%s; -n N sets another length\n", produced,
+				n_gen_turn < ANSWER_MAX ?
+				", where the context is full (-c N, or [run] "
+				"context in config.ini)" : "");
 		if (interactive) {
 			if (stop_reply)
 				printf("\n[stopped]");

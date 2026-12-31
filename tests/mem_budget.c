@@ -316,6 +316,93 @@ static void test_ctx_npu(void)
 	CHECK(charsiu_mem_ctx_npu(&in, 1024, NULL) == 0, "per_ctx 0: none");
 }
 
+/*
+ * Qwen3-0.6B Q8_0 at -c 2048 on a 4 GB RK3576 under Windows, in the figures it
+ * printed: 1306 MB on the NPU, 1341 on the CPU, 1310 available.
+ */
+static void qwen(struct charsiu_mem_in *in, uint64_t avail_mb)
+{
+	memset(in, 0, sizeof(*in));
+	for (unsigned i = 0; i < 29; i++)
+		unit[i] = (struct charsiu_mem_unit){ 15 * MiB, 0, 0, 20 * MiB };
+	in->unit = unit;
+	in->nunit = 29;
+	in->fixed = 761 * MiB;
+	in->npu_fixed = 110 * MiB;
+	in->n_ctx = 2048;
+	in->per_ctx = 28ull * 1024 * 12 + 16 * 4;
+	in->avail = avail_mb * MiB;
+	in->margin = charsiu_mem_margin(in->avail);
+}
+
+static void test_tight(void)
+{
+	struct charsiu_mem_in in, t;
+	struct charsiu_mem_plan p;
+	unsigned c;
+
+	/* a chosen context: neither fits, the NPU needs less and is available */
+	qwen(&in, 1310);
+	charsiu_mem_plan(&in, &p);
+	CHECK(p.mode == CHARSIU_MEM_CPU && p.need_cpu > p.room && p.need_full == 1306 * MiB,
+	      "1310 MB: mode %s", charsiu_mem_mode_name(p.mode));
+	CHECK(charsiu_mem_tight(&in, &p) == 1 && p.mode == CHARSIU_MEM_FULL &&
+	      p.units == 29 && p.need == p.need_full, "1310 MB: the NPU");
+	/* one nobody chose gives way first, and then there is nothing to do */
+	c = charsiu_mem_ctx_npu(&in, 1024, &t);
+	CHECK(c >= 1024 && c < 2048, "1310 MB: context %u", c);
+	charsiu_mem_plan(&t, &p);
+	CHECK(p.mode == CHARSIU_MEM_FULL && !charsiu_mem_tight(&t, &p),
+	      "%u fits as it is", c);
+	/* 1200 MB: 944 after the margin, 970 needed at the floor. No context
+	 * fits, and the floor on the NPU is still better than the CPU */
+	qwen(&in, 1200);
+	CHECK(charsiu_mem_ctx_npu(&in, 1024, NULL) == 0, "1200 MB: none fits");
+	CHECK(charsiu_mem_ctx_tight(&in, 1024, &t) == 1 && t.n_ctx == 1024 &&
+	      t.fixed == in.fixed - in.per_ctx * 1024, "1200 MB: the floor");
+	charsiu_mem_plan(&t, &p);
+	CHECK(charsiu_mem_tight(&t, &p) == 1 && p.mode == CHARSIU_MEM_FULL &&
+	      p.need <= t.avail, "1200 MB: the NPU at 1024");
+	/* 900 MB: not even that is there */
+	qwen(&in, 900);
+	CHECK(charsiu_mem_ctx_tight(&in, 1024, &t) == 0, "900 MB: the CPU");
+	/* a context at the floor already has nothing to give */
+	qwen(&in, 1200);
+	in.n_ctx = 1024;
+	CHECK(charsiu_mem_ctx_tight(&in, 1024, &t) == 0, "at the floor: none");
+	/* more than there is: still the CPU */
+	qwen(&in, 1300);
+	charsiu_mem_plan(&in, &p);
+	CHECK(!charsiu_mem_tight(&in, &p) && p.mode == CHARSIU_MEM_CPU,
+	      "1300 MB: the CPU");
+	/* the NPU needs more than the CPU: the CPU, though both are over */
+	qwen(&in, 1310);
+	in.npu_fixed += 60 * MiB;
+	in.fixed -= 60 * MiB;
+	charsiu_mem_plan(&in, &p);
+	CHECK(!charsiu_mem_tight(&in, &p) && p.mode == CHARSIU_MEM_CPU,
+	      "the CPU needs less: the CPU");
+	/* a system that pages out: whole on the NPU up to a share of the board */
+	qwen(&in, 100);
+	charsiu_mem_plan(&in, &p);
+	CHECK(!charsiu_mem_shared(&in, &p, 4000 * MiB, 0) && p.mode == CHARSIU_MEM_CPU,
+	      "no share: the CPU");
+	CHECK(!charsiu_mem_shared(&in, &p, 4000 * MiB, 32) && p.mode == CHARSIU_MEM_CPU,
+	      "1280 MB of 4000: the CPU");
+	CHECK(charsiu_mem_shared(&in, &p, 4000 * MiB, 33) == 1 && p.mode == CHARSIU_MEM_FULL &&
+	      p.units == 29 && p.need == 1306 * MiB, "1320 MB of 4000: the NPU");
+	CHECK(!charsiu_mem_shared(&in, &p, 4000 * MiB, 33), "a whole plan is left alone");
+	/* a CPU plan that fits is kept */
+	phi(&in, 4950);
+	in.can_release = 0;
+	for (unsigned i = 0; i < 33; i++)
+		unit[i].dev = 400 * MiB;
+	charsiu_mem_plan(&in, &p);
+	CHECK(p.mode == CHARSIU_MEM_CPU && p.need_cpu <= p.room &&
+	      !charsiu_mem_tight(&in, &p), "a CPU plan that fits stays: %s",
+	      charsiu_mem_mode_name(p.mode));
+}
+
 static int has(const char *s, const char *what)
 {
 	return strstr(s, what) != NULL;
@@ -670,6 +757,19 @@ static void test_state(int show)
 		}
 	}
 
+	/* a board whose system pages out: whole, with its context, k and v */
+	setenv("CHARSIU_MEM_TOTAL_MB", "3782", 1);
+	c = decide(smollm, 117, 512, NULL, &kv8, said, sizeof(said));
+	CHECK(c == 0 && !kv8, "smol, 117 MB: %u, kv8 %d", c, kv8);
+	setenv("CHARSIU_MEM_SHARE", "60", 1);
+	c = decide(smollm, 117, 512, NULL, &kv8, said, sizeof(said));
+	CHECK(c == 512 && kv8 && recorded("pages other programs out") &&
+	      !has(said, "memory"), "smol, 117 MB, 60%%: %u, kv8 %d, said %s", c, kv8, said);
+	c = decide(&zoo[10].m, 117, 512, NULL, &kv8, said, sizeof(said));
+	CHECK(c == 0, "phi, 117 MB, 60%%: %u", c);
+	unsetenv("CHARSIU_MEM_SHARE");
+	unsetenv("CHARSIU_MEM_TOTAL_MB");
+
 	/* the board's model again, and what a person is told */
 	c = decide(smollm, 3511, 0, NULL, &kv8, said, sizeof(said));
 	CHECK(c == 3328 && kv8, "smol, no -c: %u, kv8 %d", c, kv8);
@@ -901,6 +1001,7 @@ int main(int argc, char **argv)
 	test_ctx_fit();
 	test_ctx_npu();
 	test_kv8();
+	test_tight();
 	test_plain();
 	test_details();
 	test_state(argc > 1 && !strcmp(argv[1], "--show"));

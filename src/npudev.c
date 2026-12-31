@@ -1912,19 +1912,16 @@ static void cpu_release(struct charsiu_npu *g);
 
 /*
  * A SECOND, EIGHT BIT DEVICE FOR CHARSIU_NPU_INT8_LAYERS (see `alt`), unless
- * CHARSIU_NPU_INT8_ALT=0. The same parse as layer_in_range's: unset or empty
- * means no eight bit layers, so no device.
+ * CHARSIU_NPU_INT8_ALT=0. No eight bit layers (npu_int8_layers), no device.
  */
 static int mixed_alt_wanted(void)
 {
-	const char *e = getenv("CHARSIU_NPU_INT8_LAYERS");
-
 	/*
 	 * AND NOT UNDER THE TWO SWITCHES THAT CHANGE npu_matvec's FORMULA FOR
 	 * EVERY TENSOR: A16 dots the float activation, and the midrise grid
 	 * adds a half step. exact8 reproduces the plain formula only.
 	 */
-	return e && *e && charsiu_env_flag("CHARSIU_NPU_INT8_ALT", 1) &&
+	return npu_int8_layers() && charsiu_env_flag("CHARSIU_NPU_INT8_ALT", 1) &&
 	       !charsiu_env_flag("CHARSIU_NPU_A16", 0) &&
 	       !charsiu_env_flag("CHARSIU_NPU_W4_MIDRISE", 0);
 }
@@ -3999,6 +3996,12 @@ static int pk_env_skip(const char *e)
 		"CHARSIU_MODEL=", "CHARSIU_CONFIG=", "CHARSIU_LIB=",
 		"CHARSIU_HOME=", "CHARSIU_POOL_CPUS=", "CHARSIU_SPEC=",
 		"CHARSIU_NPU_SMALL_M=",
+		/* what mem_budget found free for the attention mirror: another
+		 * number at every start on a board short of memory */
+		"CHARSIU_ATTN_NPU_MB=",
+		/* a front door's; what it stands for is in INT8_LAYERS */
+		"CHARSIU_ACCURATE=",
+		"CHARSIU_MEM_SHARE=",
 	};
 
 	for (size_t i = 0; i < sizeof(skip) / sizeof(skip[0]); i++)

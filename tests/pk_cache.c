@@ -69,6 +69,8 @@ int main(void)
 	want("the next reads both", start(1) == 2);
 	setenv("CHARSIU_MODEL", "x.gguf", 1);
 	setenv("CHARSIU_NPU_SMALL_M", "32", 1);
+	setenv("CHARSIU_ATTN_NPU_MB", "123", 1);
+	setenv("CHARSIU_ACCURATE", "1", 1);
 	want("a variable that packs nothing keeps the file", start(1) == 2);
 	setenv("CHARSIU_NPU_MAXN", "4096", 1);
 	want("one that may does not", start(1) == 0);

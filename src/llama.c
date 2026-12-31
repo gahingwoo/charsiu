@@ -6173,6 +6173,8 @@ static int mem_budget(struct llama_state *s)
 	int cpu = 0, mirror_off = 0;
 	int kv8 = 0;                    /* 1 kept by a smaller context, -1 given up */
 	unsigned kv8_ctx = 0, kv8_was = 0;
+	unsigned share = (unsigned)env_u64("CHARSIU_MEM_SHARE", 0);
+	int shared = 0;                 /* whole on the NPU, see charsiu_mem_shared */
 
 	/* which weights the model runs, read off its last layer: an
 	 * INT8_LAYERS default keeps the first ones at eight bits */
@@ -6197,17 +6199,20 @@ again:
 	/* on the RK3588 the host codes are what the CPU's decode share reads:
 	 * a share the caller asked for keeps them */
 	in.can_release = !r88 || !cf || atof(cf) <= 0.0;
+	/* only the RK3576 path: see mem_drop_host. Before the return below: it
+	 * does not depend on the budget, and a port without /proc/meminfo
+	 * (Windows) kept every code twice, 0.8 GB for a 1.5B at int4 */
+	if (!r88 && charsiu_env_flag("CHARSIU_MEM_RELEASE", 1)) {
+		host_dropped = mem_drop_host(&in, u);
+		s->pool.release = 1;
+	}
 	if (!in.avail) {
 		free(u);
 		selfcal_once(m);
 		return 0;          /* no /proc/meminfo: nothing to judge by */
 	}
-	/* only the RK3576 path: see mem_drop_host */
-	if (!r88 && charsiu_env_flag("CHARSIU_MEM_RELEASE", 1)) {
-		host_dropped = mem_drop_host(&in, u);
-		s->pool.release = 1;
-	}
 	charsiu_mem_plan(&in, &p);
+	shared = !r88 && charsiu_mem_shared(&in, &p, charsiu_mem_total(), share);
 	/*
 	 * THE EIGHT-BIT K AND V GO BEFORE A LAYER DOES, OR A CONTEXT SOMEBODY
 	 * CHOSE; A CONTEXT NOBODY CHOSE GOES BEFORE THEM (charsiu_mem_kv8 has
@@ -6267,6 +6272,9 @@ again:
 		unsigned c = charsiu_mem_ctx_npu(&in, CHARSIU_MEM_CTX_FLOOR, &t);
 		int was = s->n_ctx;
 
+		if (!c && p.mode == CHARSIU_MEM_CPU &&
+		    charsiu_mem_ctx_tight(&in, CHARSIU_MEM_CTX_FLOOR, &t))
+			c = CHARSIU_MEM_CTX_FLOOR;
 		if (c && !state_ctx_shrink(s, (int)c)) {
 			in = t;
 			mirror = mirror / (unsigned)was * c;
@@ -6277,6 +6285,13 @@ again:
 				"chooses it\n", c, was, was);
 		}
 	}
+	if (charsiu_mem_tight(&in, &p))
+		charsiu_mem_tell("charsiu: memory: neither the NPU nor the CPU "
+			"leaves the margin free at -c %d; the NPU needs less "
+			"(%.0f MB, the CPU %.0f) and fits in the %.0f MB "
+			"available, so it is all on the NPU\n", s->n_ctx,
+			p.need / 1048576.0, p.need_cpu / 1048576.0,
+			in.avail / 1048576.0);
 	/*
 	 * THE INT4 OF A 4-BIT GGUF NEEDS ITS STEP TABLE BEFORE THE PLAN IS
 	 * FINAL: the weights are int8 when the calibration does not finish,
@@ -6293,6 +6308,17 @@ again:
 	/* half the margin; CHARSIU_MEM_FLOOR_MB moves it (0 is off) */
 	s->pool.mem_floor = getenv("CHARSIU_MEM_FLOOR_MB")
 		? env_u64("CHARSIU_MEM_FLOOR_MB", 0) << 20 : in.margin / 2;
+	/* staging goes under it here, and the system makes the room: only next to
+	 * nothing, for seconds, is a system that has none to make */
+	if (shared) {
+		if (!getenv("CHARSIU_MEM_FLOOR_MB"))
+			s->pool.mem_floor = 40u << 20;
+		s->pool.mem_wait_ms = 5000;
+		charsiu_mem_tell("charsiu: memory: %.0f MB needed at -c %d and %.0f MB "
+			"available; the system pages other programs out for the "
+			"rest, so it is all on the NPU (CHARSIU_MEM_SHARE)\n",
+			p.need / 1048576.0, s->n_ctx, in.avail / 1048576.0);
+	}
 	snprintf(what, sizeof(what), "%s at -c %d (%s)",
 		 r88 ? (npu_weight_bits(wname) == 4 ? "int4 W4A8" : "int8 w8a8")
 		     : (npu_weight_bits(wname) == 4 ? "int4" : "int8"),
@@ -6366,6 +6392,8 @@ again:
 	 * refused when a long prompt asks for it (attention on the CPU).
 	 */
 	left = p.room > p.need ? p.room - p.need : 0;
+	if (shared)
+		left = charsiu_mem_total() / 100 * share - p.need;
 	if (mirror > left) {
 		if (r88 && !getenv("CHARSIU_NPU3588_LATTN")) {
 			setenv("CHARSIU_NPU3588_LATTN", "0", 1);
@@ -6474,8 +6502,9 @@ struct llama_state *llama_state_new(const struct llama_model *m, int n_ctx)
 	 * works until it is measured somewhere real.
 	 */
 	s->n_ctx = n_ctx > 0 ? n_ctx : (int)m->n_ctx_train;
-	if (n_ctx <= 0 && s->n_ctx > CHARSIU_DEFAULT_CTX)
-		s->n_ctx = CHARSIU_DEFAULT_CTX;
+	/* negative: a front end's own default, which nobody chose either */
+	if (n_ctx <= 0 && s->n_ctx > (n_ctx ? -n_ctx : CHARSIU_DEFAULT_CTX))
+		s->n_ctx = n_ctx ? -n_ctx : CHARSIU_DEFAULT_CTX;
 	s->ctx_auto = n_ctx <= 0;
 	s->pos = 0;
 

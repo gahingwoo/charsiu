@@ -46,6 +46,8 @@ static struct llama_model M;
 static struct llama_state *ST;
 static const char *MODEL_NAME = "charsiu";
 static int N_CTX = 2048;
+/* no -c: the memory budget may lower the default (llama_state_new) */
+static int CTX_AUTO = 1;
 static float TEMP = 0.0f, TOP_P = 0.9f;
 static enum chat_fmt CHAT = CHAT_LLAMA3;   /* set from the vocabulary at load */
 
@@ -89,7 +91,7 @@ static uint64_t SEED = 1234;
 
 static struct llama_state *new_state(void)
 {
-	struct llama_state *s = llama_state_new(&M, N_CTX);
+	struct llama_state *s = llama_state_new(&M, CTX_AUTO ? -N_CTX : N_CTX);
 
 	/* one state for every conversation: each prompt picks its attention */
 	if (s)
@@ -1381,7 +1383,8 @@ static void usage(FILE *o)
 "  --port N      the port (default 11434, ollama's, so its clients just work)\n"
 "  --host ADDR   the address to listen on (default 0.0.0.0, every interface;\n"
 "                127.0.0.1 answers only on this machine)\n"
-"  -c CTX        context in tokens, prompt and reply together (default 2048)\n"
+"  -c CTX        context in tokens, prompt and reply together (default 2048,\n"
+"                or less when that keeps the whole model on the NPU)\n"
 "  -t THREADS    CPU threads (CHARSIU_THREADS without it). Without either,\n"
 "                one per CPU of the fast cluster on a big.LITTLE board, or\n"
 "                one per CPU if CHARSIU_CPUS is set\n"
@@ -1432,7 +1435,7 @@ int main(int argc, char **argv)
 		}
 		if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--host") && i + 1 < argc) host = argv[++i];
-		else if (!strcmp(argv[i], "-c") && i + 1 < argc) N_CTX = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "-c") && i + 1 < argc) { N_CTX = atoi(argv[++i]); CTX_AUTO = 0; }
 		else if (!strcmp(argv[i], "-t") && i + 1 < argc) {
 			/* as charsiu_run does: the pool reads it on first use */
 			if (atoi(argv[++i]) > 0)
@@ -1515,6 +1518,7 @@ int main(int argc, char **argv)
 	if (N_CTX <= 0) N_CTX = (int)M.n_ctx_train;
 	ST = new_state();
 	if (!ST) { fprintf(stderr, "charsiu_serve: no room for %d tokens\n", N_CTX); return 1; }
+	N_CTX = ST->n_ctx;     /* what the budget left of it */
 
 	/* a prompt of N_CTX tokens is a few bytes a token; 64 is generous, and
 	 * a larger request is refused as too long, never cut */

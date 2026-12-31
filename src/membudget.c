@@ -175,6 +175,70 @@ void charsiu_mem_plan(const struct charsiu_mem_in *in, struct charsiu_mem_plan *
 	p->need = p->need_cpu;
 }
 
+/*
+ * THE CPU PLAN IS THE LAST RESORT, NOT A FIT. When it does not fit either, and
+ * the whole model on the NPU needs no more than it and still fits in what is
+ * available (the margin is what it eats into), the NPU is the better of the
+ * two. Qwen3-0.6B Q8_0 at -c 2048 on a 4 GB board: 1306 MB on the NPU, 1341 on
+ * the CPU, 1310 available, 1054 after the margin; it ran on the CPU at under
+ * half the speed. Called after a context nobody chose had its chance to give
+ * way. Returns 1 when it changed the plan.
+ */
+int charsiu_mem_tight(const struct charsiu_mem_in *in, struct charsiu_mem_plan *p)
+{
+	uint64_t need = charsiu_mem_need(in, in->nunit, in->can_release);
+
+	if (p->mode != CHARSIU_MEM_CPU || p->need_cpu <= p->room ||
+	    need > p->need_cpu || need > in->avail)
+		return 0;
+	p->mode = in->can_release ? CHARSIU_MEM_RELEASE : CHARSIU_MEM_FULL;
+	p->release = in->can_release;
+	p->units = in->nunit;
+	p->need = need;
+	return 1;
+}
+
+/*
+ * WHERE THE SYSTEM PAGES OTHER PROGRAMS OUT FOR A MODEL (Windows), what is
+ * available now says little. With 14 browser windows open a TaishanPi 3M had
+ * 117 MB, and SmolLM2-1.7B, which needs 1444, ran whole on the NPU all the
+ * same, at 11 tokens a second: Windows wrote the browser to the page file. On
+ * the CPU it runs at 3. So a model that needs at most `share` percent of the
+ * board's memory is taken whole (CHARSIU_MEM_SHARE, 0 by default: never).
+ *
+ * Asking for ordinary memory first and looking at what that freed was tried.
+ * It left less than before in two runs of three (1257 -> 640 MB), since what
+ * is paged out is not available until it is written.
+ *
+ * NPU buffers cannot be paged, and beside 1.9 GB that a test had locked the
+ * board stopped answering. That is for the staging to notice: npu_pool waits
+ * for the system there and stops when no room comes (mem_wait_ms).
+ * Returns 1 when it changed the plan.
+ */
+int charsiu_mem_shared(const struct charsiu_mem_in *in, struct charsiu_mem_plan *p,
+		       uint64_t total, unsigned share)
+{
+	uint64_t need = charsiu_mem_need(in, in->nunit, in->can_release);
+
+	if ((p->mode != CHARSIU_MEM_LAYERS && p->mode != CHARSIU_MEM_CPU) ||
+	    need > total / 100 * share)
+		return 0;
+	p->mode = in->can_release ? CHARSIU_MEM_RELEASE : CHARSIU_MEM_FULL;
+	p->release = in->can_release;
+	p->units = in->nunit;
+	p->need = need;
+	return 1;
+}
+
+uint64_t charsiu_mem_total(void)
+{
+	const char *e = getenv("CHARSIU_MEM_TOTAL_MB");
+
+	if (e && *e)
+		return strtoull(e, NULL, 10) * 1024ull * 1024ull;
+	return meminfo_kb("MemTotal") * 1024ull;
+}
+
 const char *charsiu_mem_mode_name(int mode)
 {
 	switch (mode) {
@@ -427,6 +491,31 @@ int charsiu_mem_kv8(const struct charsiu_mem_in *kv8, const struct charsiu_mem_i
 	c4 = all_on_npu(w4) ? w4->n_ctx
 			    : charsiu_mem_ctx_npu(w4, CHARSIU_MEM_CTX_FLOOR, NULL);
 	return 4 * c8 >= 3 * c4;
+}
+
+/*
+ * WHEN NOT EVEN THE FLOOR FITS, for a context nobody chose: 1 when the whole
+ * model on the NPU at `floor` tokens is the tight plan (charsiu_mem_tight),
+ * with *out priced there. The same Qwen3-0.6B with 1200 MB available: 944
+ * after the margin, 970 needed at 1024 tokens, and 1005 on the CPU. The floor
+ * and not the most that fits, since it leaves the most of the margin.
+ */
+int charsiu_mem_ctx_tight(const struct charsiu_mem_in *in, unsigned floor,
+			  struct charsiu_mem_in *out)
+{
+	struct charsiu_mem_plan p;
+	uint64_t less;
+
+	if (!in->per_ctx || !in->nunit || in->n_ctx <= floor)
+		return 0;
+	less = in->per_ctx * (uint64_t)(in->n_ctx - floor);
+	if (less > in->fixed)
+		return 0;
+	*out = *in;
+	out->fixed -= less;
+	out->n_ctx = floor;
+	charsiu_mem_plan(out, &p);
+	return charsiu_mem_tight(out, &p);
 }
 
 static const char *details_hint(int chat)
