@@ -383,7 +383,7 @@ uint64_t charsiu_mem_margin(uint64_t avail);
 uint64_t charsiu_mem_need(const struct charsiu_mem_in *in, unsigned units, int release);
 void charsiu_mem_plan(const struct charsiu_mem_in *in, struct charsiu_mem_plan *p);
 int charsiu_mem_tight(const struct charsiu_mem_in *in, struct charsiu_mem_plan *p);
-int charsiu_mem_paged(const struct charsiu_mem_in *in, struct charsiu_mem_plan *p, uint64_t more);
+uint64_t charsiu_mem_make_room(uint64_t want, unsigned max_ms);
 const char *charsiu_mem_mode_name(int mode);
 void charsiu_mem_say(const struct charsiu_mem_in *in, const struct charsiu_mem_plan *p,
 		     unsigned n_layer, const char *what);

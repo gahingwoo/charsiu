@@ -57,6 +57,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <time.h>
 
 #include "charsiu.h"
 #include "charsiu_llm.h"
@@ -200,27 +202,51 @@ int charsiu_mem_tight(const struct charsiu_mem_in *in, struct charsiu_mem_plan *
 
 /*
  * WHERE THE SYSTEM PAGES OTHER PROGRAMS OUT FOR A MODEL (Windows), what is
- * available now is not all there is. A plan that would take weights off the
- * NPU is changed to the whole model on it when that needs at most `more`
- * bytes beyond what is available (CHARSIU_MEM_PAGEABLE_MB, 0 by default).
- * SmolLM2-1.7B on a TaishanPi 3M with Windows needs 1444 MB: with 600 to 1500
- * free it ran at 7 to 12 tokens a second whole on the NPU, at 3 on the CPU.
- * Only this one decision counts on it: every other reader of the available
- * memory takes what is there. Returns 1 when it changed the plan.
+ * available now says little. With six browser windows open a TaishanPi 3M had
+ * 115 MB, and SmolLM2-1.7B, which needs 1444, ran whole on the NPU all the
+ * same: Windows wrote the browser to the page file. NPU buffers cannot be
+ * paged, so asking for them blindly is no answer either: beside 1.9 GB that
+ * somebody had locked, the board stopped answering.
+ *
+ * So this asks for ordinary memory first: up to `want` bytes, written to, and
+ * given back at once. What the system could page out for it is available
+ * afterwards, and what it could not is not. At most max_ms. Returns what is
+ * available then. For CHARSIU_MEM_MAKE_ROOM=1 only: without a page file this
+ * would call the OOM killer.
  */
-int charsiu_mem_paged(const struct charsiu_mem_in *in, struct charsiu_mem_plan *p,
-		      uint64_t more)
+uint64_t charsiu_mem_make_room(uint64_t want, unsigned max_ms)
 {
-	uint64_t need = charsiu_mem_need(in, in->nunit, in->can_release);
+	const size_t step = 16u << 20;
+	uint64_t avail = charsiu_mem_available(), got = 0;
+	unsigned n = (unsigned)(want / step + 1), used = 0;
+	struct timespec t0, t;
+	unsigned char **part;
 
-	if (!more || (p->mode != CHARSIU_MEM_LAYERS && p->mode != CHARSIU_MEM_CPU) ||
-	    need > in->avail + more)
-		return 0;
-	p->mode = in->can_release ? CHARSIU_MEM_RELEASE : CHARSIU_MEM_FULL;
-	p->release = in->can_release;
-	p->units = in->nunit;
-	p->need = need;
-	return 1;
+	if (!avail || avail >= want)
+		return avail;
+	part = calloc(n, sizeof(*part));
+	if (!part)
+		return avail;
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	while (used < n && got < want) {
+		void *p = mmap(NULL, step, PROT_READ | PROT_WRITE,
+			       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+		if (p == MAP_FAILED)
+			break;
+		part[used++] = p;
+		for (size_t i = 0; i < step; i += 4096)
+			((volatile unsigned char *)p)[i] = 1;
+		got += step;
+		clock_gettime(CLOCK_MONOTONIC, &t);
+		if ((t.tv_sec - t0.tv_sec) * 1000 + (t.tv_nsec - t0.tv_nsec) / 1000000 >
+		    (long)max_ms)
+			break;
+	}
+	while (used)
+		munmap(part[--used], step);
+	free(part);
+	return charsiu_mem_available();
 }
 
 const char *charsiu_mem_mode_name(int mode)
