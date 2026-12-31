@@ -37,10 +37,100 @@
 #include "charsiu.h"
 #include "rocket_uapi.h"
 
+/*
+ * WHAT THIS LAYER ITSELF COSTS, COUNTED WHERE THE WINDOWS LAYER COUNTS IT.
+ *
+ * The Windows device layer (woa-rockchip-npu, port/device_rknpu.c) has printed
+ * a line of counters per device since its first board run: how many SUBMITs
+ * and WAITs, what each took on the wall, how many buffers were cleaned. This
+ * one printed nothing but the spin, so "Windows spends N us a call in the
+ * driver" had no Linux number to stand next to that was taken the same way:
+ * the Linux numbers came from the backends' own profilers, which time a call
+ * shape, not an ioctl.
+ *
+ * CHARSIU_DEV_STATS=1 prints one "charsiu devstat" line per device at close,
+ * as key=value so a script reads the same line on both systems:
+ *
+ *   submits jobs tasks submit_us    SUBMIT ioctls, what they carried, their
+ *                                   wall time (the ioctl only)
+ *   waits wait_us                   charsiu_bo_prep calls and their wall time,
+ *                                   the spin included
+ *   prep_calls prep_bytes           PREP_BO ioctls (a wait that spins makes
+ *                                   several) and the buffer bytes they named:
+ *                                   rocket syncs the whole buffer on every
+ *                                   one, a poll that says busy included, so
+ *                                   this is what the kernel was asked to walk
+ *   polls poll_busy poll_us         charsiu_bo_poll calls, those that said
+ *                                   busy, their wall time
+ *   finis fini_us fini_bytes        FINI_BO ioctls, likewise
+ *   allocs alloc_bytes alloc_us     buffers made (CREATE_BO and mmap)
+ *
+ * Times are totals in microseconds; a call that fails is still a call. Off,
+ * nothing is timed and nothing is counted: each entry point tests one int.
+ * The arithmetic and the bytes are not touched either way.
+ */
+struct dev_stats {
+	uint64_t submits, jobs, tasks, submit_ns;
+	uint64_t waits, wait_ns, prep_calls, prep_bytes;
+	uint64_t polls, poll_busy, poll_ns;
+	uint64_t finis, fini_ns, fini_bytes;
+	uint64_t allocs, alloc_bytes, alloc_ns;
+};
+
 struct charsiu_device {
 	int fd;
 	struct charsiu_bo reserve;   /* holds IOVA 0 so nothing real lands there */
+	int stats;                   /* CHARSIU_DEV_STATS, read at open */
+	unsigned index;              /* open order, to tell the lines apart */
+	struct dev_stats st;
 };
+
+/* one device is used from the decode thread and from the pool at once */
+#define ST_ADD(dev, field, v) \
+	__atomic_add_fetch(&(dev)->st.field, (uint64_t)(v), __ATOMIC_RELAXED)
+
+static uint64_t mono_ns(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+
+/* PREP_BO, counted: every one of them syncs all of bo->size in the kernel */
+static int prep_ioctl(struct charsiu_device *dev, struct drm_rocket_prep_bo *req,
+		      const struct charsiu_bo *bo)
+{
+	if (dev->stats) {
+		ST_ADD(dev, prep_calls, 1);
+		ST_ADD(dev, prep_bytes, bo->size);
+	}
+	return ioctl(dev->fd, DRM_IOCTL_ROCKET_PREP_BO, req);
+}
+
+static void stats_say(const struct charsiu_device *dev)
+{
+	const struct dev_stats *s = &dev->st;
+
+	fprintf(stderr,
+		"charsiu devstat os=linux driver=rocket dev=%u "
+		"submits=%llu jobs=%llu tasks=%llu submit_us=%llu "
+		"waits=%llu wait_us=%llu prep_calls=%llu prep_bytes=%llu "
+		"polls=%llu poll_busy=%llu poll_us=%llu "
+		"finis=%llu fini_us=%llu fini_bytes=%llu "
+		"allocs=%llu alloc_bytes=%llu alloc_us=%llu\n",
+		dev->index,
+		(unsigned long long)s->submits, (unsigned long long)s->jobs,
+		(unsigned long long)s->tasks, (unsigned long long)(s->submit_ns / 1000),
+		(unsigned long long)s->waits, (unsigned long long)(s->wait_ns / 1000),
+		(unsigned long long)s->prep_calls, (unsigned long long)s->prep_bytes,
+		(unsigned long long)s->polls, (unsigned long long)s->poll_busy,
+		(unsigned long long)(s->poll_ns / 1000),
+		(unsigned long long)s->finis, (unsigned long long)(s->fini_ns / 1000),
+		(unsigned long long)s->fini_bytes,
+		(unsigned long long)s->allocs, (unsigned long long)s->alloc_bytes,
+		(unsigned long long)(s->alloc_ns / 1000));
+}
 
 /*
  * A BOARD WITH NO DEBUGGER DESERVES BETTER THAN "Segmentation fault".
@@ -398,6 +488,13 @@ static struct charsiu_device *open_on(const char *path, enum charsiu_soc want)
 		return NULL;
 	}
 	dev->fd = fd;
+	{
+		static unsigned opened;
+		const char *e = getenv("CHARSIU_DEV_STATS");
+
+		dev->index = __atomic_fetch_add(&opened, 1, __ATOMIC_RELAXED);
+		dev->stats = e && *e && strcmp(e, "0");
+	}
 
 	/*
 	 * Burn the first allocation.
@@ -423,6 +520,8 @@ void charsiu_close(struct charsiu_device *dev)
 	if (!dev)
 		return;
 	charsiu_bo_free(dev, &dev->reserve);
+	if (dev->stats)
+		stats_say(dev);
 	close(dev->fd);
 	free(dev);
 }
@@ -441,11 +540,13 @@ void charsiu_bo_count(long long delta)
 int charsiu_bo_alloc(struct charsiu_device *dev, size_t size, struct charsiu_bo *bo)
 {
 	struct drm_rocket_create_bo req = { 0 };
+	uint64_t t0;
 	void *map;
 
 	if (!dev || !bo || !size)
 		return -EINVAL;
 
+	t0 = dev->stats ? mono_ns() : 0;
 	req.size = (uint32_t)size;
 	if (ioctl(dev->fd, DRM_IOCTL_ROCKET_CREATE_BO, &req))
 		return -errno;
@@ -460,6 +561,11 @@ int charsiu_bo_alloc(struct charsiu_device *dev, size_t size, struct charsiu_bo 
 	bo->size = size;
 	bo->map = map;
 	charsiu_bo_count((long long)size);
+	if (dev->stats) {
+		ST_ADD(dev, alloc_ns, mono_ns() - t0);
+		ST_ADD(dev, allocs, 1);
+		ST_ADD(dev, alloc_bytes, size);
+	}
 	return 0;
 }
 
@@ -487,8 +593,8 @@ void charsiu_bo_free(struct charsiu_device *dev, struct charsiu_bo *bo)
 	}
 }
 
-int charsiu_bo_prep(struct charsiu_device *dev, struct charsiu_bo *bo,
-		    int64_t timeout_ns)
+static int bo_prep(struct charsiu_device *dev, struct charsiu_bo *bo,
+		   int64_t timeout_ns)
 {
 	struct drm_rocket_prep_bo req = { 0 };
 	struct timespec now;
@@ -564,7 +670,7 @@ int charsiu_bo_prep(struct charsiu_device *dev, struct charsiu_bo *bo,
 				struct timespec t;
 				int64_t el;
 
-				if (!ioctl(dev->fd, DRM_IOCTL_ROCKET_PREP_BO, &req)) {
+				if (!prep_ioctl(dev, &req, bo)) {
 					clock_gettime(CLOCK_MONOTONIC, &t);
 					charsiu_spin_won++;
 					charsiu_spin_won_us +=
@@ -591,11 +697,26 @@ int charsiu_bo_prep(struct charsiu_device *dev, struct charsiu_bo *bo,
 	 * carried across the retry rather than restarted or a slow job can wait
 	 * forever in a loop that keeps resetting its own timeout.
 	 */
-	while (ioctl(dev->fd, DRM_IOCTL_ROCKET_PREP_BO, &req)) {
+	while (prep_ioctl(dev, &req, bo)) {
 		if (errno != EINTR)
 			return -errno;
 	}
 	return 0;
+}
+
+int charsiu_bo_prep(struct charsiu_device *dev, struct charsiu_bo *bo,
+		    int64_t timeout_ns)
+{
+	uint64_t t0;
+	int r;
+
+	if (!dev->stats)
+		return bo_prep(dev, bo, timeout_ns);
+	t0 = mono_ns();
+	r = bo_prep(dev, bo, timeout_ns);
+	ST_ADD(dev, wait_ns, mono_ns() - t0);
+	ST_ADD(dev, waits, 1);
+	return r;
 }
 
 /*
@@ -638,22 +759,35 @@ void charsiu_spin_report(void)
 int charsiu_bo_poll(struct charsiu_device *dev, struct charsiu_bo *bo)
 {
 	struct drm_rocket_prep_bo req = { 0 };
+	uint64_t t0 = dev->stats ? mono_ns() : 0;
+	int r;
 
 	req.handle = bo->handle;
 	req.timeout_ns = 1;	/* long past: a poll */
-	if (!ioctl(dev->fd, DRM_IOCTL_ROCKET_PREP_BO, &req))
-		return 0;
-	return -errno;
+	r = prep_ioctl(dev, &req, bo) ? -errno : 0;
+	if (dev->stats) {
+		ST_ADD(dev, poll_ns, mono_ns() - t0);
+		ST_ADD(dev, polls, 1);
+		if (r == -EBUSY)
+			ST_ADD(dev, poll_busy, 1);
+	}
+	return r;
 }
 
 int charsiu_bo_fini(struct charsiu_device *dev, struct charsiu_bo *bo)
 {
 	struct drm_rocket_fini_bo req = { 0 };
+	uint64_t t0 = dev->stats ? mono_ns() : 0;
+	int r;
 
 	req.handle = bo->handle;
-	if (ioctl(dev->fd, DRM_IOCTL_ROCKET_FINI_BO, &req))
-		return -errno;
-	return 0;
+	r = ioctl(dev->fd, DRM_IOCTL_ROCKET_FINI_BO, &req) ? -errno : 0;
+	if (dev->stats) {
+		ST_ADD(dev, fini_ns, mono_ns() - t0);
+		ST_ADD(dev, finis, 1);
+		ST_ADD(dev, fini_bytes, bo->size);
+	}
+	return r;
 }
 
 /*
@@ -738,8 +872,18 @@ int charsiu_submit_jobs(struct charsiu_device *dev,
 	submit.jobs = (uint64_t)(uintptr_t)kj;
 	submit.job_count = job_count;
 	submit.job_struct_size = sizeof(*kj);
-	if (ioctl(dev->fd, DRM_IOCTL_ROCKET_SUBMIT, &submit))
+	if (dev->stats) {
+		uint64_t t0 = mono_ns();
+
+		if (ioctl(dev->fd, DRM_IOCTL_ROCKET_SUBMIT, &submit))
+			ret = -errno;
+		ST_ADD(dev, submit_ns, mono_ns() - t0);
+		ST_ADD(dev, submits, 1);
+		ST_ADD(dev, jobs, job_count);
+		ST_ADD(dev, tasks, total);
+	} else if (ioctl(dev->fd, DRM_IOCTL_ROCKET_SUBMIT, &submit)) {
 		ret = -errno;
+	}
 	if (heap) {
 		free(kj);
 		free(kt);
