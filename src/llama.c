@@ -6173,7 +6173,9 @@ static int mem_budget(struct llama_state *s)
 	int cpu = 0, mirror_off = 0;
 	int kv8 = 0;                    /* 1 kept by a smaller context, -1 given up */
 	unsigned kv8_ctx = 0, kv8_was = 0;
-	int asked = 0;                  /* the system to make room, once */
+	/* MB a model may be short after the system was asked for room; 0: not asked */
+	uint64_t more = env_u64("CHARSIU_MEM_MAKE_ROOM", 0) << 20;
+	int asked = 0, paged = 0;
 
 	/* which weights the model runs, read off its last layer: an
 	 * INT8_LAYERS default keeps the first ones at eight bits */
@@ -6213,7 +6215,7 @@ again:
 	charsiu_mem_plan(&in, &p);
 	/* once, before anything gives way: what is available is not all there is */
 	if (!r88 && !asked && (p.mode == CHARSIU_MEM_LAYERS || p.mode == CHARSIU_MEM_CPU) &&
-	    charsiu_env_flag("CHARSIU_MEM_MAKE_ROOM", 0)) {
+	    more) {
 		uint64_t need = charsiu_mem_need(&in, in.nunit, in.can_release);
 		uint64_t was = in.avail;
 
@@ -6226,6 +6228,7 @@ again:
 			charsiu_mem_available() / 1048576.0);
 		goto again;
 	}
+	paged = asked && charsiu_mem_paged(&in, &p, more);
 	/*
 	 * THE EIGHT-BIT K AND V GO BEFORE A LAYER DOES, OR A CONTEXT SOMEBODY
 	 * CHOSE; A CONTEXT NOBODY CHOSE GOES BEFORE THEM (charsiu_mem_kv8 has
@@ -6270,6 +6273,7 @@ again:
 				"k and v projections; every layer is int4\n");
 		}
 		charsiu_mem_plan(&in, &p);
+		paged = asked && charsiu_mem_paged(&in, &p, more);
 	}
 	/*
 	 * A CONTEXT NOBODY CHOSE DOES NOT PUSH THE MODEL OFF THE NPU. With no
@@ -6321,6 +6325,9 @@ again:
 	/* half the margin; CHARSIU_MEM_FLOOR_MB moves it (0 is off) */
 	s->pool.mem_floor = getenv("CHARSIU_MEM_FLOOR_MB")
 		? env_u64("CHARSIU_MEM_FLOOR_MB", 0) << 20 : in.margin / 2;
+	/* staging goes under it here, and the system makes the room */
+	if (paged && !getenv("CHARSIU_MEM_FLOOR_MB"))
+		s->pool.mem_floor = 0;
 	snprintf(what, sizeof(what), "%s at -c %d (%s)",
 		 r88 ? (npu_weight_bits(wname) == 4 ? "int4 W4A8" : "int8 w8a8")
 		     : (npu_weight_bits(wname) == 4 ? "int4" : "int8"),
@@ -6394,6 +6401,8 @@ again:
 	 * refused when a long prompt asks for it (attention on the CPU).
 	 */
 	left = p.room > p.need ? p.room - p.need : 0;
+	if (paged)
+		left = in.avail + more - p.need;
 	if (mirror > left) {
 		if (r88 && !getenv("CHARSIU_NPU3588_LATTN")) {
 			setenv("CHARSIU_NPU3588_LATTN", "0", 1);

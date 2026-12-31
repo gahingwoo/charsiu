@@ -210,43 +210,84 @@ int charsiu_mem_tight(const struct charsiu_mem_in *in, struct charsiu_mem_plan *
  *
  * So this asks for ordinary memory first: up to `want` bytes, written to, and
  * given back at once. What the system could page out for it is available
- * afterwards, and what it could not is not. At most max_ms. Returns what is
- * available then. For CHARSIU_MEM_MAKE_ROOM=1 only: without a page file this
- * would call the OOM killer.
+ * afterwards, and what it could not is not. One round leaves some behind, as
+ * the asked for pages are paged out too, so rounds go on while one brings 64 MB
+ * more. At most max_ms in all. Returns what is available then. Only when
+ * CHARSIU_MEM_MAKE_ROOM is set: without a page file this would call the OOM
+ * killer.
  */
-uint64_t charsiu_mem_make_room(uint64_t want, unsigned max_ms)
+static long ms_since(const struct timespec *t0)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (t.tv_sec - t0->tv_sec) * 1000 + (t.tv_nsec - t0->tv_nsec) / 1000000;
+}
+
+static void ask_once(uint64_t want, const struct timespec *t0, long max_ms)
 {
 	const size_t step = 16u << 20;
-	uint64_t avail = charsiu_mem_available(), got = 0;
 	unsigned n = (unsigned)(want / step + 1), used = 0;
-	struct timespec t0, t;
-	unsigned char **part;
+	void **part = calloc(n, sizeof(*part));
+	uint64_t x = 88172645463325252ull;
 
-	if (!avail || avail >= want)
-		return avail;
-	part = calloc(n, sizeof(*part));
-	if (!part)
-		return avail;
-	clock_gettime(CLOCK_MONOTONIC, &t0);
-	while (used < n && got < want) {
-		void *p = mmap(NULL, step, PROT_READ | PROT_WRITE,
-			       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	while (part && used < n && ms_since(t0) < max_ms) {
+		uint64_t *p = mmap(NULL, step, PROT_READ | PROT_WRITE,
+				   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 
 		if (p == MAP_FAILED)
 			break;
 		part[used++] = p;
-		for (size_t i = 0; i < step; i += 4096)
-			((volatile unsigned char *)p)[i] = 1;
-		got += step;
-		clock_gettime(CLOCK_MONOTONIC, &t);
-		if ((t.tv_sec - t0.tv_sec) * 1000 + (t.tv_nsec - t0.tv_nsec) / 1000000 >
-		    (long)max_ms)
-			break;
+		/* nothing Windows' memory compression could make small */
+		for (size_t i = 0; i < step / sizeof(*p); i++) {
+			x ^= x << 13;
+			x ^= x >> 7;
+			x ^= x << 17;
+			p[i] = x;
+		}
 	}
 	while (used)
 		munmap(part[--used], step);
 	free(part);
-	return charsiu_mem_available();
+}
+
+uint64_t charsiu_mem_make_room(uint64_t want, unsigned max_ms)
+{
+	uint64_t avail = charsiu_mem_available(), was;
+	struct timespec t0;
+
+	if (!avail)
+		return 0;
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	while (avail < want && ms_since(&t0) < (long)max_ms) {
+		was = avail;
+		ask_once(want, &t0, (long)max_ms);
+		avail = charsiu_mem_available();
+		if (avail < was + (64ull << 20))
+			break;
+	}
+	return avail;
+}
+
+/*
+ * AND IT GOES ON MAKING ROOM WHILE THE MODEL LOADS. After it was asked, a model
+ * that is at most `more` bytes short runs whole on the NPU. On that board 660
+ * MB short worked, at half the speed and more; about 1 GB short it stopped
+ * answering. Returns 1 when it changed the plan.
+ */
+int charsiu_mem_paged(const struct charsiu_mem_in *in, struct charsiu_mem_plan *p,
+		      uint64_t more)
+{
+	uint64_t need = charsiu_mem_need(in, in->nunit, in->can_release);
+
+	if ((p->mode != CHARSIU_MEM_LAYERS && p->mode != CHARSIU_MEM_CPU) ||
+	    need > in->avail + more)
+		return 0;
+	p->mode = in->can_release ? CHARSIU_MEM_RELEASE : CHARSIU_MEM_FULL;
+	p->release = in->can_release;
+	p->units = in->nunit;
+	p->need = need;
+	return 1;
 }
 
 const char *charsiu_mem_mode_name(int mode)

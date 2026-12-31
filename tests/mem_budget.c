@@ -382,6 +382,14 @@ static void test_tight(void)
 	charsiu_mem_plan(&in, &p);
 	CHECK(!charsiu_mem_tight(&in, &p) && p.mode == CHARSIU_MEM_CPU,
 	      "the CPU needs less: the CPU");
+	/* after the system was asked for room: whole on the NPU up to that much short */
+	qwen(&in, 900);
+	charsiu_mem_plan(&in, &p);
+	CHECK(!charsiu_mem_paged(&in, &p, 405 * MiB) && p.mode == CHARSIU_MEM_CPU,
+	      "1 MB short: the CPU");
+	CHECK(charsiu_mem_paged(&in, &p, 406 * MiB) == 1 && p.mode == CHARSIU_MEM_FULL &&
+	      p.units == 29 && p.need == 1306 * MiB, "900 MB and 406: the NPU");
+	CHECK(!charsiu_mem_paged(&in, &p, 406 * MiB), "a whole plan is left alone");
 	/* a CPU plan that fits is kept */
 	phi(&in, 4950);
 	in.can_release = 0;
@@ -747,11 +755,14 @@ static void test_state(int show)
 		}
 	}
 
-	/* asked to make room, and nobody gave any: the plan is the same, said once */
-	setenv("CHARSIU_MEM_MAKE_ROOM", "1", 1);
+	/* asked for room, and nobody gave any: too far off, and near enough */
+	setenv("CHARSIU_MEM_MAKE_ROOM", "512", 1);
 	c = decide(smollm, 700, 512, NULL, &kv8, said, sizeof(said));
 	CHECK(c == 0 && !kv8 && recorded("asked the system to make room"),
-	      "smol, 700 MB, no room made: %u, kv8 %d", c, kv8);
+	      "smol, 700 MB: %u, kv8 %d", c, kv8);
+	c = decide(smollm, 1200, 512, NULL, &kv8, said, sizeof(said));
+	CHECK(c == 512 && kv8 && recorded("asked the system to make room") &&
+	      !has(said, "memory"), "smol, 1200 MB: %u, kv8 %d, said %s", c, kv8, said);
 	c = decide(smollm, 7300, 512, NULL, &kv8, said, sizeof(said));
 	CHECK(c == 512 && kv8 && !recorded("asked the system"), "smol, 7300 MB: not asked");
 	unsetenv("CHARSIU_MEM_MAKE_ROOM");
