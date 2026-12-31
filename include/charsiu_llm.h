@@ -335,6 +335,10 @@ void npu_tensor_free(struct npu_tensor *t);
 void npu_tensor_release_q(struct npu_tensor *t);
 /* the width npu_tensor_build gives a tensor of this name, 4 or 8 */
 unsigned npu_weight_bits(const char *name);
+/* CHARSIU_NPU_INT8_LAYERS as the runtime reads it: NULL for no eight-bit
+ * layers, which is unset, empty or "none". Windows PowerShell cannot pass an
+ * empty value on. Whether the caller chose at all is still getenv's answer. */
+const char *npu_int8_layers(void);
 /* bytes of host codes (npu_tensor q) held, live and at the most */
 extern size_t charsiu_hostq_bytes_live, charsiu_hostq_bytes_peak;
 void charsiu_hostq_count(long long delta);
@@ -379,6 +383,9 @@ uint64_t charsiu_mem_margin(uint64_t avail);
 uint64_t charsiu_mem_need(const struct charsiu_mem_in *in, unsigned units, int release);
 void charsiu_mem_plan(const struct charsiu_mem_in *in, struct charsiu_mem_plan *p);
 int charsiu_mem_tight(const struct charsiu_mem_in *in, struct charsiu_mem_plan *p);
+int charsiu_mem_shared(const struct charsiu_mem_in *in, struct charsiu_mem_plan *p,
+		       uint64_t total, unsigned share);
+uint64_t charsiu_mem_total(void);
 const char *charsiu_mem_mode_name(int mode);
 void charsiu_mem_say(const struct charsiu_mem_in *in, const struct charsiu_mem_plan *p,
 		     unsigned n_layer, const char *what);
@@ -1263,6 +1270,7 @@ struct charsiu_npu_pool {
 	/* the backstop: no new tensor is staged once MemAvailable is under
 	 * this (0 = off), whatever the plan predicted */
 	uint64_t mem_floor;
+	unsigned mem_wait_ms;   /* how long to wait above it for the system to page out */
 	int mem_stopped;
 };
 

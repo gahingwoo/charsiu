@@ -643,7 +643,7 @@ static int wcache_variant(char *out, size_t max)
 	if (!done) {
 		const char *ac = aclip_env();
 		const char *wf = getenv("CHARSIU_W4_FILE");
-		const char *i8 = getenv("CHARSIU_NPU_INT8_LAYERS");
+		const char *i8 = npu_int8_layers();
 		const char *i8o = getenv("CHARSIU_NPU_INT8_ONLY");
 		uint64_t h = 1469598103934665603ull;
 		int any = 0;
@@ -679,7 +679,7 @@ static int wcache_variant(char *out, size_t max)
 		 * model, so the spec goes into the key as typed. Two spellings
 		 * of one set key differently and only cost a rebuild.
 		 */
-		if (i8 && *i8) {
+		if (i8) {
 			any = 1;
 			h = fnv_str(h, "int8");
 			h = fnv_str(h, i8);
@@ -1652,6 +1652,13 @@ static int w4file_v2(FILE *f, struct npu_tensor *t, uint64_t n, uint64_t k,
 	return ok;
 }
 
+const char *npu_int8_layers(void)
+{
+	const char *e = getenv("CHARSIU_NPU_INT8_LAYERS");
+
+	return e && *e && strcmp(e, "none") ? e : NULL;
+}
+
 /*
  * The width npu_tensor_build gives a tensor of this name: CHARSIU_NPU_W4V (or
  * _W4) and CHARSIU_NPU_W4_ONLY choose four bits, CHARSIU_NPU_INT8_LAYERS and
@@ -1666,7 +1673,7 @@ unsigned npu_weight_bits(const char *name)
 	 * the quantiser at eight bits. */
 	unsigned bits = w4_env() && (!w4only || strstr(name, w4only)) ? 4 : 8;
 
-	if (bits == 4 && int8_spec_match(getenv("CHARSIU_NPU_INT8_LAYERS"), name) &&
+	if (bits == 4 && int8_spec_match(npu_int8_layers(), name) &&
 	    name_in_list(getenv("CHARSIU_NPU_INT8_ONLY"), name))
 		bits = 8;
 	return bits;

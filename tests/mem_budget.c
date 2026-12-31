@@ -382,6 +382,16 @@ static void test_tight(void)
 	charsiu_mem_plan(&in, &p);
 	CHECK(!charsiu_mem_tight(&in, &p) && p.mode == CHARSIU_MEM_CPU,
 	      "the CPU needs less: the CPU");
+	/* a system that pages out: whole on the NPU up to a share of the board */
+	qwen(&in, 100);
+	charsiu_mem_plan(&in, &p);
+	CHECK(!charsiu_mem_shared(&in, &p, 4000 * MiB, 0) && p.mode == CHARSIU_MEM_CPU,
+	      "no share: the CPU");
+	CHECK(!charsiu_mem_shared(&in, &p, 4000 * MiB, 32) && p.mode == CHARSIU_MEM_CPU,
+	      "1280 MB of 4000: the CPU");
+	CHECK(charsiu_mem_shared(&in, &p, 4000 * MiB, 33) == 1 && p.mode == CHARSIU_MEM_FULL &&
+	      p.units == 29 && p.need == 1306 * MiB, "1320 MB of 4000: the NPU");
+	CHECK(!charsiu_mem_shared(&in, &p, 4000 * MiB, 33), "a whole plan is left alone");
 	/* a CPU plan that fits is kept */
 	phi(&in, 4950);
 	in.can_release = 0;
@@ -790,6 +800,19 @@ static void test_state(int show)
 			      b ? 7300 : 3511, c, kv8, z->ctx[b], z->kv8[b]);
 		}
 	}
+
+	/* a board whose system pages out: whole, with its context, k and v */
+	setenv("CHARSIU_MEM_TOTAL_MB", "3782", 1);
+	c = decide(smollm, 117, 512, NULL, &kv8, said, sizeof(said));
+	CHECK(c == 0 && !kv8, "smol, 117 MB: %u, kv8 %d", c, kv8);
+	setenv("CHARSIU_MEM_SHARE", "60", 1);
+	c = decide(smollm, 117, 512, NULL, &kv8, said, sizeof(said));
+	CHECK(c == 512 && kv8 && recorded("pages other programs out") &&
+	      !has(said, "memory"), "smol, 117 MB, 60%%: %u, kv8 %d, said %s", c, kv8, said);
+	c = decide(&zoo[10].m, 117, 512, NULL, &kv8, said, sizeof(said));
+	CHECK(c == 0, "phi, 117 MB, 60%%: %u", c);
+	unsetenv("CHARSIU_MEM_SHARE");
+	unsetenv("CHARSIU_MEM_TOTAL_MB");
 
 	/* the board's model again, and what a person is told */
 	c = decide(smollm, 3511, 0, NULL, &kv8, said, sizeof(said));

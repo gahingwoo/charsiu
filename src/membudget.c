@@ -198,6 +198,47 @@ int charsiu_mem_tight(const struct charsiu_mem_in *in, struct charsiu_mem_plan *
 	return 1;
 }
 
+/*
+ * WHERE THE SYSTEM PAGES OTHER PROGRAMS OUT FOR A MODEL (Windows), what is
+ * available now says little. With 14 browser windows open a TaishanPi 3M had
+ * 117 MB, and SmolLM2-1.7B, which needs 1444, ran whole on the NPU all the
+ * same, at 11 tokens a second: Windows wrote the browser to the page file. On
+ * the CPU it runs at 3. So a model that needs at most `share` percent of the
+ * board's memory is taken whole (CHARSIU_MEM_SHARE, 0 by default: never).
+ *
+ * Asking for ordinary memory first and looking at what that freed was tried.
+ * It left less than before in two runs of three (1257 -> 640 MB), since what
+ * is paged out is not available until it is written.
+ *
+ * NPU buffers cannot be paged, and beside 1.9 GB that a test had locked the
+ * board stopped answering. That is for the staging to notice: npu_pool waits
+ * for the system there and stops when no room comes (mem_wait_ms).
+ * Returns 1 when it changed the plan.
+ */
+int charsiu_mem_shared(const struct charsiu_mem_in *in, struct charsiu_mem_plan *p,
+		       uint64_t total, unsigned share)
+{
+	uint64_t need = charsiu_mem_need(in, in->nunit, in->can_release);
+
+	if ((p->mode != CHARSIU_MEM_LAYERS && p->mode != CHARSIU_MEM_CPU) ||
+	    need > total / 100 * share)
+		return 0;
+	p->mode = in->can_release ? CHARSIU_MEM_RELEASE : CHARSIU_MEM_FULL;
+	p->release = in->can_release;
+	p->units = in->nunit;
+	p->need = need;
+	return 1;
+}
+
+uint64_t charsiu_mem_total(void)
+{
+	const char *e = getenv("CHARSIU_MEM_TOTAL_MB");
+
+	if (e && *e)
+		return strtoull(e, NULL, 10) * 1024ull * 1024ull;
+	return meminfo_kb("MemTotal") * 1024ull;
+}
+
 const char *charsiu_mem_mode_name(int mode)
 {
 	switch (mode) {

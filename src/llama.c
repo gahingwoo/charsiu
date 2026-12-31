@@ -4622,7 +4622,7 @@ static const char *r76_int8_auto(const struct llama_model *m, const char *md5)
 	if (r76_int8_ours)
 		charsiu_details_say("charsiu: k and v projections at eight bits "
 			"in every layer, int4 on the rest: int4 costs them the "
-			"most for their size; CHARSIU_NPU_INT8_LAYERS= (empty) "
+			"most for their size; CHARSIU_NPU_INT8_LAYERS=none "
 			"for all int4\n");
 	return mix;
 }
@@ -4742,7 +4742,7 @@ static void aclip_auto(struct llama_model *m, const char *path)
 		if (mix && !r76_int8_ours) {
 			charsiu_details_say("charsiu: int4 steps chosen by "
 				"calibration (%s), eight bits on %s; "
-				"CHARSIU_NPU_INT8_LAYERS= for all int4, "
+				"CHARSIU_NPU_INT8_LAYERS=none for all int4, "
 				"CHARSIU_NPU_W4_ACLIP=0 for the plain steps\n",
 				sib, mix);
 			return;
@@ -6278,6 +6278,8 @@ static int mem_budget(struct llama_state *s)
 	int cpu = 0, mirror_off = 0;
 	int kv8 = 0;                    /* 1 kept by a smaller context, -1 given up */
 	unsigned kv8_ctx = 0, kv8_was = 0;
+	unsigned share = (unsigned)env_u64("CHARSIU_MEM_SHARE", 0);
+	int shared = 0;                 /* whole on the NPU, see charsiu_mem_shared */
 
 	/* which weights the model runs, read off its last layer: an
 	 * INT8_LAYERS default keeps the first ones at eight bits */
@@ -6315,6 +6317,7 @@ again:
 		return 0;          /* no /proc/meminfo: nothing to judge by */
 	}
 	charsiu_mem_plan(&in, &p);
+	shared = !r88 && charsiu_mem_shared(&in, &p, charsiu_mem_total(), share);
 	/*
 	 * THE EIGHT BITS GO BEFORE A LAYER DOES, OR A CONTEXT SOMEBODY CHOSE;
 	 * A CONTEXT NOBODY CHOSE GOES BEFORE THEM (charsiu_mem_kv8 has the
@@ -6423,6 +6426,17 @@ again:
 	/* half the margin; CHARSIU_MEM_FLOOR_MB moves it (0 is off) */
 	s->pool.mem_floor = getenv("CHARSIU_MEM_FLOOR_MB")
 		? env_u64("CHARSIU_MEM_FLOOR_MB", 0) << 20 : in.margin / 2;
+	/* staging goes under it here, and the system makes the room: only next to
+	 * nothing, for seconds, is a system that has none to make */
+	if (shared) {
+		if (!getenv("CHARSIU_MEM_FLOOR_MB"))
+			s->pool.mem_floor = 40u << 20;
+		s->pool.mem_wait_ms = 5000;
+		charsiu_mem_tell("charsiu: memory: %.0f MB needed at -c %d and %.0f MB "
+			"available; the system pages other programs out for the "
+			"rest, so it is all on the NPU (CHARSIU_MEM_SHARE)\n",
+			p.need / 1048576.0, s->n_ctx, in.avail / 1048576.0);
+	}
 	snprintf(what, sizeof(what), "%s at -c %d (%s)",
 		 r88 ? (npu_weight_bits(wname) == 4 ? "int4 W4A8" : "int8 w8a8")
 		     : (npu_weight_bits(wname) == 4 ? "int4" : "int8"),
@@ -6496,6 +6510,8 @@ again:
 	 * refused when a long prompt asks for it (attention on the CPU).
 	 */
 	left = p.room > p.need ? p.room - p.need : 0;
+	if (shared)
+		left = charsiu_mem_total() / 100 * share - p.need;
 	if (mirror > left) {
 		if (r88 && !getenv("CHARSIU_NPU3588_LATTN")) {
 			setenv("CHARSIU_NPU3588_LATTN", "0", 1);
