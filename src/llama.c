@@ -6220,7 +6220,7 @@ again:
 		uint64_t was = in.avail;
 
 		asked = 1;
-		charsiu_mem_make_room(need + in.margin, 60000);
+		charsiu_mem_make_room(need + in.margin, 20000);
 		charsiu_mem_tell("charsiu: memory: %.0f MB needed at -c %d and %.0f MB "
 			"available; asked the system to make room, and there are "
 			"%.0f MB now (CHARSIU_MEM_MAKE_ROOM=0 not to ask)\n",
@@ -6233,9 +6233,12 @@ again:
 	 * THE EIGHT-BIT K AND V GO BEFORE A LAYER DOES, OR A CONTEXT SOMEBODY
 	 * CHOSE; A CONTEXT NOBODY CHOSE GOES BEFORE THEM (charsiu_mem_kv8 has
 	 * the limit and why). Only where they are this runtime's own default:
-	 * a validated mix or the caller's INT8_LAYERS is not taken back.
+	 * a validated mix or the caller's INT8_LAYERS is not taken back. Nor is
+	 * this one after the system was asked for room: other weights are
+	 * another cache, 1 GB written while memory is short and again at the
+	 * next start with more of it (SmolLM2-1.7B: 314 s to the first word).
 	 */
-	if (!r88 && r76_int8_ours &&
+	if (!r88 && r76_int8_ours && !asked &&
 	    (p.mode == CHARSIU_MEM_LAYERS || p.mode == CHARSIU_MEM_CPU)) {
 		struct charsiu_mem_unit *u4 = u + m->n_layer + 1;
 		struct charsiu_mem_in w4, t;
@@ -6273,7 +6276,6 @@ again:
 				"k and v projections; every layer is int4\n");
 		}
 		charsiu_mem_plan(&in, &p);
-		paged = asked && charsiu_mem_paged(&in, &p, more);
 	}
 	/*
 	 * A CONTEXT NOBODY CHOSE DOES NOT PUSH THE MODEL OFF THE NPU. With no

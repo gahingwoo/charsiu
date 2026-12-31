@@ -758,8 +758,8 @@ static void test_state(int show)
 	/* asked for room, and nobody gave any: too far off, and near enough */
 	setenv("CHARSIU_MEM_MAKE_ROOM", "512", 1);
 	c = decide(smollm, 700, 512, NULL, &kv8, said, sizeof(said));
-	CHECK(c == 0 && !kv8 && recorded("asked the system to make room"),
-	      "smol, 700 MB: %u, kv8 %d", c, kv8);
+	CHECK(c == 0 && kv8 && recorded("asked the system to make room"),
+	      "smol, 700 MB, the weights stay the same: %u, kv8 %d", c, kv8);
 	c = decide(smollm, 1200, 512, NULL, &kv8, said, sizeof(said));
 	CHECK(c == 512 && kv8 && recorded("asked the system to make room") &&
 	      !has(said, "memory"), "smol, 1200 MB: %u, kv8 %d, said %s", c, kv8, said);
