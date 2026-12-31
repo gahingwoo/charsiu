@@ -6173,9 +6173,8 @@ static int mem_budget(struct llama_state *s)
 	int cpu = 0, mirror_off = 0;
 	int kv8 = 0;                    /* 1 kept by a smaller context, -1 given up */
 	unsigned kv8_ctx = 0, kv8_was = 0;
-	/* MB a model may be short after the system was asked for room; 0: not asked */
-	uint64_t more = env_u64("CHARSIU_MEM_MAKE_ROOM", 0) << 20;
-	int asked = 0, paged = 0;
+	unsigned share = (unsigned)env_u64("CHARSIU_MEM_SHARE", 0);
+	int shared = 0;                 /* whole on the NPU, see charsiu_mem_shared */
 
 	/* which weights the model runs, read off its last layer: an
 	 * INT8_LAYERS default keeps the first ones at eight bits */
@@ -6213,32 +6212,14 @@ again:
 		return 0;          /* no /proc/meminfo: nothing to judge by */
 	}
 	charsiu_mem_plan(&in, &p);
-	/* once, before anything gives way: what is available is not all there is */
-	if (!r88 && !asked && (p.mode == CHARSIU_MEM_LAYERS || p.mode == CHARSIU_MEM_CPU) &&
-	    more) {
-		uint64_t need = charsiu_mem_need(&in, in.nunit, in.can_release);
-		uint64_t was = in.avail;
-
-		asked = 1;
-		charsiu_mem_make_room(need + in.margin, 20000);
-		charsiu_mem_tell("charsiu: memory: %.0f MB needed at -c %d and %.0f MB "
-			"available; asked the system to make room, and there are "
-			"%.0f MB now (CHARSIU_MEM_MAKE_ROOM=0 not to ask)\n",
-			need / 1048576.0, s->n_ctx, was / 1048576.0,
-			charsiu_mem_available() / 1048576.0);
-		goto again;
-	}
-	paged = asked && charsiu_mem_paged(&in, &p, more);
+	shared = !r88 && charsiu_mem_shared(&in, &p, charsiu_mem_total(), share);
 	/*
 	 * THE EIGHT-BIT K AND V GO BEFORE A LAYER DOES, OR A CONTEXT SOMEBODY
 	 * CHOSE; A CONTEXT NOBODY CHOSE GOES BEFORE THEM (charsiu_mem_kv8 has
 	 * the limit and why). Only where they are this runtime's own default:
-	 * a validated mix or the caller's INT8_LAYERS is not taken back. Nor is
-	 * this one after the system was asked for room: other weights are
-	 * another cache, 1 GB written while memory is short and again at the
-	 * next start with more of it (SmolLM2-1.7B: 314 s to the first word).
+	 * a validated mix or the caller's INT8_LAYERS is not taken back.
 	 */
-	if (!r88 && r76_int8_ours && !asked &&
+	if (!r88 && r76_int8_ours &&
 	    (p.mode == CHARSIU_MEM_LAYERS || p.mode == CHARSIU_MEM_CPU)) {
 		struct charsiu_mem_unit *u4 = u + m->n_layer + 1;
 		struct charsiu_mem_in w4, t;
@@ -6327,9 +6308,17 @@ again:
 	/* half the margin; CHARSIU_MEM_FLOOR_MB moves it (0 is off) */
 	s->pool.mem_floor = getenv("CHARSIU_MEM_FLOOR_MB")
 		? env_u64("CHARSIU_MEM_FLOOR_MB", 0) << 20 : in.margin / 2;
-	/* staging goes under it here, and the system makes the room */
-	if (paged && !getenv("CHARSIU_MEM_FLOOR_MB"))
-		s->pool.mem_floor = 0;
+	/* staging goes under it here, and the system makes the room: only next to
+	 * nothing, for seconds, is a system that has none to make */
+	if (shared) {
+		if (!getenv("CHARSIU_MEM_FLOOR_MB"))
+			s->pool.mem_floor = 40u << 20;
+		s->pool.mem_wait_ms = 5000;
+		charsiu_mem_tell("charsiu: memory: %.0f MB needed at -c %d and %.0f MB "
+			"available; the system pages other programs out for the "
+			"rest, so it is all on the NPU (CHARSIU_MEM_SHARE)\n",
+			p.need / 1048576.0, s->n_ctx, in.avail / 1048576.0);
+	}
 	snprintf(what, sizeof(what), "%s at -c %d (%s)",
 		 r88 ? (npu_weight_bits(wname) == 4 ? "int4 W4A8" : "int8 w8a8")
 		     : (npu_weight_bits(wname) == 4 ? "int4" : "int8"),
@@ -6403,8 +6392,8 @@ again:
 	 * refused when a long prompt asks for it (attention on the CPU).
 	 */
 	left = p.room > p.need ? p.room - p.need : 0;
-	if (paged)
-		left = in.avail + more - p.need;
+	if (shared)
+		left = charsiu_mem_total() / 100 * share - p.need;
 	if (mirror > left) {
 		if (r88 && !getenv("CHARSIU_NPU3588_LATTN")) {
 			setenv("CHARSIU_NPU3588_LATTN", "0", 1);

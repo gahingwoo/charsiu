@@ -382,14 +382,16 @@ static void test_tight(void)
 	charsiu_mem_plan(&in, &p);
 	CHECK(!charsiu_mem_tight(&in, &p) && p.mode == CHARSIU_MEM_CPU,
 	      "the CPU needs less: the CPU");
-	/* after the system was asked for room: whole on the NPU up to that much short */
-	qwen(&in, 900);
+	/* a system that pages out: whole on the NPU up to a share of the board */
+	qwen(&in, 100);
 	charsiu_mem_plan(&in, &p);
-	CHECK(!charsiu_mem_paged(&in, &p, 405 * MiB) && p.mode == CHARSIU_MEM_CPU,
-	      "1 MB short: the CPU");
-	CHECK(charsiu_mem_paged(&in, &p, 406 * MiB) == 1 && p.mode == CHARSIU_MEM_FULL &&
-	      p.units == 29 && p.need == 1306 * MiB, "900 MB and 406: the NPU");
-	CHECK(!charsiu_mem_paged(&in, &p, 406 * MiB), "a whole plan is left alone");
+	CHECK(!charsiu_mem_shared(&in, &p, 4000 * MiB, 0) && p.mode == CHARSIU_MEM_CPU,
+	      "no share: the CPU");
+	CHECK(!charsiu_mem_shared(&in, &p, 4000 * MiB, 32) && p.mode == CHARSIU_MEM_CPU,
+	      "1280 MB of 4000: the CPU");
+	CHECK(charsiu_mem_shared(&in, &p, 4000 * MiB, 33) == 1 && p.mode == CHARSIU_MEM_FULL &&
+	      p.units == 29 && p.need == 1306 * MiB, "1320 MB of 4000: the NPU");
+	CHECK(!charsiu_mem_shared(&in, &p, 4000 * MiB, 33), "a whole plan is left alone");
 	/* a CPU plan that fits is kept */
 	phi(&in, 4950);
 	in.can_release = 0;
@@ -755,17 +757,18 @@ static void test_state(int show)
 		}
 	}
 
-	/* asked for room, and nobody gave any: too far off, and near enough */
-	setenv("CHARSIU_MEM_MAKE_ROOM", "512", 1);
-	c = decide(smollm, 700, 512, NULL, &kv8, said, sizeof(said));
-	CHECK(c == 0 && kv8 && recorded("asked the system to make room"),
-	      "smol, 700 MB, the weights stay the same: %u, kv8 %d", c, kv8);
-	c = decide(smollm, 1200, 512, NULL, &kv8, said, sizeof(said));
-	CHECK(c == 512 && kv8 && recorded("asked the system to make room") &&
-	      !has(said, "memory"), "smol, 1200 MB: %u, kv8 %d, said %s", c, kv8, said);
-	c = decide(smollm, 7300, 512, NULL, &kv8, said, sizeof(said));
-	CHECK(c == 512 && kv8 && !recorded("asked the system"), "smol, 7300 MB: not asked");
-	unsetenv("CHARSIU_MEM_MAKE_ROOM");
+	/* a board whose system pages out: whole, with its context, k and v */
+	setenv("CHARSIU_MEM_TOTAL_MB", "3782", 1);
+	c = decide(smollm, 117, 512, NULL, &kv8, said, sizeof(said));
+	CHECK(c == 0 && !kv8, "smol, 117 MB: %u, kv8 %d", c, kv8);
+	setenv("CHARSIU_MEM_SHARE", "60", 1);
+	c = decide(smollm, 117, 512, NULL, &kv8, said, sizeof(said));
+	CHECK(c == 512 && kv8 && recorded("pages other programs out") &&
+	      !has(said, "memory"), "smol, 117 MB, 60%%: %u, kv8 %d, said %s", c, kv8, said);
+	c = decide(&zoo[10].m, 117, 512, NULL, &kv8, said, sizeof(said));
+	CHECK(c == 0, "phi, 117 MB, 60%%: %u", c);
+	unsetenv("CHARSIU_MEM_SHARE");
+	unsetenv("CHARSIU_MEM_TOTAL_MB");
 
 	/* the board's model again, and what a person is told */
 	c = decide(smollm, 3511, 0, NULL, &kv8, said, sizeof(said));

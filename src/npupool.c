@@ -177,6 +177,13 @@ const struct npu_tensor *charsiu_pool_get(struct charsiu_npu_pool *p,
 	if (p->mem_floor && !p->mem_stopped) {
 		uint64_t avail = charsiu_mem_available();
 
+		for (unsigned ms = 0; avail && avail < p->mem_floor &&
+				      ms < p->mem_wait_ms; ms += 100) {
+			struct timespec t = { 0, 100000000 };
+
+			nanosleep(&t, NULL);
+			avail = charsiu_mem_available();
+		}
 		if (avail && avail < p->mem_floor) {
 			p->mem_stopped = 1;
 			charsiu_mem_tell("charsiu: memory: %llu MB available, under the "

@@ -57,8 +57,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
-#include <time.h>
 
 #include "charsiu.h"
 #include "charsiu_llm.h"
@@ -202,92 +200,43 @@ int charsiu_mem_tight(const struct charsiu_mem_in *in, struct charsiu_mem_plan *
 
 /*
  * WHERE THE SYSTEM PAGES OTHER PROGRAMS OUT FOR A MODEL (Windows), what is
- * available now says little. With six browser windows open a TaishanPi 3M had
- * 115 MB, and SmolLM2-1.7B, which needs 1444, ran whole on the NPU all the
- * same: Windows wrote the browser to the page file. NPU buffers cannot be
- * paged, so asking for them blindly is no answer either: beside 1.9 GB that
- * somebody had locked, the board stopped answering.
+ * available now says little. With 14 browser windows open a TaishanPi 3M had
+ * 117 MB, and SmolLM2-1.7B, which needs 1444, ran whole on the NPU all the
+ * same, at 11 tokens a second: Windows wrote the browser to the page file. On
+ * the CPU it runs at 3. So a model that needs at most `share` percent of the
+ * board's memory is taken whole (CHARSIU_MEM_SHARE, 0 by default: never).
  *
- * So this asks for ordinary memory first: up to `want` bytes, written to, and
- * given back at once. What the system could page out for it is available
- * afterwards, and what it could not is not. One round leaves some behind, as
- * the asked for pages are paged out too, so rounds go on while one brings 64 MB
- * more. At most max_ms in all. Returns what is available then. Only when
- * CHARSIU_MEM_MAKE_ROOM is set: without a page file this would call the OOM
- * killer.
+ * Asking for ordinary memory first and looking at what that freed was tried.
+ * It left less than before in two runs of three (1257 -> 640 MB), since what
+ * is paged out is not available until it is written.
+ *
+ * NPU buffers cannot be paged, and beside 1.9 GB that a test had locked the
+ * board stopped answering. That is for the staging to notice: npu_pool waits
+ * for the system there and stops when no room comes (mem_wait_ms).
+ * Returns 1 when it changed the plan.
  */
-static long ms_since(const struct timespec *t0)
-{
-	struct timespec t;
-
-	clock_gettime(CLOCK_MONOTONIC, &t);
-	return (t.tv_sec - t0->tv_sec) * 1000 + (t.tv_nsec - t0->tv_nsec) / 1000000;
-}
-
-static void ask_once(uint64_t want, const struct timespec *t0, long max_ms)
-{
-	const size_t step = 16u << 20;
-	unsigned n = (unsigned)(want / step + 1), used = 0;
-	void **part = calloc(n, sizeof(*part));
-	uint64_t x = 88172645463325252ull;
-
-	while (part && used < n && ms_since(t0) < max_ms) {
-		uint64_t *p = mmap(NULL, step, PROT_READ | PROT_WRITE,
-				   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-
-		if (p == MAP_FAILED)
-			break;
-		part[used++] = p;
-		/* nothing Windows' memory compression could make small */
-		for (size_t i = 0; i < step / sizeof(*p); i++) {
-			x ^= x << 13;
-			x ^= x >> 7;
-			x ^= x << 17;
-			p[i] = x;
-		}
-	}
-	while (used)
-		munmap(part[--used], step);
-	free(part);
-}
-
-uint64_t charsiu_mem_make_room(uint64_t want, unsigned max_ms)
-{
-	uint64_t avail = charsiu_mem_available(), was;
-	struct timespec t0;
-
-	if (!avail)
-		return 0;
-	clock_gettime(CLOCK_MONOTONIC, &t0);
-	while (avail < want && ms_since(&t0) < (long)max_ms) {
-		was = avail;
-		ask_once(want, &t0, (long)max_ms);
-		avail = charsiu_mem_available();
-		if (avail < was + (64ull << 20))
-			break;
-	}
-	return avail;
-}
-
-/*
- * AND IT GOES ON MAKING ROOM WHILE THE MODEL LOADS. After it was asked, a model
- * that is at most `more` bytes short runs whole on the NPU. On that board 660
- * MB short worked, at half the speed and more; about 1 GB short it stopped
- * answering. Returns 1 when it changed the plan.
- */
-int charsiu_mem_paged(const struct charsiu_mem_in *in, struct charsiu_mem_plan *p,
-		      uint64_t more)
+int charsiu_mem_shared(const struct charsiu_mem_in *in, struct charsiu_mem_plan *p,
+		       uint64_t total, unsigned share)
 {
 	uint64_t need = charsiu_mem_need(in, in->nunit, in->can_release);
 
 	if ((p->mode != CHARSIU_MEM_LAYERS && p->mode != CHARSIU_MEM_CPU) ||
-	    need > in->avail + more)
+	    need > total / 100 * share)
 		return 0;
 	p->mode = in->can_release ? CHARSIU_MEM_RELEASE : CHARSIU_MEM_FULL;
 	p->release = in->can_release;
 	p->units = in->nunit;
 	p->need = need;
 	return 1;
+}
+
+uint64_t charsiu_mem_total(void)
+{
+	const char *e = getenv("CHARSIU_MEM_TOTAL_MB");
+
+	if (e && *e)
+		return strtoull(e, NULL, 10) * 1024ull * 1024ull;
+	return meminfo_kb("MemTotal") * 1024ull;
 }
 
 const char *charsiu_mem_mode_name(int mode)
