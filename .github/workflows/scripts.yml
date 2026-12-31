@@ -38,6 +38,8 @@ jobs:
       # no model, nothing fetched from outside.
       - name: charsiu pull, list, show, rm
         run: sh tests/get_models.sh
+      - name: ModelScope when Hugging Face cannot be reached
+        run: sh tests/get_mirror.sh
       - name: the home screen, setup and settings in plain mode
         run: sh tests/tui_plain.sh
       - name: the update notice

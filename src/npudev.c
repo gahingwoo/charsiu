@@ -4002,6 +4002,10 @@ static int pk_env_skip(const char *e)
 		/* a front door's; what it stands for is in INT8_LAYERS */
 		"CHARSIU_ACCURATE=",
 		"CHARSIU_MEM_SHARE=",
+		/* the device layers' counters, this one's and the Windows
+		 * port's: a run that only counts must start as the run it
+		 * is compared with does, from the same file */
+		"CHARSIU_DEV_STATS=", "CHARSIU_RKNPU_STATS=",
 	};
 
 	for (size_t i = 0; i < sizeof(skip) / sizeof(skip[0]); i++)
