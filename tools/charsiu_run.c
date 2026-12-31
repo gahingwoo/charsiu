@@ -163,7 +163,8 @@ static void usage(void)
 "                 has room for; in a conversation, until the reply ends\n"
 "                 or the context does)\n"
 "  -c N          context, in tokens (default: the model's training context,\n"
-"                 at most 4096, and less when the memory is short)\n"
+"                 at most 4096, and less when the memory is short; -c -N is\n"
+"                 at most N, and less when the memory is short)\n"
 "  -t N          threads (default: one per CPU of the fast cluster on a\n"
 "                 big.LITTLE board, one per CPU elsewhere; more than the\n"
 "                 fast CPUs only with CHARSIU_POOL_LITTLE=1)\n"
@@ -619,7 +620,7 @@ int main(int argc, char **argv)
 	st = llama_state_new(&m, n_ctx);
 	if (!st) {
 		fprintf(stderr, "charsiu_run: no room for a %d token context\n",
-			n_ctx ? n_ctx : (int)m.n_ctx_train);
+			n_ctx ? abs(n_ctx) : (int)m.n_ctx_train);
 		return 1;
 	}
 

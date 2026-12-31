@@ -15,7 +15,8 @@ for b in charsiu_run charsiu_serve; do
 	cat > "$T/bin/$b" <<-EOF
 	#!/bin/sh
 	{ env | grep "^CHARSIU_\(NPU\|COEF\|WCACHE\|ACLIP\|CPUS\|POOL\)"
-	  while [ \$# -gt 0 ]; do [ "\$1" = -t ] && echo "threads=\$2"; shift; done
+	  while [ \$# -gt 0 ]; do [ "\$1" = -t ] && echo "threads=\$2"
+	    [ "\$1" = -c ] && echo "\$2" > "$T/$b.ctx"; shift; done
 	} | sort > "$T/$b.env"
 	EOF
 	chmod +x "$T/bin/$b"
@@ -27,7 +28,7 @@ cp "$SCR"/charsiu-lib.sh "$SCR"/charsiu-tui.sh "$T/bin/"
 got() {
 	printf '[run]\nthreads = 3\ncpus = 4-7\n[model]\npath = %s\n[npu]\nenable = yes\n%s\n' "$T/m.gguf" "$3" \
 		> "$T/home/.charsiu/config.ini"
-	rm -f "$T"/*.env
+	rm -f "$T"/*.env "$T"/*.ctx
 	for s in runner serve; do
 		a=; [ $s = runner ] && a=hi
 		env -i PATH="$T/bin:$PATH" HOME="$T/home" CHARSIU_SOC="$1" \
@@ -57,6 +58,17 @@ done
 got rk3576 "$T/accel0" "aclip_selfcal = no"; same selfcal; set_ CHARSIU_ACLIP_SELFCAL=0 selfcal
 got rk3576 "$T/accel0" "aclip_selfcal = yes"; same selfcal; set_ CHARSIU_ACLIP_SELFCAL=1 selfcal
 got rk3576 "$T/accel0" "group_fit = yes"; same group_fit; set_ CHARSIU_NPU_W4_GROUP_FIT=1 group_fit
+# the context: the shipped 2048, and none, may be lowered; another is kept.
+# (the [npu] section is the last one, so the line reopens [run])
+ctx_() { r=$(cat "$T/charsiu_run.ctx" 2>/dev/null); s=$(cat "$T/charsiu_serve.ctx" 2>/dev/null)
+	[ "$r" = "$2" ] && [ "$s" = "$3" ] || {
+		echo "FAIL [$1]: run -c '$r', wanted '$2'; serve -c '$s', wanted '$3'"; FAIL=1; }; }
+NLR='
+[run]
+'
+got rk3576 "$T/accel0" "";                      ctx_ "no context" -2048 ""
+got rk3576 "$T/accel0" "${NLR}context = 2048";  ctx_ "shipped context" -2048 ""
+got rk3576 "$T/accel0" "${NLR}context = 1024";  ctx_ "chosen context" 1024 1024
 TH=2; got rk3576 "$T/accel0" ""; same CHARSIU_THREADS; set_ threads=2 CHARSIU_THREADS
 [ "$FAIL" = 0 ] && echo "serve_env: serve and run give the same NPU settings and threads"
 exit "$FAIL"
