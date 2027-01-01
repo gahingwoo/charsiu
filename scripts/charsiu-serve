@@ -61,6 +61,8 @@ CTX=$(ini_get run context); [ "$CTX" = 2048 ] && CTX=
 THREADS=${CHARSIU_THREADS:-$(ini_get run threads)}; : "${THREADS:=4}"
 CPUS=$(ini_get run cpus)
 NPU=$(ini_get npu enable);       : "${NPU:=yes}"
+# CHARSIU_NPU=0 is the CPU, without the NPU's settings: see charsiu-runner
+case "${CHARSIU_NPU-1}" in ""|0) NPU=no ;; esac
 KSLICE=$(ini_get npu kslice);    : "${KSLICE:=1024}"
 MAXN=$(ini_get npu maxn);        : "${MAXN:=262144}"
 COEF=$(ini_get npu coef_elems);  : "${COEF:=65536}"

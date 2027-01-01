@@ -182,6 +182,10 @@ CTX=$(ini_get run context);      : "${CTX:=2048}"
 CARG=$CTX; [ "$CTX" = 2048 ] && CARG=-2048
 CPUS=$(ini_get run cpus)
 NPU=$(ini_get npu enable);       : "${NPU:=yes}"
+# CHARSIU_NPU=0 IS THE CPU, with none of the NPU's settings either: with them the
+# engine quantised the weights as the NPU has them and ran those on the CPU,
+# slower and worse than the file itself.
+case "${CHARSIU_NPU-1}" in ""|0) NPU=no ;; esac
 KSLICE=$(ini_get npu kslice);    : "${KSLICE:=1024}"
 MAXN=$(ini_get npu maxn);        : "${MAXN:=262144}"
 COEF=$(ini_get npu coef_elems);  : "${COEF:=65536}"

@@ -32,7 +32,7 @@ got() {
 	for s in runner serve; do
 		a=; [ $s = runner ] && a=hi
 		env -i PATH="$T/bin:$PATH" HOME="$T/home" CHARSIU_SOC="$1" \
-			CHARSIU_ACCEL_DEV="$2" CHARSIU_LIB="$T/bin" ${TH:+CHARSIU_THREADS=$TH} \
+			CHARSIU_ACCEL_DEV="$2" CHARSIU_LIB="$T/bin" ${TH:+CHARSIU_THREADS=$TH} ${NP:+CHARSIU_NPU=$NP} \
 			sh "$SCR/charsiu-$s" $a > "$T/$s.out" 2>&1 < /dev/null
 	done
 	for b in charsiu_run charsiu_serve; do
@@ -75,6 +75,12 @@ NLR='
 got rk3576 "$T/accel0" "";                      ctx_ "no context" -2048 ""
 got rk3576 "$T/accel0" "${NLR}context = 2048";  ctx_ "shipped context" -2048 ""
 got rk3576 "$T/accel0" "${NLR}context = 1024";  ctx_ "chosen context" 1024 1024
+# CHARSIU_NPU=0: the CPU, and nothing of the NPU's beside it
+for soc in rk3576 rk3588 rk356x; do
+	NP=0; got $soc "$T/accel0" ""; same "$soc, CHARSIU_NPU=0"; NP=
+	grep '^CHARSIU_\(NPU_\|NPU3588\|COEF\|WCACHE\|ACLIP\)' "$T/charsiu_serve.cmp" && {
+		echo "FAIL [$soc, CHARSIU_NPU=0]: NPU settings on the CPU"; FAIL=1; }
+done
 TH=2; got rk3576 "$T/accel0" ""; same CHARSIU_THREADS; set_ threads=2 CHARSIU_THREADS
 [ "$FAIL" = 0 ] && echo "serve_env: serve and run give the same NPU settings and threads"
 exit "$FAIL"
