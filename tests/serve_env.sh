@@ -56,7 +56,13 @@ for soc in rk3576 rk3588 rk356x; do
 		echo "FAIL [$soc]: serve turns the NPU on without a device"; FAIL=1; }
 done
 got rk3576 "$T/accel0" "aclip_selfcal = no"; same selfcal; set_ CHARSIU_ACLIP_SELFCAL=0 selfcal
-got rk3576 "$T/accel0" "aclip_selfcal = yes"; same selfcal; set_ CHARSIU_ACLIP_SELFCAL=1 selfcal
+got rk3576 "$T/accel0" "aclip_selfcal = always"; same selfcal; set_ CHARSIU_ACLIP_SELFCAL=1 selfcal
+# what configs were shipped with is nobody's choice: the engine decides
+for v in yes auto; do
+	got rk3576 "$T/accel0" "aclip_selfcal = $v"; same "selfcal $v"
+	grep -q '^CHARSIU_ACLIP_SELFCAL=' "$T/charsiu_serve.cmp" && {
+		echo "FAIL [selfcal $v]: the front end decided for the engine"; FAIL=1; }
+done
 got rk3576 "$T/accel0" "group_fit = yes"; same group_fit; set_ CHARSIU_NPU_W4_GROUP_FIT=1 group_fit
 # the context: the shipped 2048, and none, may be lowered; another is kept.
 # (the [npu] section is the last one, so the line reopens [run])
