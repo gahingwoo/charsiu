@@ -39,9 +39,8 @@ the CPU ([Quality](#quality-rk3576)).
 them in an earlier version. That is the kernel to use. Without NPU support in
 the kernel, charsiu runs on the CPU.
 
-v0.4.2 was checked on a TaishanPi 3M (RK3576). A TaishanPi 4M (RK3588) ran the
-chat check on a build shortly before it, 29 of 30 replies right. The last release
-checked on a TaishanPi 1M (RK3566) is v0.4.1.
+v0.4.3 was checked on a TaishanPi 3M (RK3576) and a TaishanPi 4M (RK3588). The
+last release checked on a TaishanPi 1M (RK3566) is v0.4.1.
 
 Armbian edge also turns the NPU on for the DshanPi A1 and the NanoPi R76S
 (RK3576). charsiu has not been run on those two.
