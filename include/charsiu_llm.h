@@ -333,6 +333,9 @@ int  npu_tensor_build(struct npu_tensor *t, const struct gguf_tensor *w);
 void npu_tensor_free(struct npu_tensor *t);
 /* give back t->q (only the memory budget does: src/membudget.c) */
 void npu_tensor_release_q(struct npu_tensor *t);
+/* eight bits for every tensor built while it is on, whatever the environment
+ * asks for the language model's: a pool opened int8 (the towers) sets it */
+void npu_quant_int8(int on);
 /* the width npu_tensor_build gives a tensor of this name, 4 or 8 */
 unsigned npu_weight_bits(const char *name);
 /* CHARSIU_NPU_INT8_LAYERS as the runtime reads it: NULL for no eight-bit
@@ -1272,6 +1275,7 @@ struct charsiu_npu_pool {
 	uint64_t mem_floor;
 	unsigned mem_wait_ms;   /* how long to wait above it for the system to page out */
 	int mem_stopped;
+	int int8;               /* an int8 device: its weights are int8 too */
 };
 
 /*

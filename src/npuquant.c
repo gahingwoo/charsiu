@@ -499,8 +499,13 @@ static void wcache_unlink_current(void)
 		remove(cp);
 }
 
+static int variant_done;	/* wcache_variant has its answer */
+
 void charsiu_wcache_use(const char *path, const char *stamp)
 {
+	/* a tower is staged before the language model chooses its INT8_LAYERS
+	 * and its step table, and those are in the variant */
+	variant_done = 0;
 	wcache_commit();
 	wc.map = NULL;
 	wc.writing = 0;
@@ -637,10 +642,10 @@ static const char *aclip_env(void)
  */
 static int wcache_variant(char *out, size_t max)
 {
-	static int done, ok;
+	static int ok;
 	static char v[24];
 
-	if (!done) {
+	if (!variant_done) {
 		const char *ac = aclip_env();
 		const char *wf = getenv("CHARSIU_W4_FILE");
 		const char *i8 = npu_int8_layers();
@@ -648,7 +653,7 @@ static int wcache_variant(char *out, size_t max)
 		uint64_t h = 1469598103934665603ull;
 		int any = 0;
 
-		done = 1;
+		variant_done = 1;
 		ok = 1;
 		v[0] = '\0';
 		if (ac) {
@@ -1659,6 +1664,13 @@ const char *npu_int8_layers(void)
 	return e && *e && strcmp(e, "none") ? e : NULL;
 }
 
+static int quant_int8;
+
+void npu_quant_int8(int on)
+{
+	quant_int8 = on;
+}
+
 /*
  * The width npu_tensor_build gives a tensor of this name: CHARSIU_NPU_W4V (or
  * _W4) and CHARSIU_NPU_W4_ONLY choose four bits, CHARSIU_NPU_INT8_LAYERS and
@@ -1671,7 +1683,7 @@ unsigned npu_weight_bits(const char *name)
 	/* CHARSIU_NPU_W4V, the int4 DECODE path, implies int4 weights: one
 	 * switch cannot select the layout and registers while another leaves
 	 * the quantiser at eight bits. */
-	unsigned bits = w4_env() && (!w4only || strstr(name, w4only)) ? 4 : 8;
+	unsigned bits = !quant_int8 && w4_env() && (!w4only || strstr(name, w4only)) ? 4 : 8;
 
 	if (bits == 4 && int8_spec_match(npu_int8_layers(), name) &&
 	    name_in_list(getenv("CHARSIU_NPU_INT8_ONLY"), name))

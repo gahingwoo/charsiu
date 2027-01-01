@@ -83,6 +83,7 @@ int charsiu_pool_init(struct charsiu_npu_pool *p, unsigned max_tensors,
 {
 	memset(p, 0, sizeof(*p));
 	p->cap = max_tensors;
+	p->int8 = !want_w4;
 	p->t = calloc(p->cap, sizeof(*p->t));
 	p->key = calloc(p->cap, sizeof(*p->key));
 	p->src = calloc(p->cap, sizeof(*p->src));
@@ -116,6 +117,7 @@ const struct npu_tensor *charsiu_pool_get(struct charsiu_npu_pool *p,
 {
 	double t_stage;
 	unsigned i;
+	int rc;
 
 	for (i = 0; i < p->n; i++)
 		if (p->key[i] == w) {
@@ -212,7 +214,10 @@ const struct npu_tensor *charsiu_pool_get(struct charsiu_npu_pool *p,
 	charsiu_note(w->name, (unsigned long)w->ne[1], (unsigned long)w->ne[0]);
 	t_stage = now_ms();
 	/* npu_tensor_build says why on its own way out */
-	if (npu_tensor_build(&p->t[p->n], w) < 0) {
+	npu_quant_int8(p->int8);
+	rc = npu_tensor_build(&p->t[p->n], w);
+	npu_quant_int8(0);
+	if (rc < 0) {
 		charsiu_pool_quant_ms += now_ms() - t_stage;
 		charsiu_pool_stage_ms += now_ms() - t_stage;
 		return NULL;
