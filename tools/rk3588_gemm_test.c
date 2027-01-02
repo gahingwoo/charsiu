@@ -506,7 +506,7 @@ static int run_tiled(struct charsiu_device *dev, unsigned w, unsigned h,
 	};
 	struct rk3588_tile tiles[MAX_TILES];
 	struct charsiu_task tasks[MAX_TILES];
-	struct charsiu_joblist jobs[MAX_TILES];
+	struct charsiu_joblist jobs[MAX_TILES] = { 0 };
 	struct charsiu_bo in = { 0 }, wt = { 0 }, bs = { 0 }, ob = { 0 }, reg = { 0 };
 	unsigned m = w * h, count;
 	size_t wbytes = 0, stride = 0;

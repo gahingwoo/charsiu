@@ -900,7 +900,7 @@ int charsiu_submit(struct charsiu_device *dev, const struct charsiu_bo *regcmd,
 		   unsigned out_count)
 {
 	struct charsiu_task task;
-	struct charsiu_joblist job;
+	struct charsiu_joblist job = { 0 };
 
 	if (regcmd->dma_address >> 32)
 		return -ERANGE;

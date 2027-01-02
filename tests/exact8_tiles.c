@@ -219,6 +219,13 @@ int fake_submit_jobs(struct charsiu_device *dev, const struct charsiu_joblist *j
 		fprintf(stderr, "exact8_tiles: a submit before the barrier\n");
 		exit(1);
 	}
+	/* the Makefile builds this with every unset local a pattern, not 0 */
+	for (unsigned l = 0; l < n; l++)
+		if (jl[l].chained) {
+			fprintf(stderr, "exact8_tiles: a submit asks for "
+				"linked tasks, which no RK3576 driver takes\n");
+			exit(1);
+		}
 	for (unsigned l = 0; l < n; l++)
 		for (unsigned i = 0; i < jl[l].task_count; i++) {
 			struct charsiu_job j;

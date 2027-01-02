@@ -1063,7 +1063,7 @@ $(BUILD)/axpy8: tests/axpy8.c | $(BUILD)
 # npudev.c's batched calls on the eight bit device against the row loop, the
 # device replaced by a loop inside the test (r528, r533)
 $(BUILD)/exact8_tiles: tests/exact8_tiles.c src/npudev.c $(filter-out src/npudev.c,$(LLM)) | $(BUILD)
-	$(CC) $(CFLAGS) -o $@ $(filter-out src/npudev.c,$^) -lm -lpthread
+	$(CC) $(CFLAGS) -ftrivial-auto-var-init=pattern -o $@ $(filter-out src/npudev.c,$^) -lm -lpthread
 
 $(BUILD)/pack_groups: tests/pack_groups.c src/regcmd.c src/job.c | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ -lm

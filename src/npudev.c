@@ -5952,7 +5952,7 @@ int charsiu_npu_matvec(struct charsiu_npu *g, int id,
 		       const struct charsiu_act *a, float *y)
 {
 	struct npu_entry *e;
-	struct charsiu_joblist jl;
+	struct charsiu_joblist jl = { 0 };
 	const int32_t *out;
 	unsigned nh = 0, i;
 	double t0, tpack, tcall = now_us();
@@ -6491,7 +6491,7 @@ int charsiu_npu_part_go(struct charsiu_npu *g, int id,
 			const struct charsiu_act *a, unsigned part)
 {
 	struct npu_entry *e;
-	struct charsiu_joblist jl;
+	struct charsiu_joblist jl = { 0 };
 	unsigned d, ki, k_lo, k_hi, nt = 0, nh = 0, i;
 	double tpack;
 
@@ -10209,7 +10209,7 @@ static int npu_matmul_inner(struct charsiu_npu *g, int id, const float *X,
 {
 	struct npu_entry *e;
 	struct npu_outbuf *ob;
-	struct charsiu_joblist jl;
+	struct charsiu_joblist jl = { 0 };
 	double t0, tprep = now_us();
 
 	if (g->dead || id < 0 || (unsigned)id >= g->n_ent || m < 2)
@@ -11262,7 +11262,7 @@ static int mtile_issue(struct mtile_call *c, struct mtile_blk *B)
 	struct charsiu_npu *g = c->g;
 	struct npu_entry *const *es = c->es;
 	const float *Xb = c->X + (size_t)B->r0 * es[0]->t->k;
-	struct charsiu_joblist jl;
+	struct charsiu_joblist jl = { 0 };
 	unsigned i, j;
 
 	mtile_bank_in(c, B->bank);
@@ -11596,7 +11596,7 @@ static int npu_matmul_group_inner(struct charsiu_npu *g, const int *ids,
 	uint64_t sdev[NPU_GROUP_MAX];
 	unsigned nslots[2] = { 0, 0 }, most, maxns = 0, i, j;
 	unsigned char *seen = NULL;
-	struct charsiu_joblist jl;
+	struct charsiu_joblist jl = { 0 };
 	double t0, tprep = now_us();
 	uint8_t zp;
 	int rc = -1, pipe = 0, fly = -1;
@@ -12219,7 +12219,7 @@ int charsiu_npu_matvec_group(struct charsiu_npu *g, const int *ids, unsigned n,
 	 */
 
 	struct npu_entry *e0;
-	struct charsiu_joblist jl;
+	struct charsiu_joblist jl = { 0 };
 	uint32_t outh[8];
 	unsigned nh = 0, ntask = 0, i, j;
 	double t0, t1, tpack, fspent = 0.0, tcall = now_us();

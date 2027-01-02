@@ -238,7 +238,7 @@ static struct { double mean, min, med, max; unsigned slow, n; } g_stats;
 
 static double bench_run(struct bench *b, unsigned tasks, unsigned reps)
 {
-	struct charsiu_joblist jl;
+	struct charsiu_joblist jl = { 0 };
 	double t0;
 	unsigned r;
 

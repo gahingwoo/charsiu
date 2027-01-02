@@ -956,7 +956,7 @@ int charsiu_fp16_matmul_group_submit(struct charsiu_fp16 *f,
 	struct charsiu_fp16_plan pl;
 	unsigned i;
 	int prepoisoned = 0;
-	struct charsiu_joblist jl;
+	struct charsiu_joblist jl = { 0 };
 	uint32_t ins[3 + FP16_GROUP_MAX], outs[1];
 	unsigned nin;
 	int32_t *zero;
@@ -1386,7 +1386,7 @@ int charsiu_fp16_matmul_group_submit(struct charsiu_fp16 *f,
 	 */
 	if (getenv("CHARSIU_FP16_JOBS") &&
 	    !strcmp(getenv("CHARSIU_FP16_JOBS"), "split")) {
-		struct charsiu_joblist split[FP16_GROUP_MAX];
+		struct charsiu_joblist split[FP16_GROUP_MAX] = { 0 };
 
 		for (i = 0; i < nops; i++) {
 			split[i].tasks = &task[i];

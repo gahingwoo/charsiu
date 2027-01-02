@@ -173,7 +173,7 @@ int main(int argc, char **argv)
 	unsigned reps = argc > 1 ? (unsigned)atoi(argv[1]) : 400;
 	struct charsiu_device *d0, *d1;
 	struct unit a, b, b1;
-	struct charsiu_joblist jl[2];
+	struct charsiu_joblist jl[2] = { 0 };
 	double t0;
 	unsigned r, nt, ak, an;
 	int have_d1 = 0;
