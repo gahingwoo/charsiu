@@ -305,6 +305,9 @@ static int pic_block(const char *obj, const char *end)
 	const char *type = j_find(obj, end, "type");
 	const char *v = j_find(obj, end, "image_url"), *q;
 
+	/* a client that writes its unset fields too: not a picture */
+	if (v && *v == 'n')
+		v = NULL;
 	if (!v && !j_is(type, "image") && !j_is(type, "image_url") &&
 	    !j_is(type, "input_image"))
 		return 0;
@@ -485,7 +488,7 @@ static int pics_encode(int32_t *ids, int (*gone)(void *), void *arg)
 			goto no_mem;    /* cannot happen */
 		}
 		px = charsiu_image_load_mem(raw, len, name, VIS.image_size,
-					    PIC_ERR, sizeof(PIC_ERR));
+					    charsiu_mem_available(), PIC_ERR, sizeof(PIC_ERR));
 		free(raw);
 		if (!px)
 			return -1;

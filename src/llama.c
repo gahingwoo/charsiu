@@ -6437,9 +6437,10 @@ again:
 			goto again;
 		}
 	}
-	/* half the margin; CHARSIU_MEM_FLOOR_MB moves it (0 is off) */
+	/* CHARSIU_MEM_FLOOR_MB moves it (0 is off) */
 	s->pool.mem_floor = getenv("CHARSIU_MEM_FLOOR_MB")
-		? env_u64("CHARSIU_MEM_FLOOR_MB", 0) << 20 : in.margin / 2;
+		? env_u64("CHARSIU_MEM_FLOOR_MB", 0) << 20
+		: charsiu_mem_floor(&in, &p);
 	/* staging goes under it here, and the system makes the room: only next to
 	 * nothing, for seconds, is a system that has none to make */
 	if (shared) {

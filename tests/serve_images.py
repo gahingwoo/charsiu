@@ -82,6 +82,42 @@ def png(seed, color=2, w=20, h=20, idat=None):
     return out
 
 
+def zeros(w, h, mb):
+    """a 16 bit RGBA png whose pixels inflate to `mb` MB of zeros"""
+    c = zlib.compressobj(1)
+    z = b"".join(c.compress(bytes(1 << 20)) for _ in range(mb)) + c.flush()
+    b = png(1, w=w, h=h, idat=z)
+    ty = b"IHDR" + struct.pack(">IIBBBBB", w, h, 16, 6, 0, 0, 0)
+    return b[:12] + ty + struct.pack(">I", zlib.crc32(ty)) + b[33:]
+
+
+def jpeg(side, scans):
+    """a gray progressive jpeg, its AC scan `scans` - 1 times"""
+    def seg(m, d):
+        return bytes([0xff, m]) + struct.pack(">H", len(d) + 2) + d
+    n = ((side + 7) // 8) ** 2
+    ac = seg(0xda, bytes([1, 1, 0, 1, 63, 0])) + \
+        bytes((-(-n // 16384) * 15 + 7) // 8 + 2)
+    return b"\xff\xd8" + seg(0xdb, bytes([0]) + bytes([1] * 64)) + \
+        seg(0xc2, struct.pack(">BHHB", 8, side, side, 1) + bytes([1, 17, 0])) + \
+        seg(0xc4, bytes([0, 1] + [0] * 16)) + \
+        seg(0xc4, bytes([16, 1] + [0] * 15 + [0xe0])) + \
+        seg(0xda, bytes([1, 1, 0, 0, 0, 0])) + bytes(n // 8 + 2) + \
+        ac * (scans - 1) + b"\xff\xd9"
+
+
+def bmp(w, h):
+    """a 24 bit bmp, one gray; from the top down when h is negative"""
+    d = b"\x50" * ((w * 3 + 3 & ~3) * min(abs(h), 1000))
+    return b"BM" + struct.pack("<IHHI", 54 + len(d), 0, 0, 54) + struct.pack(
+        "<IiiHHIIiiII", 40, w, h, 1, 24, 0, len(d), 0, 0, 0, 0) + d
+
+
+def peak_mb(s):
+    with open("/proc/%d/status" % s.p.pid) as f:
+        return int(f.read().split("VmHWM:")[1].split()[0]) >> 10
+
+
 def b64(b):
     return base64.b64encode(b).decode()
 
@@ -143,7 +179,18 @@ def refuses(s, why):
            user(txt("de"))]
     check(why + ", in an earlier turn: 400", ask(s, old)[0] == 400)
     check(why + ", text is answered", ask(s, [user(txt("ab"))])[0] == 200)
+    unset(s, why)
     check(why + ", /health", health(s)["images"] is False, health(s))
+
+
+def unset(s, why):
+    """a client that writes its unset fields as null"""
+    for path in OPENAI, ANTH:
+        x = ask(s, [user(dict(txt("ab"), image_url=None))], path)
+        check("%s, text with a null image_url, %s" % (why, path),
+              x == ask(s, [user(txt("ab"))], path) and x[0] == 200, x)
+    x = ask(s, [user({"type": "image_url", "image_url": None}, txt("ab"))])
+    check(why + ", a picture that is null: 400", x[0] == 400, x)
 
 
 def sees(up, s, model, mm, runner, tmp):
@@ -237,6 +284,28 @@ def sees(up, s, model, mm, runner, tmp):
         ask(s, [user(pic(png(i)), txt("ab"))])
     a = ask(s, talk)
     check("after ten others", a == ask(cold, talk), a)
+
+    unset(s, "a tower")
+    x, y = (ask(s, [user(pic(bmp(100, h)), txt("ab"))]) for h in (100, -100))
+    check("a bmp from the top down is read", x == y and x[0] == 200, (x, y))
+    x = ask(s, [user(pic(bmp(100, -2 ** 31)), txt("ab"))])
+    check("one of -2^31 rows is not: 400", x[0] == 400, x)
+
+    # a small request does not take the board's memory
+    for name, b in ("7000 x 7000 at 16 bits", zeros(7000, 7000, 374)), \
+                   ("20 x 20 that inflates to 600 MB", zeros(20, 20, 600)):
+        x = ask(s, [user(pic(b), txt("ab"))])
+        check("%s: 400" % name, x[0] == 400 and "memory to decode" in x[1], x)
+        check("and the server stays small", peak_mb(s) < 400, peak_mb(s))
+    x = ask(s, [user(pic(zeros(1000, 1000, 8)), txt("ab"))])
+    check("1000 x 1000 at 16 bits is read", x[0] == 200, x)
+    # nor its only slot
+    for side, scans in (64, 5000), (4000, 60):
+        x = ask(s, [user(pic(jpeg(side, scans)), txt("ab"))])
+        check("a %d x %d jpeg in %d scans: 400" % (side, side, scans),
+              x[0] == 400 and "%d scans" % scans in x[1], x)
+    x = ask(s, [user(pic(jpeg(2000, 12)), txt("ab"))])
+    check("2000 x 2000 in 12 scans is read", x[0] == 200, x)
 
     # what is refused, and the server is there afterwards
     big = png(1, w=9000, h=9000, idat=zlib.compress(b"\0" * 1000))

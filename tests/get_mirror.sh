@@ -26,6 +26,9 @@ mkdir -p "$T/www" "$T/bin"
 head -c 3000000 /dev/urandom > "$T/www/$F"
 cp "$T/www/$F" "$T/www/other.gguf"
 SHA=$(sha256sum "$T/www/$F" | cut -d' ' -f1)
+# a file in a directory, another of that name at the root, and one only there
+mkdir "$T/www/sub"; mv "$T/www/other.gguf" "$T/www/sub/twin.gguf"
+cp "$T/www/$F" "$T/www/other.gguf"; head -c 5000 /dev/urandom > "$T/www/twin.gguf"
 python3 -I "$HERE/tests/get_mirror_server.py" "$T/www" "$T/port" "$T/log" &
 SRV=$!
 for _ in $(seq 50); do [ -f "$T/port" ] && break; sleep 0.1; done
@@ -124,6 +127,21 @@ has "  other.gguf" "a Hugging Face list"
 get "$NO" "$NO" some/repo && fail "a list from nowhere"
 has "no model source can be reached" "a list from nowhere"
 echo "ok  any other repository: only what ModelScope has, and it says so"
+
+L=some/repo/resolve/main
+get "$NO" "$U/ms" "$NO/$L/sub/twin.gguf" || fail "a file in a directory"
+same twin.gguf || fail "a file in a directory: another file's bytes"
+get "$NO" "$U/ms" some/repo sub/twin.gguf || fail "a file in a directory, by repository"
+same twin.gguf || fail "a file in a directory, by repository: the bytes"
+get "$NO" "$U/ms" "$NO/$L/sub/other.gguf" && fail "the root's file was taken for the directory's"
+has "ModelScope has no some/repo/sub/other.gguf" "a file only at the root"
+get "$NO" "$U/ms" "$NO/$L/other.gguf?download=true" || fail "a copied link"
+same other.gguf || fail "a copied link: the bytes or the name"
+get "$U/hf" "$U/ms" "$U/hf/$L/other.gguf?download=true" || fail "a copied link, Hugging Face there"
+same other.gguf || fail "a copied link, Hugging Face there: the bytes or the name"
+CHARSIU_STALL_SECS=2 CHARSIU_GET_GIVEUP_SECS=4 get "$U/stall" "$U/ms" "$U/stall/$L/sub/twin.gguf" || fail "a stall in a directory"
+same twin.gguf || fail "a stall in a directory: the bytes"
+echo "ok  ModelScope is asked for the same path, and a copied link's ?download=true is not part of the name"
 
 # without curl: every tool but curl on PATH
 if command -v wget >/dev/null 2>&1; then
