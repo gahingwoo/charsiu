@@ -1,0 +1,492 @@
+[rk3576, a conversation]
+charsiu_run
+  CHARSIU_COEF_ELEMS=65536
+  CHARSIU_CPUS=4-7
+  CHARSIU_DIAG=0
+  CHARSIU_NPU=1
+  CHARSIU_NPU_KMAX=1024
+  CHARSIU_NPU_MAXN=262144
+  CHARSIU_NPU_QUANT=1
+  CHARSIU_NPU_W4V=1
+  CHARSIU_NPU_W4_GROUP=1024
+  CHARSIU_WCACHE=1
+  arg MODEL
+  arg -c
+  arg -2048
+  arg -t
+  arg 4
+  arg -i
+  arg --temp
+  arg 0.7
+  arg --top-p
+  arg 0.8
+
+[rk3576, a question]
+charsiu_run
+  CHARSIU_COEF_ELEMS=65536
+  CHARSIU_CPUS=4-7
+  CHARSIU_DIAG=0
+  CHARSIU_NPU=1
+  CHARSIU_NPU_KMAX=1024
+  CHARSIU_NPU_MAXN=262144
+  CHARSIU_NPU_QUANT=1
+  CHARSIU_NPU_W4V=1
+  CHARSIU_NPU_W4_GROUP=1024
+  CHARSIU_WCACHE=1
+  arg MODEL
+  arg -c
+  arg -2048
+  arg -t
+  arg 4
+  arg -p
+  arg 'what is a bandgap'
+  arg --chat
+  arg -q
+  arg --temp
+  arg 0.7
+  arg --top-p
+  arg 0.8
+
+[rk3576, -p]
+charsiu_run
+  CHARSIU_COEF_ELEMS=65536
+  CHARSIU_CPUS=4-7
+  CHARSIU_DIAG=0
+  CHARSIU_NPU=1
+  CHARSIU_NPU_KMAX=1024
+  CHARSIU_NPU_MAXN=262144
+  CHARSIU_NPU_QUANT=1
+  CHARSIU_NPU_W4V=1
+  CHARSIU_NPU_W4_GROUP=1024
+  CHARSIU_WCACHE=1
+  arg MODEL
+  arg -c
+  arg -2048
+  arg -t
+  arg 4
+  arg -p
+  arg 'The capital'
+  arg -n
+  arg 8
+
+[rk3576, a picture]
+charsiu_run
+  CHARSIU_COEF_ELEMS=65536
+  CHARSIU_CPUS=4-7
+  CHARSIU_DIAG=0
+  CHARSIU_NPU=1
+  CHARSIU_NPU_KMAX=1024
+  CHARSIU_NPU_MAXN=262144
+  CHARSIU_NPU_QUANT=1
+  CHARSIU_NPU_W4V=1
+  CHARSIU_NPU_W4_GROUP=1024
+  CHARSIU_WCACHE=1
+  arg MODEL
+  arg -c
+  arg -2048
+  arg -t
+  arg 4
+  arg --image
+  arg a.jpg
+  arg --mmproj
+  arg v.gguf
+  arg -p
+  arg 'what is this'
+  arg --chat
+  arg -q
+  arg --temp
+  arg 0.7
+  arg --top-p
+  arg 0.8
+
+[rk3576, bench]
+charsiu_run
+  CHARSIU_COEF_ELEMS=65536
+  CHARSIU_CPUS=4-7
+  CHARSIU_NPU=1
+  CHARSIU_NPU_KMAX=1024
+  CHARSIU_NPU_MAXN=262144
+  CHARSIU_NPU_QUANT=1
+  CHARSIU_NPU_W4V=1
+  CHARSIU_NPU_W4_GROUP=1024
+  CHARSIU_SPEC=0
+  CHARSIU_WCACHE=1
+  arg MODEL
+  arg -p
+  arg 'The capital of France is'
+  arg -n
+  arg 64
+  arg --ignore-eos
+  arg -q
+  arg -c
+  arg -2048
+  arg -t
+  arg 4
+
+[rk3576, serve]
+charsiu_serve
+  CHARSIU_COEF_ELEMS=65536
+  CHARSIU_CPUS=4-7
+  CHARSIU_NPU=1
+  CHARSIU_NPU_KMAX=1024
+  CHARSIU_NPU_MAXN=262144
+  CHARSIU_NPU_QUANT=1
+  CHARSIU_NPU_W4V=1
+  CHARSIU_NPU_W4_GROUP=1024
+  CHARSIU_WCACHE=1
+  arg MODEL
+  arg -t
+  arg 4
+
+[rk3576, -p, CHARSIU_NPU=0]
+charsiu_run
+  CHARSIU_CPUS=4-7
+  CHARSIU_DIAG=0
+  CHARSIU_NPU=0
+  arg MODEL
+  arg -c
+  arg -2048
+  arg -t
+  arg 4
+  arg -p
+  arg hi
+
+[rk3576, serve, CHARSIU_NPU=0]
+charsiu_serve
+  CHARSIU_CPUS=4-7
+  CHARSIU_NPU=0
+  arg MODEL
+  arg -t
+  arg 4
+
+[rk3576, -p, no NPU device]
+charsiu_run
+  CHARSIU_CPUS=4-7
+  CHARSIU_DIAG=0
+  arg MODEL
+  arg -c
+  arg -2048
+  arg -t
+  arg 4
+  arg -p
+  arg hi
+
+[rk3576, serve, no NPU device]
+charsiu_serve
+  CHARSIU_CPUS=4-7
+  arg MODEL
+  arg -t
+  arg 4
+
+[rk3588, a conversation]
+charsiu_run
+  CHARSIU_COEF_ELEMS=65536
+  CHARSIU_CPUS=4-7
+  CHARSIU_DIAG=0
+  CHARSIU_NPU3588_CORES=3
+  CHARSIU_NPU=1
+  CHARSIU_NPU_KMAX=1024
+  CHARSIU_NPU_MAXN=262144
+  CHARSIU_NPU_QUANT=1
+  CHARSIU_NPU_W4_GROUP=1024
+  arg MODEL
+  arg -c
+  arg -2048
+  arg -t
+  arg 4
+  arg -i
+  arg --temp
+  arg 0.7
+  arg --top-p
+  arg 0.8
+
+[rk3588, a question]
+charsiu_run
+  CHARSIU_COEF_ELEMS=65536
+  CHARSIU_CPUS=4-7
+  CHARSIU_DIAG=0
+  CHARSIU_NPU3588_CORES=3
+  CHARSIU_NPU=1
+  CHARSIU_NPU_KMAX=1024
+  CHARSIU_NPU_MAXN=262144
+  CHARSIU_NPU_QUANT=1
+  CHARSIU_NPU_W4_GROUP=1024
+  arg MODEL
+  arg -c
+  arg -2048
+  arg -t
+  arg 4
+  arg -p
+  arg 'what is a bandgap'
+  arg --chat
+  arg -q
+  arg --temp
+  arg 0.7
+  arg --top-p
+  arg 0.8
+
+[rk3588, -p]
+charsiu_run
+  CHARSIU_COEF_ELEMS=65536
+  CHARSIU_CPUS=4-7
+  CHARSIU_DIAG=0
+  CHARSIU_NPU3588_CORES=3
+  CHARSIU_NPU=1
+  CHARSIU_NPU_KMAX=1024
+  CHARSIU_NPU_MAXN=262144
+  CHARSIU_NPU_QUANT=1
+  CHARSIU_NPU_W4_GROUP=1024
+  arg MODEL
+  arg -c
+  arg -2048
+  arg -t
+  arg 4
+  arg -p
+  arg 'The capital'
+  arg -n
+  arg 8
+
+[rk3588, a picture]
+charsiu_run
+  CHARSIU_COEF_ELEMS=65536
+  CHARSIU_CPUS=4-7
+  CHARSIU_DIAG=0
+  CHARSIU_NPU3588_CORES=3
+  CHARSIU_NPU=1
+  CHARSIU_NPU_KMAX=1024
+  CHARSIU_NPU_MAXN=262144
+  CHARSIU_NPU_QUANT=1
+  CHARSIU_NPU_W4_GROUP=1024
+  arg MODEL
+  arg -c
+  arg -2048
+  arg -t
+  arg 4
+  arg --image
+  arg a.jpg
+  arg --mmproj
+  arg v.gguf
+  arg -p
+  arg 'what is this'
+  arg --chat
+  arg -q
+  arg --temp
+  arg 0.7
+  arg --top-p
+  arg 0.8
+
+[rk3588, bench]
+charsiu_run
+  CHARSIU_COEF_ELEMS=65536
+  CHARSIU_CPUS=4-7
+  CHARSIU_NPU3588_CORES=3
+  CHARSIU_NPU=1
+  CHARSIU_NPU_KMAX=1024
+  CHARSIU_NPU_MAXN=262144
+  CHARSIU_NPU_QUANT=1
+  CHARSIU_NPU_W4_GROUP=1024
+  CHARSIU_SPEC=0
+  arg MODEL
+  arg -p
+  arg 'The capital of France is'
+  arg -n
+  arg 64
+  arg --ignore-eos
+  arg -q
+  arg -c
+  arg -2048
+  arg -t
+  arg 4
+
+[rk3588, serve]
+charsiu_serve
+  CHARSIU_COEF_ELEMS=65536
+  CHARSIU_CPUS=4-7
+  CHARSIU_NPU3588_CORES=3
+  CHARSIU_NPU=1
+  CHARSIU_NPU_KMAX=1024
+  CHARSIU_NPU_MAXN=262144
+  CHARSIU_NPU_QUANT=1
+  CHARSIU_NPU_W4_GROUP=1024
+  arg MODEL
+  arg -t
+  arg 4
+
+[rk3588, -p, CHARSIU_NPU=0]
+charsiu_run
+  CHARSIU_CPUS=4-7
+  CHARSIU_DIAG=0
+  CHARSIU_NPU=0
+  arg MODEL
+  arg -c
+  arg -2048
+  arg -t
+  arg 4
+  arg -p
+  arg hi
+
+[rk3588, serve, CHARSIU_NPU=0]
+charsiu_serve
+  CHARSIU_CPUS=4-7
+  CHARSIU_NPU=0
+  arg MODEL
+  arg -t
+  arg 4
+
+[rk3588, -p, no NPU device]
+charsiu_run
+  CHARSIU_CPUS=4-7
+  CHARSIU_DIAG=0
+  arg MODEL
+  arg -c
+  arg -2048
+  arg -t
+  arg 4
+  arg -p
+  arg hi
+
+[rk3588, serve, no NPU device]
+charsiu_serve
+  CHARSIU_CPUS=4-7
+  arg MODEL
+  arg -t
+  arg 4
+
+[rk356x, a conversation]
+charsiu_run
+  CHARSIU_CPUS=4-7
+  CHARSIU_DIAG=0
+  CHARSIU_NPU=1
+  arg MODEL
+  arg -c
+  arg -2048
+  arg -t
+  arg 4
+  arg -i
+  arg --temp
+  arg 0.7
+  arg --top-p
+  arg 0.8
+
+[rk356x, a question]
+charsiu_run
+  CHARSIU_CPUS=4-7
+  CHARSIU_DIAG=0
+  CHARSIU_NPU=1
+  arg MODEL
+  arg -c
+  arg -2048
+  arg -t
+  arg 4
+  arg -p
+  arg 'what is a bandgap'
+  arg --chat
+  arg -q
+  arg --temp
+  arg 0.7
+  arg --top-p
+  arg 0.8
+
+[rk356x, -p]
+charsiu_run
+  CHARSIU_CPUS=4-7
+  CHARSIU_DIAG=0
+  CHARSIU_NPU=1
+  arg MODEL
+  arg -c
+  arg -2048
+  arg -t
+  arg 4
+  arg -p
+  arg 'The capital'
+  arg -n
+  arg 8
+
+[rk356x, a picture]
+charsiu_run
+  CHARSIU_CPUS=4-7
+  CHARSIU_DIAG=0
+  CHARSIU_NPU=1
+  arg MODEL
+  arg -c
+  arg -2048
+  arg -t
+  arg 4
+  arg --image
+  arg a.jpg
+  arg --mmproj
+  arg v.gguf
+  arg -p
+  arg 'what is this'
+  arg --chat
+  arg -q
+  arg --temp
+  arg 0.7
+  arg --top-p
+  arg 0.8
+
+[rk356x, bench]
+charsiu_run
+  CHARSIU_CPUS=4-7
+  CHARSIU_NPU=1
+  CHARSIU_SPEC=0
+  arg MODEL
+  arg -p
+  arg 'The capital of France is'
+  arg -n
+  arg 64
+  arg --ignore-eos
+  arg -q
+  arg -c
+  arg -2048
+  arg -t
+  arg 4
+
+[rk356x, serve]
+charsiu_serve
+  CHARSIU_CPUS=4-7
+  CHARSIU_NPU=1
+  arg MODEL
+  arg -t
+  arg 4
+
+[rk356x, -p, CHARSIU_NPU=0]
+charsiu_run
+  CHARSIU_CPUS=4-7
+  CHARSIU_DIAG=0
+  CHARSIU_NPU=0
+  arg MODEL
+  arg -c
+  arg -2048
+  arg -t
+  arg 4
+  arg -p
+  arg hi
+
+[rk356x, serve, CHARSIU_NPU=0]
+charsiu_serve
+  CHARSIU_CPUS=4-7
+  CHARSIU_NPU=0
+  arg MODEL
+  arg -t
+  arg 4
+
+[rk356x, -p, no NPU device]
+charsiu_run
+  CHARSIU_CPUS=4-7
+  CHARSIU_DIAG=0
+  arg MODEL
+  arg -c
+  arg -2048
+  arg -t
+  arg 4
+  arg -p
+  arg hi
+
+[rk356x, serve, no NPU device]
+charsiu_serve
+  CHARSIU_CPUS=4-7
+  arg MODEL
+  arg -t
+  arg 4
+

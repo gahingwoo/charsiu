@@ -50,3 +50,5 @@ jobs:
         run: sh tests/rk356x_user.sh
       - name: charsiu serve and charsiu give the engine the same settings
         run: sh tests/serve_env.sh
+      - name: what an installed charsiu gives the engine, with the shipped config
+        run: sh tests/installed_config.sh
