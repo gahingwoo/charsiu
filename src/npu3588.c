@@ -524,6 +524,16 @@ struct npu3588 {
 	 */
 	unsigned sum_pool;
 	/*
+	 * CHARSIU_NPU3588_CORE_SUMS=1 (default 0, no board has run it): a decode
+	 * round sums each core's channels when that core's wait returns, while the
+	 * later cores still run, instead of all of them after the last wait. The
+	 * submits are serial, so the cores finish apart; the sums are the same
+	 * items on the same words, so the bits are too. Only where the sums would
+	 * have run on this thread anyway (below sum_pool, and never the head).
+	 */
+	int core_sums;
+	unsigned long core_sum_rounds;
+	/*
 	 * npu3588_join_next: hb = join(hb, hb2) on a two-member batched group
 	 * (gate, up) once its Ys are written, join_now for the round being
 	 * summed when it is done in the sum items (join_ok), join_took for
@@ -1264,6 +1274,7 @@ struct npu3588 *npu3588_open(void)
 
 		r->sum_pool = e && *e ? (unsigned)atoi(e) : 1024u;
 	}
+	r->core_sums = charsiu_env_flag("CHARSIU_NPU3588_CORE_SUMS", 0);
 	r->hostpool = charsiu_env_flag("CHARSIU_NPU3588_HOST_POOL", 1);
 	r88_neon = charsiu_env_flag("CHARSIU_NPU3588_NEON", 1);
 	r->fuse_deq = charsiu_env_flag("CHARSIU_NPU3588_FUSE_DEQ", 1);
@@ -1618,6 +1629,10 @@ void npu3588_report(const struct npu3588 *r)
 			"%.1f ms of CPU stages ran under pipelined rounds\n", r->brounds, r->brows,
 			r->bpt[6], r->bpt[0], r->bpt[1], r->bpt[2], r->bpt[3], r->bpt[4], r->bpt[5],
 			r->bpt[7], r->bpt[8]);
+	if (r->core_sums)
+		fprintf(stderr, "charsiu: rk3588 NPU sums core by core between the waits "
+			"(CHARSIU_NPU3588_CORE_SUMS): %lu of %lu rounds\n",
+			r->core_sum_rounds, r->rounds);
 	if (r->cpu_frac > 0.0 || r->cpu_frac_head > 0.0)
 		fprintf(stderr, "charsiu: rk3588 CPU share of decode calls (CHARSIU_NPU3588_CPU_FRAC "
 			"%g, head %g, %s): %lu calls, %lu rows, %.1f ms, %.1f us a call\n",
@@ -4260,14 +4275,74 @@ static int run_job_start(struct npu3588 *r, struct r88_ent *const *es, unsigned 
 	return 0;
 }
 
+/*
+ * Every busy core's segments of a round's sums, core by core: core c's items
+ * are first[c] .. first[c + 1] - 1. Only addresses are taken here, so it may
+ * run before the cores are done; r->accoff must be set.
+ */
+static void sum_segs(const struct npu3588 *r, const struct r88_pend *p, struct sum_ctx *x,
+		     uint64_t *first, uint64_t *items, uint64_t *work)
+{
+	const struct r88_ent *e0 = p->e0;
+	int hyb = p->hyb;
+
+	*items = *work = 0;
+	x->nseg = 0;
+	x->m = p->m;
+	x->d1 = p->batched ? r->d1 : &r->dec_d1;
+	x->join = r->join_now ? r->join : NULL;
+	/* the diagonal's pixel s of kernel s * cn + j: see diag_ok */
+	x->mp = p->diag ? (e0->w4 ? diag_w4_px(e0) : e0->ks) : p->mp;
+	for (unsigned c = 0; c < r->ncores; c++) {
+		first[c] = *items;
+		if (!(p->busy & (1u << c)))
+			continue;
+		for (unsigned i = 0; i < p->ne; i++) {
+			const struct r88_ent *e = p->es[i];
+			unsigned end = e->c0[c] + CN(e, c) < e->n ? e->c0[c] + CN(e, c) : e->n;
+			struct sum_seg *g = &x->seg[x->nseg];
+
+			if (!CN(e, c) || end <= e->c0[c])
+				continue;
+			g->e = e;
+			g->partner = NULL;
+			g->raw = (const int32_t *)((const uint8_t *)r->core[c].out.map +
+						   p->ooff[c][i]);
+			/*
+			 * The diagonal: slice s's pixel row is s (int8) or 2s
+			 * (int4) past where its kernels start, one atom row
+			 * further a slice: 4 int32 or 16 int16.
+			 */
+			g->slice_words = !p->diag ? (size_t)p->mp * CN(e, c)
+				: e->w4 ? (size_t)CN(e, c) * diag_w4_px(e) + 16
+				: (size_t)CN(e, c) * e->ks + 4;
+			g->acc = r->acc + r->accoff[i];
+			g->c0 = e->c0[c];
+			g->first = *items;
+			/* int4 always writes Y (w4_item); its slice_words are int16 */
+			g->y = r->fuse_now || e->w4 ? r->fys[i] : NULL;
+			if (x->join && i == 1) {
+				/* member 1 rides with member 0's items (join_ok) */
+				x->pseg[c] = *g;
+				x->seg[x->nseg - 1].partner = &x->pseg[c];
+				continue;
+			}
+			*items += e->w4 ? (end - e->c0[c] + 7) / 8 : (end - e->c0[c] + 3) / 4;
+			*work += (uint64_t)(e->w4 ? (end - e->c0[c] + 7) / 8 :
+					   (end - e->c0[c] + 3) / 4) * (p->diag && !e->w4 ? 1 : e->ks);
+			x->nseg++;
+		}
+	}
+	first[r->ncores] = *items;
+}
+
 static int run_job_finish(struct npu3588 *r, struct r88_pend *p)
 {
 	struct r88_ent *const *es = p->es;
 	const struct r88_ent *e0 = p->e0;
-	unsigned ne = p->ne, m = p->m, mp = p->mp, busy = p->busy, nsub = p->nsub;
+	unsigned ne = p->ne, m = p->m, busy = p->busy, nsub = p->nsub;
 	unsigned failcore = p->failcore, nwaited = 0, ntask = 0;
 	unsigned *mtask = p->mtask;
-	size_t (*ooff)[NPU3588_GROUP_MAX] = p->ooff;
 	int failed = p->failed, diag = p->diag, batched = p->batched, hyb = p->hyb;
 	const int8_t *q1 = p->q1;
 	const char *why = p->why;
@@ -4310,6 +4385,17 @@ static int run_job_finish(struct npu3588 *r, struct r88_pend *p)
 	 * last core submitted; nwaited is the mask of cores whose output the
 	 * CPU now owns.
 	 */
+	struct sum_ctx sc;
+	double tsum = 0;	/* PROF: sums made between the waits */
+	uint64_t items = 0, work = 0, sfirst[NPU3588_CORES_MAX + 1];
+	/* CHARSIU_NPU3588_CORE_SUMS; the sched controller times the waits alone */
+	int early = r->core_sums && !batched && !sx && !failed && !acc_room(r, es, ne, m);
+
+	if (early) {
+		sum_segs(r, p, &sc, sfirst, &items, &work);
+		early = !(r->hostpool && items >= HOST_POOL_ITEMS) &&
+			!(r->sum_pool && work >= r->sum_pool);
+	}
 	for (unsigned c = 0; c < nsub; c++) {
 		const char *wy = NULL;
 
@@ -4325,6 +4411,13 @@ static int run_job_finish(struct npu3588 *r, struct r88_pend *p)
 		}
 		nwaited |= 1u << c;
 		r->syncb[0] += (double)r->core[c].out.size;
+		/* a later core may still fail: the caller then redoes the call whole */
+		if (early && !failed) {
+			double ts = r->prof ? now_ms() : 0;
+
+			sum_items(&sc, sfirst[c], sfirst[c + 1] - sfirst[c]);
+			tsum += r->prof ? now_ms() - ts : 0;
+		}
 	}
 	r->last_wait_ms = now_ms() - tw;
 	if (failed) {
@@ -4375,13 +4468,14 @@ static int run_job_finish(struct npu3588 *r, struct r88_pend *p)
 		}
 	}
 	if (r->prof) {
-		double t = now_ms(), wt = t - tq;
+		double t = now_ms(), wt = t - tq - tsum;
 		unsigned all = 0;
 
 		/* a group's wait is shared out by each member's task count */
 		for (unsigned i = 0; i < ne; i++)
 			all += mtask[i];
 		r->pt[4] += wt;
+		r->pt[5] += tsum;
 		if (batched) {
 			r->bpt[4] += t - tw;
 			r->bpt[8] += tw - tq > 0 ? tw - tq : 0;
@@ -4415,8 +4509,6 @@ static int run_job_finish(struct npu3588 *r, struct r88_pend *p)
 	 */
 	{
 		size_t need = 0;
-		struct sum_ctx sc;
-		uint64_t items = 0, work = 0;
 
 		for (unsigned i = 0; i < ne; i++) {
 			r->accoff[i] = need;
@@ -4434,57 +4526,17 @@ static int run_job_finish(struct npu3588 *r, struct r88_pend *p)
 			r->acc = na;
 			r->acccap = need;
 		}
-		sc.nseg = 0;
-		sc.m = m;
-		sc.d1 = batched ? r->d1 : &r->dec_d1;
-		sc.join = r->join_now ? r->join : NULL;
-		/* the diagonal's pixel s of kernel s * cn + j: see diag_ok */
-		sc.mp = diag ? (e0->w4 ? diag_w4_px(e0) : e0->ks) : mp;
-		for (unsigned c = 0; c < r->ncores; c++) {
-			if (!(busy & (1u << c)))
-				continue;
-			for (unsigned i = 0; i < ne; i++) {
-				const struct r88_ent *e = es[i];
-				unsigned end = e->c0[c] + CN(e, c) < e->n ? e->c0[c] + CN(e, c) : e->n;
-				struct sum_seg *g = &sc.seg[sc.nseg];
-
-				if (!CN(e, c) || end <= e->c0[c])
-					continue;
-				g->e = e;
-				g->partner = NULL;
-				g->raw = (const int32_t *)((const uint8_t *)r->core[c].out.map +
-							   ooff[c][i]);
-				/*
-				 * The diagonal: slice s's pixel row is s (int8) or 2s
-				 * (int4) past where its kernels start, one atom row
-				 * further a slice: 4 int32 or 16 int16.
-				 */
-				g->slice_words = !diag ? (size_t)mp * CN(e, c)
-					: e->w4 ? (size_t)CN(e, c) * diag_w4_px(e) + 16
-					: (size_t)CN(e, c) * e->ks + 4;
-				g->acc = r->acc + r->accoff[i];
-				g->c0 = e->c0[c];
-				g->first = items;
-				/* int4 always writes Y (w4_item); its slice_words are int16 */
-				g->y = r->fuse_now || e->w4 ? r->fys[i] : NULL;
-				if (sc.join && i == 1) {
-					/* member 1 rides with member 0's items (join_ok) */
-					sc.pseg[c] = *g;
-					sc.seg[sc.nseg - 1].partner = &sc.pseg[c];
-					continue;
-				}
-				items += e->w4 ? (end - e->c0[c] + 7) / 8 : (end - e->c0[c] + 3) / 4;
-				work += (uint64_t)(e->w4 ? (end - e->c0[c] + 7) / 8 :
-						   (end - e->c0[c] + 3) / 4) * (diag && !e->w4 ? 1 : e->ks);
-				sc.nseg++;
-			}
-		}
+		if (!early)
+			sum_segs(r, p, &sc, sfirst, &items, &work);
 		/*
-		 * A batched call, or a decode call as wide as the head
+		 * Under CHARSIU_NPU3588_CORE_SUMS they are done. Else a batched
+		 * call, or a decode call as wide as the head
 		 * (CHARSIU_NPU3588_HOST_POOL, see struct npu3588), fans the items
 		 * over the pool: each writes only its own channels of acc.
 		 */
-		if (batched || (r->hostpool && items >= HOST_POOL_ITEMS) ||
+		if (early)
+			r->core_sum_rounds++;
+		else if (batched || (r->hostpool && items >= HOST_POOL_ITEMS) ||
 		    (r->sum_pool && work >= r->sum_pool))
 			charsiu_parallel_for(sum_items, &sc, items);
 		else
