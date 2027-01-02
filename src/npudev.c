@@ -451,6 +451,7 @@ struct charsiu_npu {
 	 * refusal and the CPU path exactly as before, in the same binary.
 	 */
 	struct charsiu_npu *alt;
+	int dev_shared;            /* dev[] is the main device's: not closed here */
 	int exact8;
 	unsigned in_ks;            /* K slices g->in has room for */
 	float *bd1x;               /* exact8: each row's whole-K d1 */
@@ -2023,16 +2024,33 @@ static unsigned alt_split(const struct charsiu_npu *g, const int *ids,
 	return na;
 }
 
+/*
+ * CHARSIU_NPU_ALT_SHARE=1 (off until a board has timed it): the eight bit
+ * device uses the main device's open files instead of two of its own.
+ *
+ * rocket gives every open file an IOMMU domain. A kernel that keeps the
+ * domain attached between jobs (Armbian's) still detaches and attaches it
+ * when the next job on a core comes from another file, and a mixed model goes
+ * from one device to the other and back in every layer that has both widths:
+ * 42 times a token on Qwen3-0.6B's default mix. With the files shared there is
+ * one domain a core for both. The jobs, their registers and the arithmetic are
+ * the same; only the addresses move. The two devices' buffers then share each
+ * file's 4 GB of device addresses, so a model near that limit must not use it.
+ */
+static const struct charsiu_npu *open_shares;
+
 struct charsiu_npu *charsiu_npu_open_mode(unsigned max_k, unsigned max_n,
 					  unsigned max_tensors, int want_w4)
 {
+	const struct charsiu_npu *share = open_shares;
 	struct charsiu_npu *g = calloc(1, sizeof(*g));
 	unsigned ns, ks;
 
 	if (!g)
 		return NULL;
 	g->qos_fd = -1;
-	g->dev[0] = charsiu_open(NULL);
+	g->dev_shared = share != NULL;
+	g->dev[0] = share ? share->dev[0] : charsiu_open(NULL);
 	g->ndev = 1;
 	g->core0_dom = -1;   /* no call has landed yet; see core0_flips */
 	/* charsiu_env_flag, NOT `!getenv`. As an existence test
@@ -2040,7 +2058,10 @@ struct charsiu_npu *charsiu_npu_open_mode(unsigned max_k, unsigned max_n,
 	 * would write -- turned the second core OFF, and round 150 wants this
 	 * variable as the named knob of a paired arm. Same shape as
 	 * CHARSIU_NPU=0 opening the NPU. */
-	if (g->dev[0] && !charsiu_env_flag("CHARSIU_NPU_ONEDEV", 0)) {
+	if (share) {
+		g->dev[1] = share->dev[1];
+		g->ndev = share->ndev;
+	} else if (g->dev[0] && !charsiu_env_flag("CHARSIU_NPU_ONEDEV", 0)) {
 		g->dev[1] = charsiu_open(NULL);
 		if (g->dev[1])
 			g->ndev = 2;
@@ -2627,8 +2648,15 @@ struct charsiu_npu *charsiu_npu_open_mode(unsigned max_k, unsigned max_n,
 	cpu_hold(g, 1);
 	/* see the note over `alt` in struct charsiu_npu */
 	if (g->w4 && mixed_alt_wanted()) {
+		if (charsiu_env_flag("CHARSIU_NPU_ALT_SHARE", 0))
+			open_shares = g;
 		g->alt = charsiu_npu_open_mode(max_k, max_n, max_tensors, 0);
+		open_shares = NULL;
 		if (g->alt) {
+			if (g->alt->dev_shared)
+				fprintf(stderr, "charsiu NPU: the eight bit "
+					"device shares the main device's files "
+					"(CHARSIU_NPU_ALT_SHARE)\n");
 			g->alt->exact8 = 1;
 			g->alt->readfuse = 0;
 		} else {
@@ -2970,7 +2998,8 @@ void charsiu_npu_close(struct charsiu_npu *g)
 			free(g->bin[d]);
 			g->bin[d] = NULL;
 			charsiu_bo_free(g->dev[d], &g->breg[d]);
-			charsiu_close(g->dev[d]);
+			if (!g->dev_shared)
+				charsiu_close(g->dev[d]);
 		}
 	}
 	free(g->slot);
