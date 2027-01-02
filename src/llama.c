@@ -4586,11 +4586,12 @@ static int r76_int8_ours;
  * the CPU in the board's arithmetic; objects named (and named, not there):
  *
  *                          the CPU   eight bits  table, k and v
- *   SmolVLM-256M Q8_0      142 (36)   137 (37)     103 (35)
- *   SmolVLM-500M Q8_0      148 (41)   134 (34)     106 (31)
+ *   SmolVLM-256M Q8_0      142 (36)   128 (41)     103 (35)
+ *   SmolVLM-500M Q8_0      148 (41)   120 (31)     106 (31)
  *
- * The output head is not a layer and stays at four bits. Decode, TaishanPi 3M
- * under Windows, the 256M: 44 -> 34.6 tok/s. The memory plan may step it down.
+ * The output head is not a layer and stays at four bits; with it at eight too
+ * (CHARSIU_NPU_W4V=0) they name 137 and 134. Decode, TaishanPi 3M, the 256M:
+ * 51 -> 45 tok/s. The memory plan may step the layers down.
  */
 static int r76_sees, r76_expect;
 
