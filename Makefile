@@ -811,6 +811,9 @@ test: $(BUILD)/charsiu_classify $(BUILD)/vision_shim.so $(BUILD)/vision_sha $(BU
 	CHARSIU_NPU_ASPLIT=0 ./$(BUILD)/exact8_tiles
 	CHARSIU_NPU_EX8_FAST=1 ./$(BUILD)/exact8_tiles
 	CHARSIU_NPU_EX8_FAST=1 CHARSIU_NPU_MTILE=1 ./$(BUILD)/exact8_tiles
+	CHARSIU_NPU_BIN_CLEAN=1 ./$(BUILD)/exact8_tiles
+	CHARSIU_NPU_EX8_TAIL=1 ./$(BUILD)/exact8_tiles
+	CHARSIU_NPU_EX8_FAST=1 CHARSIU_NPU_EX8_TAIL=1 CHARSIU_NPU_BIN_CLEAN=1 ./$(BUILD)/exact8_tiles
 	./$(BUILD)/pack2
 	./$(BUILD)/axpy8
 	./$(BUILD)/attn_two_thresholds
