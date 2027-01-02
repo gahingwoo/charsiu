@@ -454,6 +454,8 @@ int main(int argc, char **argv)
 
 	enum chat_fmt fmt = CHAT_LLAMA3;
 
+	if (image || mmproj)
+		llama_expect_pictures();
 	if (llama_load(&m, path) < 0)
 		return 1;
 	t_load = now_ms() - t0;

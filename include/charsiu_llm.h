@@ -1504,6 +1504,12 @@ struct llama_state {
 int llama_npu_is_rk3588(const struct llama_state *s);
 
 int  llama_load(struct llama_model *m, const char *path);
+/*
+ * Before llama_load: the caller will open a vision tower that is not
+ * mmproj-<model> beside the model. A model that sees pictures keeps every
+ * layer at eight bits on the RK3576 (llama.c, r76_sees).
+ */
+void llama_expect_pictures(void);
 void llama_free(struct llama_model *m);
 
 /* n_ctx > 0 is the caller's choice and is kept. 0 is the model's context, at
@@ -1628,6 +1634,7 @@ void charsiu_r88_w4_pick(int table, const char *md5, int src4,
  * every layer for another gguf (or a NULL md5) of an architecture that was
  * measured (*ours 1: a rule, which the memory plan may drop), else NULL. NULL
  * when the caller set the variable. arch is the gguf's general.architecture.
+ * A model that sees pictures gets every layer instead (llama.c, r76_sees).
  */
 const char *charsiu_r76_int8_default(const char *md5, const char *arch,
 				     int *ours);

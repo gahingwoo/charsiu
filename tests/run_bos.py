@@ -122,6 +122,24 @@ def main():
         b = said(run(binary, m, "-i", *pic, stdin="cd<image> ef\n"))
         check("-i --image through a pipe", a and b and want.endswith(a[0]) and
               a[0] != b[0], "%r, one-shot %r, elsewhere %r" % (a, want, b))
+        # the RK3576 keeps a model that sees pictures at eight bits
+        def mix(*args, **kw):
+            e = {k: v for k, v in os.environ.items()
+                 if not k.startswith("CHARSIU_")}
+            e.update(CHARSIU_SOC="rk3576", CHARSIU_NPU="1", CHARSIU_NPU_QUANT="1",
+                     CHARSIU_NPU_W4V="1", CHARSIU_DETAILS="1", CHARSIU_THREADS="2",
+                     CHARSIU_ACCEL_DEV=os.path.join(tmp, "none"), **kw)
+            r = subprocess.run([binary, m, "-c", "64", "-n", "2", "-p", "ab",
+                                *args], env=e, capture_output=True, text=True,
+                               timeout=120)
+            return "because this model sees pictures" in r.stderr
+        plain, named = mix(), mix("--image", png, "--mmproj", tower)
+        beside = os.path.join(tmp, "mmproj-llama.gguf")
+        open(beside, "w").close()
+        check("rk3576: eight bits for a model that sees pictures",
+              not plain and named and mix() and
+              not mix(CHARSIU_NPU_INT8_LAYERS="none"),
+              "no tower %s, --mmproj %s" % (plain, named))
     if BAD:
         sys.exit("run_bos: %d FAILED" % len(BAD))
     print("run_bos: every conversation starts with the token, once")

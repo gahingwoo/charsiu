@@ -4569,9 +4569,44 @@ int charsiu_model_md5(const char *path, char out[33])
 	return model_md5(path, out);
 }
 
-/* CHARSIU_NPU_INT8_LAYERS is a rule's (R76_INT8_KV, R76_INT8_NOTABLE), set by
+#define R76_INT8_KV "0-999:attn_k+attn_v"
+#define R76_INT8_NOTABLE "0-999:attn_k+attn_v+ffn_down"
+#define R76_INT8_ALL "0-999"
+
+/* CHARSIU_NPU_INT8_LAYERS is a rule's (the three above), set by
  * r76_int8_auto: the memory plan may take it back (mem_budget) */
 static int r76_int8_ours;
+
+/*
+ * A MODEL THAT SEES PICTURES KEEPS EVERY LAYER AT EIGHT BITS ON THE RK3576.
+ * That is a model with mmproj-<its name> beside it, or one the caller is about
+ * to open a tower for (llama_expect_pictures).
+ *
+ * 96 labelled COCO pictures, one greedy sentence each, 248 objects to name, on
+ * the CPU in the board's arithmetic; objects named (and named, not there):
+ *
+ *                          the CPU   eight bits  table, k and v
+ *   SmolVLM-256M Q8_0      142 (36)   137 (37)     103 (35)
+ *   SmolVLM-500M Q8_0      148 (41)   134 (34)     106 (31)
+ *
+ * The output head is not a layer and stays at four bits. Decode, TaishanPi 3M
+ * under Windows, the 256M: 44 -> 34.6 tok/s. The memory plan may step it down.
+ */
+static int r76_sees, r76_expect;
+
+void llama_expect_pictures(void)
+{
+	r76_expect = 1;
+}
+
+static int has_mmproj(const char *path)
+{
+	const char *b = path_name(path);
+	char f[1100];
+	int n = snprintf(f, sizeof(f), "%.*smmproj-%s", (int)(b - path), path, b);
+
+	return n > 0 && (size_t)n < sizeof(f) && !access(f, R_OK);
+}
 
 /*
  * WHAT THIS PROCESS CHOSE FOR THIS MODEL AND ITS MEMORY. A conversation that
@@ -4630,10 +4665,18 @@ static const char *r76_int8_auto(const struct llama_model *m, const char *md5)
 		return NULL;
 	gguf_get_str(&m->gguf, "general.architecture", arch, sizeof(arch));
 	mix = charsiu_r76_int8_default(md5, arch, &ours);
+	if (r76_sees && !getenv("CHARSIU_NPU_INT8_LAYERS")) {
+		mix = R76_INT8_ALL;
+		ours = 1;
+	}
 	if (mix)
 		env_choose("CHARSIU_NPU_INT8_LAYERS", mix);
 	r76_int8_ours = mix && ours;
-	if (r76_int8_ours)
+	if (r76_int8_ours && r76_sees)
+		charsiu_details_say("charsiu: every layer at eight bits, because "
+			"this model sees pictures; CHARSIU_NPU_INT8_LAYERS=none "
+			"for all int4\n");
+	else if (r76_int8_ours)
 		charsiu_details_say("charsiu: k and v projections at eight bits "
 			"in every layer, int4 on the rest: int4 costs them the "
 			"most for their size; CHARSIU_NPU_INT8_LAYERS=none "
@@ -4676,6 +4719,8 @@ static int r76_notable_auto(const struct llama_model *m, int table)
 	mix = charsiu_r76_notable(table, arch);
 	if (!mix)
 		return 0;
+	if (r76_sees)
+		mix = R76_INT8_ALL;
 	if (!getenv("CHARSIU_NPU_W4_GROUP_FIT"))
 		env_choose("CHARSIU_NPU_W4_GROUP_FIT", "1");
 	if (!getenv("CHARSIU_NPU_INT8_LAYERS")) {
@@ -4686,7 +4731,9 @@ static int r76_notable_auto(const struct llama_model *m, int table)
 		"CHARSIU_NPU_W4_ACLIP=0 for plain int4\n",
 		charsiu_env_flag("CHARSIU_NPU_W4_GROUP_FIT", 0) ?
 		"groups that divide every row; " : "",
-		r76_int8_ours ? "k, v and ffn_down at eight bits; " : "");
+		!r76_int8_ours ? "" : r76_sees ? "every layer at eight bits, "
+		"because this model sees pictures; " :
+		"k, v and ffn_down at eight bits; ");
 	return 1;
 }
 
@@ -4729,6 +4776,7 @@ static void aclip_auto(struct llama_model *m, const char *path)
 	else if (table == CHARSIU_ACLIP_TABLE_OTHER)
 		fprintf(stderr, "charsiu: %s was recorded on another file, so "
 			"it is not used\n", sib);
+	r76_sees = r76_expect || has_mmproj(path);
 	if (r76_notable_auto(m, table))
 		return;
 	switch (table) {
@@ -4879,8 +4927,6 @@ static int model_defaults_find(const char *md5)
  *
  * The int8 device needs the activation's outlier split for this (SmolLM2).
  */
-#define R76_INT8_KV "0-999:attn_k+attn_v"
-
 const char *charsiu_r76_int8_default(const char *md5, const char *arch,
 				     int *ours)
 {
@@ -4896,8 +4942,6 @@ const char *charsiu_r76_int8_default(const char *md5, const char *arch,
 	*ours = 1;
 	return R76_INT8_KV;
 }
-
-#define R76_INT8_NOTABLE "0-999:attn_k+attn_v+ffn_down"
 
 const char *charsiu_r76_notable(int table, const char *arch)
 {
@@ -6304,7 +6348,7 @@ static int mem_budget(struct llama_state *s)
 	if (!r88)
 		llama_auto_kmax(m);
 	/* three sets: what runs, and up to two with fewer eight-bit tensors */
-	u = calloc(3 * ((size_t)m->n_layer + 1), sizeof(*u));
+	u = calloc(4 * ((size_t)m->n_layer + 1), sizeof(*u));
 	if (!u)
 		return 0;
 again:
@@ -6336,12 +6380,15 @@ again:
 	 * Only where they are this runtime's own default: a validated mix or
 	 * the caller's INT8_LAYERS is not taken back.
 	 */
-	for (unsigned set = 1; !r88 && r76_int8_ours && set < 3 &&
+	for (unsigned set = 1; !r88 && r76_int8_ours && set < 4 &&
 	     (p.mode == CHARSIU_MEM_LAYERS || p.mode == CHARSIU_MEM_CPU); set++) {
 		const char *e = getenv("CHARSIU_NPU_INT8_LAYERS");
+		int all = e && !strcmp(e, R76_INT8_ALL);
 		int down = e && !strcmp(e, R76_INT8_NOTABLE);
-		const char *more = down ? R76_INT8_NOTABLE : R76_INT8_KV;
-		const char *bits = down ? "k, v and ffn_down" : "k and v";
+		const char *more = all ? R76_INT8_ALL :
+				   down ? R76_INT8_NOTABLE : R76_INT8_KV;
+		const char *bits = all ? "all of them" :
+				   down ? "k, v and ffn_down" : "k and v";
 		struct charsiu_mem_unit *u4 = u + set * ((size_t)m->n_layer + 1);
 		struct charsiu_mem_in w4, t;
 		uint64_t mirror4, dropped4 = 0;
@@ -6349,8 +6396,9 @@ again:
 
 		/* npu_weight_bits reads the environment, so the next step down
 		 * is priced with it set there */
-		if (down)
-			setenv("CHARSIU_NPU_INT8_LAYERS", R76_INT8_KV, 1);
+		if (all || down)
+			setenv("CHARSIU_NPU_INT8_LAYERS",
+			       all ? R76_INT8_NOTABLE : R76_INT8_KV, 1);
 		else
 			unsetenv("CHARSIU_NPU_INT8_LAYERS");
 		mem_inputs(m, s->n_ctx, r88, &w4, u4, &mirror4);
@@ -6377,11 +6425,13 @@ again:
 		if (!kv8)
 			kv8_ctx = charsiu_mem_ctx_npu(&in, CHARSIU_MEM_CTX_FLOOR, NULL);
 		kv8 = -1;
-		r76_int8_ours = down;
+		r76_int8_ours = all || down;
 		in = w4;
 		mirror = mirror4;
 		host_dropped = dropped4;
-		charsiu_mem_tell(down ? "charsiu: memory: no room for eight-bit "
+		charsiu_mem_tell(all ? "charsiu: memory: no room for every layer "
+				"at eight bits; k, v and ffn_down are\n"
+			      : down ? "charsiu: memory: no room for eight-bit "
 				"ffn_down projections; they are int4\n"
 			      : "charsiu: memory: no room for eight-bit "
 				"k and v projections; every layer is int4\n");

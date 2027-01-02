@@ -1951,6 +1951,7 @@ int main(int argc, char **argv)
 	/* CHARSIU_WCACHE=1, as in charsiu_run */
 	const char *wcache = charsiu_model_cache(path, NULL);
 
+	if (mmproj) llama_expect_pictures();
 	if (llama_load(&M, path) < 0) return 1;
 	charsiu_model_cache_prune(wcache);
 	CHAT = chat_format_of(M.tk);
