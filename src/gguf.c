@@ -169,6 +169,14 @@ static const struct type_traits g_traits[] = {
 	[GGML_Q4_1] = { "q4_1", 32, 20 },
 	[GGML_Q8_0] = { "q8_0", 32, 34 },
 	[GGML_Q6_K] = { "q6_K", 256, 210 },
+	/* read as floats, block by block (deq_other): what most files on the
+	 * net hold. The NPU requantises every weight anyway */
+	[GGML_Q5_0] = { "q5_0", 32, 22 },
+	[GGML_Q5_1] = { "q5_1", 32, 24 },
+	[GGML_Q2_K] = { "q2_K", 256, 84 },
+	[GGML_Q3_K] = { "q3_K", 256, 110 },
+	[GGML_Q4_K] = { "q4_K", 256, 144 },
+	[GGML_Q5_K] = { "q5_K", 256, 176 },
 	/*
 	 * bf16 IS f32 WITH THE BOTTOM SIXTEEN BITS THROWN AWAY, not a
 	 * different float. gemma4's per_layer_model_proj arrives as this and
@@ -608,6 +616,153 @@ static void deq_q6_K(const struct block_q6_K *b, float *dst)
 			y[l + 64] = d * sc[is + 4] * q3;
 			y[l + 96] = d * sc[is + 6] * q4;
 		}
+	}
+}
+
+/*
+ * THE FORMATS WITH NO KERNEL OF THEIR OWN: q5_0, q5_1 and the K quants below
+ * six bits. One block to floats, and the float dot does the rest.
+ */
+struct block_q5_0 { uint16_t d; uint8_t qh[4]; uint8_t qs[16]; };
+struct block_q5_1 { uint16_t d; uint16_t m; uint8_t qh[4]; uint8_t qs[16]; };
+struct block_q2_K { uint8_t scales[16]; uint8_t qs[64]; uint16_t d; uint16_t dmin; };
+struct block_q3_K { uint8_t hmask[32]; uint8_t qs[64]; uint8_t scales[12]; uint16_t d; };
+struct block_q4_K { uint16_t d; uint16_t dmin; uint8_t scales[12]; uint8_t qs[128]; };
+struct block_q5_K { uint16_t d; uint16_t dmin; uint8_t scales[12]; uint8_t qh[32]; uint8_t qs[128]; };
+
+_Static_assert(sizeof(struct block_q5_0) == 22 && sizeof(struct block_q5_1) == 24 &&
+	       sizeof(struct block_q2_K) == 84 && sizeof(struct block_q3_K) == 110 &&
+	       sizeof(struct block_q4_K) == 144 && sizeof(struct block_q5_K) == 176,
+	       "ggml's block sizes");
+
+/* q4_K's and q5_K's eight scales and eight mins, six bits each in 12 bytes:
+ * the low six bits of bytes 0-3 and 4-7 are the first four of each, the other
+ * four have four bits in bytes 8-11 and two in the top of bytes 0-7 */
+static void k_scales(const uint8_t *p, uint8_t *sc, uint8_t *mn)
+{
+	for (unsigned i = 0; i < 4; i++) {
+		sc[i] = p[i] & 63;
+		mn[i] = p[4 + i] & 63;
+		sc[4 + i] = (p[8 + i] & 15) | (p[i] >> 6) << 4;
+		mn[4 + i] = (p[8 + i] >> 4) | (p[4 + i] >> 6) << 4;
+	}
+}
+
+static void deq_q45_K(const uint8_t *scales, uint16_t hd, uint16_t hm,
+		      const uint8_t *qh, const uint8_t *q, float *y)
+{
+	float d = half_to_float(hd), dm = half_to_float(hm);
+	uint8_t sc[8], mn[8];
+
+	k_scales(scales, sc, mn);
+	for (unsigned g = 0; g < 8; g++) {
+		float s = d * sc[g], m = dm * mn[g];
+		const uint8_t *b = q + g / 2 * 32;
+
+		for (unsigned l = 0; l < 32; l++) {
+			unsigned c = g & 1 ? b[l] >> 4 : b[l] & 15;
+
+			if (qh)
+				c |= (qh[l] >> g & 1) << 4;
+			*y++ = s * (float)c - m;
+		}
+	}
+}
+
+static void deq_q3_K(const struct block_q3_K *b, float *y)
+{
+	float d = half_to_float(b->d);
+
+	for (unsigned g = 0; g < 16; g++) {
+		/* six bits: four in bytes 0-7 (low halves first), two in 8-11 */
+		unsigned lo = g < 8 ? b->scales[g] & 15 : b->scales[g - 8] >> 4;
+		unsigned hi = b->scales[8 + g % 4] >> g / 4 * 2 & 3;
+		float s = d * (float)((int)(lo | hi << 4) - 32);
+		const uint8_t *q = b->qs + g / 8 * 32 + g % 2 * 16;
+		const uint8_t *h = b->hmask + g % 2 * 16;
+
+		for (unsigned l = 0; l < 16; l++)
+			*y++ = s * (float)((int)(q[l] >> g % 8 / 2 * 2 & 3) -
+					   (h[l] >> g / 2 & 1 ? 0 : 4));
+	}
+}
+
+static void deq_q2_K(const struct block_q2_K *b, float *y)
+{
+	float d = half_to_float(b->d), dm = half_to_float(b->dmin);
+
+	for (unsigned g = 0; g < 16; g++) {
+		float s = d * (float)(b->scales[g] & 15);
+		float m = dm * (float)(b->scales[g] >> 4);
+		const uint8_t *q = b->qs + g / 8 * 32 + g % 2 * 16;
+
+		for (unsigned l = 0; l < 16; l++)
+			*y++ = s * (float)(q[l] >> g % 8 / 2 * 2 & 3) - m;
+	}
+}
+
+static void deq_q5(uint16_t hd, const uint16_t *hm, const uint8_t *qh,
+		   const uint8_t *qs, float *y)
+{
+	float d = half_to_float(hd), m = hm ? half_to_float(*hm) : -16.0f * d;
+
+	for (unsigned j = 0; j < 32; j++) {
+		unsigned c = j < 16 ? qs[j] & 15 : qs[j - 16] >> 4;
+
+		c |= (qh[j / 8] >> j % 8 & 1) << 4;
+		/* q5_0's codes are signed: exact in float either way */
+		y[j] = hm ? d * (float)c + m : d * (float)((int)c - 16);
+	}
+}
+
+/* weights of one block, or 0 for a type that is not one of these */
+static unsigned deq_other_n(uint32_t type)
+{
+	switch (type) {
+	case GGML_Q5_0: case GGML_Q5_1:
+		return 32;
+	case GGML_Q2_K: case GGML_Q3_K: case GGML_Q4_K: case GGML_Q5_K:
+		return 256;
+	default:
+		return 0;
+	}
+}
+
+static void deq_other(uint32_t type, const void *p, float *y)
+{
+	switch (type) {
+	case GGML_Q5_0: {
+		const struct block_q5_0 *b = p;
+
+		deq_q5(b->d, NULL, b->qh, b->qs, y);
+		break;
+	}
+	case GGML_Q5_1: {
+		const struct block_q5_1 *b = p;
+
+		deq_q5(b->d, &b->m, b->qh, b->qs, y);
+		break;
+	}
+	case GGML_Q2_K:
+		deq_q2_K(p, y);
+		break;
+	case GGML_Q3_K:
+		deq_q3_K(p, y);
+		break;
+	case GGML_Q4_K: {
+		const struct block_q4_K *b = p;
+
+		deq_q45_K(b->scales, b->d, b->dmin, NULL, b->qs, y);
+		break;
+	}
+	case GGML_Q5_K: {
+		const struct block_q5_K *b = p;
+
+		deq_q45_K(b->scales, b->d, b->dmin, b->qh, b->qs, y);
+		break;
+	}
+	default:
+		break;
 	}
 }
 
@@ -2519,10 +2674,23 @@ void gguf_matvec(const struct gguf_tensor *w, const struct charsiu_act *a,
 		for (uint64_t r = 0; r < nrows; r++)
 			y[row0 + r] = dot_q6_K((const struct block_q6_K *)(base + (row0 + r) * nc / 256 * 210), x, nc / 256);
 		break;
-	default:
-		for (uint64_t r = 0; r < nrows; r++)
-			y[row0 + r] = 0.0f;
+	default: {
+		unsigned n = deq_other_n(w->type);
+		unsigned size = n ? g_traits[w->type].size : 0;
+		float t[256];
+
+		for (uint64_t r = 0; r < nrows; r++) {
+			const uint8_t *p = base + (row0 + r) * (n ? nc / n : 0) * size;
+			float sum = 0.0f;
+
+			for (uint64_t i = 0; n && i < nc / n; i++) {
+				deq_other(w->type, p + i * size, t);
+				sum += dot_f32(t, x + i * n, n);
+			}
+			y[row0 + r] = sum;
+		}
 		break;
+	}
 	}
 }
 
@@ -2676,8 +2844,18 @@ void gguf_row_f32(const struct gguf_tensor *w, uint64_t row, float *dst)
 			deq_q6_K(&b[i], dst + i * 256);
 		break;
 	}
-	default:
-		memset(dst, 0, nc * 4);
+	default: {
+		unsigned n = deq_other_n(w->type);
+		unsigned size = n ? g_traits[w->type].size : 0;
+
+		if (!n) {
+			memset(dst, 0, nc * 4);
+			break;
+		}
+		base += row * (nc / n) * size;
+		for (uint64_t i = 0; i < nc / n; i++)
+			deq_other(w->type, base + i * size, dst + i * n);
 		break;
+	}
 	}
 }
