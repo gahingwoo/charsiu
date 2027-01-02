@@ -6618,6 +6618,46 @@ static void repack_for_decode(const struct llama_state *s)
 	free(w);
 }
 
+/*
+ * CHARSIU_CPU_REPACK_LOAD=1, NO NPU: the layers are repacked here, on the
+ * pool, and not inside the first prompt of 16 (q8_0: 24) tokens, which is
+ * where cpukern_get makes them otherwise. The work is the same and only moves:
+ * a one-shot run gains nothing in all, a chat's or a server's first answer
+ * does, and a prompt's rate is then the kernels' alone, as llama-bench's is
+ * (it repacks while it loads). Off by default: a model opened for one short
+ * prompt would pay for a copy it never earns. The head is left to decode, a
+ * prompt puts one row through it.
+ */
+static void repack_at_load(const struct llama_state *s)
+{
+	const struct llama_model *m = s->m;
+	uint64_t avail, both = 0;
+
+	if (s->r356 || s->r88 || s->pool.dev || npu_mode() ||
+	    !charsiu_env_flag("CHARSIU_CPU_REPACK_LOAD", 0))
+		return;
+	avail = charsiu_mem_available();
+	for (int make = 0; make < 2; make++) {
+		for (uint32_t l = 0; l < m->n_layer; l++) {
+			const struct llama_layer *L = &m->layers[l];
+			const struct gguf_tensor *t[7] = { L->wq, L->wk, L->wv, L->wo,
+							   L->gate, L->up, L->down };
+
+			for (int i = 0; i < 7; i++) {
+				if (!t[i])
+					continue;
+				if (make)
+					cpukern_get(t[i], CPUKERN_NOW);
+				else
+					both += t[i]->nbytes + cpukern_size(t[i]);
+			}
+		}
+		/* the file and its copy, as in repack_for_decode */
+		if (avail && both + charsiu_mem_margin(avail) > avail)
+			return;
+	}
+}
+
 struct llama_state *llama_state_new(const struct llama_model *m, int n_ctx)
 {
 	struct llama_state *s = calloc(1, sizeof(*s));
@@ -6871,6 +6911,7 @@ struct llama_state *llama_state_new(const struct llama_model *m, int n_ctx)
 	if (s->r88 && charsiu_env_flag("CHARSIU_NPU3588_EAGER", 1))
 		r88_stage_all(s);
 	repack_for_decode(s);
+	repack_at_load(s);
 	charsiu_mem_report("after the load");
 	return s;
 }
@@ -13134,9 +13175,28 @@ static int r88_rows_group(struct llama_state *s,
  * first, over the pool, then the matrix's rows are cut across it. The same
  * bits as n calls of matvec. Returns nonzero when it does not apply and
  * nothing was written: the NPU's number format, one row, no repacked weights.
- * CHARSIU_CPU_BATCH=0 is a row at a time.
+ * CHARSIU_CPU_BATCH=0 is a row at a time, and a number from 2 to 512 is the
+ * most rows a pass over the weights takes. At 64 a prompt chunk of 80
+ * (llama_prefill_chunk_default) is two passes, 64 and 16.
  */
 #define CPU_BATCH 64
+#define CPU_BATCH_MAX 512
+
+static int cpu_batch(void)
+{
+	static int v = -1;
+
+	if (v < 0) {
+		const char *e = getenv("CHARSIU_CPU_BATCH");
+
+		v = e ? atoi(e) : 1;
+		if (v < 2)
+			v = charsiu_env_flag("CHARSIU_CPU_BATCH", 1) ? CPU_BATCH : 0;
+		if (v > CPU_BATCH_MAX)
+			v = CPU_BATCH_MAX;
+	}
+	return v;
+}
 
 struct mmc_job {
 	const struct cpukern *ck;
@@ -13169,22 +13229,20 @@ static void mmc_rows(void *ctx, uint64_t r0, uint64_t n)
 static int matmul_cpu(struct llama_state *s, const struct gguf_tensor *w,
 		      const float *X, int n, float *Y, uint32_t k, uint32_t nout)
 {
-	static int on = -1;
+	const int most = cpu_batch();
 	static struct charsiu_act *acts;
 	static uint32_t wide;
 	struct mmc_job g;
 
-	if (on < 0)
-		on = charsiu_env_flag("CHARSIU_CPU_BATCH", 1);
-	if (!on || n < 2 || npu_mode() || w->ne[0] != k || w->ne[1] != nout)
+	if (!most || n < 2 || npu_mode() || w->ne[0] != k || w->ne[1] != nout)
 		return -1;
 	g.ck = cpukern_get(w, (unsigned)n);
 	if (!g.ck)
 		return -1;
 	if (wide < k) {
-		struct charsiu_act *na = calloc(CPU_BATCH, sizeof(*na));
+		struct charsiu_act *na = calloc(most, sizeof(*na));
 
-		for (int j = 0; na && j < CPU_BATCH; j++)
+		for (int j = 0; na && j < most; j++)
 			if (charsiu_act_alloc(&na[j], (int)k) < 0) {
 				while (j--)
 					charsiu_act_free(&na[j]);
@@ -13193,7 +13251,7 @@ static int matmul_cpu(struct llama_state *s, const struct gguf_tensor *w,
 			}
 		if (!na)
 			return -1;
-		for (int j = 0; acts && j < CPU_BATCH; j++)
+		for (int j = 0; acts && j < most; j++)
 			charsiu_act_free(&acts[j]);
 		free(acts);
 		acts = na;
@@ -13205,8 +13263,8 @@ static int matmul_cpu(struct llama_state *s, const struct gguf_tensor *w,
 	g.k = k;
 	g.nout = nout;
 	g.nosum = s->act.nosum;
-	for (int r = 0; r < n; r += CPU_BATCH) {
-		g.m = (unsigned)(n - r < CPU_BATCH ? n - r : CPU_BATCH);
+	for (int r = 0; r < n; r += most) {
+		g.m = (unsigned)(n - r < most ? n - r : most);
 		g.x = X + (size_t)r * k;
 		g.y = Y + (size_t)r * nout;
 		pool_run(mmc_quant, &g, g.m, 1);
