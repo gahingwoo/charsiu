@@ -661,7 +661,7 @@ int main(void)
 			int regcache, flagwait, kdiag, hostpool, fuse;
 			unsigned stream_rows;
 		} knobs[] = {
-			{ "", 1, 1, 1, 1024, 1, 1, 0, 1, 0, 8 },
+			{ "", 1, 1, 1, 1024, 1, 1, 0, 1, 1, 8 },
 			{ "CHARSIU_NPU3588_STREAM=0", 1, 0, 1, 1024, 1, 1, 0, 1, 1, 8 },
 			{ "CHARSIU_NPU3588_DECODE_H=0", 1, 1, 4, 1024, 1, 1, 0, 1, 1, 8 },
 			{ "CHARSIU_NPU3588_DECODE_H=4", 0, 1, 4, 1024, 1, 1, 0, 1, 1, 8 },
