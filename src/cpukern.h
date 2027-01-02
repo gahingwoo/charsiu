@@ -100,6 +100,14 @@ void cpukern_rows_m(const struct cpukern *k, const struct charsiu_act *a,
 		    unsigned m, float *y, uint64_t ystride, uint64_t r0, uint64_t n);
 
 /*
+ * Which kernel takes four activations on the layout without SDOT, the same
+ * bits either way: 0 the one there was, 1 and 2 the interleaved ones
+ * (CHARSIU_CPU_GEMM, off by default). A mode under 0 only asks; setting it is
+ * for the tests and the bench, before any other thread multiplies.
+ */
+int cpukern_gemm(int mode);
+
+/*
  * The repacked form of w, made on the thread pool WHEN IT PAYS and kept until
  * cpukern_forget. `rows` is how many activations the caller is about to
  * multiply w by: a prompt's rows, 1 for a decoded token.

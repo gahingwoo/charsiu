@@ -138,7 +138,8 @@ static int same(const float *a, const float *b, uint64_t n)
 	return !memcmp(a, b, n * sizeof(float));
 }
 
-static unsigned long compared;
+static unsigned long compared, four[3];
+static int blind;       /* kernels that did not see a flipped bit */
 
 static int check(enum cpukern_layout lay, uint32_t type, uint64_t rows, uint64_t k,
 		 int mode, int want_diff)
@@ -187,6 +188,24 @@ static int check(enum cpukern_layout lay, uint32_t type, uint64_t rows, uint64_t
 		printf("  the packing wrote past its size\n");
 	if (want_diff)
 		((uint8_t *)buf)[sz - 1] ^= 0x10;
+	/* ...which the kernels for four activations must see as well */
+	if (want_diff && type != Q6_K) {
+		struct charsiu_act af[4] = { a, a, a, a };
+		float *yf = malloc(4 * rows * sizeof(float));
+		int was = cpukern_gemm(-1);
+
+		for (int g = 0; g < 3; g++) {
+			cpukern_gemm(g);
+			cpukern_rows_m(&ck, af, 4, yf, rows, 0, rows);
+			for (unsigned j = 0; j < 4; j++)
+				if (same(yf + j * rows, ref, rows)) {
+					printf("  a flipped bit was not seen by gemm %d\n", g);
+					blind++;
+				}
+		}
+		cpukern_gemm(was);
+		free(yf);
+	}
 
 	for (uint64_t r0 = 0; r0 < rows; r0++)
 		for (uint64_t n = 0; n <= 10; n++) {
@@ -215,32 +234,35 @@ static int check(enum cpukern_layout lay, uint32_t type, uint64_t rows, uint64_t
 		float *ym = malloc(12 * (rows + 3) * sizeof(float)), *one = malloc(rows * sizeof(float));
 
 		for (uint64_t i = 0; i < 11 * k; i++)
-			xm[i] = mode ? 3.0f : ((float)(rnd() % 20001) - 10000.0f) / 997.0f;
+			xm[i] = mode ? (i / k % 3 ? 3.0f : -3.0f) : ((float)(rnd() % 20001) - 10000.0f) / 997.0f;
 		for (unsigned j = 0; j < 11; j++) {
 			charsiu_act_alloc(&am[j], (int)k);
 			charsiu_act_set(&am[j], xm + j * k, (int)k);
 			charsiu_act_blocks(&am[j]);
 		}
-		for (unsigned q = 0; q < sizeof(ms) / sizeof(ms[0]); q++)
+		for (unsigned q = 0; q < 3 * sizeof(ms) / sizeof(ms[0]); q++)
 			for (uint64_t r0 = 0; r0 < rows; r0 += 1 + r0 / 2) {
 				uint64_t n = rows - r0 > 9 && q % 2 ? 9 : rows - r0;
-				int wrong = 0;
+				int wrong = 0, gemm = (int)q / 6, was = cpukern_gemm(-1);
 
 				memset(ym, 0xa5, 12 * (rows + 3) * sizeof(float));
-				cpukern_rows_m(&ck, am, ms[q], ym, rows + 3, r0, n);
+				cpukern_gemm(gemm);
+				cpukern_rows_m(&ck, am, ms[q % 6], ym, rows + 3, r0, n);
+				cpukern_gemm(was);
+				four[gemm] += ms[q % 6] / 4 * 4 * n;
 				for (unsigned j = 0; j < 12; j++) {
 					const float *yj = ym + j * (rows + 3);
 
 					memset(one, 0xa5, rows * sizeof(float));
-					for (uint64_t r = r0; j < ms[q] && r < r0 + n; r++)
+					for (uint64_t r = r0; j < ms[q % 6] && r < r0 + n; r++)
 						one[r] = ref_row(type, (const uint8_t *)t.data + r * rs, &am[j], k);
 					wrong |= !same(yj, one, rows);
 				}
-				compared += n * ms[q];
+				compared += n * ms[q % 6];
 				if (wrong && bad++ < 5)
-					printf("  layout %d type %u %llux%llu mode %d: %u at once, rows %llu+%llu differ\n",
+					printf("  layout %d type %u %llux%llu mode %d gemm %d: %u at once, rows %llu+%llu differ\n",
 					       lay, type, (unsigned long long)rows, (unsigned long long)k,
-					       mode, ms[q], (unsigned long long)r0, (unsigned long long)n);
+					       mode, gemm, ms[q % 6], (unsigned long long)r0, (unsigned long long)n);
 			}
 		for (unsigned j = 0; j < 11; j++)
 			charsiu_act_free(&am[j]);
@@ -369,6 +391,9 @@ int main(void)
 		bad += here;
 		ran++;
 	}
+	bad += blind;
+	printf("cpukern four at once: %lu rows by the old kernels, %lu by gemm 1, %lu by gemm 2\n",
+	       four[0], four[1], four[2]);
 	bad += check_store();
 	printf("cpukern: %d layouts, %lu rows compared, %s\n", ran, compared,
 	       bad ? "FAIL" : "ok");

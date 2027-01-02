@@ -10,7 +10,8 @@
  *
  * MB is the size of the matrix: a fraction of a MB for the caches, several
  * times the last level for memory. The arms alternate and the median is
- * printed with the spread. The last two arms multiply four activations and
+ * printed with the spread. gemm 1 and 2 are CHARSIU_CPU_GEMM's (the same as four
+ * at once on the 4x4 layout). The arms from four at once on multiply four activations and
  * count the weights four times, so a prompt's rate reads on the same scale. Pin it to one core with taskset.
  */
 #define _GNU_SOURCE
@@ -48,10 +49,12 @@ static int cmp(const void *a, const void *b)
 	return x < y ? -1 : x > y;
 }
 
-enum { ROWS, PACK, GGML, PACK4, GGML4, NARM };
+enum { ROWS, PACK, GGML, PACK4, GEMM1, GEMM2, GGML4, NARM };
 static const char *const arm_name[NARM] = { "charsiu, file layout", "charsiu, repacked",
 					    "llama.cpp gemv",
 					    "charsiu, four at once",
+					    "charsiu, gemm 1",
+					    "charsiu, gemm 2",
 					    "llama.cpp gemm" };
 
 int main(int argc, char **argv)
@@ -119,7 +122,8 @@ int main(int argc, char **argv)
 					gguf_matvec(&t, &a, y, 0, rows);
 				} else if (arm == PACK) {
 					cpukern_rows(&ck, &a, y, 0, rows);
-				} else if (arm == PACK4) {
+				} else if (arm == PACK4 || arm == GEMM1 || arm == GEMM2) {
+					cpukern_gemm(arm == PACK4 ? 0 : arm == GEMM1 ? 1 : 2);
 					cpukern_rows_m(&ck, a4, 4, y, rows, 0, rows);
 				} else {
 #ifdef BENCH_GGML
