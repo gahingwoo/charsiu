@@ -6865,6 +6865,8 @@ struct llama_state *llama_state_new(const struct llama_model *m, int n_ctx)
 	}
 
 	pool_start(0);
+	if (s->r88)
+		npu3588_threads(s->r88, charsiu_threads());
 	/* after the pool has started: the quantising fans out over it */
 	if (s->r88 && charsiu_env_flag("CHARSIU_NPU3588_EAGER", 1))
 		r88_stage_all(s);

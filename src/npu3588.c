@@ -1346,20 +1346,16 @@ struct npu3588 *npu3588_open(void)
 	 * had finished by then (the wait after it 5.6 us on q k v). A constant
 	 * for now; the adaptive share is another branch's.
 	 *
-	 * 0.5 SINCE 2027-01-02, WITH W4_EO AND CPU_EARLY ON: that kernel reads
+	 * 0.42 SINCE 2027-01-02, WITH W4_EO AND CPU_EARLY ON: that kernel reads
 	 * the CPU's rows faster, so more of them fit beside the NPU. TaishanPi
-	 * 4M, -n 64 to 128, two reps interleaved, the same text: Qwen3-0.6B 45.0
-	 * -> 48.8 tok/s (flat from 0.45 to 0.75), 1.7B 23.9 -> 24.8, and a file
-	 * no list knows, Qwen2.5-0.5B Q4_0, 58.8 -> 62.3. With a program busy on one of the four
-	 * cores 30.3 -> 32; 0.15 would be 44.5 there, and 46 on an idle board.
-	 * Fewer threads have less to give: two are best at a third (46.2), one
-	 * at 0.15 (39.5, against 34.1 at 0.5).
+	 * 4M, -n 64, two reps interleaved, the same text, 0.15 as it was against
+	 * 0.42: Qwen3-0.6B 46.0 -> 49.0 tok/s, Llama-3.2-1B 33.2 -> 34.1, and a
+	 * file no list knows, Qwen2.5-0.5B Q4_0, 59.0 -> 60.0. 0.5 gives two of
+	 * them more (49.7 and 62.0) and costs the Llama 2%. npu3588_threads
+	 * takes less with fewer threads.
 	 */
-	if (r->w4 && !getenv("CHARSIU_NPU3588_CPU_FRAC")) {
-		int nt = charsiu_threads();
-
-		r->cpu_frac = nt > 2 ? 0.5 : nt == 2 ? 0.33 : 0.15;
-	}
+	if (r->w4 && !getenv("CHARSIU_NPU3588_CPU_FRAC"))
+		r->cpu_frac = 0.42;
 	r->w4_eo = charsiu_env_flag("CHARSIU_NPU3588_W4_EO", 1);
 	r->cpu_early = charsiu_env_flag("CHARSIU_NPU3588_CPU_EARLY", r->w4);
 	sched_open(r);
@@ -1464,6 +1460,14 @@ struct npu3588 *npu3588_open(void)
 			"whose partial sums could leave int16 keeps its tensor on the CPU; "
 			"%u tokens a batched job\n", r->kslice, r->mmax);
 	return r;
+}
+
+/* the pool starts after the backend opens, and before a tensor is packed,
+ * which is where the share is used */
+void npu3588_threads(struct npu3588 *r, int n)
+{
+	if (r && r->w4 && !getenv("CHARSIU_NPU3588_CPU_FRAC"))
+		r->cpu_frac = n > 2 ? 0.42 : n == 2 ? 0.33 : 0.15;
 }
 
 /*

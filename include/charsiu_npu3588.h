@@ -69,6 +69,8 @@ struct charsiu_act;
  * checked the SoC.
  */
 struct npu3588 *npu3588_open(void);
+/* the CPU's share of an int4 decode call for a pool of n threads; before packing */
+void npu3588_threads(struct npu3588 *r, int n);
 void npu3588_close(struct npu3588 *r);
 /* 1: give the CPU and NPU clock holds back (a server between requests); 0: take them again */
 void npu3588_idle(struct npu3588 *r, int idle);
