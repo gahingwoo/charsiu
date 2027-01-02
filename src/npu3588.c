@@ -2914,7 +2914,9 @@ static int w4_slice_outer(void)
 	return v;
 }
 
-static void w4_item(const struct sum_ctx *x, const struct sum_seg *g, unsigned grp)
+/* row y's outputs go to out + y * ost: Y itself, or w4_pair's block */
+static void w4_item_to(const struct sum_ctx *x, const struct sum_seg *g, unsigned grp,
+		       float *out, size_t ost)
 {
 	const struct r88_ent *e = g->e;
 	const int16_t *raw = (const int16_t *)g->raw;
@@ -2976,19 +2978,19 @@ static void w4_item(const struct sum_ctx *x, const struct sum_seg *g, unsigned g
 			}
 		}
 		for (unsigned y = 0; y < x->m; y++) {
-			float *yr = g->y + (size_t)y * e->n;
+			float *yr = out + (size_t)y * ost;
 			float64x2_t ad = vdupq_n_f64((double)x->d1[y]);
 
-			vst1q_f32(yr + o0, vcvt_high_f32_f64(vcvt_f32_f64(vmulq_f64(acc[y][0], ad)),
+			vst1q_f32(yr, vcvt_high_f32_f64(vcvt_f32_f64(vmulq_f64(acc[y][0], ad)),
 							   vmulq_f64(acc[y][1], ad)));
-			vst1q_f32(yr + o0 + 4, vcvt_high_f32_f64(vcvt_f32_f64(vmulq_f64(acc[y][2], ad)),
+			vst1q_f32(yr + 4, vcvt_high_f32_f64(vcvt_f32_f64(vmulq_f64(acc[y][2], ad)),
 							       vmulq_f64(acc[y][3], ad)));
 		}
 		return;
 	}
 #endif
 	for (unsigned y = 0; y < x->m; y++) {
-		float *yr = g->y + (size_t)y * e->n;
+		float *yr = out + (size_t)y * ost;
 
 #if defined(__aarch64__)
 		/*
@@ -3026,9 +3028,9 @@ static void w4_item(const struct sum_ctx *x, const struct sum_seg *g, unsigned g
 							     vcvt_high_f64_f32(s1)));
 			}
 			ad = vdupq_n_f64((double)x->d1[y]);
-			vst1q_f32(yr + o0, vcvt_high_f32_f64(vcvt_f32_f64(vmulq_f64(a0, ad)),
+			vst1q_f32(yr, vcvt_high_f32_f64(vcvt_f32_f64(vmulq_f64(a0, ad)),
 							   vmulq_f64(a1, ad)));
-			vst1q_f32(yr + o0 + 4, vcvt_high_f32_f64(vcvt_f32_f64(vmulq_f64(a2, ad)),
+			vst1q_f32(yr + 4, vcvt_high_f32_f64(vcvt_f32_f64(vmulq_f64(a2, ad)),
 							       vmulq_f64(a3, ad)));
 			continue;
 		}
@@ -3046,9 +3048,56 @@ static void w4_item(const struct sum_ctx *x, const struct sum_seg *g, unsigned g
 
 				acc += part * sc[(size_t)o * e->ks + s];
 			}
-			yr[o] = (float)(acc * x->d1[y]);
+			yr[l] = (float)(acc * x->d1[y]);
 		}
 	}
+}
+
+static void w4_item(const struct sum_ctx *x, const struct sum_seg *g, unsigned grp)
+{
+	w4_item_to(x, g, grp, g->y + g->c0 + (size_t)grp * 8, g->e->n);
+}
+
+/*
+ * CHARSIU_NPU3588_W4_PAIR=1 (default off): two items of a batched int4 round
+ * at once, sixteen channels, summed into a block on the stack and then copied
+ * to Y a cache line a row. An item alone writes half a line of every row, and
+ * the rows are 4 to 12 KB apart, so 64 of them do not stay in L1 (16 KB a
+ * way): each line of Y comes in twice, and under the join hb and hb2 come in
+ * once more to be read back. Here the join runs on the block, and hb2 is not
+ * written at all: nothing reads it once the backend has joined. The
+ * arithmetic is w4_item's and the join's, on the same values: the same bits.
+ */
+static int w4_pair_on(void)
+{
+	static int v = -1;
+
+	if (v < 0)
+		v = charsiu_env_flag("CHARSIU_NPU3588_W4_PAIR", 0);
+	return v;
+}
+
+static int w4_pair(const struct sum_ctx *x, const struct sum_seg *g, unsigned grp)
+{
+	const struct sum_seg *p = g->partner;
+	unsigned o0 = g->c0 + grp * 8;
+	float a[NPU3588_MMAX * 16] __attribute__((aligned(64)));
+	float b[NPU3588_MMAX * 16] __attribute__((aligned(64)));
+
+	if ((o0 & 15) || o0 + 16 > g->e->n || x->m < 8 || x->m > NPU3588_MMAX)
+		return 0;
+	w4_item_to(x, g, grp, a, 16);
+	w4_item_to(x, g, grp + 1, a + 8, 16);
+	if (p) {
+		w4_item_to(x, p, grp, b, 16);
+		w4_item_to(x, p, grp + 1, b + 8, 16);
+		for (unsigned y = 0; y < x->m; y++)
+			x->join(a + (size_t)y * 16, b + (size_t)y * 16, 16);
+	}
+	for (unsigned y = 0; y < x->m; y++)
+		memcpy(g->y + (size_t)y * g->e->n + o0, a + (size_t)y * 16,
+		       16 * sizeof(float));
+	return 1;
 }
 
 static void sum_items(void *v, uint64_t i0, uint64_t n)
@@ -3069,6 +3118,13 @@ static void sum_items(void *v, uint64_t i0, uint64_t n)
 		acc = g->acc;
 		grp = (unsigned)(it - g->first);
 		if (e->w4) {
+			/* the next item too, when it is this call's and this segment's */
+			if (w4_pair_on() && it + 1 < i0 + n &&
+			    (sg + 1 >= x->nseg || it + 1 < x->seg[sg + 1].first) &&
+			    w4_pair(x, g, grp)) {
+				it++;
+				continue;
+			}
 			w4_item(x, g, grp);
 			if (g->partner) {
 				/*
