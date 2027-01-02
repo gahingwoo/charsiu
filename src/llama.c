@@ -5075,7 +5075,8 @@ static int gguf_src4(const struct gguf *g)
 		if (strncmp(t->name, "blk.", 4) || t->n_dims < 2 || t->ne[1] < 2)
 			continue;
 		all++;
-		if (t->type == GGML_Q4_0 || t->type == GGML_Q4_1)
+		if (t->type == GGML_Q4_0 || t->type == GGML_Q4_1 ||
+		    (t->type >= GGML_Q2_K && t->type <= GGML_Q4_K))
 			q4++;
 	}
 	return all && q4 * 2 > all;
