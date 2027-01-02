@@ -413,8 +413,14 @@ struct npu3588 {
 	 * released kernel has; one without it refuses the first job, and the
 	 * rest go as before). TaishanPi 4M, decode, the same text: Qwen3-0.6B
 	 * 50.6 -> 52.5 tok/s, Qwen2.5-0.5B Q4_0 63.0 -> 66.4, Llama-1B 35.4 -> 35.8.
+	 * 2: the kernel told so and the streams left as they are, for a driver
+	 * that writes the links itself and refuses a stream that holds them.
+	 *
+	 * CHARSIU_NPU3588_CHAIN_MAX=n: a job of more than n tasks goes as
+	 * before, for a driver with a limit. 0 (default) is no limit here.
 	 */
 	int chain;
+	unsigned chain_max;
 	unsigned long early_rounds;
 	unsigned long cpu_rows_done, cpu_calls;
 	double cpu_ms;
@@ -1040,6 +1046,22 @@ static int hw_wait(struct npu3588 *r, struct r88_core *c, const char **why)
 				*why = "a task's register stream is outside every buffer";
 				return -1;
 			}
+			/* the tail names the next task where the links are ours to
+			 * write, and nothing where they are the driver's */
+			if (t->regcmd_count >= 4 && (job->chained || r->chain != 1)) {
+				const uint64_t *e = (const uint64_t *)((uint8_t *)b->map +
+						    (t->regcmd - b->iova)) + t->regcmd_count;
+				const struct charsiu_task *n = t + 1;
+				int linked = r->chain == 1 && i + 1 < job->task_count;
+				uint32_t addr = linked ? n->regcmd : 0;
+				uint32_t amount = linked ? (n->regcmd_count + 1) / 2 - 1 : 0;
+
+				if ((uint32_t)(e[-4] >> 16) != addr ||
+				    (uint32_t)(e[-3] >> 16) != amount) {
+					*why = "a task's link is not the next task's";
+					return -1;
+				}
+			}
 			/* a reuse bit only on what the previous task of THIS job left */
 			if (rk3588_sim_reuse((const uint64_t *)((uint8_t *)b->map +
 								(t->regcmd - b->iova)),
@@ -1349,7 +1371,8 @@ struct npu3588 *npu3588_open(void)
 	r->lattn_min = env_uint("CHARSIU_NPU3588_LATTN_MIN", 1024, 0, 1u << 20, 1);
 	r->lattn_qk = env_uint("CHARSIU_NPU3588_LATTN_QK", 1, 1, 3, 1);
 	r->fuse = charsiu_env_flag("CHARSIU_NPU3588_FUSE", 1);
-	r->chain = charsiu_env_flag("CHARSIU_NPU3588_CHAIN", 1);
+	r->chain = (int)env_uint("CHARSIU_NPU3588_CHAIN", 1, 0, 2, 1);
+	r->chain_max = env_uint("CHARSIU_NPU3588_CHAIN_MAX", 0, 0, 65535, 1);
 	/*
 	 * Batched calls of up to 8 rows (speculation's passes, a prompt's
 	 * last chunk) stream like decode. r447: speculation's passes on 0.6B
@@ -4204,7 +4227,7 @@ static void jobs_submit(struct npu3588 *r, struct r88_pend *p)
 		k->outs[1] = k->flag.handle;
 		k->job.tasks = p->jt[c];
 		k->job.task_count = k->ntask;
-		k->job.chained = r->chain;
+		k->job.chained = r->chain && (!r->chain_max || k->ntask <= r->chain_max);
 		k->job.in_handles = k->ins;
 		k->job.in_count = nin;
 		k->job.out_handles = k->outs;
@@ -4565,7 +4588,7 @@ static int run_job_start(struct npu3588 *r, struct r88_ent *const *es, unsigned 
 		 * is what the kernel writes for a first task: pairs of commands,
 		 * less one.
 		 */
-		for (unsigned t = 0; r->chain && t + 1 < k->ntask; t++) {
+		for (unsigned t = 0; r->chain == 1 && t + 1 < k->ntask; t++) {
 			uint64_t *e = (uint64_t *)(rbase + (size_t)t * TASK_BYTES) +
 				      jt[c][t].regcmd_count;
 			uint64_t amount = (jt[c][t + 1].regcmd_count + 1) / 2 - 1;

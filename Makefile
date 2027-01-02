@@ -891,6 +891,8 @@ test: $(BUILD)/charsiu_classify $(BUILD)/vision_shim.so $(BUILD)/vision_sha $(BU
 	./$(BUILD)/npu3588_w4_host
 	@# an item at a time, the control of W4_PAIR
 	CHARSIU_NPU3588_W4_PAIR=0 ./$(BUILD)/npu3588_w4_host
+	CHARSIU_NPU3588_CHAIN=0 ./$(BUILD)/npu3588_w4_host
+	CHARSIU_NPU3588_CHAIN=2 CHARSIU_NPU3588_CHAIN_MAX=4 ./$(BUILD)/npu3588_w4_host
 	CHARSIU_NPU3588_CORE_SUMS=0 ./$(BUILD)/npu3588_w4_host
 	CHARSIU_NPU3588_FUSE=0 ./$(BUILD)/npu3588_w4_host
 	./$(BUILD)/r88_w4_pick
