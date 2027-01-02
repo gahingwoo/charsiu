@@ -407,9 +407,12 @@ struct npu3588 {
 	 */
 	int cpu_early;
 	/*
-	 * CHARSIU_NPU3588_CHAIN=1 (default 0): a job's tasks linked, each
+	 * CHARSIU_NPU3588_CHAIN=1 (default): a job's tasks linked, each
 	 * stream's tail holding the next one's address and length, and the
-	 * kernel told to start them as one (DRM_ROCKET_SUBMIT_CHAINED).
+	 * kernel told to start them as one (DRM_ROCKET_SUBMIT_CHAINED, which no
+	 * released kernel has; one without it refuses the first job, and the
+	 * rest go as before). TaishanPi 4M, decode, the same text: Qwen3-0.6B
+	 * 50.6 -> 52.5 tok/s, Qwen2.5-0.5B Q4_0 63.0 -> 66.4, Llama-1B 35.4 -> 35.8.
 	 */
 	int chain;
 	unsigned long early_rounds;
@@ -1006,7 +1009,7 @@ static int hw_submit(struct npu3588 *r, struct r88_core *c,
 		struct charsiu_joblist j = *job;
 
 		r->chain = 0;
-		fprintf(stderr, "charsiu: this kernel does not chain NPU tasks; one interrupt a task\n");
+		charsiu_details_say("charsiu: this kernel does not chain NPU tasks; one interrupt a task\n");
 		j.chained = 0;
 		ret = charsiu_submit_jobs(c->dev, &j, 1);
 	}
@@ -1346,7 +1349,7 @@ struct npu3588 *npu3588_open(void)
 	r->lattn_min = env_uint("CHARSIU_NPU3588_LATTN_MIN", 1024, 0, 1u << 20, 1);
 	r->lattn_qk = env_uint("CHARSIU_NPU3588_LATTN_QK", 1, 1, 3, 1);
 	r->fuse = charsiu_env_flag("CHARSIU_NPU3588_FUSE", 1);
-	r->chain = charsiu_env_flag("CHARSIU_NPU3588_CHAIN", 0);
+	r->chain = charsiu_env_flag("CHARSIU_NPU3588_CHAIN", 1);
 	/*
 	 * Batched calls of up to 8 rows (speculation's passes, a prompt's
 	 * last chunk) stream like decode. r447: speculation's passes on 0.6B

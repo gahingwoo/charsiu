@@ -12059,7 +12059,8 @@ struct act_mul_job {
  * A TOKEN'S ROPE AND ITS CACHE WRITE, A HEAD AN ITEM: q's heads first, then the
  * kv heads, each roped and stored as the loop in the layer does. One thread did
  * them all, 17 us a layer on an A76. Every head is its own floats, so the
- * same bits. CHARSIU_DEC_ROPE_POOL=0 is the one thread.
+ * same bits. Default on the RK3588 only, the one
+ * it was measured on; CHARSIU_DEC_ROPE_POOL=0 is the one thread.
  */
 struct rope_heads_job {
 	struct llama_state *s;
@@ -12101,7 +12102,8 @@ static int dec_rope_pool(void)
 	static int v = -1;
 
 	if (v < 0)
-		v = charsiu_env_flag("CHARSIU_DEC_ROPE_POOL", 0);
+		v = charsiu_env_flag("CHARSIU_DEC_ROPE_POOL",
+				     charsiu_soc(NULL, 0) == CHARSIU_SOC_RK3588);
 	return v && charsiu_threads() > 1;
 }
 
@@ -12133,6 +12135,11 @@ static int act_pool_min(void)
 		 */
 		v = e && *e ? atoi(e)
 			    : (int)charsiu_pool_min(107.52, charsiu_threads());
+		/* the RK3588's pool is hot between a token's NPU rounds: 2048
+		 * and up gain (TaishanPi 4M, n 3072 and 4864, +0.5 to 2%) */
+		if (!(e && *e) && charsiu_soc(NULL, 0) == CHARSIU_SOC_RK3588 &&
+		    (v < 0 || v > 2048))
+			v = 2048;
 	}
 	return v;
 }
