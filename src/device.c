@@ -872,6 +872,9 @@ int charsiu_submit_jobs(struct charsiu_device *dev,
 	submit.jobs = (uint64_t)(uintptr_t)kj;
 	submit.job_count = job_count;
 	submit.job_struct_size = sizeof(*kj);
+	/* DRM_ROCKET_SUBMIT_CHAINED, in what older headers call reserved: a
+	 * kernel without it answers EINVAL */
+	submit.reserved = jobs[0].chained && jobs[0].task_count > 1 ? 1 : 0;
 	if (dev->stats) {
 		uint64_t t0 = mono_ns();
 

@@ -406,6 +406,12 @@ struct npu3588 {
 	 * tensor-call, 13 us a round, with three A76s waiting through them.
 	 */
 	int cpu_early;
+	/*
+	 * CHARSIU_NPU3588_CHAIN=1 (default 0): a job's tasks linked, each
+	 * stream's tail holding the next one's address and length, and the
+	 * kernel told to start them as one (DRM_ROCKET_SUBMIT_CHAINED).
+	 */
+	int chain;
 	unsigned long early_rounds;
 	unsigned long cpu_rows_done, cpu_calls;
 	double cpu_ms;
@@ -993,9 +999,19 @@ static int hw_submit(struct npu3588 *r, struct r88_core *c,
 		return 0;
 	}
 #endif
-	(void)r;
+	int ret = charsiu_submit_jobs(c->dev, job, 1);
+
+	if (ret && job->chained && r->chain) {
+		/* a kernel that runs a job's tasks one by one: as before */
+		struct charsiu_joblist j = *job;
+
+		r->chain = 0;
+		fprintf(stderr, "charsiu: this kernel does not chain NPU tasks; one interrupt a task\n");
+		j.chained = 0;
+		ret = charsiu_submit_jobs(c->dev, &j, 1);
+	}
 	*why = "the submit failed";
-	return charsiu_submit_jobs(c->dev, job, 1);
+	return ret;
 }
 
 /* the wait for core c's job, and CPU ownership of its output */
@@ -1330,6 +1346,7 @@ struct npu3588 *npu3588_open(void)
 	r->lattn_min = env_uint("CHARSIU_NPU3588_LATTN_MIN", 1024, 0, 1u << 20, 1);
 	r->lattn_qk = env_uint("CHARSIU_NPU3588_LATTN_QK", 1, 1, 3, 1);
 	r->fuse = charsiu_env_flag("CHARSIU_NPU3588_FUSE", 1);
+	r->chain = charsiu_env_flag("CHARSIU_NPU3588_CHAIN", 0);
 	/*
 	 * Batched calls of up to 8 rows (speculation's passes, a prompt's
 	 * last chunk) stream like decode. r447: speculation's passes on 0.6B
@@ -4184,6 +4201,7 @@ static void jobs_submit(struct npu3588 *r, struct r88_pend *p)
 		k->outs[1] = k->flag.handle;
 		k->job.tasks = p->jt[c];
 		k->job.task_count = k->ntask;
+		k->job.chained = r->chain;
 		k->job.in_handles = k->ins;
 		k->job.in_count = nin;
 		k->job.out_handles = k->outs;
@@ -4537,6 +4555,21 @@ static int run_job_start(struct npu3588 *r, struct r88_ent *const *es, unsigned 
 					cm[i]++;
 				}
 			}
+		}
+		/*
+		 * The links: a stream ends in a word for PC_BASE_ADDRESS, one for
+		 * PC_REGISTER_AMOUNTS, the 0x0041 word and the enable. The length
+		 * is what the kernel writes for a first task: pairs of commands,
+		 * less one.
+		 */
+		for (unsigned t = 0; r->chain && t + 1 < k->ntask; t++) {
+			uint64_t *e = (uint64_t *)(rbase + (size_t)t * TASK_BYTES) +
+				      jt[c][t].regcmd_count;
+			uint64_t amount = (jt[c][t + 1].regcmd_count + 1) / 2 - 1;
+
+			e[-4] = (e[-3] & 0xffff000000000000ull) |
+				(uint64_t)jt[c][t + 1].regcmd << 16 | 0x0010;
+			e[-3] |= amount << 16;
 		}
 		if (fresh[c]) {
 			/* the arena goes to the device once, now; later rounds only read it */

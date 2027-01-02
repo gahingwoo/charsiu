@@ -751,6 +751,7 @@ struct charsiu_joblist {
 	unsigned in_count;
 	const uint32_t *out_handles;
 	unsigned out_count;
+	int chained;    /* every stream but the last ends in the next one's place */
 };
 
 /*
