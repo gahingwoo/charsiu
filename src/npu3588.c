@@ -1390,6 +1390,9 @@ struct npu3588 *npu3588_open(void)
 	r->w4_eo = charsiu_env_flag("CHARSIU_NPU3588_W4_EO", 1);
 	r->cpu_early = charsiu_env_flag("CHARSIU_NPU3588_CPU_EARLY", r->w4);
 	sched_open(r);
+	/* that controller sets a share for every shape; a fused group has one of its own */
+	if (r->sched)
+		r->fuse = 0;
 	if (r->w4)
 		r->mmax = r->mmax / 2 / 2 * 2;
 	/*
