@@ -372,6 +372,24 @@ struct npu3588 {
 	 */
 	double cpu_frac, cpu_frac_head;
 	int hyb_dot;
+	/*
+	 * CHARSIU_NPU3588_W4_EO=1 (default 0, no board has run it): the CPU's
+	 * int4 channels through w4_dot_eo, which reads the row a whole register
+	 * at a time against the activation split once a call into its even and
+	 * odd columns (eo, eocap bytes). The same int32 as w4_dot.
+	 */
+	int w4_eo;
+	int8_t *eo;
+	size_t eocap;
+	/*
+	 * CHARSIU_NPU3588_CPU_EARLY=1 (default 0, no board has run it): a decode
+	 * round with a CPU share hands its submits to the pool as the first
+	 * item of the CPU's rows, so the other threads start their rows while
+	 * one of them is in the submit ioctls. r491 has the submits at 7.6 us a
+	 * tensor-call, 13 us a round, with three A76s waiting through them.
+	 */
+	int cpu_early;
+	unsigned long early_rounds;
 	unsigned long cpu_rows_done, cpu_calls;
 	double cpu_ms;
 	/* PROF: the out prep that ends every wait, by out size (<64 KiB, <1 MiB, more) */
@@ -1292,6 +1310,8 @@ struct npu3588 *npu3588_open(void)
 	r->cpu_frac = env_frac("CHARSIU_NPU3588_CPU_FRAC", 0.35);
 	r->cpu_frac_head = env_frac("CHARSIU_NPU3588_CPU_FRAC_HEAD", 0.0);
 	r->hyb_dot = cpu_has_dot();
+	r->w4_eo = charsiu_env_flag("CHARSIU_NPU3588_W4_EO", 0);
+	r->cpu_early = charsiu_env_flag("CHARSIU_NPU3588_CPU_EARLY", 0);
 	{
 		const char *e = getenv("CHARSIU_NPU_SPIN_US");
 
@@ -1526,6 +1546,7 @@ void npu3588_close(struct npu3588 *r)
 	free(r->ooi);
 	free(r->oov);
 	free(r->acc);
+	free(r->eo);
 	free(r);
 }
 
@@ -1620,10 +1641,13 @@ void npu3588_report(const struct npu3588 *r)
 			r->bpt[7], r->bpt[8]);
 	if (r->cpu_frac > 0.0 || r->cpu_frac_head > 0.0)
 		fprintf(stderr, "charsiu: rk3588 CPU share of decode calls (CHARSIU_NPU3588_CPU_FRAC "
-			"%g, head %g, %s): %lu calls, %lu rows, %.1f ms, %.1f us a call\n",
+			"%g, head %g, %s): %lu calls, %lu rows, %.1f ms, %.1f us a call; "
+			"int4 rows by %s, %lu rounds submitted beside them\n",
 			r->cpu_frac, r->cpu_frac_head, r->hyb_dot ? "SDOT" : "no SDOT",
 			r->cpu_calls, r->cpu_rows_done, r->cpu_ms,
-			r->cpu_calls ? r->cpu_ms * 1e3 / r->cpu_calls : 0.0);
+			r->cpu_calls ? r->cpu_ms * 1e3 / r->cpu_calls : 0.0,
+			r->w4_eo && r->hyb_dot ? "even/odd columns" : "zipped columns",
+			r->early_rounds);
 	if (r->sched && r->nscls) {
 		char buf[2048];
 		size_t o = 0;
@@ -2890,7 +2914,9 @@ static int w4_slice_outer(void)
 	return v;
 }
 
-static void w4_item(const struct sum_ctx *x, const struct sum_seg *g, unsigned grp)
+/* row y's outputs go to out + y * ost: Y itself, or w4_pair's block */
+static void w4_item_to(const struct sum_ctx *x, const struct sum_seg *g, unsigned grp,
+		       float *out, size_t ost)
 {
 	const struct r88_ent *e = g->e;
 	const int16_t *raw = (const int16_t *)g->raw;
@@ -2952,19 +2978,19 @@ static void w4_item(const struct sum_ctx *x, const struct sum_seg *g, unsigned g
 			}
 		}
 		for (unsigned y = 0; y < x->m; y++) {
-			float *yr = g->y + (size_t)y * e->n;
+			float *yr = out + (size_t)y * ost;
 			float64x2_t ad = vdupq_n_f64((double)x->d1[y]);
 
-			vst1q_f32(yr + o0, vcvt_high_f32_f64(vcvt_f32_f64(vmulq_f64(acc[y][0], ad)),
+			vst1q_f32(yr, vcvt_high_f32_f64(vcvt_f32_f64(vmulq_f64(acc[y][0], ad)),
 							   vmulq_f64(acc[y][1], ad)));
-			vst1q_f32(yr + o0 + 4, vcvt_high_f32_f64(vcvt_f32_f64(vmulq_f64(acc[y][2], ad)),
+			vst1q_f32(yr + 4, vcvt_high_f32_f64(vcvt_f32_f64(vmulq_f64(acc[y][2], ad)),
 							       vmulq_f64(acc[y][3], ad)));
 		}
 		return;
 	}
 #endif
 	for (unsigned y = 0; y < x->m; y++) {
-		float *yr = g->y + (size_t)y * e->n;
+		float *yr = out + (size_t)y * ost;
 
 #if defined(__aarch64__)
 		/*
@@ -3002,9 +3028,9 @@ static void w4_item(const struct sum_ctx *x, const struct sum_seg *g, unsigned g
 							     vcvt_high_f64_f32(s1)));
 			}
 			ad = vdupq_n_f64((double)x->d1[y]);
-			vst1q_f32(yr + o0, vcvt_high_f32_f64(vcvt_f32_f64(vmulq_f64(a0, ad)),
+			vst1q_f32(yr, vcvt_high_f32_f64(vcvt_f32_f64(vmulq_f64(a0, ad)),
 							   vmulq_f64(a1, ad)));
-			vst1q_f32(yr + o0 + 4, vcvt_high_f32_f64(vcvt_f32_f64(vmulq_f64(a2, ad)),
+			vst1q_f32(yr + 4, vcvt_high_f32_f64(vcvt_f32_f64(vmulq_f64(a2, ad)),
 							       vmulq_f64(a3, ad)));
 			continue;
 		}
@@ -3022,9 +3048,56 @@ static void w4_item(const struct sum_ctx *x, const struct sum_seg *g, unsigned g
 
 				acc += part * sc[(size_t)o * e->ks + s];
 			}
-			yr[o] = (float)(acc * x->d1[y]);
+			yr[l] = (float)(acc * x->d1[y]);
 		}
 	}
+}
+
+static void w4_item(const struct sum_ctx *x, const struct sum_seg *g, unsigned grp)
+{
+	w4_item_to(x, g, grp, g->y + g->c0 + (size_t)grp * 8, g->e->n);
+}
+
+/*
+ * CHARSIU_NPU3588_W4_PAIR=1 (default off): two items of a batched int4 round
+ * at once, sixteen channels, summed into a block on the stack and then copied
+ * to Y a cache line a row. An item alone writes half a line of every row, and
+ * the rows are 4 to 12 KB apart, so 64 of them do not stay in L1 (16 KB a
+ * way): each line of Y comes in twice, and under the join hb and hb2 come in
+ * once more to be read back. Here the join runs on the block, and hb2 is not
+ * written at all: nothing reads it once the backend has joined. The
+ * arithmetic is w4_item's and the join's, on the same values: the same bits.
+ */
+static int w4_pair_on(void)
+{
+	static int v = -1;
+
+	if (v < 0)
+		v = charsiu_env_flag("CHARSIU_NPU3588_W4_PAIR", 0);
+	return v;
+}
+
+static int w4_pair(const struct sum_ctx *x, const struct sum_seg *g, unsigned grp)
+{
+	const struct sum_seg *p = g->partner;
+	unsigned o0 = g->c0 + grp * 8;
+	float a[NPU3588_MMAX * 16] __attribute__((aligned(64)));
+	float b[NPU3588_MMAX * 16] __attribute__((aligned(64)));
+
+	if ((o0 & 15) || o0 + 16 > g->e->n || x->m < 8 || x->m > NPU3588_MMAX)
+		return 0;
+	w4_item_to(x, g, grp, a, 16);
+	w4_item_to(x, g, grp + 1, a + 8, 16);
+	if (p) {
+		w4_item_to(x, p, grp, b, 16);
+		w4_item_to(x, p, grp + 1, b + 8, 16);
+		for (unsigned y = 0; y < x->m; y++)
+			x->join(a + (size_t)y * 16, b + (size_t)y * 16, 16);
+	}
+	for (unsigned y = 0; y < x->m; y++)
+		memcpy(g->y + (size_t)y * g->e->n + o0, a + (size_t)y * 16,
+		       16 * sizeof(float));
+	return 1;
 }
 
 static void sum_items(void *v, uint64_t i0, uint64_t n)
@@ -3045,6 +3118,13 @@ static void sum_items(void *v, uint64_t i0, uint64_t n)
 		acc = g->acc;
 		grp = (unsigned)(it - g->first);
 		if (e->w4) {
+			/* the next item too, when it is this call's and this segment's */
+			if (w4_pair_on() && it + 1 < i0 + n &&
+			    (sg + 1 >= x->nseg || it + 1 < x->seg[sg + 1].first) &&
+			    w4_pair(x, g, grp)) {
+				it++;
+				continue;
+			}
 			w4_item(x, g, grp);
 			if (g->partner) {
 				/*
@@ -3536,7 +3616,15 @@ struct cpu_ctx {
 	const int8_t *q1;
 	int dot;
 	float d1;                /* int4: the token's activation scale */
+	/* CHARSIU_NPU3588_W4_EO: q1's even and odd columns, or NULL */
+	const int8_t *xe, *xo;
+	/* CHARSIU_NPU3588_CPU_EARLY: item 0 is this round's submits */
+	struct npu3588 *r;
+	struct r88_pend *sub;
 };
+
+struct r88_pend;
+static void jobs_submit(struct npu3588 *r, struct r88_pend *p);
 
 /* channels a pool item: a few rows, so a 1024-row share is ~40 items */
 #define CPU_ITEM 8u
@@ -3647,9 +3735,107 @@ static float w4_cpu_channel(const struct r88_ent *e, unsigned o, const int8_t *q
 	return (float)(acc * d1);
 }
 
+/*
+ * THE SAME SUM WITHOUT UNPACKING THE ROW (CHARSIU_NPU3588_W4_EO). Byte j of a
+ * row holds columns 2j (low nibble) and 2j + 1 (high). Shifted left by four,
+ * or masked to its top nibble, a byte read as int8 is sixteen times the code,
+ * so two SDOTs against the even and the odd columns of x give 16 * dot over
+ * 32 columns: load, shift, mask and two SDOTs, where w4_dot takes the row
+ * eight bytes at a time through two shifts, a widening pair and a zip. Every
+ * term is a multiple of 16, so the shift back is exact, and 1024 columns of
+ * at most 128 * 127 are 2^24, far inside int32. The idea of leaving the
+ * codes in the high nibble is llama.cpp's q4_0 kernels'; the code is ours.
+ */
+#if defined(__aarch64__)
+static int32_t w4_dot_eo(const int8_t *row, const int8_t *x, const int8_t *xe,
+			 const int8_t *xo, unsigned lo, unsigned len)
+{
+	const uint8_t *b = (const uint8_t *)row + (lo >> 1);
+	const int8_t *e = xe + (lo >> 1), *o = xo + (lo >> 1);
+	const uint8x16_t top = vdupq_n_u8(0xf0);
+	int32x4_t a0 = vdupq_n_s32(0), a1 = a0, a2 = a0, a3 = a0;
+	unsigned nb = len >> 1, j = 0;
+	int32_t s;
+
+	for (; j + 32 <= nb; j += 32) {
+		uint8x16_t w0 = vld1q_u8(b + j), w1 = vld1q_u8(b + j + 16);
+
+		SDOT(a0, vreinterpretq_s8_u8(vshlq_n_u8(w0, 4)), vld1q_s8(e + j));
+		SDOT(a1, vreinterpretq_s8_u8(vandq_u8(w0, top)), vld1q_s8(o + j));
+		SDOT(a2, vreinterpretq_s8_u8(vshlq_n_u8(w1, 4)), vld1q_s8(e + j + 16));
+		SDOT(a3, vreinterpretq_s8_u8(vandq_u8(w1, top)), vld1q_s8(o + j + 16));
+	}
+	for (; j + 16 <= nb; j += 16) {
+		uint8x16_t w0 = vld1q_u8(b + j);
+
+		SDOT(a0, vreinterpretq_s8_u8(vshlq_n_u8(w0, 4)), vld1q_s8(e + j));
+		SDOT(a1, vreinterpretq_s8_u8(vandq_u8(w0, top)), vld1q_s8(o + j));
+	}
+	s = vaddvq_s32(vaddq_s32(vaddq_s32(a0, a1), vaddq_s32(a2, a3))) / 16;
+	for (unsigned i = lo + 2 * j; i < lo + len; i++)
+		s += (int32_t)w4_code(row, i) * (int32_t)x[i];
+	return s;
+}
+#endif
+
+/* q1's even and odd columns into r->eo, once a call; NULL xe when it cannot */
+static void eo_split(struct npu3588 *r, struct cpu_ctx *cc, unsigned k)
+{
+	size_t h = (k + 1) / 2;
+	int8_t *e, *o;
+	unsigned j = 0;
+
+	if (r->eocap < 2 * h) {
+		int8_t *n = realloc(r->eo, 2 * h);
+
+		if (!n)
+			return;
+		r->eo = n;
+		r->eocap = 2 * h;
+	}
+	e = r->eo;
+	o = r->eo + h;
+#if defined(__aarch64__)
+	for (; j + 16 <= k / 2; j += 16) {
+		int8x16x2_t v = vld2q_s8(cc->q1 + 2 * j);
+
+		vst1q_s8(e + j, v.val[0]);
+		vst1q_s8(o + j, v.val[1]);
+	}
+#endif
+	for (; j < k / 2; j++) {
+		e[j] = cc->q1[2 * j];
+		o[j] = cc->q1[2 * j + 1];
+	}
+	if (k & 1)
+		e[k / 2] = cc->q1[k - 1];
+	cc->xe = e;
+	cc->xo = o;
+}
+
 static void cpu_items_w4(const struct cpu_ctx *x, const struct cpu_seg *g, unsigned o,
 			 unsigned nr)
 {
+#if defined(__aarch64__)
+	if (x->xe) {
+		const struct r88_ent *e = g->e;
+
+		/* w4_cpu_channel's expression in its order, its sum by w4_dot_eo */
+		for (unsigned r = o; r < o + nr; r++) {
+			const int8_t *row = e->t->q + (size_t)r * w4_stride(e);
+			double acc = 0.0;
+
+			for (unsigned s = 0; s < e->ks; s++) {
+				double part = (double)w4_dot_eo(row, x->q1, x->xe, x->xo,
+								slice_k0(e, s), slice_kw(e, s));
+
+				acc += part * e->t->scale[(size_t)r * e->ks + s];
+			}
+			g->y[r] = (float)(acc * x->d1);
+		}
+		return;
+	}
+#endif
 	for (unsigned r = o; r < o + nr; r++)
 		g->y[r] = w4_cpu_channel(g->e, r, x->q1, x->d1, x->dot);
 }
@@ -3664,6 +3850,10 @@ static void cpu_items(void *v, uint64_t i0, uint64_t n)
 		const struct r88_ent *e;
 		unsigned o, nr;
 
+		if (x->sub && !it) {
+			jobs_submit(x->r, x->sub);
+			continue;
+		}
 		while (sg + 1 < x->nseg && it >= x->seg[sg + 1].first)
 			sg++;
 		g = &x->seg[sg];
@@ -3685,18 +3875,26 @@ static void cpu_items(void *v, uint64_t i0, uint64_t n)
 	}
 }
 
-/* every member's CPU channels of a decode call, on the pool; how many rows */
+/*
+ * every member's CPU channels of a decode call, on the pool; how many rows.
+ * sub (CHARSIU_NPU3588_CPU_EARLY): the round's submits are still to be made,
+ * and are item 0 here, or are made right away when there are no rows.
+ */
 static unsigned long cpu_rows(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
-			      const int8_t *q1)
+			      const int8_t *q1, struct r88_pend *sub)
 {
 	struct cpu_ctx cc;
-	uint64_t items = 0;
+	uint64_t items = sub != NULL;
 	unsigned long rows = 0;
+	int w4 = 0;
 
 	cc.nseg = 0;
 	cc.q1 = q1;
 	cc.dot = r->hyb_dot;
 	cc.d1 = r->dec_d1;
+	cc.xe = cc.xo = NULL;
+	cc.r = r;
+	cc.sub = sub;
 	for (unsigned c = 0; c < r->ncores; c++)
 		for (unsigned i = 0; i < ne; i++) {
 			const struct r88_ent *e = es[i];
@@ -3715,10 +3913,15 @@ static unsigned long cpu_rows(struct npu3588 *r, struct r88_ent *const *es, unsi
 			g->first = items;
 			items += (o1 - o0 + CPU_ITEM - 1) / CPU_ITEM;
 			rows += o1 - o0;
+			w4 |= e->w4;
 			cc.nseg++;
 		}
-	if (items)
+	if (w4 && r->w4_eo && r->hyb_dot)
+		eo_split(r, &cc, es[0]->k);
+	if (rows)
 		charsiu_parallel_for(cpu_items, &cc, items);
+	else if (sub)
+		jobs_submit(r, sub);
 	return rows;
 }
 
@@ -3761,6 +3964,8 @@ struct r88_pend {
 	unsigned mtask[NPU3588_GROUP_MAX];
 	size_t ooff[NPU3588_CORES_MAX][NPU3588_GROUP_MAX];
 	int failed, diag, batched, hyb;
+	int early;                              /* the submits are finish's to make */
+	struct charsiu_task *jt[NPU3588_CORES_MAX];     /* each core's tasks */
 	const int8_t *q1;
 	size_t stride;
 	const char *why;
@@ -3818,13 +4023,72 @@ static void sched_say(const struct npu3588 *r, const struct r88_scls *x)
 		s->npu_bytes[1] / n1 / 1024);
 }
 
+/*
+ * Every busy core's job of a started round, submitted: at the end of
+ * run_job_start, or under CHARSIU_NPU3588_CPU_EARLY from whichever pool
+ * thread takes the CPU rows' first item. One thread runs it, once a round,
+ * and p's nsub, failed, failcore and why are read after the pool's barrier.
+ */
+static void jobs_submit(struct npu3588 *r, struct r88_pend *p)
+{
+	int hyb = p->hyb;
+	double t0 = r->prof ? now_ms() : 0;
+
+	for (unsigned c = 0; c < r->ncores && !p->failed; c++) {
+		struct r88_core *k = &r->core[c];
+		unsigned nin = 1;
+
+		if (!(p->busy & (1u << c)))
+			continue;
+		k->ins[0] = k->in.handle;
+		for (unsigned i = 0; i < p->ne; i++) {
+			const struct r88_ent *e = p->es[i];
+			int seen = 0;
+
+			if (!CN(e, c))
+				continue;
+			/* a slab the CPU wrote goes to the device before its first job */
+			if (e->sub[c] && k->slab[e->slab[c]].dirty) {
+				hw_fini(r, k, &k->slab[e->slab[c]].bo);
+				k->slab[e->slab[c]].dirty = 0;
+				r->slab_fini_submit++;
+			}
+			/* members in one slab share a handle, and a job lists it once */
+			for (unsigned j = 1; j < nin; j++)
+				seen |= k->ins[j] == e->w[c].handle;
+			if (!seen)
+				k->ins[nin++] = e->w[c].handle;
+		}
+		k->outs[0] = k->out.handle;
+		k->outs[1] = k->flag.handle;
+		k->job.tasks = p->jt[c];
+		k->job.task_count = k->ntask;
+		k->job.in_handles = k->ins;
+		k->job.in_count = nin;
+		k->job.out_handles = k->outs;
+		k->job.out_count = r->flagwait ? 2 : 1;
+		if (hw_submit(r, k, &k->job, &p->why)) {
+			p->failed = 1;
+			p->failcore = c;
+			break;
+		}
+		p->nsub = c + 1;
+	}
+	if (r->prof) {
+		double t = now_ms() - t0;
+
+		r->pt[3] += t;
+		if (p->batched)
+			r->bpt[3] += t;
+	}
+}
+
 static int run_job_start(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 			 const int8_t *q1, size_t stride, unsigned m, int batched,
 			 struct r88_pend *p)
 {
 	const struct r88_ent *e0;
 	unsigned w, h, mp, first = r->ncores, busy = 0;
-	unsigned nsub = 0, failcore = 0;
 	unsigned mtask[NPU3588_GROUP_MAX];
 	unsigned stream = streams_m(r, batched, m);
 	int diag = diag_ok(r, es, ne, batched) && (m == 1 || !es[0]->w4);
@@ -3853,8 +4117,6 @@ static int run_job_start(struct npu3588 *r, struct r88_ent *const *es, unsigned 
 	struct charsiu_task *jt[NPU3588_CORES_MAX];
 	struct r88_rc *hit[NPU3588_CORES_MAX], *fresh[NPU3588_CORES_MAX];
 	unsigned nkc[NPU3588_CORES_MAX];
-	const char *why = NULL;
-	int failed = 0;
 	double t0, tq = now_ms();
 
 	if (!ne || ne > NPU3588_GROUP_MAX)
@@ -4008,8 +4270,11 @@ static int run_job_start(struct npu3588 *r, struct r88_ent *const *es, unsigned 
 			r->bpt[0] += t - tq;
 		tq = t;
 	}
-	/* the input, every slice, into every busy core's in at that core's IOVA */
-	{
+	/*
+	 * The input, every slice, into every busy core's in at that core's IOVA.
+	 * Not when the CPU has every channel (a share of 1): no core reads it.
+	 */
+	if (busy) {
 		struct pack_ctx pc = {
 			.e = e0, .q1 = q1, .stride = stride, .m = m, .mp = mp,
 			.inoff = inoff,
@@ -4160,7 +4425,7 @@ static int run_job_start(struct npu3588 *r, struct r88_ent *const *es, unsigned 
 	if (hyb && acc_room(r, es, ne, m))
 		return -1;
 
-	/* every job submitted, then every job waited on */
+	/* every job submitted (jobs_submit, below), then every job waited on */
 	t0 = now_ms();
 	if (r->prof) {
 		r->pt[2] += t0 - tq;
@@ -4168,75 +4433,33 @@ static int run_job_start(struct npu3588 *r, struct r88_ent *const *es, unsigned 
 			r->bpt[2] += t0 - tq;
 		tq = t0;
 	}
-	for (unsigned c = 0; c < r->ncores && !failed; c++) {
-		struct r88_core *k = &r->core[c];
-		unsigned nin = 1;
-
-		if (!(busy & (1u << c)))
-			continue;
-		k->ins[0] = k->in.handle;
-		for (unsigned i = 0; i < ne; i++) {
-			const struct r88_ent *e = es[i];
-			int seen = 0;
-
-			if (!CN(e, c))
-				continue;
-			/* a slab the CPU wrote goes to the device before its first job */
-			if (e->sub[c] && k->slab[e->slab[c]].dirty) {
-				hw_fini(r, k, &k->slab[e->slab[c]].bo);
-				k->slab[e->slab[c]].dirty = 0;
-				r->slab_fini_submit++;
-			}
-			/* members in one slab share a handle, and a job lists it once */
-			for (unsigned j = 1; j < nin; j++)
-				seen |= k->ins[j] == e->w[c].handle;
-			if (!seen)
-				k->ins[nin++] = e->w[c].handle;
-		}
-		k->outs[0] = k->out.handle;
-		k->outs[1] = k->flag.handle;
-		k->job.tasks = jt[c];
-		k->job.task_count = k->ntask;
-		k->job.in_handles = k->ins;
-		k->job.in_count = nin;
-		k->job.out_handles = k->outs;
-		k->job.out_count = r->flagwait ? 2 : 1;
-		if (hw_submit(r, k, &k->job, &why)) {
-			failed = 1;
-			failcore = c;
-			break;
-		}
-		nsub = c + 1;
-	}
-	if (r->prof) {
-		double t = now_ms();
-		r->pt[3] += t - tq;
-		if (batched)
-			r->bpt[3] += t - tq;
-		tq = t;
-	}
 	for (unsigned i = 0; i < ne; i++) {
 		p->es[i] = es[i];
 		p->mtask[i] = mtask[i];
 		for (unsigned c = 0; c < r->ncores; c++)
 			p->ooff[c][i] = ooff[c][i];
 	}
+	for (unsigned c = 0; c < r->ncores; c++)
+		p->jt[c] = jt[c];
 	p->e0 = e0;
 	p->ne = ne;
 	p->m = m;
 	p->mp = mp;
 	p->busy = busy;
-	p->nsub = nsub;
-	p->failcore = failcore;
-	p->failed = failed;
+	p->nsub = p->failcore = 0;
+	p->failed = 0;
 	p->diag = diag;
 	p->batched = batched;
 	p->hyb = hyb;
 	p->q1 = q1;
 	p->stride = stride;
-	p->why = why;
+	p->why = NULL;
 	p->t0 = t0;
-	p->tq = tq;
+	/* the share's controller times the CPU from the end of the submits */
+	p->early = hyb && busy && r->cpu_early && !r->sched;
+	if (!p->early)
+		jobs_submit(r, p);
+	p->tq = r->prof ? now_ms() : tq;
 	p->scl = scl;
 	p->sarm = sarm;
 	p->nbytes = p->cbytes = 0;
@@ -4279,7 +4502,15 @@ static int run_job_finish(struct npu3588 *r, struct r88_pend *p)
 	 */
 	if (hyb && !failed) {
 		double tc = now_ms();
-		unsigned long rows = cpu_rows(r, es, ne, q1);
+		unsigned long rows = cpu_rows(r, es, ne, q1, p->early ? p : NULL);
+
+		if (p->early) {
+			nsub = p->nsub;
+			failed = p->failed;
+			failcore = p->failcore;
+			why = p->why;
+			r->early_rounds++;
+		}
 
 		if (rows) {
 			r->cpu_rows_done += rows;
