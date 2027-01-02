@@ -690,6 +690,16 @@ static int wcache_variant(char *out, size_t max)
 			h = fnv_str(h, i8);
 			h = fnv_str(h, i8o ? i8o : "");
 		}
+		/* two int4 diagnostics that change the codes and nothing else
+		 * in the header */
+		if (w4_env() && charsiu_env_flag("CHARSIU_NPU_W4_SYM", 0)) {
+			any = 1;
+			h = fnv_str(h, "sym");
+		}
+		if (w4_env() && charsiu_env_flag("CHARSIU_NPU_W4_CLIP", 0)) {
+			any = 1;
+			h = fnv_str(h, "clip");
+		}
 		if (wf && *wf) {
 			FILE *f = fopen(wf, "rb");
 			char magic[8];

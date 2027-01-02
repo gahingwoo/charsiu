@@ -16,6 +16,7 @@
 #define _GNU_SOURCE                 /* sched_setaffinity, for the big cores */
 #include <sched.h>
 
+#include <errno.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -4471,7 +4472,16 @@ static int model_md5(const char *path, char out[33])
 		snprintf(dir, sizeof(dir), "%s", memo);
 		sl = strrchr(dir, '/');
 		if (sl) {
+			char *up;
+
 			*sl = '\0';
+			/* ~/.cache itself may not be there on a fresh account */
+			up = strrchr(dir, '/');
+			if (up && up != dir) {
+				*up = '\0';
+				mkdir(dir, 0755);
+				*up = '/';
+			}
 			mkdir(dir, 0755);
 		}
 		f = fopen(memo, "w");
@@ -4480,6 +4490,10 @@ static int model_md5(const char *path, char out[33])
 				(unsigned long long)sb.st_size,
 				(unsigned long long)sb.st_mtime, out);
 			fclose(f);
+		} else {
+			/* seconds at every start, so it is said */
+			fprintf(stderr, "charsiu: cannot write %s (%s): this model is "
+				"hashed again at every start\n", memo, strerror(errno));
 		}
 	}
 	return 0;

@@ -711,8 +711,18 @@ const char *charsiu_cache_path(const char *model, char *buf, size_t max)
 		snprintf(dir, sizeof(dir), "%s/.cache/charsiu", home);
 	else
 		return NULL;
-	if (mkdir(dir, 0755) && errno != EEXIST)
-		return NULL;
+	if (mkdir(dir, 0755) && errno != EEXIST) {
+		char *sl = strrchr(dir, '/');
+
+		/* ~/.cache itself may not be there on a fresh account */
+		if (errno != ENOENT || !sl || sl == dir)
+			return NULL;
+		*sl = '\0';
+		mkdir(dir, 0755);
+		*sl = '/';
+		if (mkdir(dir, 0755) && errno != EEXIST)
+			return NULL;
+	}
 	base = strrchr(model, '/');
 	base = base ? base + 1 : model;
 	snprintf(buf, max, "%s/%s.wq", dir, base);
