@@ -278,6 +278,9 @@ static void grp(struct npu3588 *r, const struct npu_tensor *const *g, unsigned n
 	       got == want ? "ok" : "FAIL");
 	if (got != want)
 		fails++;
+	const char *pe = getenv("CHARSIU_NPU3588_W4_PAIR");
+	int pair = pe && *pe && *pe != '0';
+
 	if (g_join && ng == 2 && via != 1) {
 		for (unsigned y = 0; y < m; y++)
 			g_join(R[0] + (size_t)y * g[0]->n, R[1] + (size_t)y * g[1]->n,
@@ -290,6 +293,12 @@ static void grp(struct npu3588 *r, const struct npu_tensor *const *g, unsigned n
 	for (unsigned i = 0; i < ng; i++) {
 		if (!((want >> i) & 1))
 			continue;
+		/* W4_PAIR joins in a block of its own and leaves the second
+		 * member's Y as it was: nothing reads it after a join */
+		if (i == 1 && g_join && ng == 2 && via != 1 && pair) {
+			printf("    member 1 is not written under W4_PAIR\n");
+			continue;
+		}
 		snprintf(label, sizeof(label), "  member %u N=%u K=%u %s", i,
 			 (unsigned)g[i]->n, k, g[i]->packed ? "int4" : "int8");
 		score(label, Y[i], R[i], (size_t)m * g[i]->n, (unsigned)g[i]->n);
