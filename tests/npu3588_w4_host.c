@@ -516,6 +516,9 @@ int main(void)
 		for (unsigned ci = 0; ci < 3; ci++) {
 			const struct npu_tensor *g2[2] = { &gu[0], &gu[1] };
 			const struct npu_tensor *gr2[2] = { &ts[5], &ts[5] };
+			const struct npu_tensor *gbg[2] = { &fewbad, &gu[1] };
+			const struct npu_tensor *gbu[2] = { &gu[0], &fewbad };
+			const struct npu_tensor *gbb[2] = { &fewbad, &fewbad };
 
 			setenv("CHARSIU_NPU3588_CORES", jc[ci], 1);
 			/* the third pass joins after the sums (the outlier road) */
@@ -531,6 +534,18 @@ int main(void)
 			grp(r, g2, 2, 130, 0, 3, "gate,up join");
 			grp(r, g2, 2, 70, 2, 3, "gate,up join");
 			grp(r, gr2, 2, 9, 0, 3, "ragged join");
+			/*
+			 * Uncertified channels in gate, in up, in both: the
+			 * device has zero codes there and the CPU writes those
+			 * Ys after the sums, so a join in the sum items would
+			 * read the zero-code Y (Qwen3-1.7B blk.2.ffn_up).
+			 */
+			grp(r, gbg, 2, 9, 0, 3, "bad gate join");
+			grp(r, gbu, 2, 9, 0, 3, "bad up join");
+			grp(r, gbu, 2, 130, 0, 3, "bad up join");
+			grp(r, gbb, 2, 9, 0, 3, "bad both join");
+			grp(r, gbg, 2, 70, 2, 3, "bad gate join");
+			grp(r, gbu, 2, 70, 2, 3, "bad up join");
 			g_join = NULL;
 			/* no join asked: a plain group after a joined one */
 			grp(r, g2, 2, 9, 0, 3, "gate,up");

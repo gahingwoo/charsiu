@@ -4991,16 +4991,19 @@ int npu3588_matmul(struct npu3588 *r, const struct npu_tensor *t,
 /*
  * THE JOIN IN THE SUM ITEMS is legal when member 0's and member 1's channels
  * lie on the same cores in the same places (the same n, the same split, int4
- * both: w4_item writes Y in every case) and no row of the round has an
- * outlier half to add afterwards (ofix_rows would add it to Y after the
- * join, a different number). Otherwise the round is joined after ofix_rows,
- * row by row on the pool: the separate pass, moved, the same bits.
+ * both: w4_item writes Y in every case) and nothing writes either Y after the
+ * sums: no row of the round has an outlier half (ofix_rows would add it to Y
+ * after the join, a different number), and neither member has uncertified
+ * channels (the device's codes are zero there and run_job_finish writes their
+ * Ys after the items; Qwen3-1.7B blk.2.ffn_up has one). Otherwise the round
+ * is joined after ofix_rows, row by row on the pool: the separate pass, moved,
+ * the same bits.
  */
 static int join_ok(const struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 		   unsigned mc)
 {
 	if (!r->join || !r->join_inline || ne != 2 || !es[0]->w4 || !es[1]->w4 ||
-	    es[0]->n != es[1]->n)
+	    es[0]->n != es[1]->n || es[0]->nbad || es[1]->nbad)
 		return 0;
 	for (unsigned c = 0; c < r->ncores; c++)
 		if (es[0]->c0[c] != es[1]->c0[c] || es[0]->cn[c] != es[1]->cn[c])
