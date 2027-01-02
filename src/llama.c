@@ -13918,7 +13918,8 @@ static void kv_put_row(struct llama_state *s, const struct llama_model *m,
 }
 
 /*
- * CHARSIU_KV_PUT_POOL=1 (default 0, exact, not measured on a board): rows
+ * CHARSIU_KV_PUT_POOL=1 (default, exact; TaishanPi 4M, Qwen3-0.6B,
+ * 127 tokens in a new process 199-200 -> 183-184 ms, Llama-3.2-1B 262 -> 260): rows
  * [r0, r0 + nr) into the cache with the kv heads on the pool. kv_put_row ran
  * on the calling thread alone, inside what the stage table calls attention.
  * For Qwen3-0.6B at 128 rows it writes 44 MB (fp32 and fp16, k and v), and in
@@ -13936,7 +13937,7 @@ static int kv_put_pool(void)
 	static int v = -1;
 
 	if (v < 0)
-		v = charsiu_env_flag("CHARSIU_KV_PUT_POOL", 0);
+		v = charsiu_env_flag("CHARSIU_KV_PUT_POOL", 1);
 	return v;
 }
 

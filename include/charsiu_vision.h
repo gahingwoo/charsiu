@@ -116,6 +116,7 @@ struct charsiu_vision {
  */
 int charsiu_vision_open(struct charsiu_vision *v, const char *path);
 void charsiu_vision_close(struct charsiu_vision *v);
+void charsiu_vision_rest(struct charsiu_vision *v);
 
 /* NULL when the tower is usable, otherwise a short phrase. */
 const char *charsiu_vision_why_not(const struct charsiu_vision *v);

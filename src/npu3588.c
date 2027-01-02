@@ -542,7 +542,8 @@ struct npu3588 {
 	 */
 	unsigned sum_pool;
 	/*
-	 * CHARSIU_NPU3588_CORE_SUMS=1 (default 0, no board has run it): a decode
+	 * CHARSIU_NPU3588_CORE_SUMS=1 (default; TaishanPi 4M, Qwen3-0.6B 48.8-49.1
+	 * -> 49.6-50.1 tok/s, Llama-3.2-1B the same, same text): a decode
 	 * round sums each core's channels when that core's wait returns, while the
 	 * later cores still run, instead of all of them after the last wait. The
 	 * submits are serial, so the cores finish apart; the sums are the same
@@ -1292,7 +1293,7 @@ struct npu3588 *npu3588_open(void)
 
 		r->sum_pool = e && *e ? (unsigned)atoi(e) : 1024u;
 	}
-	r->core_sums = charsiu_env_flag("CHARSIU_NPU3588_CORE_SUMS", 0);
+	r->core_sums = charsiu_env_flag("CHARSIU_NPU3588_CORE_SUMS", 1);
 	r->hostpool = charsiu_env_flag("CHARSIU_NPU3588_HOST_POOL", 1);
 	r88_neon = charsiu_env_flag("CHARSIU_NPU3588_NEON", 1);
 	r->fuse_deq = charsiu_env_flag("CHARSIU_NPU3588_FUSE_DEQ", 1);

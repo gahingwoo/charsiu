@@ -22,6 +22,7 @@
 #include "charsiu.h"
 #include "charsiu_llm.h"
 #include "charsiu_vision.h"
+#include "cpukern.h"
 
 /*
  * Bind one tensor by name, recording a miss. `opt` marks the ones a tower can
@@ -399,6 +400,14 @@ int charsiu_vision_open(struct charsiu_vision *v, const char *path)
 	return 0;
 }
 
+/* give back the tower's repacked weights; the next picture makes them again.
+ * For a process that is about to plan its memory for the language model */
+void charsiu_vision_rest(struct charsiu_vision *v)
+{
+	if (v->opened)
+		cpukern_forget(v->g.map, v->g.map_size);
+}
+
 void charsiu_vision_close(struct charsiu_vision *v)
 {
 	if (v->npu && charsiu_diag())
@@ -406,8 +415,11 @@ void charsiu_vision_close(struct charsiu_vision *v)
 	charsiu_pool_fini(&v->pool);
 	free(v->layer);
 	v->layer = NULL;
-	if (v->opened)
+	if (v->opened) {
+		/* repacked copies are found by address, and this one goes away */
+		cpukern_forget(v->g.map, v->g.map_size);
 		gguf_close(&v->g);
+	}
 	v->opened = 0;
 }
 
@@ -847,6 +859,123 @@ static const float *row1(const struct gguf_tensor *t, float *buf, unsigned n)
 static struct charsiu_npu_pool *rows_pool;
 
 /*
+ * THE SAME PRODUCT ON THE CPU, BATCHED AND OVER THE THREAD POOL.
+ *
+ * What this replaces was one thread, one patch at a time, reading the whole
+ * matrix again for each of 1024 patches, with Q8_0 codes widened to f32: 39 s
+ * a picture on an RK3588 and 82 s on an RK3576, about one mac a cycle. Here a
+ * block of ROWS_BLOCK patches is taken through the matrix together, and the
+ * matrix's rows are cut across the pool. A weight cpukern can repack runs its
+ * kernels (SDOT where the core has it, SMULL where it does not). One it will
+ * not (f16, f32, too little memory, CHARSIU_CPU_REPACK=0) runs gguf_matmul in
+ * short tiles.
+ *
+ * THE BITS. f32 and f16 weights give exactly the old path's. A quantised
+ * weight does not: its activation is int8 in blocks of 32 with a scale each,
+ * which is what the language model's CPU path and llama.cpp do, so every x is
+ * off by at most half a step, max|block| / 254. What comes out is bit for bit
+ * charsiu_act_blocks + gguf_matvec a row, whatever the thread count and
+ * whether or not the weight was repacked.
+ *
+ * CHARSIU_VISION_BATCH=0 is the old loop, one thread and float.
+ * CHARSIU_NO_QACT=1 is this one with float activations: the old loop's bits.
+ */
+#define ROWS_BLOCK 64
+#define ROWS_TILE  16
+
+struct rows_job {
+	const struct gguf_tensor *w;
+	const struct cpukern *ck;
+	struct charsiu_act *a;
+	const float *x, *bias;
+	float *y;
+	unsigned m, k, nout;
+	int blocks;
+};
+
+static void rows_quant(void *ctx, uint64_t j0, uint64_t n)
+{
+	struct rows_job *g = ctx;
+	uint64_t j;
+
+	for (j = j0; j < j0 + n; j++) {
+		charsiu_act_set(&g->a[j], g->x + j * g->k, (int)g->k);
+		/* the block sums are for a type with an offset only */
+		g->a[j].nosum = g->w->type != GGML_Q4_1;
+		/* a no-op without a->q; CHARSIU_NO_QACT is asked by the caller */
+		if (g->blocks)
+			charsiu_act_blocks(&g->a[j]);
+	}
+}
+
+static void rows_range(void *ctx, uint64_t r0, uint64_t n)
+{
+	struct rows_job *g = ctx;
+	uint64_t r, i, c, end = r0 + n;
+	unsigned j;
+
+	for (r = r0; r < end; r += c) {
+		if (g->ck) {
+			c = end - r;    /* it tiles by itself */
+			cpukern_rows_m(g->ck, g->a, g->m, g->y, g->nout, r, c);
+		} else {
+			c = end - r < ROWS_TILE ? end - r : ROWS_TILE;
+			gguf_matmul(g->w, g->a, g->m, g->y, g->nout, r, c);
+		}
+		for (j = 0; g->bias && j < g->m; j++) {
+			float *y = g->y + (size_t)j * g->nout;
+
+			for (i = r; i < r + c; i++)
+				y[i] += g->bias[i];
+		}
+	}
+}
+
+/* 0 when Y is written, bias included; nonzero when nothing was */
+static int rows_cpu(const struct gguf_tensor *t, const float *bias,
+		    const float *X, unsigned m, unsigned k, float *Y,
+		    unsigned nout)
+{
+	struct charsiu_act acts[ROWS_BLOCK];
+	struct rows_job g = { .w = t, .bias = bias, .k = k, .nout = nout };
+	const char *flt = getenv("CHARSIU_NO_QACT");    /* read as gguf.c does */
+	unsigned na = m < ROWS_BLOCK ? m : ROWS_BLOCK, i, r;
+	int rc = -1;
+
+	/* read a call, not once: a test runs both arms in one process */
+	if (m < 2 || !charsiu_env_flag("CHARSIU_VISION_BATCH", 1) ||
+	    t->ne[0] != k || t->ne[1] != nout)
+		return -1;
+	memset(acts, 0, sizeof(acts));
+	for (i = 0; i < na; i++)
+		if (charsiu_act_alloc(&acts[i], (int)k))
+			goto out;
+
+	g.blocks = t->type != GGML_F32 && t->type != GGML_F16 &&
+		   !(flt && *flt != '0');
+	if (g.blocks)
+		g.ck = cpukern_get(t, m);
+	/* on this thread first: charsiu_act_set reads its knobs once */
+	charsiu_act_set(&acts[0], X, (int)k);
+	g.a = acts;
+	for (r = 0; r < m; r += g.m) {
+		g.m = m - r < ROWS_BLOCK ? m - r : ROWS_BLOCK;
+		g.x = X + (size_t)r * k;
+		g.y = Y + (size_t)r * nout;
+		if (g.blocks)
+			charsiu_parallel_for(rows_quant, &g, g.m);
+		else
+			rows_quant(&g, 0, g.m);
+		charsiu_parallel_for_grain(rows_range, &g, nout, CPUKERN_ROWS);
+	}
+	rc = 0;
+out:
+	for (i = 0; i < na; i++)
+		charsiu_act_free(&acts[i]);
+	return rc;
+}
+
+/*
  * ONLY THE 2D WEIGHTS GO TO THE HARDWARE, and the one that does not is the
  * patch embedding: it is a 4D convolution kernel, the pool keys on the tensor
  * POINTER, and a flattened view is a different address every call. It is 1.8 of
@@ -868,6 +997,8 @@ static void rows_mul(const struct gguf_tensor *w, const float *bias,
 					Y[(size_t)r * nout + i] += bias[i];
 		return;
 	}
+	if (!rows_cpu(&t, bias, X, m, k, Y, nout))
+		return;
 
 	for (r = 0; r < m; r++) {
 		float *y = Y + (size_t)r * nout;

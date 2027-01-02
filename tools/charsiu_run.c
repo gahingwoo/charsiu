@@ -526,6 +526,7 @@ int main(int argc, char **argv)
 				return 1;
 			}
 			free(px);
+			charsiu_vision_rest(&vis);
 			if (charsiu_diag())
 				fprintf(stderr, "charsiu: %s is %u tokens "
 					"through the vision tower\n",
