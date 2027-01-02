@@ -14,12 +14,12 @@ endpoint.
 
 How fast it is, on Qwen3-0.6B:
 
-- **RK3576:** the NPU decodes 26.0-26.5 tok/s, against 19.5 for llama.cpp on the
+- **RK3576:** the NPU decodes 27.4 tok/s, against 19.5 for llama.cpp on the
   four big cores. Rockchip's own runtime is faster by its table of December 2026:
   30.7 tok/s, and the prompt in half the time
   ([RK3576](#rk3576-against-the-vendor)).
 - **RK3588:** llama.cpp on the four big cores decodes faster, 53.9 tok/s against
-  46.2-46.5, and so does Rockchip's own runtime (54.5 in its table). charsiu
+  51.0, and so does Rockchip's own runtime (54.5 in its table). charsiu
   reads the prompt about twice as fast as llama.cpp
   ([RK3588](#rk3588-against-the-vendor)).
 - **RK3566:** the NPU reads the prompt of a Q8_0 file; the CPU does the rest
@@ -40,7 +40,7 @@ the CPU ([Quality](#quality-rk3576)).
 them in an earlier version. That is the kernel to use. Without NPU support in
 the kernel, charsiu runs on the CPU.
 
-v0.4.3 was checked on a TaishanPi 3M (RK3576) and a TaishanPi 4M (RK3588). The
+v0.4.4 was checked on a TaishanPi 3M (RK3576) and a TaishanPi 4M (RK3588). The
 last release checked on a TaishanPi 1M (RK3566) is v0.4.1.
 
 Armbian edge also turns the NPU on for the DshanPi A1 and the NanoPi R76S
@@ -129,7 +129,8 @@ files run int8. A 4-bit file runs int4, which decodes faster than int8
 ([notes](docs/rk3588-notes.md#int8-from-a-q8_0-file-or-a-q4_0-file)).
 
 charsiu loads llama, qwen2, qwen3, gemma3, gemma4, phi3 and smollm3 files, with
-weights in f32, f16, Q4_0, Q4_1, Q8_0 or Q6_K. There is no run of smollm3 on
+weights in f32, f16, Q8_0, Q6_K, Q5_K, Q4_K, Q3_K, Q2_K, Q5_0, Q5_1, Q4_0 or Q4_1
+(so Q4_K_M and Q5_K_M files too). There is no run of smollm3 on
 a board on record. Vision uses llama.cpp `mmproj` files, speech whisper.cpp files.
 
 ### Where models come from
@@ -233,13 +234,13 @@ From an empty context the two tie on Q4_0 (18.95 against 18.91).
 
 **RKLLM 2.0.0 is faster than charsiu on both counts.** These are the numbers of
 [its table of 22 December 2026](https://github.com/airockchip/rknn-llm/blob/main/benchmark.md),
-not run here, with the CPU and NPU at their maximum clocks. charsiu's are from the
-table above, on a mainline kernel, which runs this NPU at 594 MHz.
+not run here, with the CPU and NPU at their maximum clocks. charsiu's are from a
+TaishanPi 3M on a mainline kernel, which runs this NPU at 594 MHz.
 
 | Qwen3-0.6B | Decode tok/s | Prompt |
 |---|---:|---:|
 | RKLLM 2.0.0, w4a16 | **30.7** | **128 tokens in 283 ms** |
-| charsiu, its default int4 with some int8 | 26.0 - 26.5 | 127 tokens in 557-573 ms |
+| charsiu v0.4.4, its default int4 with some int8 | 27.4 | 127 tokens in 427-429 ms |
 
 What follows is older, and against an older version.
 
@@ -275,7 +276,8 @@ speculation off. llama.cpp (648018d) ran on the four Cortex-A76.
 |---|---:|---:|
 | llama.cpp Q4_0 | 53.9 | 128 tokens in 418 ms |
 | llama.cpp Q8_0 | 31.4 | 128 tokens in 507 ms |
-| charsiu, int4 (the default), kernel that keeps the IOMMU attached | 46.2 - 46.5 | not in that round |
+| charsiu v0.4.4, int4 (the default), Armbian edge 7.4.0 | 51.0 | 127 tokens in 188-192 ms |
+| charsiu before it, int4, kernel that keeps the IOMMU attached | 46.2 - 46.5 | not in that round |
 | charsiu, int4, kernel with DVFS only | 41.0 | 127 tokens in 212-218 ms |
 | charsiu, int8, kernel with DVFS only | 31.2 | 127 tokens in 225-228 ms |
 | Rockchip's RKLLM 2.0.0, int4 with an int8 output layer (its benchmark.md, not run here) | **54.5** | 128 tokens in 142 ms |
@@ -289,7 +291,7 @@ attached between jobs is in Armbian edge from 7.3.9. The 46.2-46.5 is from a tes
 build with that patch (r585), the other measured rows are one boot on 7.3.8
 without it (r572).
 
-These numbers are older than v0.4.0. No speeds have been taken on an RK3588 since.
+Except for the v0.4.4 row (governor `ondemand`), these numbers are older than v0.4.0.
 
 On larger models charsiu wins one and loses one. charsiu ran with the IOMMU patch;
 the rows are from different days (r445, r468, r486):
