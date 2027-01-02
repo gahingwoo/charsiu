@@ -62,6 +62,7 @@
 #include "charsiu_llm.h"
 
 #define MB (1024.0 * 1024.0)
+#define MEM_FLOOR_LEAST (40ull << 20)
 
 int charsiu_mem_budget_on(void)
 {
@@ -182,20 +183,39 @@ void charsiu_mem_plan(const struct charsiu_mem_in *in, struct charsiu_mem_plan *
  * two. Qwen3-0.6B Q8_0 at -c 2048 on a 4 GB board: 1306 MB on the NPU, 1341 on
  * the CPU, 1310 available, 1054 after the margin; it ran on the CPU at under
  * half the speed. Called after a context nobody chose had its chance to give
- * way. Returns 1 when it changed the plan.
+ * way. Not when staging would end under MEM_FLOOR_LEAST, where it stops.
+ * Returns 1 when it changed the plan.
  */
 int charsiu_mem_tight(const struct charsiu_mem_in *in, struct charsiu_mem_plan *p)
 {
 	uint64_t need = charsiu_mem_need(in, in->nunit, in->can_release);
 
 	if (p->mode != CHARSIU_MEM_CPU || p->need_cpu <= p->room ||
-	    need > p->need_cpu || need > in->avail)
+	    need > p->need_cpu || need > in->avail ||
+	    need - in->fixed + MEM_FLOOR_LEAST > in->avail)
 		return 0;
 	p->mode = in->can_release ? CHARSIU_MEM_RELEASE : CHARSIU_MEM_FULL;
 	p->release = in->can_release;
 	p->units = in->nunit;
 	p->need = need;
 	return 1;
+}
+
+/*
+ * The available memory under which staging stops and leaves the rest to the
+ * CPU: half the margin. A plan that eats into the margin would meet that with
+ * its last tensors, after saying that all of them are on the NPU, so there it
+ * is half of what is left when the weights are in and the KV is not yet.
+ */
+uint64_t charsiu_mem_floor(const struct charsiu_mem_in *in,
+			   const struct charsiu_mem_plan *p)
+{
+	uint64_t floor = in->margin / 2, used = p->need - in->fixed;
+	uint64_t left = in->avail > used ? in->avail - used : 0;
+
+	if (p->mode == CHARSIU_MEM_CPU || p->need <= p->room || left / 2 >= floor)
+		return floor;
+	return left / 2 > MEM_FLOOR_LEAST ? left / 2 : MEM_FLOOR_LEAST;
 }
 
 /*

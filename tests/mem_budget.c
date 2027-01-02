@@ -335,6 +335,38 @@ static void qwen(struct charsiu_mem_in *in, uint64_t avail_mb)
 	in->margin = charsiu_mem_margin(in->avail);
 }
 
+/* the tight plan's last tensors are staged: what is left before each one is
+ * never under the floor where staging stops */
+static void test_floor(void)
+{
+	struct charsiu_mem_unit u[2] = {
+		{ .dev = 300 * MiB, .gguf = 320 * MiB },
+		{ .dev = 300 * MiB, .gguf = 320 * MiB },
+	};
+	struct charsiu_mem_in in = {
+		.unit = u, .nunit = 2, .fixed = 70 * MiB, .npu_fixed = 10 * MiB,
+		.avail = 690 * MiB, .margin = 256 * MiB, .n_ctx = 128,
+	};
+	struct charsiu_mem_plan p;
+
+	charsiu_mem_plan(&in, &p);
+	CHECK(charsiu_mem_floor(&in, &p) == 128 * MiB, "the CPU: half the margin");
+	CHECK(charsiu_mem_tight(&in, &p) == 1 && p.units == 2, "690 MB: the NPU");
+	CHECK(charsiu_mem_floor(&in, &p) <= in.avail - 610 * MiB,
+	      "690 MB: 80 left with the weights in, the floor is %llu",
+	      (unsigned long long)(charsiu_mem_floor(&in, &p) >> 20));
+	/* 30 MB left is under any floor: not all on the NPU, so not said */
+	in.fixed = 20 * MiB;
+	in.avail = 640 * MiB;
+	charsiu_mem_plan(&in, &p);
+	CHECK(!charsiu_mem_tight(&in, &p), "640 MB: 30 left, the CPU");
+	/* plenty: as before */
+	in.avail = 2000 * MiB;
+	charsiu_mem_plan(&in, &p);
+	CHECK(p.mode == CHARSIU_MEM_FULL && charsiu_mem_floor(&in, &p) == 128 * MiB,
+	      "2000 MB: half the margin");
+}
+
 static void test_tight(void)
 {
 	struct charsiu_mem_in in, t;
@@ -1052,6 +1084,7 @@ int main(int argc, char **argv)
 	test_ctx_npu();
 	test_kv8();
 	test_tight();
+	test_floor();
 	test_plain();
 	test_details();
 	test_state(argc > 1 && !strcmp(argv[1], "--show"));

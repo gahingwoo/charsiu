@@ -386,6 +386,8 @@ uint64_t charsiu_mem_margin(uint64_t avail);
 uint64_t charsiu_mem_need(const struct charsiu_mem_in *in, unsigned units, int release);
 void charsiu_mem_plan(const struct charsiu_mem_in *in, struct charsiu_mem_plan *p);
 int charsiu_mem_tight(const struct charsiu_mem_in *in, struct charsiu_mem_plan *p);
+uint64_t charsiu_mem_floor(const struct charsiu_mem_in *in,
+			   const struct charsiu_mem_plan *p);
 int charsiu_mem_shared(const struct charsiu_mem_in *in, struct charsiu_mem_plan *p,
 		       uint64_t total, unsigned share);
 uint64_t charsiu_mem_total(void);
