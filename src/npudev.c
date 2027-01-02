@@ -778,6 +778,9 @@ struct charsiu_npu {
 	 * call (bit ki), so the second device copies the first one's bytes
 	 * instead of packing X again; and how many slices went each way */
 	uint32_t bpk_mask[2];
+	/* and the bytes of it a task can read, from the slice's start: what
+	 * CHARSIU_NPU_BIN_CLEAN cleans */
+	size_t bpk_used[2][32];
 	unsigned long bpack_copied, bpack_direct;
 	int readfuse;
 	/* CHARSIU_NPU_GATHER_OLD=1: the batched gather in device order again,
@@ -4006,6 +4009,9 @@ static int pk_env_skip(const char *e)
 		 * port's: a run that only counts must start as the run it
 		 * is compared with does, from the same file */
 		"CHARSIU_DEV_STATS=", "CHARSIU_RKNPU_STATS=",
+		/* host loops and cache maintenance, no weights */
+		"CHARSIU_NPU_EX8_FAST=", "CHARSIU_NPU_EX8_TAIL=",
+		"CHARSIU_NPU_BIN_CLEAN=",
 	};
 
 	for (size_t i = 0; i < sizeof(skip) / sizeof(skip[0]); i++)
@@ -5447,6 +5453,27 @@ static uint64_t kmask_for(const struct charsiu_npu *g,
 	return m;
 }
 
+/*
+ * CLEAN [p, p + n) TO THE POINT OF COHERENCY, whole lines, without the
+ * barrier: the caller issues one dc_done for everything it cleaned. A host
+ * test that models the device's own view of memory defines both.
+ */
+#if !defined(CHARSIU_DC_HOOK) && defined(__aarch64__)
+static void dc_clean(const void *p, size_t n)
+{
+	const char *q = (const char *)((uintptr_t)p & ~(uintptr_t)63);
+	const char *end = (const char *)p + n;
+
+	for (; q < end; q += 64)
+		__asm__ volatile("dc cvac, %0" :: "r"(q) : "memory");
+}
+
+static void dc_done(void)
+{
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+#endif
+
 /* hand device d the K slices in mask m of its input object */
 static void in_flush(struct charsiu_npu *g, unsigned d, uint64_t m,
 		     unsigned k_slices)
@@ -5458,16 +5485,11 @@ static void in_flush(struct charsiu_npu *g, unsigned d, uint64_t m,
 		const char *base = (const char *)g->in[d].map;
 
 		for (unsigned ki = 0; ki < k_slices; ki++) {
-			const char *p;
-
-			if (!(m & (1ull << ki)))
-				continue;
-			p = base + (size_t)ki * g->in_stride;
-			for (size_t o = 0; o < g->in_stride; o += 64)
-				__asm__ volatile("dc cvac, %0" :: "r"(p + o)
-						 : "memory");
+			if (m & (1ull << ki))
+				dc_clean(base + (size_t)ki * g->in_stride,
+					 g->in_stride);
 		}
-		__asm__ volatile("dsb sy" ::: "memory");
+		dc_done();
 		g->in_user_cleans++;
 		return;
 	}
@@ -6904,6 +6926,77 @@ static size_t bin_off(const struct charsiu_npu *g, unsigned ki)
 	return g->bin_one ? (size_t)ki * g->bin_stride : 0;
 }
 
+/*
+ * CHARSIU_NPU_BIN_CLEAN=1: THE BATCHED PATH CLEANS WHAT IT PACKED AND NO MORE.
+ * Off until a board has timed it and read its logits hash.
+ *
+ * A batched input object is sized for the widest slice and the widest m its
+ * bank has held, and the register object for the most tasks, but
+ * DRM_ROCKET_FINI_BO cleans the whole object. This is in_flush's DC CVAC over
+ * each packed slice's own m rows of K, rounded up to the atom, and over each
+ * task's own register stream.
+ *
+ * What is NOT cleaned is the zeros the packers write from there to the end of
+ * the slice: no task is given those addresses, so the device may keep seeing
+ * an earlier call's bytes there. The host test holds the device to the
+ * addresses in its job; that the silicon stays inside them is for the board.
+ */
+static int bin_clean_on(void)
+{
+	static int v = -1;
+
+	if (v < 0) {
+#if defined(__aarch64__)
+		/* not under the packer's two layout experiments, which put
+		 * the same bytes elsewhere in the slice */
+		v = charsiu_env_flag("CHARSIU_NPU_BIN_CLEAN", 0) &&
+		    !getenv("CHARSIU_A_GRAN") && !getenv("CHARSIU_A_LAYOUT");
+#else
+		v = 0;
+#endif
+	}
+	return v;
+}
+
+/* the bytes of a packed slice a task of mm reads */
+static size_t bin_used_bytes(const struct charsiu_matmul *mm, size_t stride)
+{
+	enum charsiu_dtype eff = charsiu_effective_adtype(mm);
+	unsigned atom = charsiu_feature_atom(eff);
+	size_t n = (size_t)((mm->k + atom - 1) / atom) * atom * mm->m
+		 * (eff == CHARSIU_INT8 ? 1 : 2);
+
+	return n < stride ? n : stride;
+}
+
+static int bin_used(const struct charsiu_npu *g, unsigned ki, unsigned mask);
+
+/* hand device d what this call wrote: the K slices in `done` of its input
+ * object and the streams of its first nt tasks */
+static void bin_flush(struct charsiu_npu *g, unsigned d, unsigned done,
+		      unsigned nt)
+{
+#if defined(__aarch64__)
+	/* one object for all slices, or more slices than the masks can say:
+	 * the whole objects, as ever */
+	if (bin_clean_on() && !g->bin_one && g->bin_nks <= 32) {
+		for (unsigned ki = 0; ki < g->bin_nks; ki++)
+			if ((done >> ki) & 1u)
+				dc_clean(g->bin[d][ki].map, g->bpk_used[d][ki]);
+		for (unsigned t = 0; t < nt; t++)
+			dc_clean((const char *)g->breg[d].map + (size_t)t * 4096,
+				 (size_t)g->tasks[t].regcmd_count * 8);
+		dc_done();
+		return;
+	}
+#endif
+	(void)nt;
+	for (unsigned ki = 0; done && ki < g->bin_nks; ki++)
+		if (bin_used(g, ki, done))
+			charsiu_bo_fini(g->dev[d], &g->bin[d][ki]);
+	charsiu_bo_fini(g->dev[d], &g->breg[d]);
+}
+
 /* is this slice's object one the call must list or flush? In the control every
  * slice shares object 0, so object 0 is always both. */
 static int bin_used(const struct charsiu_npu *g, unsigned ki, unsigned mask)
@@ -8186,6 +8279,7 @@ struct qpack_job {
 	uint8_t *dst;
 	float *d1out;
 	unsigned sk;
+	size_t stride;             /* src floats from row to row, 0 for sk */
 };
 
 /*
@@ -8260,18 +8354,99 @@ static int exact8_rows(struct charsiu_npu *g, const float *X, unsigned m,
 	return 0;
 }
 
+/*
+ * CHARSIU_NPU_EX8_FAST=1: THE INT8 DEVICE'S HOST LOOPS AS VECTORS, and its
+ * codes taken straight out of X. Off until a board has timed it.
+ *
+ * The plain int8 pack (qpack_rows) has been vectorised for a long time; the
+ * exact8 loops were written scalar, and the gather recomputes its index for
+ * every element. Same bytes: the codes are one multiply and a round to
+ * nearest even either way, the gather adds integers, and the dequantise is
+ * exact8_y's operations in its order, in double. The copy into g->bscr is not
+ * needed either: the row's scale is already known, so the pack is one pass.
+ */
+static int ex8_fast(void)
+{
+	static int v = -1;
+
+	if (v < 0)
+		v = charsiu_env_flag("CHARSIU_NPU_EX8_FAST", 0);
+	return v;
+}
+
+/*
+ * CHARSIU_NPU_EX8_TAIL=1: THE INT8 DEVICE'S LAST GATHER OF A RANGE DEQUANTISES
+ * IT, where Y used to be walked once more for that (tail_fuse_for is the same
+ * thing for the other tensors). The sum is complete at the last K slice and it
+ * is an integer, so exact8_y gets the same argument; the outliers' float half
+ * is still added after, by tail_scale_apply. Off until a board has timed it.
+ */
+static int ex8_tail_fuse(void)
+{
+	static int v = -1;
+
+	if (v < 0)
+		v = charsiu_env_flag("CHARSIU_NPU_EX8_TAIL", 0);
+	return v;
+}
+
+#if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
+/* exact8_y four at a time, in double and with its 0.0 + */
+static inline float32x4_t exact8_y4(int32x4_t v, float32x4_t s, float64x2_t d)
+{
+	const float64x2_t z = vdupq_n_f64(0.0);
+	float64x2_t a = vmulq_f64(vcvtq_f64_s64(vmovl_s32(vget_low_s32(v))),
+				  vcvt_f64_f32(vget_low_f32(s)));
+	float64x2_t b = vmulq_f64(vcvtq_f64_s64(vmovl_high_s32(v)),
+				  vcvt_high_f64_f32(s));
+
+	a = vmulq_f64(vaddq_f64(z, a), d);
+	b = vmulq_f64(vaddq_f64(z, b), d);
+	return vcvt_high_f32_f64(vcvt_f32_f64(a), b);
+}
+#endif
+
 /* and the codes, through charsiu_act_q1's reciprocal and lrintf */
 static void exact8_qpack_w(void *ctx, uint64_t r0, uint64_t nr)
 {
 	const struct qpack_job *j = ctx;
+	size_t stride = j->stride ? j->stride : j->sk;
 
 	for (uint64_t r = r0; r < r0 + nr; r++) {
-		const float *row = j->src + (size_t)r * j->sk;
+		const float *row = j->src + (size_t)r * stride;
 		uint8_t *out = j->dst + (size_t)r * j->sk;
 		float d = j->d1out[r];
 		float id = d != 0.0f ? 1.0f / d : 0.0f;
+		unsigned kk = 0;
 
-		for (unsigned kk = 0; kk < j->sk; kk++) {
+#if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
+		/* not an infinite reciprocal: lrintf's long, cut to an int,
+		 * is not what the saturating convert gives there */
+		if (ex8_fast() && isfinite(id)) {
+			const float32x4_t s4 = vdupq_n_f32(id);
+			const int32x4_t hi = vdupq_n_s32(127);
+			const int32x4_t lo = vdupq_n_s32(-127);
+
+			for (; kk + 16 <= j->sk; kk += 16) {
+				int32x4_t v[4];
+				int8x16_t b;
+
+				for (unsigned q = 0; q < 4; q++) {
+					v[q] = vcvtnq_s32_f32(vmulq_f32(
+						vld1q_f32(row + kk + q * 4), s4));
+					v[q] = vmaxq_s32(vminq_s32(v[q], hi), lo);
+				}
+				b = vcombine_s8(
+					vmovn_s16(vcombine_s16(vmovn_s32(v[0]),
+							       vmovn_s32(v[1]))),
+					vmovn_s16(vcombine_s16(vmovn_s32(v[2]),
+							       vmovn_s32(v[3]))));
+				vst1q_u8(out + kk, veorq_u8(
+					vreinterpretq_u8_s8(b), vdupq_n_u8(0x80)));
+			}
+		}
+#endif
+		for (; kk < j->sk; kk++) {
 			int v = (int)lrintf(row[kk] * id);
 
 			if (v > 127) v = 127;
@@ -8393,7 +8568,8 @@ static void pack_f16_pooled(struct charsiu_npu *g,
 
 /*
  * exact8's gather: the K slices' raw accumulators summed AS INTEGERS, held in
- * Y's own bytes until tail_scale_apply turns each into exact8_y. Integer adds
+ * Y's own bytes until tail_scale_apply, or the last slice's gather when
+ * ex8_tail_fuse says so, turns each into exact8_y. Integer adds
  * do not round, so the order the slices arrive in cannot move the sum, and it
  * is the int32 npu_matvec's idot sums to. memcpy, not a cast: Y is float.
  */
@@ -8402,9 +8578,62 @@ static void read_rows_exact8(struct read_rows *c, uint64_t r0, uint64_t nr)
 	struct charsiu_npu *g = c->g;
 	const struct npu_entry *e = c->e;
 	const struct npu_slot *s = c->s;
-	unsigned sn = c->sn, j;
+	unsigned sn = c->sn, j, r = (unsigned)r0;
+	/* the rows' scales, which only a last slice uses (ex8_tail_fuse) */
+	const float *d1 = g->bd1x + g->bd1x_r0;
 
-	for (unsigned r = (unsigned)r0; r < (unsigned)(r0 + nr); r++) {
+#if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
+	/* two rows a pass, as read_rows2: a pair of rows shares its lines */
+	for (; ex8_fast() && r + 2 <= (unsigned)(r0 + nr); r += 2) {
+		const uint32_t *ma = g->bmap + (size_t)r * g->bmap_n4;
+		const uint32_t *mb = ma + g->bmap_n4;
+		float *ya = c->Y + (size_t)r * e->t->n + s->n0;
+		float *yb = ya + e->t->n;
+		unsigned n4 = sn / 4;
+		const float64x2_t da = vdupq_n_f64((double)d1[r]);
+		const float64x2_t db = vdupq_n_f64((double)d1[r + 1]);
+
+		for (j = 0; j < n4; j++) {
+			int32x4_t a = vld1q_s32(c->io + ma[j]);
+			int32x4_t b = vld1q_s32(c->io + mb[j]);
+
+			if (!c->firstw) {
+				a = vaddq_s32(a, vreinterpretq_s32_f32(
+					vld1q_f32(ya + j * 4)));
+				b = vaddq_s32(b, vreinterpretq_s32_f32(
+					vld1q_f32(yb + j * 4)));
+			}
+			if (c->lastw) {
+				float32x4_t sc = vld1q_f32(c->ts + j * 4);
+
+				vst1q_f32(ya + j * 4, exact8_y4(a, sc, da));
+				vst1q_f32(yb + j * 4, exact8_y4(b, sc, db));
+				continue;
+			}
+			vst1q_f32(ya + j * 4, vreinterpretq_f32_s32(a));
+			vst1q_f32(yb + j * 4, vreinterpretq_f32_s32(b));
+		}
+		for (j = n4 * 4; j < sn; j++) {
+			int32_t a = c->io[ma[j / 4] + j % 4], o;
+			int32_t b = c->io[mb[j / 4] + j % 4];
+
+			if (!c->firstw) {
+				memcpy(&o, ya + j, sizeof(o));
+				a += o;
+				memcpy(&o, yb + j, sizeof(o));
+				b += o;
+			}
+			if (c->lastw) {
+				ya[j] = exact8_y(a, c->ts[j], d1[r]);
+				yb[j] = exact8_y(b, c->ts[j], d1[r + 1]);
+				continue;
+			}
+			memcpy(ya + j, &a, sizeof(a));
+			memcpy(yb + j, &b, sizeof(b));
+		}
+	}
+#endif
+	for (; r < (unsigned)(r0 + nr); r++) {
 		const uint32_t *mp = g->bmap + (size_t)r * g->bmap_n4;
 		float *yr = c->Y + (size_t)r * e->t->n + s->n0;
 
@@ -8415,7 +8644,10 @@ static void read_rows_exact8(struct read_rows *c, uint64_t r0, uint64_t nr)
 				memcpy(&o, yr + j, sizeof(o));
 				v += o;
 			}
-			memcpy(yr + j, &v, sizeof(v));
+			if (c->lastw)
+				yr[j] = exact8_y(v, c->ts[j], d1[r]);
+			else
+				memcpy(yr + j, &v, sizeof(v));
 		}
 	}
 }
@@ -8705,7 +8937,7 @@ static int tail_fuse_on(void)
 static int tail_fuse_for(const struct charsiu_npu *g, const struct npu_entry *e)
 {
 	if (!tail_fuse_on() || g->tail_skip || g->readfuse || npu_noread() ||
-	    tail_plain() || g->exact8)
+	    tail_plain() || (g->exact8 && !ex8_tail_fuse()))
 		return 0;
 	if (w4_for(g, e->t) && tensor_grouped(g, e->t))
 		return 0;
@@ -9137,6 +9369,7 @@ struct exact8_tail_job {
 	unsigned n;
 	const struct npu_tensor *t;
 	const struct ex8_out *out;  /* NULL when no row has an outlier */
+	int fused;                  /* floats already: only the outliers */
 };
 
 static void exact8_tail_rows(void *ctx, uint64_t r0, uint64_t nr)
@@ -9146,8 +9379,19 @@ static void exact8_tail_rows(void *ctx, uint64_t r0, uint64_t nr)
 	for (uint64_t r = r0; r < r0 + nr; r++) {
 		float *y = j->Y + (size_t)r * j->n;
 		float d1 = j->d1[r];
+		unsigned i = j->fused ? j->n : 0;
 
-		for (unsigned i = 0; i < j->n; i++) {
+#if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
+		if (ex8_fast()) {
+			const float64x2_t d = vdupq_n_f64((double)d1);
+
+			for (; i + 4 <= j->n; i += 4)
+				vst1q_f32(y + i, exact8_y4(
+					vreinterpretq_s32_f32(vld1q_f32(y + i)),
+					vld1q_f32(j->scale + i), d));
+		}
+#endif
+		for (; i < j->n; i++) {
 			int32_t v;
 
 			memcpy(&v, y + i, sizeof(v));
@@ -9166,7 +9410,8 @@ static void tail_scale_apply(struct charsiu_npu *g,
 	if (g->exact8) {
 		struct exact8_tail_job tj = { Y, e->t->scale,
 					      g->bd1x + g->bd1x_r0,
-					      (unsigned)e->t->n, e->t, NULL };
+					      (unsigned)e->t->n, e->t, NULL,
+					      fused };
 		double ts = now_us();
 
 		/* the columns copied out here, not on the pool: it writes t */
@@ -9178,6 +9423,10 @@ static void tail_scale_apply(struct charsiu_npu *g,
 			npu_outlier_prepare((struct npu_tensor *)e->t, o->no,
 					    o->oi);
 			tj.out = g->bout8 + g->bd1x_r0;
+		}
+		if (fused && !tj.out) {
+			g->bscale_us += now_us() - ts;
+			return;
 		}
 
 		if (g->poolread == 1 ||
@@ -9333,6 +9582,8 @@ static void batch_pack_slice(struct charsiu_npu *g, const struct npu_entry *e,
 	int direct;
 
 	mm.m = m;
+	if (ki < 32)
+		g->bpk_used[d][ki] = bin_used_bytes(&mm, g->bin_stride);
 	/*
 	 * THE OTHER DEVICE ALREADY HOLDS THESE BYTES. Both cores read their
 	 * own object, so a K slice both of them compute was packed twice out
@@ -9437,7 +9688,7 @@ static void batch_pack_slice(struct charsiu_npu *g, const struct npu_entry *e,
 	 * through, so the factor goes on as the columns are
 	 * copied rather than in a pass of its own.
 	 */
-	if (!direct &&
+	if (!direct && !(g->exact8 && !ks && ex8_fast()) &&
 	    (!w4_for(g, e->t) || sk != e->t->k || pack_gather() || ks)) {
 		double tg = now_us();
 
@@ -9489,7 +9740,12 @@ static void batch_pack_slice(struct charsiu_npu *g, const struct npu_entry *e,
 			/* d1 is the row's, from exact8_rows; the read back
 			 * does not take it from bd1 at all */
 			struct qpack_job qj = { g->bscr, g->bq,
-						g->bd1x + g->bd1x_r0, sk };
+						g->bd1x + g->bd1x_r0, sk, 0 };
+
+			if (!ks && ex8_fast()) {
+				qj.src = X + s->k0;
+				qj.stride = e->t->k;
+			}
 
 			memcpy(g->bd1 + (size_t)ki * m, g->bd1x + g->bd1x_r0,
 			       (size_t)m * sizeof(*g->bd1));
@@ -9534,7 +9790,7 @@ static void batch_pack_slice(struct charsiu_npu *g, const struct npu_entry *e,
 		} else {
 			struct qpack_job qj = {
 				g->bscr, g->bq,
-				g->bd1 + (size_t)ki * m, sk
+				g->bd1 + (size_t)ki * m, sk, 0
 			};
 
 			/* the rows are independent -- each has
@@ -10257,12 +10513,7 @@ static int npu_matmul_inner(struct charsiu_npu *g, int id, const float *X,
 		/* ONLY WHAT WAS WRITTEN. done_ki is the bitmap of K slices
 		 * this call packed into this device; a slice nobody touched
 		 * holds bytes the hardware already read and needs no flush. */
-		if (!reuse)
-			for (unsigned ki = 0; ki < g->bin_nks; ki++)
-				if (bin_used(g, ki, done_ki))
-					charsiu_bo_fini(g->dev[d],
-							&g->bin[d][ki]);
-		charsiu_bo_fini(g->dev[d], &g->breg[d]);
+		bin_flush(g, d, reuse ? 0 : done_ki, nt);
 		g->bpack_fini_us += now_us() - tpe;
 		g->bpack_us += now_us() - tp;
 		/*
@@ -11075,10 +11326,7 @@ static int mtile_issue(struct mtile_call *c, struct mtile_blk *B)
 		}
 		g->bpack_emit_us += now_us() - tpe;
 		tpe = now_us();
-		for (unsigned ki = 0; ki < g->bin_nks; ki++)
-			if (bin_used(g, ki, done_ki))
-				charsiu_bo_fini(g->dev[d], &g->bin[d][ki]);
-		charsiu_bo_fini(g->dev[d], &g->breg[d]);
+		bin_flush(g, d, done_ki, nt);
 		g->bpack_fini_us += now_us() - tpe;
 		g->bpack_us += now_us() - tp;
 		if (!nt)
@@ -11565,10 +11813,7 @@ static int npu_matmul_group_inner(struct charsiu_npu *g, const int *ids,
 		}
 		g->bpack_emit_us += now_us() - tpe;
 		tpe = now_us();
-		for (unsigned ki = 0; ki < g->bin_nks; ki++)
-			if (bin_used(g, ki, done_ki))
-				charsiu_bo_fini(g->dev[d], &g->bin[d][ki]);
-		charsiu_bo_fini(g->dev[d], &g->breg[d]);
+		bin_flush(g, d, done_ki, nt);
 		g->bpack_fini_us += now_us() - tpe;
 		g->bpack_us += now_us() - tp;
 		if (done_ki)

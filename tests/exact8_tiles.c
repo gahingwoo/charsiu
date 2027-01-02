@@ -24,6 +24,14 @@
  * it differs; and those rows are held to the unquantised product as well,
  * which only the split passes. With CHARSIU_NPU_ASPLIT=0 that second check
  * must fail, or it checks nothing.
+ *
+ * AND THE DEVICE HAS ITS OWN VIEW OF MEMORY. Every buffer object has a second
+ * copy, poisoned at birth, that changes only where the host cleaned: the whole
+ * object in a FINI, whole lines in dc_clean. A task reads its stream, its
+ * input and its weights from that copy, so a byte that was packed and not
+ * cleaned is a wrong y (CHARSIU_NPU_BIN_CLEAN), and a submit before the
+ * barrier is an error. It holds the device to the addresses in its job; what
+ * the silicon fetches around them it cannot say.
  */
 #define _GNU_SOURCE
 #include <stdint.h>
@@ -40,10 +48,15 @@
 #define charsiu_bo_fini     fake_bo_fini
 #define charsiu_submit_jobs fake_submit_jobs
 #define charsiu_emit_job    fake_emit_job
+#define CHARSIU_DC_HOOK
+static void dc_clean(const void *p, size_t n) __attribute__((unused));
+static void dc_done(void) __attribute__((unused));
 #include "../src/npudev.c"
 
 #define NBO 4096
-static struct { uint64_t dma; size_t size; uint8_t *map; } bos[NBO];
+static struct { uint64_t dma; size_t size; uint8_t *map, *dev; } bos[NBO];
+static unsigned long dc_open;           /* lines cleaned since the barrier */
+static double mb_fini, mb_line;
 static unsigned nbo;
 static uint64_t next_dma = 0x100000;
 static unsigned long jobs_run;
@@ -62,7 +75,8 @@ int fake_bo_alloc(struct charsiu_device *dev, size_t size, struct charsiu_bo *bo
 	if (nbo == NBO)
 		return -1;
 	size = (size + 4095) & ~(size_t)4095;
-	bo->map = calloc(1, size);
+	bo->map = aligned_alloc(4096, size);
+	memset(bo->map, 0, size);
 	bo->size = size;
 	bo->handle = nbo + 1;
 	bo->dma_address = next_dma;
@@ -70,6 +84,8 @@ int fake_bo_alloc(struct charsiu_device *dev, size_t size, struct charsiu_bo *bo
 	bos[nbo].dma = bo->dma_address;
 	bos[nbo].size = size;
 	bos[nbo].map = bo->map;
+	bos[nbo].dev = malloc(size);
+	memset(bos[nbo].dev, 0x5a, size);
 	nbo++;
 	return 0;
 }
@@ -80,6 +96,7 @@ void fake_bo_free(struct charsiu_device *dev, struct charsiu_bo *bo)
 	if (!bo || !bo->map)
 		return;
 	bos[bo->handle - 1].size = 0;
+	free(bos[bo->handle - 1].dev);
 	free(bo->map);
 	bo->map = NULL;
 }
@@ -98,24 +115,63 @@ int fake_bo_poll(struct charsiu_device *dev, struct charsiu_bo *bo)
 
 int fake_bo_fini(struct charsiu_device *dev, struct charsiu_bo *bo)
 {
-	(void)dev; (void)bo;
+	(void)dev;
+	if (bo && bo->map) {
+		memcpy(bos[bo->handle - 1].dev, bo->map, bo->size);
+		mb_fini += (double)bo->size / 1e6;
+	}
 	return 0;
 }
 
-size_t fake_emit_job(const struct charsiu_job *job, uint64_t *out, size_t max)
+static void dc_clean(const void *p, size_t n)
 {
-	if (max * 8 < sizeof(*job))
-		return 0;
-	memcpy(out, job, sizeof(*job));
-	return (sizeof(*job) + 7) / 8;
+	uintptr_t a = (uintptr_t)p & ~(uintptr_t)63, end = (uintptr_t)p + n;
+
+	for (unsigned i = 0; i < nbo; i++) {
+		uintptr_t b = (uintptr_t)bos[i].map;
+		size_t len;
+
+		if (!bos[i].size || a < b || a >= b + bos[i].size)
+			continue;
+		len = (size_t)((end - a + 63) & ~(uintptr_t)63);
+		if (a + len > b + bos[i].size)
+			break;
+		memcpy(bos[i].dev + (a - b), bos[i].map + (a - b), len);
+		mb_line += (double)len / 1e6;
+		dc_open++;
+		return;
+	}
+	fprintf(stderr, "exact8_tiles: a clean outside every buffer\n");
+	exit(1);
 }
 
-static uint8_t *at(uint64_t dma, size_t len)
+static void dc_done(void) { dc_open = 0; }
+
+/* the job, then its own number in every word to a real stream's length, so a
+ * stream cleaned short is seen wherever it was cut */
+#define NREG 130
+size_t fake_emit_job(const struct charsiu_job *job, uint64_t *out, size_t max)
+{
+	static uint64_t serial;
+
+	if (max < NREG || sizeof(*job) > NREG * 4)
+		return 0;
+	serial++;
+	memcpy(out, job, sizeof(*job));
+	for (size_t i = (sizeof(*job) + 7) / 8; i < NREG; i++)
+		out[i] = serial;
+	return NREG;
+}
+
+/* `dev`: as the device sees it, which is what it reads; the host's copy is
+ * where its output goes, as if every prep had invalidated */
+static uint8_t *at(uint64_t dma, size_t len, int dev)
 {
 	for (unsigned i = 0; i < nbo; i++)
 		if (bos[i].size && dma >= bos[i].dma &&
 		    dma + len <= bos[i].dma + bos[i].size)
-			return bos[i].map + (dma - bos[i].dma);
+			return (dev ? bos[i].dev : bos[i].map)
+			     + (dma - bos[i].dma);
 	fprintf(stderr, "exact8_tiles: a task addresses %llx + %zu, outside "
 		"every buffer\n", (unsigned long long)dma, len);
 	exit(1);
@@ -159,24 +215,38 @@ int fake_submit_jobs(struct charsiu_device *dev, const struct charsiu_joblist *j
 		     unsigned n)
 {
 	(void)dev;
+	if (dc_open) {
+		fprintf(stderr, "exact8_tiles: a submit before the barrier\n");
+		exit(1);
+	}
 	for (unsigned l = 0; l < n; l++)
 		for (unsigned i = 0; i < jl[l].task_count; i++) {
 			struct charsiu_job j;
 			unsigned m, k, nn;
 			const int8_t *in, *w;
 			const uint32_t *ix;
+			const uint64_t *rc;
 			int32_t *out;
 			size_t atom;
 
-			memcpy(&j, at(jl[l].tasks[i].regcmd, sizeof(j)), sizeof(j));
+			rc = (const uint64_t *)at(jl[l].tasks[i].regcmd,
+						  NREG * 8, 1);
+			for (size_t q = (sizeof(j) + 7) / 8; q < NREG; q++)
+				if (rc[q] != rc[NREG - 1] ||
+				    jl[l].tasks[i].regcmd_count != NREG) {
+					fprintf(stderr, "exact8_tiles: a stream "
+						"the device sees part of\n");
+					exit(1);
+				}
+			memcpy(&j, rc, sizeof(j));
 			m = j.mm.m; k = j.mm.k; nn = j.mm.n;
 			if (j.mm.wdtype == CHARSIU_INT4) {
 				/* not the arithmetic, a digest: any change of
 				 * the packed input changes every output */
 				const uint8_t *b = at(j.input_addr,
-						      (size_t)m * k * 2);
+						      (size_t)m * k * 2, 1);
 				float *fo = (float *)at(j.output_addr,
-							(size_t)m * nn * 4);
+							(size_t)m * nn * 4, 0);
 				uint32_t h = 2166136261u;
 
 				for (size_t q = 0; q < (size_t)m * k * 2; q++)
@@ -187,10 +257,11 @@ int fake_submit_jobs(struct charsiu_device *dev, const struct charsiu_joblist *j
 				continue;
 			}
 			atom = charsiu_feature_atom(CHARSIU_INT8);
-			in = (const int8_t *)at(j.input_addr, (size_t)m * k);
+			in = (const int8_t *)at(j.input_addr,
+					(size_t)m * ((k + atom - 1) / atom) * atom, 1);
 			w = (const int8_t *)at(j.weight_addr,
-					       charsiu_weight_bytes(&j.mm));
-			out = (int32_t *)at(j.output_addr, (size_t)m * nn * 4);
+					       charsiu_weight_bytes(&j.mm), 1);
+			out = (int32_t *)at(j.output_addr, (size_t)m * nn * 4, 0);
 			ix = weight_map(&j.mm);
 			for (unsigned r = 0; r < m; r++)
 				for (unsigned c = 0; c < nn; c++) {
@@ -373,7 +444,8 @@ int main(void)
 	 * the narrowest that tiles, 74 does not (and goes first, so there are
 	 * scales to borrow), 6 is a verify pass's bank */
 	static const unsigned MS[] = { 74, 160, 148, 6, 160, 74, 76, 80, 160 };
-	static const unsigned KS[] = { 1024, 4096 };
+	/* 1000 and 2600 end inside a feature atom */
+	static const unsigned KS[] = { 1024, 4096, 1000, 2600 };
 	unsigned fail = 0, cells = 0;
 
 	setenv("CHARSIU_NPU_KMAX", "1024", 0);
@@ -381,7 +453,7 @@ int main(void)
 	 * reads off the NPU's rail and clock; a machine without them
 	 * serialises the cores and would test no tile */
 	setenv("CHARSIU_NPU_BATCH_PARALLEL", "1", 0);
-	for (unsigned ik = 0; ik < 2; ik++) {
+	for (unsigned ik = 0; ik < sizeof(KS) / sizeof(*KS); ik++) {
 		unsigned k = KS[ik];
 		struct npu_tensor t[3];
 		struct charsiu_npu *g = charsiu_npu_open_mode(k, 16384, 8, 0);
@@ -472,6 +544,8 @@ int main(void)
 		       npu_osplit_on() ? "on" : "off", nsplit, nrough);
 		fail++;
 	}
+	printf("exact8_tiles: %.1f MB cleaned by object, %.1f by line\n",
+	       mb_fini, mb_line);
 	printf("exact8_tiles: %u calls, %lu tasks, %u wrong\n", cells, jobs_run,
 	       fail);
 	return fail != 0;
