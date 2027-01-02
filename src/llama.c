@@ -7047,6 +7047,7 @@ static double bstage_ms[ST_N], bstage_staged_ms;
 static unsigned bstage_rows, bstage_chunks;
 /* the serial block arm's attention, in three parts: scores, softmax, values */
 static double battn_ms[3];
+static double kv_put_ms;    /* a batched chunk's cache writes, inside ST_ATTN */
 /*
  * THE MATMUL STAGES WERE TWICE THE NPU ENTRY. Phase 9 on the board,
  * 2026-09-04, Qwen3: the seven projection rows of the batched stage table
@@ -7103,6 +7104,9 @@ void llama_stages_report(void)
 				       100.0 * bstage_ms[i] / bt);
 		fprintf(stderr, "  (\"residual\" after o proj carries the ffn rmsnorm too, and"
 		       " \"rope + kv copy\" only the rope)\n");
+		if (kv_put_ms > 0.0)
+			fprintf(stderr, "  %-16s %8.2f ms a row     (inside attention)\n",
+				"kv cache write", kv_put_ms / bstage_rows);
 		if (bmm_calls)
 			fprintf(stderr, "  %-16s %lu calls: %.2f ms a row inside the NPU entry, "
 			       "%.2f in its wrapper (staging included), %.2f on the CPU (%lu rows fell back)\n",
@@ -13896,6 +13900,70 @@ static void kv_put_row(struct llama_state *s, const struct llama_model *m,
 }
 
 /*
+ * CHARSIU_KV_PUT_POOL=1 (default 0, exact, not measured on a board): rows
+ * [r0, r0 + nr) into the cache with the kv heads on the pool. kv_put_row ran
+ * on the calling thread alone, inside what the stage table calls attention.
+ * For Qwen3-0.6B at 128 rows it writes 44 MB (fp32 and fp16, k and v), and in
+ * a new process those are calloc's untouched pages, so the same thread takes
+ * every page fault too.
+ *
+ * A head's rows are its own run of the cache, so a thread takes whole heads
+ * and no two write the same positions. The values are kv_put_row's: the same
+ * memcpy and the same kv16_put. Returns 0, having written nothing, when the
+ * serial loop has to do it: KV_BITS (its channel rounding keeps state), an
+ * NPU mirror to append to, one kv head, or too few rows for the pool.
+ */
+static int kv_put_pool(void)
+{
+	static int v = -1;
+
+	if (v < 0)
+		v = charsiu_env_flag("CHARSIU_KV_PUT_POOL", 0);
+	return v;
+}
+
+struct kv_put_job {
+	struct llama_state *s;
+	const struct llama_model *m;
+	uint32_t l, hd, hdmax;
+	int r0, nr, pos0;    /* row r sits at position pos0 + r */
+};
+
+static void kv_put_heads(void *vj, uint64_t h0, uint64_t nh)
+{
+	const struct kv_put_job *j = vj;
+	struct llama_state *s = j->s;
+	uint32_t nkv = j->m->n_head_kv, hd = j->hd;
+
+	for (uint64_t kh = h0; kh < h0 + nh; kh++)
+		for (int r = j->r0; r < j->r0 + j->nr; r++) {
+			size_t src = ((size_t)r * nkv + kh) * hd;
+			size_t off = (((size_t)j->l * nkv + kh) * s->n_ctx
+				      + (size_t)(j->pos0 + r)) * j->hdmax;
+
+			memcpy(s->kcache + off, s->bk + src, hd * sizeof(float));
+			memcpy(s->vcache + off, s->bv + src, hd * sizeof(float));
+			if (s->kc16) {
+				kv16_put(s->kc16 + off, s->bk + src, hd);
+				kv16_put(s->vc16 + off, s->bv + src, hd);
+			}
+		}
+}
+
+static int kv_put_rows(struct llama_state *s, const struct llama_model *m,
+		       const struct llama_layer *L, uint32_t l, uint32_t hd,
+		       uint32_t hdmax, int r0, int nr, int pos0)
+{
+	struct kv_put_job j = { s, m, l, hd, hdmax, r0, nr, pos0 };
+
+	if (!kv_put_pool() || !L->wk || kv_bits() || m->n_head_kv < 2
+	    || !row_pool_for(nr) || (!s->in_verify && attn_npu_get(s)))
+		return 0;
+	charsiu_parallel_for(kv_put_heads, &j, m->n_head_kv);
+	return 1;
+}
+
+/*
  * THE PROMPT PIPELINE (CHARSIU_PREFILL_PIPE=1, the RK3588 backend only).
  *
  * The batched layer loop runs every stage of a chunk in sequence, so the CPU
@@ -14285,8 +14353,10 @@ static int pipe_stage(struct pipe_ctx *p, int c, uint32_t l, int op)
 		rj = (struct rope_rows_job){ s, m, L, hd, p->hdmax, p->pos0,
 					     L->swa, p->n, p->freqf, qg, kg };
 		pipe_rows(rope_rows, &rj, r0, nr, rope_pool());
-		for (int r = r0; r < r0 + nr; r++)
-			kv_put_row(s, m, L, l, hd, p->hdmax, r, p->pos0 + r);
+		if (!kv_put_rows(s, m, L, l, hd, p->hdmax, r0, nr, p->pos0))
+			for (int r = r0; r < r0 + nr; r++)
+				kv_put_row(s, m, L, l, hd, p->hdmax, r,
+					   p->pos0 + r);
 		return attn_block(&bj) ? -1 : 0;
 	}
 	case 1:
@@ -14816,6 +14886,18 @@ static int batch_layers(struct llama_state *s, const struct llama_model *m,
 				rope_rows(&rj, 0, (uint64_t)n);
 		}
 		BSTAGE(ST_ROPE);
+		/* every row's cache first when the attention runs after the row
+		 * loop; the row at a time arm writes each row before its own */
+		if (attn_block_rows() > 0) {
+			double tk = stage_on > 0 ? now_ms() : 0.0;
+
+			if (!kv_put_rows(s, m, L, l, hd, hdmax, 0, n, pos0))
+				for (int r = 0; r < n; r++)
+					kv_put_row(s, m, L, l, hd, hdmax, r,
+						   pos0 + r);
+			if (stage_on > 0)
+				kv_put_ms += now_ms() - tk;
+		}
 		for (int r = 0; r < n; r++) {
 			int pos = pos0 + r;
 			/* the row's three vectors, where the pooled pass left
@@ -14825,7 +14907,8 @@ static int batch_layers(struct llama_state *s, const struct llama_model *m,
 			float *vr = s->bv + (size_t)r * m->n_head_kv * hd;
 
 			(void)qr; (void)kr; (void)vr;
-			kv_put_row(s, m, L, l, hd, hdmax, r, pos);
+			if (attn_block_rows() <= 0)
+				kv_put_row(s, m, L, l, hd, hdmax, r, pos);
 			if (attn_block_rows() > 0) {
 				/*
 				 * The roped q goes back to its row; the
