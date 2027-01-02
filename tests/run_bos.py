@@ -111,6 +111,17 @@ def main():
                          "--mmproj", tower, "--repeat", "2"))
         check("--repeat 2 keeps the picture",
               len(got) == 2 and got[0] == got[1], "%r" % got)
+        # the picture of a question with no marker: in the user's turn
+        pic = ["--image", png, "--mmproj", tower, "--sys", "ab"]
+        want = passes(run(binary, m, "--chat", *pic, "-p", "<image>\ncd ef"))[0]
+        got = passes(run(binary, m, "--chat", *pic, "-p", "cd ef"))[0]
+        other = passes(run(binary, m, "--chat", *pic, "-p", "cd ef<image>"))[0]
+        check("--chat --image without <image>", got == want and got != other,
+              "%r, with it %r, at the end %r" % (got, want, other))
+        a = said(run(binary, m, "-i", *pic, stdin="cd ef\n"))
+        b = said(run(binary, m, "-i", *pic, stdin="cd<image> ef\n"))
+        check("-i --image through a pipe", a and b and want.endswith(a[0]) and
+              a[0] != b[0], "%r, one-shot %r, elsewhere %r" % (a, want, b))
     if BAD:
         sys.exit("run_bos: %d FAILED" % len(BAD))
     print("run_bos: every conversation starts with the token, once")

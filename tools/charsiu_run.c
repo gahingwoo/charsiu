@@ -47,6 +47,17 @@ static void on_sigint(int sig)
 	stop_reply = 1;
 }
 
+/* the user's words with the picture's place at their front; malloc'd */
+static char *with_image(const char *text)
+{
+	size_t n = strlen(text) + 16;
+	char *u = malloc(n);
+
+	if (u)
+		snprintf(u, n, "<image>\n%s", text);
+	return u;
+}
+
 static double now_ms(void)
 {
 	struct timespec ts;
@@ -595,6 +606,17 @@ int main(int argc, char **argv)
 		chat = 1;
 
 	if (chat && !interactive) {
+		/*
+		 * A PICTURE BELONGS IN THE USER'S OWN TURN, where the templates
+		 * that take one put it. Left to the rule for a prompt with no
+		 * marker it went in ahead of the whole template, and the model
+		 * answered as if it had seen none.
+		 */
+		char *u = img_embd && !strstr(prompt, "<image>") ?
+			  with_image(prompt) : NULL;
+
+		if (u)
+			prompt = u;
 		size_t n = strlen(prompt) + strlen(sys) + 256;
 		char *c = malloc(n);
 
@@ -603,6 +625,7 @@ int main(int argc, char **argv)
 		k += chat_turn(c + k, n - k, fmt, "user", prompt);
 		chat_open(c + k, n - k, fmt, "assistant");
 		prompt = c;
+		free(u);
 	}
 
 	/*
@@ -766,18 +789,15 @@ int main(int argc, char **argv)
 							 turnbuf_n - k, fmt);
 		}
 		/*
-		 * A PICTURE FROM /image GOES IN THE USER'S OWN TURN, where the
-		 * templates that take one put it. --image on the first turn
-		 * keeps its rule below: the marker if the prompt has one, the
-		 * front of the prompt if not.
+		 * THE PICTURE GOES IN THE USER'S OWN TURN here too, whether
+		 * /image or --image brought it, unless the line says where.
 		 */
-		if (!piped && cc.img_pending && (conv > 0 || cc.img_slash)) {
-			size_t un = strlen(line) + 16;
-			char *u = malloc(un);
+		if (img_embd && (piped ? conv == 0 : cc.img_pending) &&
+		    !strstr(line, "<image>")) {
+			char *u = with_image(line);
 
 			if (!u)
 				break;
-			snprintf(u, un, "<image>\n%s", line);
 			k += chat_turn(turnbuf + k, turnbuf_n - k, fmt, "user", u);
 			free(u);
 		} else {
@@ -804,9 +824,9 @@ int main(int argc, char **argv)
 	 * its placeholder differently and puts it somewhere different in its
 	 * template, so this does not guess: `<image>` in the prompt text is
 	 * split on, the two halves are tokenized separately, and the tower's
-	 * embeddings go in the gap. A prompt without the marker puts the
-	 * picture first, after the BOS, which is where every template this has
-	 * seen puts it -- and it says so rather than doing it quietly.
+	 * embeddings go in the gap. A chat turn has the marker by now; a raw
+	 * prompt without one takes the picture first, after the BOS, and it
+	 * says so rather than doing it quietly.
 	 */
 	n_img_at = -1;
 	if (img_embd && (interactive && !piped ? cc.img_pending : conv == 0)) {
