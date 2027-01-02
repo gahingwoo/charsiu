@@ -15,7 +15,8 @@ endpoint.
 How fast it is, on Qwen3-0.6B:
 
 - **RK3576:** the NPU decodes 26.0-26.5 tok/s, against 19.5 for llama.cpp on the
-  four big cores. The one comparison with Rockchip's own runtime is from v0.2.0
+  four big cores. Rockchip's own runtime is faster by its table of December 2026:
+  30.7 tok/s, and the prompt in half the time
   ([RK3576](#rk3576-against-the-vendor)).
 - **RK3588:** llama.cpp on the four big cores decodes faster, 53.9 tok/s against
   46.2-46.5, and so does Rockchip's own runtime (54.5 in its table). charsiu
@@ -229,6 +230,18 @@ repeats on the same board, llama.cpp de66854b3, 23 December 2026, all tok/s
 From an empty context the two tie on Q4_0 (18.95 against 18.91).
 
 ### Rockchip's runtime
+
+**RKLLM 2.0.0 is faster than charsiu on both counts.** These are the numbers of
+[its table of 22 December 2026](https://github.com/airockchip/rknn-llm/blob/main/benchmark.md),
+not run here, with the CPU and NPU at their maximum clocks. charsiu's are from the
+table above, on a mainline kernel, which runs this NPU at 594 MHz.
+
+| Qwen3-0.6B | Decode tok/s | Prompt |
+|---|---:|---:|
+| RKLLM 2.0.0, w4a16 | **30.7** | **128 tokens in 283 ms** |
+| charsiu, its default int4 with some int8 | 26.0 - 26.5 | 127 tokens in 557-573 ms |
+
+What follows is older, and against an older version.
 
 rkllm v1.3.1 ran on the same board as charsiu, an ArmSoM CM5-IO, on its own kernel
 with its own w4a16 model of Qwen3-0.6B. Both read the same token ids.
