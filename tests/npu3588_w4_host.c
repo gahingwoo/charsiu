@@ -279,7 +279,7 @@ static void grp(struct npu3588 *r, const struct npu_tensor *const *g, unsigned n
 	if (got != want)
 		fails++;
 	const char *pe = getenv("CHARSIU_NPU3588_W4_PAIR");
-	int pair = pe && *pe && *pe != '0';
+	int pair = !(pe && *pe == '0');
 
 	if (g_join && ng == 2 && via != 1) {
 		for (unsigned y = 0; y < m; y++)

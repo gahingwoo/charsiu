@@ -183,8 +183,12 @@ desk: 0.6B w8 37.1589 / W4 39.9557 (9e8fca7176bf8426, +7.5%), 1.7B w8
 21.6704 / W4 22.2311 (9d799f392c0b7a8a, +2.6%). chat_quality on W4: 0.6B
 29/30, 1.7B 30/30, both PASS.
 
-The decode CPU share under W4 is 0.15 (`CHARSIU_NPU3588_CPU_FRAC`; w8a8
-keeps 0.35). r491, 0.6B W4: 0.25 gave 46.8-46.9 tok/s against 44.7-45.0 at
+The decode CPU share under W4 is 0.5 (`CHARSIU_NPU3588_CPU_FRAC`; a third with
+two threads, 0.15 with one; w8a8 keeps 0.35). It was 0.15 until a faster kernel
+for the CPU's rows (`CHARSIU_NPU3588_W4_EO`) and submits beside them
+(`CHARSIU_NPU3588_CPU_EARLY`): Qwen3-0.6B 45.0 to 48.8 tok/s, 1.7B 23.9 to 24.8,
+Qwen2.5-0.5B Q4_0, which no list knows, 58.8 to 62.3, all with the same text
+(TaishanPi 4M, 2 January 2027). Before that: r491, 0.6B W4: 0.25 gave 46.8-46.9 tok/s against 44.7-45.0 at
 0.35; r508 then moved it to 0.15 on Qwen3-4B (9.45-9.49 tok/s against
 8.82-9.04 at 0.25). 0.15 on the 0.6B and 1.7B has not been A/B'd on its own.
 

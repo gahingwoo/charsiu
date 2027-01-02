@@ -373,7 +373,7 @@ struct npu3588 {
 	double cpu_frac, cpu_frac_head;
 	int hyb_dot;
 	/*
-	 * CHARSIU_NPU3588_W4_EO=1 (default 0, no board has run it): the CPU's
+	 * CHARSIU_NPU3588_W4_EO=1 (default): the CPU's
 	 * int4 channels through w4_dot_eo, which reads the row a whole register
 	 * at a time against the activation split once a call into its even and
 	 * odd columns (eo, eocap bytes). The same int32 as w4_dot.
@@ -382,7 +382,7 @@ struct npu3588 {
 	int8_t *eo;
 	size_t eocap;
 	/*
-	 * CHARSIU_NPU3588_CPU_EARLY=1 (default 0, no board has run it): a decode
+	 * CHARSIU_NPU3588_CPU_EARLY=1 (default with int4): a decode
 	 * round with a CPU share hands its submits to the pool as the first
 	 * item of the CPU's rows, so the other threads start their rows while
 	 * one of them is in the submit ioctls. r491 has the submits at 7.6 us a
@@ -1310,8 +1310,6 @@ struct npu3588 *npu3588_open(void)
 	r->cpu_frac = env_frac("CHARSIU_NPU3588_CPU_FRAC", 0.35);
 	r->cpu_frac_head = env_frac("CHARSIU_NPU3588_CPU_FRAC_HEAD", 0.0);
 	r->hyb_dot = cpu_has_dot();
-	r->w4_eo = charsiu_env_flag("CHARSIU_NPU3588_W4_EO", 0);
-	r->cpu_early = charsiu_env_flag("CHARSIU_NPU3588_CPU_EARLY", 0);
 	{
 		const char *e = getenv("CHARSIU_NPU_SPIN_US");
 
@@ -1347,9 +1345,23 @@ struct npu3588 *npu3588_open(void)
 	 * critical path of every decode round: 450 us a call against an NPU that
 	 * had finished by then (the wait after it 5.6 us on q k v). A constant
 	 * for now; the adaptive share is another branch's.
+	 *
+	 * 0.5 SINCE 2027-01-02, WITH W4_EO AND CPU_EARLY ON: that kernel reads
+	 * the CPU's rows faster, so more of them fit beside the NPU. TaishanPi
+	 * 4M, -n 64 to 128, two reps interleaved, the same text: Qwen3-0.6B 45.0
+	 * -> 48.8 tok/s (flat from 0.45 to 0.75), 1.7B 23.9 -> 24.8, and a file
+	 * no list knows, Qwen2.5-0.5B Q4_0, 58.8 -> 62.3. With a program busy on one of the four
+	 * cores 30.3 -> 32; 0.15 would be 44.5 there, and 46 on an idle board.
+	 * Fewer threads have less to give: two are best at a third (46.2), one
+	 * at 0.15 (39.5, against 34.1 at 0.5).
 	 */
-	if (r->w4 && !getenv("CHARSIU_NPU3588_CPU_FRAC"))
-		r->cpu_frac = 0.15;
+	if (r->w4 && !getenv("CHARSIU_NPU3588_CPU_FRAC")) {
+		int nt = charsiu_threads();
+
+		r->cpu_frac = nt > 2 ? 0.5 : nt == 2 ? 0.33 : 0.15;
+	}
+	r->w4_eo = charsiu_env_flag("CHARSIU_NPU3588_W4_EO", 1);
+	r->cpu_early = charsiu_env_flag("CHARSIU_NPU3588_CPU_EARLY", r->w4);
 	sched_open(r);
 	if (r->w4)
 		r->mmax = r->mmax / 2 / 2 * 2;
@@ -3059,7 +3071,7 @@ static void w4_item(const struct sum_ctx *x, const struct sum_seg *g, unsigned g
 }
 
 /*
- * CHARSIU_NPU3588_W4_PAIR=1 (default off): two items of a batched int4 round
+ * CHARSIU_NPU3588_W4_PAIR=1 (default): two items of a batched int4 round
  * at once, sixteen channels, summed into a block on the stack and then copied
  * to Y a cache line a row. An item alone writes half a line of every row, and
  * the rows are 4 to 12 KB apart, so 64 of them do not stay in L1 (16 KB a
@@ -3067,13 +3079,14 @@ static void w4_item(const struct sum_ctx *x, const struct sum_seg *g, unsigned g
  * once more to be read back. Here the join runs on the block, and hb2 is not
  * written at all: nothing reads it once the backend has joined. The
  * arithmetic is w4_item's and the join's, on the same values: the same bits.
+ * TaishanPi 4M, Qwen3-0.6B, 127 tokens, five pairs: 202-207 -> 197-201 ms.
  */
 static int w4_pair_on(void)
 {
 	static int v = -1;
 
 	if (v < 0)
-		v = charsiu_env_flag("CHARSIU_NPU3588_W4_PAIR", 0);
+		v = charsiu_env_flag("CHARSIU_NPU3588_W4_PAIR", 1);
 	return v;
 }
 
@@ -3119,7 +3132,7 @@ static void sum_items(void *v, uint64_t i0, uint64_t n)
 		grp = (unsigned)(it - g->first);
 		if (e->w4) {
 			/* the next item too, when it is this call's and this segment's */
-			if (w4_pair_on() && it + 1 < i0 + n &&
+			if (x->m >= 8 && w4_pair_on() && it + 1 < i0 + n &&
 			    (sg + 1 >= x->nseg || it + 1 < x->seg[sg + 1].first) &&
 			    w4_pair(x, g, grp)) {
 				it++;
