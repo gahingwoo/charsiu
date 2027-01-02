@@ -12055,6 +12055,56 @@ struct act_mul_job {
 	int gelu;
 };
 
+/*
+ * A TOKEN'S ROPE AND ITS CACHE WRITE, A HEAD AN ITEM: q's heads first, then the
+ * kv heads, each roped and stored as the loop in the layer does. One thread did
+ * them all, 17 us a layer on an A76. Every head is its own floats, so the
+ * same bits. CHARSIU_DEC_ROPE_POOL=0 is the one thread.
+ */
+struct rope_heads_job {
+	struct llama_state *s;
+	const struct llama_model *m;
+	const float *cs;
+	uint32_t l, hd, hdmax;
+	int pos;
+};
+
+static void rope_heads(void *ctx, uint64_t i0, uint64_t ni)
+{
+	const struct rope_heads_job *j = ctx;
+	struct llama_state *s = j->s;
+	const struct llama_model *m = j->m;
+	uint32_t hd = j->hd;
+
+	for (uint64_t i = i0; i < i0 + ni; i++) {
+		uint32_t kh;
+		size_t off;
+
+		if (i < m->n_head) {
+			rope(s->q + i * hd, 1, hd, j->cs, m->rope_neox);
+			continue;
+		}
+		kh = (uint32_t)(i - m->n_head);
+		off = ((size_t)(j->l * m->n_head_kv + kh) * s->n_ctx + j->pos) * j->hdmax;
+		rope(s->k + kh * hd, 1, hd, j->cs, m->rope_neox);
+		memcpy(s->kcache + off, s->k + kh * hd, hd * sizeof(float));
+		memcpy(s->vcache + off, s->v + kh * hd, hd * sizeof(float));
+		if (s->kc16) {
+			kv16_put(s->kc16 + off, s->kcache + off, hd);
+			kv16_put(s->vc16 + off, s->vcache + off, hd);
+		}
+	}
+}
+
+static int dec_rope_pool(void)
+{
+	static int v = -1;
+
+	if (v < 0)
+		v = charsiu_env_flag("CHARSIU_DEC_ROPE_POOL", 0);
+	return v && charsiu_threads() > 1;
+}
+
 static void act_mul_rows(void *ctx, uint64_t i0, uint64_t ni)
 {
 	const struct act_mul_job *j = ctx;
@@ -15854,10 +15904,19 @@ const float *llama_forward(struct llama_state *s, int32_t token, int pos)
 		STAGE(ST_QKV);
 
 		charsiu_note("rope on q", cur_layer, (unsigned long)m->n_head);
-		rope(s->q, m->n_head, hd, cs, m->rope_neox);
+		int heads = L->wk && !kv_posmajor() && !kv_bits() && dec_rope_pool();
+
+		if (heads) {
+			struct rope_heads_job j = { s, m, cs, l, hd, hdmax, pos };
+
+			charsiu_parallel_for(rope_heads, &j,
+					     (uint64_t)m->n_head + m->n_head_kv);
+		} else {
+			rope(s->q, m->n_head, hd, cs, m->rope_neox);
+		}
 		charsiu_note("rope on k", cur_layer,
 			     (unsigned long)m->n_head_kv);
-		if (L->wk)
+		if (L->wk && !heads)
 			rope(s->k, m->n_head_kv, hd, cs, m->rope_neox);
 		charsiu_note("the kv cache copy", cur_layer,
 			     (unsigned long)kvdim);
@@ -15879,8 +15938,9 @@ const float *llama_forward(struct llama_state *s, int32_t token, int pos)
 		 *
 		 * The VALUES are untouched, so this cannot move a token.
 		 */
-		if (!L->wk) {
-			/* nothing of its own to store: it reads L->kv_from's */
+		if (!L->wk || heads) {
+			/* nothing of its own to store: it reads L->kv_from's;
+			 * or rope_heads has stored it */
 		} else if (kv_posmajor()) {
 			size_t off = ((size_t)l * s->n_ctx + pos) * kvdim;
 
