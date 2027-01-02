@@ -123,6 +123,13 @@ struct r88_ent {
 	 * and a batched call always runs all of cn.
 	 */
 	unsigned dn[NPU3588_CORES_MAX];
+	/*
+	 * A fused decode group (fuse_split): core c's dn[c] channels start ds[c]
+	 * into its share and the CPU has those before them as well. 0 outside
+	 * one; fsplit says that ds and dn are a group's and not this tensor's.
+	 */
+	unsigned ds[NPU3588_CORES_MAX];
+	unsigned char fsplit;
 	/* CHARSIU_SCHED: the call shape this entry led last, + 1; 0 none yet */
 	unsigned scls;
 	double pwait;            /* CHARSIU_NPU3588_PROF: ms waited, this tensor */
@@ -2094,6 +2101,46 @@ static void ent_split_cpu(const struct npu3588 *r, struct r88_ent *e)
 		if (gc > g)
 			gc = g;
 		e->dn[c] = (g - gc) * cg;
+		e->ds[c] = 0;
+	}
+	e->fsplit = 0;
+}
+
+/*
+ * THE CPU'S SHARE OF A FUSED DECODE GROUP. One pass of tasks needs the NPU's
+ * channels in one run, so the CPU takes the front of the first member and the
+ * tail of the last, in proportion to their sizes, and the members between are
+ * the NPU's whole. The same part of the group's channels as unfused.
+ */
+static void fuse_split(const struct npu3588 *r, struct r88_ent *const *es, unsigned ne)
+{
+	unsigned cg = ent_cgroup(es[0]);
+
+	for (unsigned c = 0; c < r->ncores; c++) {
+		unsigned a = ne, b = 0, all = 0, ga, gb, gc, front;
+
+		for (unsigned i = 0; i < ne; i++) {
+			es[i]->ds[c] = 0;
+			es[i]->dn[c] = es[i]->cn[c];
+			es[i]->fsplit = 1;
+			if (!es[i]->cn[c])
+				continue;
+			if (a == ne)
+				a = i;
+			b = i;
+			all += es[i]->cn[c] / cg;
+		}
+		if (a == ne)
+			continue;
+		ga = a == b ? 0 : es[a]->cn[c] / cg;
+		gb = es[b]->cn[c] / cg;
+		gc = (unsigned)(all * r->cpu_frac + 0.5);
+		if (gc > ga + gb)
+			gc = ga + gb;
+		front = (gc * ga + (ga + gb) / 2) / (ga + gb);
+		es[a]->ds[c] = a == b ? 0 : front * cg;
+		es[a]->dn[c] -= front * cg;
+		es[b]->dn[c] -= (gc - front) * cg;
 	}
 }
 
@@ -2454,8 +2501,7 @@ static int ent_pack(struct npu3588 *r, struct r88_ent *e, const char **why)
 			continue;
 		for (unsigned s = 0; s < e->ks; s++)
 			total += slice_wbytes(e, e->cn[c], s);
-		/* int4 never fuses (fuse_ok), so it never needs a slab */
-		if (r->fuse && !e->w4 && total + IN_MARGIN <= SLAB_BYTES / 3) {
+		if (r->fuse && total + IN_MARGIN <= SLAB_BYTES / 3) {
 			/*
 			 * Only shares of at most a third of a slab: a larger one
 			 * (the head) is never a group member, has a buffer of its
@@ -3358,10 +3404,10 @@ static int diag_ok(const struct npu3588 *r, struct r88_ent *const *es, unsigned 
 static int fuse_ok(const struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 		   int batched)
 {
-	if (!r->fuse || batched || ne < 2 || es[0]->w4)
+	if (!r->fuse || batched || ne < 2)
 		return 0;
 	for (unsigned i = 0; i < ne; i++)
-		if (es[i]->ks != 1 || es[i]->k != es[0]->k)
+		if (es[i]->ks != 1 || es[i]->k != es[0]->k || es[i]->w4 != es[0]->w4)
 			return 0;
 	for (unsigned c = 0; c < r->ncores; c++) {
 		const struct r88_ent *prev = NULL;
@@ -3374,7 +3420,7 @@ static int fuse_ok(const struct npu3588 *r, struct r88_ent *const *es, unsigned 
 			if (!e->sub[c])
 				return 0;
 			if (prev && (prev->w[c].handle != e->w[c].handle ||
-				     prev->w[c].dma_address + (size_t)prev->cn[c] * slice_kp(prev, 0) !=
+				     prev->w[c].dma_address + slice_wbytes(prev, prev->cn[c], 0) !=
 				     e->w[c].dma_address))
 				return 0;
 			prev = e;
@@ -3931,7 +3977,9 @@ static unsigned long cpu_rows(struct npu3588 *r, struct r88_ent *const *es, unsi
 	for (unsigned c = 0; c < r->ncores; c++)
 		for (unsigned i = 0; i < ne; i++) {
 			const struct r88_ent *e = es[i];
-			unsigned o0 = e->c0[c] + e->dn[c], o1 = e->c0[c] + e->cn[c];
+			/* after the NPU's channels, or before them: never both */
+			unsigned o0 = e->ds[c] ? e->c0[c] : e->c0[c] + e->dn[c];
+			unsigned o1 = e->ds[c] ? e->c0[c] + e->ds[c] : e->c0[c] + e->cn[c];
 			struct cpu_seg *g = &cc.seg[cc.nseg];
 
 			if (o1 > e->n)
@@ -3980,6 +4028,8 @@ static int acc_room(struct npu3588 *r, struct r88_ent *const *es, unsigned ne, u
 
 /* a member's channels on core c this call: all of its share, or the NPU's part */
 #define CN(e, c) (hyb ? (e)->dn[c] : (e)->cn[c])
+/* and where in its share they start */
+#define CS(e, c) (hyb ? (e)->ds[c] : 0)
 
 /*
  * ONE ROUND IN TWO HALVES: run_job_start packs the input, writes the streams
@@ -4127,12 +4177,19 @@ static int run_job_start(struct npu3588 *r, struct r88_ent *const *es, unsigned 
 	int diag = diag_ok(r, es, ne, batched) && (m == 1 || !es[0]->w4);
 	int fused = fuse_ok(r, es, ne, batched);
 	/* CHARSIU_NPU3588_CPU_FRAC: a decode call shares its channels with the CPU */
-	int elig = !batched && m == 1 && !diag && !fused;
+	int elig = !batched && m == 1 && !diag && !(fused && r->sched);
 	int sarm = -1;
 	/* CHARSIU_SCHED: the share is the call shape's controller's (sched_apply) */
 	unsigned scl = r->sched && elig ? sched_apply(r, es, ne, &sarm) : 0;
 	int hyb = elig && (r->sched ? sched_has_share(r, es, ne)
 			   : (r->cpu_frac > 0.0 || r->cpu_frac_head > 0.0));
+
+	if (fused && hyb)
+		fuse_split(r, es, ne);
+	else if (hyb)
+		for (unsigned i = 0; i < ne; i++)
+			if (es[i]->fsplit)
+				ent_split_cpu(r, es[i]);
 	/*
 	 * Not from the register cache while the shape's share still moves: a
 	 * cached round carries the channels of the share it was emitted at and
@@ -4391,7 +4448,8 @@ static int run_job_start(struct npu3588 *r, struct r88_ent *const *es, unsigned 
 
 				mm.input_addr = (uint32_t)(k->in.dma_address + inoff[s]);
 				mm.weight_addr = (uint32_t)(e->w[c].dma_address +
-							    slice_woff(e, c, s));
+							    slice_woff(e, c, s) +
+							    slice_wbytes(e, CS(e, c), s));
 				mm.output_addr = (uint32_t)(k->out.dma_address + ooff[c][i] +
 							    out_slice * s);
 				for (unsigned n0 = 0; n0 < nall; n0 += nt) {
@@ -4540,10 +4598,11 @@ static void sum_segs(const struct npu3588 *r, const struct r88_pend *p, struct s
 			continue;
 		for (unsigned i = 0; i < p->ne; i++) {
 			const struct r88_ent *e = p->es[i];
-			unsigned end = e->c0[c] + CN(e, c) < e->n ? e->c0[c] + CN(e, c) : e->n;
+			unsigned beg = e->c0[c] + CS(e, c);
+			unsigned end = beg + CN(e, c) < e->n ? beg + CN(e, c) : e->n;
 			struct sum_seg *g = &x->seg[x->nseg];
 
-			if (!CN(e, c) || end <= e->c0[c])
+			if (!CN(e, c) || end <= beg)
 				continue;
 			g->e = e;
 			g->partner = NULL;
@@ -4558,7 +4617,7 @@ static void sum_segs(const struct npu3588 *r, const struct r88_pend *p, struct s
 				: e->w4 ? (size_t)CN(e, c) * diag_w4_px(e) + 16
 				: (size_t)CN(e, c) * e->ks + 4;
 			g->acc = r->acc + r->accoff[i];
-			g->c0 = e->c0[c];
+			g->c0 = beg;
 			g->first = *items;
 			/* int4 always writes Y (w4_item); its slice_words are int16 */
 			g->y = r->fuse_now || e->w4 ? r->fys[i] : NULL;
@@ -4568,9 +4627,9 @@ static void sum_segs(const struct npu3588 *r, const struct r88_pend *p, struct s
 				x->seg[x->nseg - 1].partner = &x->pseg[c];
 				continue;
 			}
-			*items += e->w4 ? (end - e->c0[c] + 7) / 8 : (end - e->c0[c] + 3) / 4;
-			*work += (uint64_t)(e->w4 ? (end - e->c0[c] + 7) / 8 :
-					   (end - e->c0[c] + 3) / 4) * (p->diag && !e->w4 ? 1 : e->ks);
+			*items += e->w4 ? (end - beg + 7) / 8 : (end - beg + 3) / 4;
+			*work += (uint64_t)(e->w4 ? (end - beg + 7) / 8 :
+					   (end - beg + 3) / 4) * (p->diag && !e->w4 ? 1 : e->ks);
 			x->nseg++;
 		}
 	}
@@ -4823,6 +4882,7 @@ static int run_job_finish(struct npu3588 *r, struct r88_pend *p)
 }
 
 #undef CN
+#undef CS
 
 static int run_job_on(struct npu3588 *r, struct r88_ent *const *es, unsigned ne,
 		      const int8_t *q1, size_t stride, unsigned m, int batched)
