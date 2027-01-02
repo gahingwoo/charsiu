@@ -3,12 +3,14 @@
 # SPDX-License-Identifier: GPL-2.0
 #
 # get_mirror_server.py DIR PORTFILE LOG: Hugging Face and ModelScope for
-# tests/get_mirror.sh, by the first part of the path. The files are DIR/F.
+# tests/get_mirror.sh, by the first part of the path. The files are DIR/F, and F
+# may be in a directory.
 #
 #   /hf/REPO/resolve/main/F     the file, its sha256 in X-Linked-Etag
 #   /stall/REPO/resolve/main/F  the same, but a GET sends 1000000 bytes and
 #                               then nothing, with the socket left open
-#   /ms/api/v1/models/REPO/repo/files     ModelScope's list
+#   /ms/api/v1/models/REPO/repo/files     ModelScope's list: the files at the
+#                               root, with Recursive=True all of them
 #   /ms/models/REPO/resolve/master/F      the file
 #   /badms/...                  ModelScope with other bytes than it publishes
 #
@@ -23,8 +25,14 @@ import time
 ROOT, PORT, LOG = sys.argv[1:4]
 
 
+def files(deep):
+    return sorted(os.path.relpath(os.path.join(d, f), ROOT)
+                  for d, _, fs in os.walk(ROOT) for f in fs if deep or d == ROOT)
+
+
 def read(f):
-    p = os.path.join(ROOT, os.path.basename(f))
+    f = f.split("/resolve/main/")[-1].split("/resolve/master/")[-1]
+    p = os.path.join(ROOT, f)
     if not os.path.isfile(p):
         return None
     with open(p, "rb") as h:
@@ -43,11 +51,12 @@ class H(http.server.BaseHTTPRequestHandler):
         if "gone/" in rest:
             return self.fail()
         if rest.endswith("/tree/main"):
-            return self.json([{"path": f} for f in sorted(os.listdir(ROOT))], body)
+            return self.json([{"path": f} for f in files(True)], body)
         if rest.endswith("/repo/files"):
-            files = [{"Name": f, "Path": f, "Sha256": hashlib.sha256(read(f)).hexdigest(),
-                      "Size": len(read(f)), "Type": "blob"} for f in sorted(os.listdir(ROOT))]
-            return self.json({"Code": 200, "Data": {"Files": files}}, body)
+            deep = "Recursive=True" in self.path
+            rows = [{"Name": os.path.basename(f), "Path": f, "Sha256": hashlib.sha256(read(f)).hexdigest(),
+                      "Size": len(read(f)), "Type": "blob"} for f in files(deep)]
+            return self.json({"Code": 200, "Data": {"Files": rows}}, body)
         data = read(rest)
         if data is None:
             return self.fail()

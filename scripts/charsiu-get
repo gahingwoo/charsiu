@@ -497,11 +497,13 @@ source_pref() {
 	esac
 }
 
-# ms_api REPO: ModelScope's file list. 0 with the JSON in _msj, 1 when there is
+# ms_api REPO [PATH]: ModelScope's file list, with what is in the directories
+# when PATH is in one. 0 with the JSON in _msj, 1 when there is
 # no such repository, 2 when ModelScope does not answer.
 ms_api() {
-	_msrc=0
-	_msj=$(api "$MS/api/v1/models/$1/repo/files?Revision=master" 2>/dev/null) || _msrc=$?
+	_msrc=0; _msrec=""
+	case "${2:-}" in */*) _msrec="&Recursive=True" ;; esac
+	_msj=$(api "$MS/api/v1/models/$1/repo/files?Revision=master$_msrec" 2>/dev/null) || _msrc=$?
 	case "$(fetcher):$_msrc" in
 	*:0) return 0 ;;
 	curl:22|wget:8) return 1 ;;
@@ -509,14 +511,14 @@ ms_api() {
 	esac
 }
 
-# ms_find REPO FILE: where ModelScope has that file. 0 with _msurl, _mssize and
+# ms_find REPO PATH: where ModelScope has that file, at the same path. 0 with _msurl, _mssize and
 # _mssha set, 1 when it does not have it, 2 when it does not answer. For a file
 # in the mirrors list the sha256 has to be the one listed there.
 ms_find() {
 	_msrow=$(mirrors | awk -F'|' -v r="$1" -v f="$2" '$1 == r && $2 == f')
 	_msrepo=$(echo "$_msrow" | cut -d'|' -f5); _msrepo=${_msrepo:-$1}
 	_mspin=$(echo "$_msrow" | cut -d'|' -f4)
-	ms_api "$_msrepo" || return $?
+	ms_api "$_msrepo" "$2" || return $?
 	_msl=$(printf '%s\n' "$_msj" | tr '{' '\n' | grep -F "\"Path\":\"$2\"" | head -n 1)
 	_mssha=$(echo "$_msl" | sed -n 's/.*"Sha256":"\([0-9a-f]\{64\}\)".*/\1/p')
 	_mssize=$(echo "$_msl" | sed -n 's/.*"Size":\([0-9][0-9]*\).*/\1/p')
@@ -541,7 +543,8 @@ no_source() {
 choose_source() {
 	_src=""; _sha=""; _st=""; _tb=""; _repo=""; _why=""
 	case "$url" in
-	"$HF"/*/resolve/main/*) _repo=${url#"$HF"/}; _repo=${_repo%%/resolve/main/*}; source_pref ;;
+	"$HF"/*/resolve/main/*) _repo=${url#"$HF"/}; _repo=${_repo%%/resolve/main/*}
+		_path=${url#*/resolve/main/}; _path=${_path%%\?*}; source_pref ;;
 	*) SRC_PREF="" ;;
 	esac
 	if [ "$SRC_PREF" != modelscope ]; then
@@ -555,12 +558,12 @@ choose_source() {
 		*) say "source: $_src"; return 0 ;;
 		esac
 	fi
-	_msrc=0; ms_find "$_repo" "$base" || _msrc=$?
+	_msrc=0; ms_find "$_repo" "$_path" || _msrc=$?
 	case "$_msrc" in
 	0) ;;
 	2) [ -n "$_why" ] && no_source
 	   die "modelscope.cn cannot be reached (CHARSIU_MODEL_SOURCE=auto tries Hugging Face too)" ;;
-	*) die "ModelScope has no $_repo/$base that charsiu can use${_why}; there is no other source for this one" ;;
+	*) die "ModelScope has no $_repo/$_path that charsiu can use${_why}; there is no other source for this one" ;;
 	esac
 	_src=ModelScope; url=$_msurl; _st=200; _tb=$_mssize; _sha=$_mssha
 	say "source: ModelScope (modelscope.cn)$_why"
@@ -578,7 +581,7 @@ get_model() {
 	_gm_rc=0; get_url "$1" "$2" "$_gm_g" || _gm_rc=$?
 	# done, or something another server does not mend: a refusal, a full disk
 	case "$(fetcher):$_gm_rc" in *:0|curl:22|curl:23|wget:3|wget:8) return "$_gm_rc" ;; esac
-	if ms_find "$_repo" "$base" && [ "$_mssha" = "$_sha" ]; then
+	if ms_find "$_repo" "$_path" && [ "$_mssha" = "$_sha" ]; then
 		say "source: ModelScope (modelscope.cn), because Hugging Face stopped sending"
 		get_url "$_msurl" "$2"; return $?
 	fi
@@ -1254,10 +1257,11 @@ fi
 
 case "$ARG" in
 http://*|https://*)
+	ARG=${ARG%\?download=true}      # Hugging Face's copied link
 	fetch_and_gate "$ARG" "$(basename "$ARG")" 0 ;;
 */*)
 	if [ $# -ge 2 ]; then
-		fetch_and_gate "$HF/$ARG/resolve/main/$2" "$2" 0
+		fetch_and_gate "$HF/$ARG/resolve/main/$2" "${2##*/}" 0
 	else
 		list_repo "$ARG"
 	fi ;;
