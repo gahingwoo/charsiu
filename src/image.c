@@ -16,6 +16,7 @@
 #define STBI_ONLY_GIF
 #define STBI_NO_STDIO_WRITE
 
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -195,6 +196,10 @@ float *charsiu_image_load_mem(const void *buf, size_t len, const char *name,
 			 "can read", name);
 		return NULL;
 	}
+	/* a bmp stored from the top down has its height negative; the most
+	 * negative one has no other sign, and fails the check as it is */
+	if (h < 0 && h != INT_MIN)
+		h = -h;
 	if ((uint64_t)w * (uint64_t)h > CHARSIU_IMAGE_MAX_PIXELS) {
 		snprintf(err, errlen, "%s is %d x %d; the most is %u million "
 			 "pixels", name, w, h, CHARSIU_IMAGE_MAX_PIXELS / 1000000u);

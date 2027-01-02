@@ -106,6 +106,13 @@ def jpeg(side, scans):
         ac * (scans - 1) + b"\xff\xd9"
 
 
+def bmp(w, h):
+    """a 24 bit bmp, one gray; from the top down when h is negative"""
+    d = b"\x50" * ((w * 3 + 3 & ~3) * min(abs(h), 1000))
+    return b"BM" + struct.pack("<IHHI", 54 + len(d), 0, 0, 54) + struct.pack(
+        "<IiiHHIIiiII", 40, w, h, 1, 24, 0, len(d), 0, 0, 0, 0) + d
+
+
 def peak_mb(s):
     with open("/proc/%d/status" % s.p.pid) as f:
         return int(f.read().split("VmHWM:")[1].split()[0]) >> 10
@@ -279,6 +286,10 @@ def sees(up, s, model, mm, runner, tmp):
     check("after ten others", a == ask(cold, talk), a)
 
     unset(s, "a tower")
+    x, y = (ask(s, [user(pic(bmp(100, h)), txt("ab"))]) for h in (100, -100))
+    check("a bmp from the top down is read", x == y and x[0] == 200, (x, y))
+    x = ask(s, [user(pic(bmp(100, -2 ** 31)), txt("ab"))])
+    check("one of -2^31 rows is not: 400", x[0] == 400, x)
 
     # a small request does not take the board's memory
     for name, b in ("7000 x 7000 at 16 bits", zeros(7000, 7000, 374)), \
