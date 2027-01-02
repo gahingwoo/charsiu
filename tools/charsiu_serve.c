@@ -485,7 +485,7 @@ static int pics_encode(int32_t *ids, int (*gone)(void *), void *arg)
 			goto no_mem;    /* cannot happen */
 		}
 		px = charsiu_image_load_mem(raw, len, name, VIS.image_size,
-					    PIC_ERR, sizeof(PIC_ERR));
+					    charsiu_mem_available(), PIC_ERR, sizeof(PIC_ERR));
 		free(raw);
 		if (!px)
 			return -1;

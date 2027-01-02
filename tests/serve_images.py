@@ -82,6 +82,20 @@ def png(seed, color=2, w=20, h=20, idat=None):
     return out
 
 
+def zeros(w, h, mb):
+    """a 16 bit RGBA png whose pixels inflate to `mb` MB of zeros"""
+    c = zlib.compressobj(1)
+    z = b"".join(c.compress(bytes(1 << 20)) for _ in range(mb)) + c.flush()
+    b = png(1, w=w, h=h, idat=z)
+    ty = b"IHDR" + struct.pack(">IIBBBBB", w, h, 16, 6, 0, 0, 0)
+    return b[:12] + ty + struct.pack(">I", zlib.crc32(ty)) + b[33:]
+
+
+def peak_mb(s):
+    with open("/proc/%d/status" % s.p.pid) as f:
+        return int(f.read().split("VmHWM:")[1].split()[0]) >> 10
+
+
 def b64(b):
     return base64.b64encode(b).decode()
 
@@ -237,6 +251,15 @@ def sees(up, s, model, mm, runner, tmp):
         ask(s, [user(pic(png(i)), txt("ab"))])
     a = ask(s, talk)
     check("after ten others", a == ask(cold, talk), a)
+
+    # a small request does not take the board's memory
+    for name, b in ("7000 x 7000 at 16 bits", zeros(7000, 7000, 374)), \
+                   ("20 x 20 that inflates to 600 MB", zeros(20, 20, 600)):
+        x = ask(s, [user(pic(b), txt("ab"))])
+        check("%s: 400" % name, x[0] == 400 and "memory to decode" in x[1], x)
+        check("and the server stays small", peak_mb(s) < 400, peak_mb(s))
+    x = ask(s, [user(pic(zeros(1000, 1000, 8)), txt("ab"))])
+    check("1000 x 1000 at 16 bits is read", x[0] == 200, x)
 
     # what is refused, and the server is there afterwards
     big = png(1, w=9000, h=9000, idat=zlib.compress(b"\0" * 1000))

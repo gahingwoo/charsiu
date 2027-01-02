@@ -15,11 +15,51 @@
 #define STBI_ONLY_BMP
 #define STBI_ONLY_GIF
 #define STBI_NO_STDIO_WRITE
-#include "stb_image.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/*
+ * WHAT ONE DECODE MAY HOLD. The size in the header does not say it: 16 bits a
+ * channel costs four times 8, and a 20 x 20 png may inflate to gigabytes. So
+ * the decoder's own allocations are counted, and the one that goes over fails.
+ */
+static _Thread_local size_t room = SIZE_MAX;
+static _Thread_local int room_out;
+#define ROOM_HEAD 16                    /* the block's size, kept aligned */
+
+static void *room_resize(void *p, size_t n)
+{
+	size_t old = p ? *(size_t *)((char *)p - ROOM_HEAD) : 0;
+	char *q;
+
+	if (n > SIZE_MAX - ROOM_HEAD || (n > old && n - old > room)) {
+		room_out = 1;
+		return NULL;
+	}
+	q = realloc(p ? (char *)p - ROOM_HEAD : NULL, n + ROOM_HEAD);
+	if (!q)
+		return NULL;
+	room = room + old - n;
+	*(size_t *)q = n;
+	return q + ROOM_HEAD;
+}
+
+static void room_free(void *p)
+{
+	if (!p)
+		return;
+	p = (char *)p - ROOM_HEAD;
+	room += *(size_t *)p;
+	free(p);
+}
+
+#define STBI_MALLOC(n) room_resize(NULL, n)
+#define STBI_REALLOC(p, n) room_resize(p, n)
+#define STBI_FREE(p) room_free(p)
+#include "stb_image.h"
 
 #include "charsiu_llm.h"
 #include "charsiu_vision.h"
@@ -118,13 +158,18 @@ float *charsiu_image_load(const char *path, unsigned side, char *err,
 
 /*
  * The same from memory, for a picture somebody sent. The size is read before
- * the pixels are: a few kilobytes of png can ask for gigabytes.
+ * the pixels are: a few kilobytes of png can ask for gigabytes. And the decode
+ * holds at most a quarter of `avail` (0: not known) and CHARSIU_IMAGE_MAX_BYTES,
+ * but always enough for a picture of twice the side the tower takes.
  */
 float *charsiu_image_load_mem(const void *buf, size_t len, const char *name,
-			      unsigned side, char *err, size_t errlen)
+			      unsigned side, uint64_t avail, char *err,
+			      size_t errlen)
 {
+	uint64_t cap = CHARSIU_IMAGE_MAX_BYTES, least = (uint64_t)side * side * 64;
 	int w = 0, h = 0, comp = 0;
 	unsigned char *px;
+	float *out;
 
 	if (len > 0x7fffffff ||
 	    !stbi_info_from_memory(buf, (int)len, &w, &h, &comp)) {
@@ -137,6 +182,18 @@ float *charsiu_image_load_mem(const void *buf, size_t len, const char *name,
 			 "pixels", name, w, h, CHARSIU_IMAGE_MAX_PIXELS / 1000000u);
 		return NULL;
 	}
+	if (avail && avail / 4 < cap)
+		cap = avail / 4;
+	if (cap < least)
+		cap = least;
+	room = (size_t)cap;
+	room_out = 0;
 	px = stbi_load_from_memory(buf, (int)len, &w, &h, &comp, 3);
-	return to_square(px, w, h, name, side, err, errlen);
+	out = to_square(px, w, h, name, side, err, errlen);
+	if (!px && room_out)
+		snprintf(err, errlen, "%s (%d x %d) takes more than %u MB of "
+			 "memory to decode; send a smaller one", name, w, h,
+			 (unsigned)(cap >> 20));
+	room = SIZE_MAX;
+	return out;
 }
