@@ -1082,6 +1082,7 @@ BODY mull4_q4_0(const uint8_t *p, uint64_t nb, const struct charsiu_act *a,
 
 		p += 64;
 		for (; i < e; i++, p += 64, h += 8) {
+			MCA_BEGIN("mull4_q4_0");
 			uint8x16_t b0 = vld1q_u8(p), b1 = vld1q_u8(p + 16);
 			uint8x16_t b2 = vld1q_u8(p + 32), b3 = vld1q_u8(p + 48);
 			int8x16_t l0 = vreinterpretq_s8_u8(vandq_u8(b0, m4));
@@ -1118,6 +1119,7 @@ BODY mull4_q4_0(const uint8_t *p, uint64_t nb, const struct charsiu_act *a,
 } while (0)
 			MULS(0); MULS(1); MULS(2); MULS(3);
 			F4(0); F4(1); F4(2); F4(3);
+			MCA_END();
 #undef MULS
 		}
 	}
@@ -1402,11 +1404,228 @@ static void four_mull(const struct cpukern *k, const struct charsiu_act *a,
 }
 #endif
 
+/*
+ * CHARSIU_CPU_GEMM: four activations of the no-SDOT layout against one read of
+ * the weights. 0 or unset is mull4_q4_0 and four times mull_q8_0. Otherwise the
+ * four are interleaved first, two to a vector, so a vector of two rows' weights
+ * meets both: its halves give row 0 with the first and row 1 with the second,
+ * and the same activations with the halves exchanged give the other two. That
+ * replaces an LD1R an activation (a load and a vector operation on the A72).
+ *   1  the exchanged vector is made by EXT: 160 bytes of activations a block
+ *   2  it is stored too, a load in the place of the EXT: 288 bytes a block
+ * The integer sums are exact in any order and the float step is STEP's, so the
+ * bits are those of the kernels above.
+ */
+static int gemm_mode = -1;
+
+int cpukern_gemm(int mode)
+{
+	if (mode >= 0) {
+		gemm_mode = mode > 2 ? 2 : mode;
+	} else if (gemm_mode < 0) {
+		const char *e = getenv("CHARSIU_CPU_GEMM");
+		long v = e && *e ? strtol(e, NULL, 0) : 0;
+
+		gemm_mode = v < 0 ? 0 : v > 2 ? 2 : (int)v;
+	}
+	return gemm_mode;
+}
+
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
+/* a block of four activations: 4 x 2 vectors (x 2), 4 scales, 4 offsets */
+#define GEMM_BLOCK(both) ((both) ? 288 : 160)
+
+/* the offset undoes q4_0's codes being 0 .. 15: -8 times the block's sum */
+static void interleave4(const struct charsiu_act *a, uint64_t nb, int both,
+			int offset, uint8_t *o)
+{
+	for (uint64_t i = 0; i < nb; i++) {
+		float d[4];
+		int32_t z[4];
+
+		for (unsigned j = 0; j < 4; j += 2) {
+			const int8_t *u = a[j].q + i * 32, *v = a[j + 1].q + i * 32;
+
+			for (unsigned c = 0; c < 32; c += 8) {
+				int8x8_t ua = vld1_s8(u + c), va = vld1_s8(v + c);
+
+				vst1q_s8((int8_t *)o, vcombine_s8(ua, va));
+				o += 16;
+				if (both) {
+					vst1q_s8((int8_t *)o, vcombine_s8(va, ua));
+					o += 16;
+				}
+			}
+		}
+		for (unsigned j = 0; j < 4; j++) {
+			const int8_t *q = a[j].q + i * 32;
+
+			d[j] = a[j].d[i];
+			z[j] = offset ? -8 * (vaddlvq_s8(vld1q_s8(q)) +
+					      vaddlvq_s8(vld1q_s8(q + 16))) : 0;
+		}
+		memcpy(o, d, 16);
+		memcpy(o + 16, z, 16);
+		o += 32;
+	}
+}
+
+/* vector c of the block's eight, and it with its halves exchanged */
+#define XV(c) vld1q_s8((const int8_t *)x + (c) * (both ? 32 : 16))
+#define XX(c, v) (both ? vld1q_s8((const int8_t *)x + (c) * 32 + 16) : vextq_s8(v, v, 8))
+#define MUL2(ta, tb, w, v) do {						\
+	ta = vmull_s8(vget_low_s8(w), vget_low_s8(v));			\
+	tb = vmull_high_s8(w, v); } while (0)
+#define ADD2(ta, tb, w, v) do {						\
+	ta = vmlal_s8(ta, vget_low_s8(w), vget_low_s8(v));		\
+	tb = vmlal_high_s8(tb, w, v); } while (0)
+/* rows 0/1 in wa and 2/3 in wb, with both orders of vector c */
+#define CROSS(OP, c, wa, wb) do {					\
+	int8x16_t _v = XV(c), _u = XX(c, _v);				\
+	OP(p0, p1, wa, _v); OP(p2, p3, wb, _v);				\
+	OP(q0, q1, wa, _u); OP(q2, q3, wb, _u); } while (0)
+#define ACC(j, t) s##j = vaddq_f32(s##j, vmulq_f32(			\
+	vmulq_laneq_f32(d, da, j), vcvtq_f32_s32(t)))
+
+BODY gemm_q4_0(const uint8_t *p, uint64_t nb, const uint8_t *x, const int both,
+	       float *const *y)
+{
+	const uint8x16_t m4 = vdupq_n_u8(0x0f);
+	float32x4_t s0 = vdupq_n_f32(0.0f), s1 = s0, s2 = s0, s3 = s0;
+
+	while (nb) {
+		uint64_t m = nb < 8 ? nb : 8;
+		const uint8_t *h = p;
+
+		p += 64;
+		nb -= m;
+		for (; m; m--, p += 64, h += 8, x += GEMM_BLOCK(both)) {
+			MCA_BEGIN("gemm_q4_0");
+			const uint8_t *tail = x + GEMM_BLOCK(both) - 32;
+			const int32_t *z = (const int32_t *)(const void *)(tail + 16);
+			uint8x16_t b0 = vld1q_u8(p), b1 = vld1q_u8(p + 16);
+			uint8x16_t b2 = vld1q_u8(p + 32), b3 = vld1q_u8(p + 48);
+			int8x16_t l0 = vreinterpretq_s8_u8(vandq_u8(b0, m4));
+			int8x16_t l1 = vreinterpretq_s8_u8(vandq_u8(b1, m4));
+			int8x16_t l2 = vreinterpretq_s8_u8(vandq_u8(b2, m4));
+			int8x16_t l3 = vreinterpretq_s8_u8(vandq_u8(b3, m4));
+			int8x16_t h0 = vreinterpretq_s8_u8(vshrq_n_u8(b0, 4));
+			int8x16_t h1 = vreinterpretq_s8_u8(vshrq_n_u8(b1, 4));
+			int8x16_t h2 = vreinterpretq_s8_u8(vshrq_n_u8(b2, 4));
+			int8x16_t h3 = vreinterpretq_s8_u8(vshrq_n_u8(b3, 4));
+			float32x4_t d = half4(h);
+			float32x4_t da = vreinterpretq_f32_u8(vld1q_u8(tail));
+
+			/* four products a lane are at most 7620, four lanes 30480 */
+#define PAIR(c, ja, jb) do {						\
+	int16x8_t p0, p1, p2, p3, q0, q1, q2, q3;			\
+									\
+	CROSS(MUL2, c, l0, l1);						\
+	CROSS(ADD2, c + 1, l2, l3);					\
+	CROSS(ADD2, c + 2, h0, h1);					\
+	CROSS(ADD2, c + 3, h2, h3);					\
+	ACC(ja, vpadalq_s16(vld1q_dup_s32(z + ja),			\
+		vpaddq_s16(vpaddq_s16(p0, q1), vpaddq_s16(p2, q3))));	\
+	ACC(jb, vpadalq_s16(vld1q_dup_s32(z + jb),			\
+		vpaddq_s16(vpaddq_s16(q0, p1), vpaddq_s16(q2, p3))));	\
+} while (0)
+			PAIR(0, 0, 1);
+			PAIR(4, 2, 3);
+			MCA_END();
+#undef PAIR
+		}
+	}
+	vst1q_f32(y[0], s0); vst1q_f32(y[1], s1);
+	vst1q_f32(y[2], s2); vst1q_f32(y[3], s3);
+}
+
+/* two products a lane, then SADALP, as mull_q8_0 */
+BODY gemm_q8_0(const uint8_t *p, uint64_t nb, const uint8_t *x, const int both,
+	       float *const *y)
+{
+	float32x4_t s0 = vdupq_n_f32(0.0f), s1 = s0, s2 = s0, s3 = s0;
+
+	while (nb) {
+		uint64_t m = nb < 8 ? nb : 8;
+		const uint8_t *h = p;
+
+		p += 64;
+		nb -= m;
+		for (; m; m--, p += 128, h += 8, x += GEMM_BLOCK(both)) {
+			MCA_BEGIN("gemm_q8_0");
+			const int8_t *q = (const int8_t *)p;
+			float32x4_t d = half4(h);
+			float32x4_t da = vreinterpretq_f32_u8(
+				vld1q_u8(x + GEMM_BLOCK(both) - 32));
+
+#define W(n) vld1q_s8(q + (n) * 16)
+#define PAIR(c, ja, jb) do {						\
+	int16x8_t p0, p1, p2, p3, q0, q1, q2, q3;			\
+	int32x4_t a0, a1, a2, a3, c0, c1, c2, c3;			\
+	int8x16_t wa = W(0), wb = W(1);					\
+									\
+	CROSS(MUL2, c, wa, wb);						\
+	wa = W(2); wb = W(3);						\
+	CROSS(ADD2, c + 1, wa, wb);					\
+	a0 = vpaddlq_s16(p0); a1 = vpaddlq_s16(q1);			\
+	a2 = vpaddlq_s16(p2); a3 = vpaddlq_s16(q3);			\
+	c0 = vpaddlq_s16(q0); c1 = vpaddlq_s16(p1);			\
+	c2 = vpaddlq_s16(q2); c3 = vpaddlq_s16(p3);			\
+	wa = W(4); wb = W(5);						\
+	CROSS(MUL2, c + 2, wa, wb);					\
+	wa = W(6); wb = W(7);						\
+	CROSS(ADD2, c + 3, wa, wb);					\
+	a0 = vpadalq_s16(a0, p0); a1 = vpadalq_s16(a1, q1);		\
+	a2 = vpadalq_s16(a2, p2); a3 = vpadalq_s16(a3, q3);		\
+	c0 = vpadalq_s16(c0, q0); c1 = vpadalq_s16(c1, p1);		\
+	c2 = vpadalq_s16(c2, q2); c3 = vpadalq_s16(c3, p3);		\
+	ACC(ja, vpaddq_s32(vpaddq_s32(a0, a1), vpaddq_s32(a2, a3)));	\
+	ACC(jb, vpaddq_s32(vpaddq_s32(c0, c1), vpaddq_s32(c2, c3)));	\
+} while (0)
+			PAIR(0, 0, 1);
+			PAIR(4, 2, 3);
+			MCA_END();
+#undef PAIR
+#undef W
+		}
+	}
+	vst1q_f32(y[0], s0); vst1q_f32(y[1], s1);
+	vst1q_f32(y[2], s2); vst1q_f32(y[3], s3);
+}
+#undef XV
+#undef XX
+#undef MUL2
+#undef ADD2
+#undef CROSS
+#undef ACC
+
+static void four_gemm(const struct cpukern *k, const uint8_t *x, int both,
+		      const uint8_t *p, float *const *y)
+{
+	if (k->type == Q4_0 && both)
+		gemm_q4_0(p, k->nc / 32, x, 1, y);
+	else if (k->type == Q4_0)
+		gemm_q4_0(p, k->nc / 32, x, 0, y);
+	else if (both)
+		gemm_q8_0(p, k->nc / 32, x, 1, y);
+	else
+		gemm_q8_0(p, k->nc / 32, x, 0, y);
+}
+#endif
+
 void cpukern_rows_m(const struct cpukern *k, const struct charsiu_act *a,
 		    unsigned m, float *y, uint64_t ystride, uint64_t r0, uint64_t n)
 {
 	uint64_t r = r0, end = r0 + n, step = BLOCK / k->panel * 4;
 	int quant = 1;
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
+	uint8_t *inter = NULL;  /* four activations interleaved, see cpukern_gemm */
+	int both = cpukern_gemm(-1) == 2;
+
+	if (cpukern_gemm(-1) && m >= 4 && k->layout == CPUKERN_MULL && k->type != Q6_K &&
+	    posix_memalign((void **)&inter, 64, k->nc / 32 * GEMM_BLOCK(both)))
+		inter = NULL;
+#endif
 
 	if (!step)
 		step = 4;
@@ -1425,7 +1644,9 @@ void cpukern_rows_m(const struct cpukern *k, const struct charsiu_act *a,
 			int32_t xs[4 * (K_MAX / 32)];
 
 			for (; j + 4 <= m; j += 4) {
-				if (k->type == Q4_0 && k->layout == CPUKERN_MULL)
+				if (inter)
+					interleave4(a + j, k->nc / 32, both, k->type == Q4_0, inter);
+				else if (k->type == Q4_0 && k->layout == CPUKERN_MULL)
 					for (unsigned i = 0; i < 4; i++)
 						code_sums(k, &a[j + i], xs + i * (K_MAX / 32));
 				for (uint64_t g = r / 4; g < g1; g++) {
@@ -1433,7 +1654,9 @@ void cpukern_rows_m(const struct cpukern *k, const struct charsiu_act *a,
 
 					for (unsigned i = 0; i < 4; i++)
 						yy[i] = y + (j + i) * ystride + g * 4;
-					if (k->layout == CPUKERN_DOT)
+					if (inter)
+						four_gemm(k, inter, both, k->data + g * k->panel, yy);
+					else if (k->layout == CPUKERN_DOT)
 						four_dot(k, a + j, k->data + g * k->panel, yy);
 					else
 						four_mull(k, a + j, xs, k->data + g * k->panel, yy);
@@ -1453,6 +1676,9 @@ void cpukern_rows_m(const struct cpukern *k, const struct charsiu_act *a,
 			cpukern_rows(k, &a[j], y + j * ystride, r, e - r);
 		r = e;
 	}
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
+	free(inter);
+#endif
 }
 
 /* ---- the repacked tensors of the models that are open --------------------- */
