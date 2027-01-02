@@ -43,6 +43,7 @@
 #include <unistd.h>
 
 #include "charsiu.h"
+#include "../src/pathname.h"
 #include "charsiu_llm.h"
 
 #ifndef CHARSIU_BUILD
@@ -324,12 +325,10 @@ static int seal(const char *model, const char *raw, const char *out,
 		return -1;
 	}
 	{
-		const char *base = strrchr(model, '/');
-
 		len = snprintf(text, sizeof(text),
 			       "md5=%s size=%llu model=%s tensors=%d %s", md5,
 			       (unsigned long long)sb.st_size,
-			       base ? base + 1 : model, ntens, note);
+			       path_name(model), ntens, note);
 	}
 	if (len < 0 || (size_t)len >= sizeof(text)) {
 		free(buf);

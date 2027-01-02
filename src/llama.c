@@ -31,6 +31,7 @@
 #include <linux/futex.h>
 
 #include "charsiu.h"
+#include "pathname.h"
 #include "charsiu_llm.h"
 #include "charsiu_npu3588.h"
 #include "charsiu_npu356x.h"
@@ -4419,14 +4420,13 @@ static int model_md5(const char *path, char out[33])
 	struct stat sb;
 	char memo[1100], line[128];
 	const char *xdg = getenv("XDG_CACHE_HOME"), *home = getenv("HOME");
-	const char *base = strrchr(path, '/');
+	const char *base = path_name(path);
 	unsigned long long ms, mt;
 	char mh[40];
 	FILE *f;
 
 	if (stat(path, &sb))
 		return -1;
-	base = base ? base + 1 : path;
 	memo[0] = '\0';
 	if (xdg && *xdg)
 		snprintf(memo, sizeof(memo), "%s/charsiu/%s.md5", xdg, base);
@@ -5534,12 +5534,8 @@ int llama_load(struct llama_model *m, const char *path)
 	 * said so on the first line. The basename only: the full path is in the
 	 * config and this is a status line, not a report.
 	 */
-	{
-		const char *base = strrchr(path, '/');
-
-		fprintf(stderr, "charsiu: %s (%s, %u layers)\n",
-			base ? base + 1 : path, arch, m->n_layer);
-	}
+	fprintf(stderr, "charsiu: %s (%s, %u layers)\n", path_name(path), arch,
+		m->n_layer);
 
 	m->tk = tokenizer_from_gguf(&m->gguf);
 	if (!m->tk)

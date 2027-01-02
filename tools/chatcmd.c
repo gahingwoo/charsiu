@@ -16,6 +16,7 @@
 
 #include "chatcmd.h"
 #include "charsiu.h"
+#include "../src/pathname.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -71,13 +72,6 @@ static const struct {
 	{ "system",  "the system message; starts a new conversation" },
 };
 #define NKEYS ((int)(sizeof(set_keys) / sizeof(set_keys[0])))
-
-static const char *base(const char *p)
-{
-	const char *s = strrchr(p, '/');
-
-	return s ? s + 1 : p;
-}
 
 /* "~/x" as a shell would read it; everything else as given */
 static const char *tilde(const char *p, char *buf, size_t n)
@@ -186,7 +180,7 @@ static int is_model_name(const char *n)
 
 static int cmp_str(const void *a, const void *b)
 {
-	return strcmp(base(*(char *const *)a), base(*(char *const *)b));
+	return strcmp(path_name(*(char *const *)a), path_name(*(char *const *)b));
 }
 
 /*
@@ -218,7 +212,7 @@ static void scan_models(struct chat *c)
 		 getenv("CHARSIU_SYS_MODELS") && *getenv("CHARSIU_SYS_MODELS")
 		 ? getenv("CHARSIU_SYS_MODELS") : "/opt/charsiu/models");
 	if (c->path) {
-		const char *s = strrchr(c->path, '/');
+		const char *s = path_sep(c->path);
 
 		if (s)
 			snprintf(dirs[nd++], sizeof(dirs[0]), "%.*s",
@@ -247,7 +241,7 @@ static void scan_models(struct chat *c)
 			/* the first directory to have a name wins, as in
 			 * resolve_model */
 			for (i = 0; i < c->nmodels; i++)
-				if (!strcmp(base(c->models[i]), de->d_name))
+				if (!strcmp(path_name(c->models[i]), de->d_name))
 					dup = 1;
 			if (dup)
 				continue;
@@ -272,7 +266,7 @@ static void scan_models(struct chat *c)
 
 static int is_current(const struct chat *c, const char *p)
 {
-	return c->path && !strcmp(base(p), base(c->path));
+	return c->path && !strcmp(path_name(p), path_name(c->path));
 }
 
 static void size_note(const char *p, char *out, size_t n)
@@ -297,7 +291,7 @@ static const char *find_model(struct chat *c, const char *name)
 	if (strchr(name, '/') && !stat(name, &sb) && S_ISREG(sb.st_mode))
 		return name;
 	for (i = 0; i < c->nmodels; i++) {
-		const char *b = base(c->models[i]);
+		const char *b = path_name(c->models[i]);
 
 		if (!strcmp(b, name) ||
 		    (strlen(b) == l + 5 && !strncmp(b, name, l) &&
@@ -310,7 +304,7 @@ static const char *find_model(struct chat *c, const char *name)
 		int n = 0;
 
 		for (i = 0; i < c->nmodels; i++)
-			if (!strncasecmp(base(c->models[i]), name, l)) {
+			if (!strncasecmp(path_name(c->models[i]), name, l)) {
 				hit = c->models[i];
 				n++;
 			}
@@ -334,7 +328,7 @@ static void list_models(struct chat *c)
 
 		size_note(c->models[i], sz, sizeof(sz));
 		printf("  %s %-44s %8s\n", is_current(c, c->models[i]) ? "*" : " ",
-		       base(c->models[i]), sz);
+		       path_name(c->models[i]), sz);
 	}
 	printf("[* is this one; /model NAME switches]\n");
 }
@@ -517,7 +511,7 @@ static void cmd_save(struct chat *c, const char *arg)
 		return;
 	}
 	fprintf(f, "# charsiu conversation\n# model %s\n",
-		c->path ? base(c->path) : "?");
+		c->path ? path_name(c->path) : "?");
 	if (*c->sys && **c->sys)
 		put_block(f, "system", *c->sys);
 	for (i = 0; i < c->nlog; i++)
@@ -661,7 +655,7 @@ static int cmd_image(struct chat *c, char *arg, char *line, size_t linesz)
 
 	if (!c->sees) {
 		printf("[this model does not see pictures: there is no %s "
-		       "beside it]\n", base(c->mmproj));
+		       "beside it]\n", path_name(c->mmproj));
 		return CHAT_DONE;
 	}
 	while (*arg == ' ')
@@ -685,13 +679,13 @@ static int cmd_image(struct chat *c, char *arg, char *line, size_t linesz)
 	if (!*c->have_vision) {
 		if (charsiu_vision_open(c->vis, c->mmproj)) {
 			printf("[the vision tower %s would not open: %s]\n",
-			       base(c->mmproj), charsiu_vision_why_not(c->vis));
+			       path_name(c->mmproj), charsiu_vision_why_not(c->vis));
 			return CHAT_DONE;
 		}
 		if (charsiu_vision_width(c->vis) != c->m->n_embd) {
 			printf("[%s makes %u wide embeddings and the model takes "
 			       "%u; it belongs to a different model]\n",
-			       base(c->mmproj), charsiu_vision_width(c->vis),
+			       path_name(c->mmproj), charsiu_vision_width(c->vis),
 			       c->m->n_embd);
 			charsiu_vision_close(c->vis);
 			return CHAT_DONE;
@@ -727,7 +721,7 @@ static int cmd_image(struct chat *c, char *arg, char *line, size_t linesz)
 	c->img_slash = 1;
 	if (!*ask) {
 		printf("[%s is %u tokens; the next message asks about it]\n",
-		       base(file), *c->img_tok);
+		       path_name(file), *c->img_tok);
 		return CHAT_DONE;
 	}
 	snprintf(line, linesz, "%s", ask);
@@ -779,7 +773,7 @@ static void cmd_stats(const struct chat *c)
 		       (c->s_prompt_ms > 0 ? c->s_prompt_ms : 1));
 	}
 	printf("context      %d of %d tokens used\n", c->st->pos, c->st->n_ctx);
-	printf("model        %s\n", c->path ? base(c->path) : "?");
+	printf("model        %s\n", c->path ? path_name(c->path) : "?");
 	printf("sampling     temp %g%s, top-p %g; threads %s\n",
 	       (double)*c->temp, *c->temp > 0.0f ? "" : " (greedy)",
 	       (double)*c->top_p, th && *th ? th : "default");
@@ -900,7 +894,7 @@ void chat_setup(struct chat *c, const char *mmproj_arg)
 	if (mmproj_arg)
 		snprintf(c->mmproj, sizeof(c->mmproj), "%s", mmproj_arg);
 	else if (c->path) {
-		const char *s = strrchr(c->path, '/');
+		const char *s = path_sep(c->path);
 		int dl = s ? (int)(s - c->path) + 1 : 0;
 
 		snprintf(c->mmproj, sizeof(c->mmproj), "%.*smmproj-%s", dl,
@@ -979,11 +973,11 @@ int chat_command(struct chat *c, char *line, size_t linesz)
 			return CHAT_DONE;
 		}
 		if (is_current(c, p)) {
-			printf("[%s is the model already]\n", base(p));
+			printf("[%s is the model already]\n", path_name(p));
 			return CHAT_DONE;
 		}
 		printf("[loading %s; this conversation does not carry over]\n",
-		       base(p));
+		       path_name(p));
 		restart(c, p, 0);
 		return CHAT_DONE;
 	}
@@ -1084,7 +1078,7 @@ int chat_complete(const char *line, struct le_item *out, int max, void *ctx)
 		if (strchr(w, ' '))
 			return 0;
 		for (i = 0; i < c->nmodels; i++) {
-			const char *b = base(c->models[i]);
+			const char *b = path_name(c->models[i]);
 			char t[300], sz[32], d[64];
 			size_t bl = strlen(b);
 

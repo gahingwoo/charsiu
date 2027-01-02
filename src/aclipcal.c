@@ -45,19 +45,19 @@
 
 #include "charsiu.h"
 #include "charsiu_llm.h"
+#include "pathname.h"
 
 int charsiu_aclip_cache_path(const char *model, const char *md5, char *out,
 			     size_t max)
 {
 	const char *dir = getenv("CHARSIU_ACLIP_DIR");
 	const char *xdg = getenv("XDG_CACHE_HOME"), *home = getenv("HOME");
-	const char *base = strrchr(model, '/');
+	const char *base = path_name(model);
 	/* a table with short last groups is another table: its own name */
 	const char *ext = charsiu_env_flag("CHARSIU_NPU_W4_GROUP_TAIL", 0)
 			  ? "tail.aclip" : "aclip";
 	int len;
 
-	base = base ? base + 1 : model;
 	if (dir && *dir)
 		len = snprintf(out, max, "%s/%s.%s.%s", dir, base, md5, ext);
 	else if (xdg && *xdg)

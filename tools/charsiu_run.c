@@ -28,6 +28,7 @@
 #include "charsiu_llm.h"
 #include "charsiu_vision.h"
 #include "chatcmd.h"
+#include "../src/pathname.h"
 
 /*
  * CTRL-C IN A CONVERSATION STOPS THE REPLY, NOT THE PROGRAM. Killing the
@@ -44,13 +45,6 @@ static void on_sigint(int sig)
 	if (stop_reply)
 		_exit(130);
 	stop_reply = 1;
-}
-
-static const char *slash_base(const char *p)
-{
-	const char *s = strrchr(p, '/');
-
-	return s ? s + 1 : p;
 }
 
 static double now_ms(void)
@@ -465,7 +459,7 @@ int main(int argc, char **argv)
 		char guess[1024];
 
 		if (!mmproj && path) {
-			const char *slash = strrchr(path, '/');
+			const char *slash = path_sep(path);
 			int dirlen = slash ? (int)(slash - path) + 1 : 0;
 
 			snprintf(guess, sizeof(guess), "%.*smmproj-%s", dirlen,
@@ -482,7 +476,7 @@ int main(int argc, char **argv)
 				"there is no %s beside it.\n"
 				"  charsiu pull marks the models that do as SEES "
 				"PICTURES; --mmproj FILE names a tower by hand\n",
-				slash_base(path), slash_base(guess));
+				path_name(path), path_name(guess));
 			return 1;
 		}
 		if (charsiu_vision_open(&vis, mmproj)) {

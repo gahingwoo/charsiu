@@ -42,6 +42,7 @@
 #include "charsiu_npu3588.h"
 #include "charsiu_vision.h"
 #include "../src/peergone.h"
+#include "../src/pathname.h"
 
 static struct llama_model M;
 static struct llama_state *ST;
@@ -1846,12 +1847,10 @@ static void usage(FILE *o)
  */
 static int open_tower(const char *model, const char *named)
 {
-	const char *b = strrchr(model, '/'), *w = strrchr(model, '\\'), *why;
+	const char *b = path_name(model), *why;
 	char guess[1024], width[128];
 	const char *file = named ? named : guess;
 
-	if (w && (!b || w > b)) b = w;
-	b = b ? b + 1 : model;
 	snprintf(guess, sizeof(guess), "%.*smmproj-%s", (int)(b - model), model, b);
 	if (!named && access(guess, R_OK)) {
 		snprintf(NO_SIGHT, sizeof(NO_SIGHT), "%s does not see pictures: "
@@ -1961,10 +1960,7 @@ int main(int argc, char **argv)
 		CHAT == CHAT_GEMMA4 ? "gemma4" :
 		CHAT == CHAT_CHATML ? "chatml" : "llama3");
 	if (!MODEL_NAME[0] || !strcmp(MODEL_NAME, "charsiu")) {
-		/* the file name, after a / or (Windows) a \ */
-		const char *b = strrchr(path, '/'), *w = strrchr(path, '\\');
-		if (w && (!b || w > b)) b = w;
-		MODEL_NAME = b ? b + 1 : path;
+		MODEL_NAME = path_name(path);
 	}
 	/*
 	 * THE NAME GOES INTO JSON UNESCAPED ("model":"%s" in every reply), so
