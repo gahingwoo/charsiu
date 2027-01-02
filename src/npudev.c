@@ -4006,6 +4006,7 @@ static int pk_env_skip(const char *e)
 		 * port's: a run that only counts must start as the run it
 		 * is compared with does, from the same file */
 		"CHARSIU_DEV_STATS=", "CHARSIU_RKNPU_STATS=",
+		"CHARSIU_NPU_EX8_FAST=",        /* host loops, no weights */
 	};
 
 	for (size_t i = 0; i < sizeof(skip) / sizeof(skip[0]); i++)
@@ -8186,6 +8187,7 @@ struct qpack_job {
 	uint8_t *dst;
 	float *d1out;
 	unsigned sk;
+	size_t stride;             /* src floats from row to row, 0 for sk */
 };
 
 /*
@@ -8260,18 +8262,67 @@ static int exact8_rows(struct charsiu_npu *g, const float *X, unsigned m,
 	return 0;
 }
 
+/*
+ * CHARSIU_NPU_EX8_FAST=1: THE INT8 DEVICE'S HOST LOOPS AS VECTORS, and its
+ * codes taken straight out of X. Off until a board has timed it.
+ *
+ * The plain int8 pack (qpack_rows) has been vectorised for a long time; the
+ * exact8 loops were written scalar, and the gather recomputes its index for
+ * every element. Same bytes: the codes are one multiply and a round to
+ * nearest even either way, the gather adds integers, and the dequantise is
+ * exact8_y's operations in its order, in double. The copy into g->bscr is not
+ * needed either: the row's scale is already known, so the pack is one pass.
+ */
+static int ex8_fast(void)
+{
+	static int v = -1;
+
+	if (v < 0)
+		v = charsiu_env_flag("CHARSIU_NPU_EX8_FAST", 0);
+	return v;
+}
+
 /* and the codes, through charsiu_act_q1's reciprocal and lrintf */
 static void exact8_qpack_w(void *ctx, uint64_t r0, uint64_t nr)
 {
 	const struct qpack_job *j = ctx;
+	size_t stride = j->stride ? j->stride : j->sk;
 
 	for (uint64_t r = r0; r < r0 + nr; r++) {
-		const float *row = j->src + (size_t)r * j->sk;
+		const float *row = j->src + (size_t)r * stride;
 		uint8_t *out = j->dst + (size_t)r * j->sk;
 		float d = j->d1out[r];
 		float id = d != 0.0f ? 1.0f / d : 0.0f;
+		unsigned kk = 0;
 
-		for (unsigned kk = 0; kk < j->sk; kk++) {
+#if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
+		/* not an infinite reciprocal: lrintf's long, cut to an int,
+		 * is not what the saturating convert gives there */
+		if (ex8_fast() && isfinite(id)) {
+			const float32x4_t s4 = vdupq_n_f32(id);
+			const int32x4_t hi = vdupq_n_s32(127);
+			const int32x4_t lo = vdupq_n_s32(-127);
+
+			for (; kk + 16 <= j->sk; kk += 16) {
+				int32x4_t v[4];
+				int8x16_t b;
+
+				for (unsigned q = 0; q < 4; q++) {
+					v[q] = vcvtnq_s32_f32(vmulq_f32(
+						vld1q_f32(row + kk + q * 4), s4));
+					v[q] = vmaxq_s32(vminq_s32(v[q], hi), lo);
+				}
+				b = vcombine_s8(
+					vmovn_s16(vcombine_s16(vmovn_s32(v[0]),
+							       vmovn_s32(v[1]))),
+					vmovn_s16(vcombine_s16(vmovn_s32(v[2]),
+							       vmovn_s32(v[3]))));
+				vst1q_u8(out + kk, veorq_u8(
+					vreinterpretq_u8_s8(b), vdupq_n_u8(0x80)));
+			}
+		}
+#endif
+		for (; kk < j->sk; kk++) {
 			int v = (int)lrintf(row[kk] * id);
 
 			if (v > 127) v = 127;
@@ -8402,9 +8453,46 @@ static void read_rows_exact8(struct read_rows *c, uint64_t r0, uint64_t nr)
 	struct charsiu_npu *g = c->g;
 	const struct npu_entry *e = c->e;
 	const struct npu_slot *s = c->s;
-	unsigned sn = c->sn, j;
+	unsigned sn = c->sn, j, r = (unsigned)r0;
 
-	for (unsigned r = (unsigned)r0; r < (unsigned)(r0 + nr); r++) {
+#if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
+	/* two rows a pass, as read_rows2: a pair of rows shares its lines */
+	for (; ex8_fast() && r + 2 <= (unsigned)(r0 + nr); r += 2) {
+		const uint32_t *ma = g->bmap + (size_t)r * g->bmap_n4;
+		const uint32_t *mb = ma + g->bmap_n4;
+		float *ya = c->Y + (size_t)r * e->t->n + s->n0;
+		float *yb = ya + e->t->n;
+		unsigned n4 = sn / 4;
+
+		for (j = 0; j < n4; j++) {
+			int32x4_t a = vld1q_s32(c->io + ma[j]);
+			int32x4_t b = vld1q_s32(c->io + mb[j]);
+
+			if (!c->firstw) {
+				a = vaddq_s32(a, vreinterpretq_s32_f32(
+					vld1q_f32(ya + j * 4)));
+				b = vaddq_s32(b, vreinterpretq_s32_f32(
+					vld1q_f32(yb + j * 4)));
+			}
+			vst1q_f32(ya + j * 4, vreinterpretq_f32_s32(a));
+			vst1q_f32(yb + j * 4, vreinterpretq_f32_s32(b));
+		}
+		for (j = n4 * 4; j < sn; j++) {
+			int32_t a = c->io[ma[j / 4] + j % 4], o;
+			int32_t b = c->io[mb[j / 4] + j % 4];
+
+			if (!c->firstw) {
+				memcpy(&o, ya + j, sizeof(o));
+				a += o;
+				memcpy(&o, yb + j, sizeof(o));
+				b += o;
+			}
+			memcpy(ya + j, &a, sizeof(a));
+			memcpy(yb + j, &b, sizeof(b));
+		}
+	}
+#endif
+	for (; r < (unsigned)(r0 + nr); r++) {
 		const uint32_t *mp = g->bmap + (size_t)r * g->bmap_n4;
 		float *yr = c->Y + (size_t)r * e->t->n + s->n0;
 
@@ -9146,8 +9234,31 @@ static void exact8_tail_rows(void *ctx, uint64_t r0, uint64_t nr)
 	for (uint64_t r = r0; r < r0 + nr; r++) {
 		float *y = j->Y + (size_t)r * j->n;
 		float d1 = j->d1[r];
+		unsigned i = 0;
 
-		for (unsigned i = 0; i < j->n; i++) {
+#if defined(__ARM_NEON) && !defined(CHARSIU_NO_NEON)
+		if (ex8_fast()) {
+			const float64x2_t d = vdupq_n_f64((double)d1);
+			const float64x2_t z = vdupq_n_f64(0.0);
+
+			/* exact8_y, its 0.0 + included */
+			for (; i + 4 <= j->n; i += 4) {
+				int32x4_t v = vreinterpretq_s32_f32(vld1q_f32(y + i));
+				float32x4_t s = vld1q_f32(j->scale + i);
+				float64x2_t a = vmulq_f64(
+					vcvtq_f64_s64(vmovl_s32(vget_low_s32(v))),
+					vcvt_f64_f32(vget_low_f32(s)));
+				float64x2_t b = vmulq_f64(
+					vcvtq_f64_s64(vmovl_high_s32(v)),
+					vcvt_high_f64_f32(s));
+
+				a = vmulq_f64(vaddq_f64(z, a), d);
+				b = vmulq_f64(vaddq_f64(z, b), d);
+				vst1q_f32(y + i, vcvt_high_f32_f64(vcvt_f32_f64(a), b));
+			}
+		}
+#endif
+		for (; i < j->n; i++) {
 			int32_t v;
 
 			memcpy(&v, y + i, sizeof(v));
@@ -9437,7 +9548,7 @@ static void batch_pack_slice(struct charsiu_npu *g, const struct npu_entry *e,
 	 * through, so the factor goes on as the columns are
 	 * copied rather than in a pass of its own.
 	 */
-	if (!direct &&
+	if (!direct && !(g->exact8 && !ks && ex8_fast()) &&
 	    (!w4_for(g, e->t) || sk != e->t->k || pack_gather() || ks)) {
 		double tg = now_us();
 
@@ -9489,7 +9600,12 @@ static void batch_pack_slice(struct charsiu_npu *g, const struct npu_entry *e,
 			/* d1 is the row's, from exact8_rows; the read back
 			 * does not take it from bd1 at all */
 			struct qpack_job qj = { g->bscr, g->bq,
-						g->bd1x + g->bd1x_r0, sk };
+						g->bd1x + g->bd1x_r0, sk, 0 };
+
+			if (!ks && ex8_fast()) {
+				qj.src = X + s->k0;
+				qj.stride = e->t->k;
+			}
 
 			memcpy(g->bd1 + (size_t)ki * m, g->bd1x + g->bd1x_r0,
 			       (size_t)m * sizeof(*g->bd1));
@@ -9534,7 +9650,7 @@ static void batch_pack_slice(struct charsiu_npu *g, const struct npu_entry *e,
 		} else {
 			struct qpack_job qj = {
 				g->bscr, g->bq,
-				g->bd1 + (size_t)ki * m, sk
+				g->bd1 + (size_t)ki * m, sk, 0
 			};
 
 			/* the rows are independent -- each has
