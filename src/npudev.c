@@ -3687,6 +3687,15 @@ static unsigned slice_n(unsigned nw, unsigned n_npu, unsigned ni)
  * with no mix is dealt as before.
  *
  * CHARSIU_NPU_NSPLIT=0 is the control.
+ *
+ * CHARSIU_NPU_NSPLIT_W4=1 (off until a board has timed it) cuts any lone four
+ * bit tensor, three K slices and a model with no mix included: ffn_down of
+ * Qwen3-0.6B is K 3072, two slices on one core and one on the other. The sum
+ * keeps its order. charsiu_npu_matvec and the group call walk the slots K slice
+ * major, whichever core holds them, and batch_read_device reads each output
+ * range in ascending K (see npu_entry.gmix). Cut in two, a range sits whole on
+ * one core. It is part of the packed cache's key, so the first start with it
+ * writes that file again.
  */
 static int lone_width(const char *name)
 {
@@ -3726,7 +3735,8 @@ static unsigned split_nw(const struct charsiu_npu *g,
 	if (g->ndev < 2 || n_npu > g->nmax || n_npu < 128 ||
 	    !charsiu_env_flag("CHARSIU_NPU_NSPLIT", 1))
 		return g->nmax;
-	if (!(g->exact8 || (g->alt && w4_for(g, t) && ks <= 2)))
+	if (!(g->exact8 || (g->alt && w4_for(g, t) && ks <= 2) ||
+	      (w4_for(g, t) && charsiu_env_flag("CHARSIU_NPU_NSPLIT_W4", 0))))
 		return g->nmax;
 	if (!lone_width(t->name))
 		return g->nmax;
