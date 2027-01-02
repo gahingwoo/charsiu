@@ -866,6 +866,8 @@ test: $(BUILD)/charsiu_classify $(BUILD)/vision_shim.so $(BUILD)/vision_sha $(BU
 	CHARSIU_NPU3588_CPU_FRAC=0.3 CHARSIU_NPU3588_CPU_FRAC_HEAD=1 CHARSIU_NPU3588_CPU_SDOT=0 ./$(BUILD)/npu3588_host
 	./$(BUILD)/osplit_release
 	./$(BUILD)/npu3588_w4_host
+	@# two items at a time through a stack block, the same bits
+	CHARSIU_NPU3588_W4_PAIR=1 ./$(BUILD)/npu3588_w4_host
 	./$(BUILD)/r88_w4_pick
 	CHARSIU_NPU3588_PACK_REF=1 CHARSIU_NPU3588_CPU_SDOT=0 CHARSIU_NPU3588_NEON=0 ./$(BUILD)/npu3588_w4_host
 	./tests/rk3588_gemm_bench_sim.sh ./$(BUILD)/rk3588_gemm_bench_sim
