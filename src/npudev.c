@@ -2028,7 +2028,8 @@ static unsigned alt_split(const struct charsiu_npu *g, const int *ids,
 }
 
 /*
- * CHARSIU_NPU_ALT_SHARE=1 (off until a board has timed it): the eight bit
+ * CHARSIU_NPU_ALT_SHARE=1 (default with two files on a board of up to 8 GB,
+ * whose memory cannot fill them): the eight bit
  * device uses the main device's open files instead of two of its own.
  *
  * rocket gives every open file an IOMMU domain. A kernel that keeps the
@@ -2039,6 +2040,8 @@ static unsigned alt_split(const struct charsiu_npu *g, const int *ids,
  * one domain a core for both. The jobs, their registers and the arithmetic are
  * the same; only the addresses move. The two devices' buffers then share each
  * file's 4 GB of device addresses, so a model near that limit must not use it.
+ * TaishanPi 3M, the same text: Qwen2.5-0.5B Q4_0, a file with no step table,
+ * 29.2 -> 31.1 tok/s, Qwen3-0.6B 27.4 -> 27.8.
  */
 static const struct charsiu_npu *open_shares;
 
@@ -2651,7 +2654,8 @@ struct charsiu_npu *charsiu_npu_open_mode(unsigned max_k, unsigned max_n,
 	cpu_hold(g, 1);
 	/* see the note over `alt` in struct charsiu_npu */
 	if (g->w4 && mixed_alt_wanted()) {
-		if (charsiu_env_flag("CHARSIU_NPU_ALT_SHARE", 0))
+		if (charsiu_env_flag("CHARSIU_NPU_ALT_SHARE", g->ndev == 2 &&
+				     charsiu_mem_total() <= 8704ull << 20))
 			open_shares = g;
 		g->alt = charsiu_npu_open_mode(max_k, max_n, max_tensors, 0);
 		open_shares = NULL;
@@ -8394,7 +8398,7 @@ static int exact8_rows(struct charsiu_npu *g, const float *X, unsigned m,
 }
 
 /*
- * CHARSIU_NPU_EX8_FAST=1: THE INT8 DEVICE'S HOST LOOPS AS VECTORS, and its
+ * CHARSIU_NPU_EX8_FAST=1 (default): THE INT8 DEVICE'S HOST LOOPS AS VECTORS, and its
  * codes taken straight out of X. Off until a board has timed it.
  *
  * The plain int8 pack (qpack_rows) has been vectorised for a long time; the
@@ -8409,12 +8413,12 @@ static int ex8_fast(void)
 	static int v = -1;
 
 	if (v < 0)
-		v = charsiu_env_flag("CHARSIU_NPU_EX8_FAST", 0);
+		v = charsiu_env_flag("CHARSIU_NPU_EX8_FAST", 1);
 	return v;
 }
 
 /*
- * CHARSIU_NPU_EX8_TAIL=1: THE INT8 DEVICE'S LAST GATHER OF A RANGE DEQUANTISES
+ * CHARSIU_NPU_EX8_TAIL=1 (default): THE INT8 DEVICE'S LAST GATHER OF A RANGE DEQUANTISES
  * IT, where Y used to be walked once more for that (tail_fuse_for is the same
  * thing for the other tensors). The sum is complete at the last K slice and it
  * is an integer, so exact8_y gets the same argument; the outliers' float half
@@ -8425,7 +8429,7 @@ static int ex8_tail_fuse(void)
 	static int v = -1;
 
 	if (v < 0)
-		v = charsiu_env_flag("CHARSIU_NPU_EX8_TAIL", 0);
+		v = charsiu_env_flag("CHARSIU_NPU_EX8_TAIL", 1);
 	return v;
 }
 
