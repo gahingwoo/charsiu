@@ -873,12 +873,14 @@ test: $(BUILD)/charsiu_classify $(BUILD)/vision_shim.so $(BUILD)/vision_sha $(BU
 	CHARSIU_NPU3588_CPU_EARLY=0 ./$(BUILD)/npu3588_host
 	CHARSIU_NPU3588_CPU_EARLY=1 ./$(BUILD)/npu3588_host
 	CHARSIU_NPU3588_CPU_EARLY=1 CHARSIU_NPU3588_CPU_FRAC=0.8 ./$(BUILD)/npu3588_host
+	CHARSIU_NPU3588_CORE_SUMS=1 ./$(BUILD)/npu3588_host
 	CHARSIU_NPU3588_CPU_FRAC=0.3 CHARSIU_NPU3588_CPU_FRAC_HEAD=1 CHARSIU_NPU3588_CPU_SDOT=0 ./$(BUILD)/npu3588_host
 	./$(BUILD)/osplit_release
 	./$(BUILD)/w4_rows
 	./$(BUILD)/npu3588_w4_host
 	@# an item at a time, the control of W4_PAIR
 	CHARSIU_NPU3588_W4_PAIR=0 ./$(BUILD)/npu3588_w4_host
+	CHARSIU_NPU3588_CORE_SUMS=1 ./$(BUILD)/npu3588_w4_host
 	./$(BUILD)/r88_w4_pick
 	CHARSIU_NPU3588_PACK_REF=1 CHARSIU_NPU3588_CPU_SDOT=0 CHARSIU_NPU3588_NEON=0 ./$(BUILD)/npu3588_w4_host
 	./tests/rk3588_gemm_bench_sim.sh ./$(BUILD)/rk3588_gemm_bench_sim
