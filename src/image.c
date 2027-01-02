@@ -157,6 +157,23 @@ float *charsiu_image_load(const char *path, unsigned side, char *err,
 }
 
 /*
+ * The scans of a jpeg, 0 for anything else. A progressive one may have any
+ * number, every one goes over the whole picture, and a hundred bytes are
+ * enough for one. FF DA never stands in a scan's data, so this is at least
+ * their number; a stray pair in the metadata may add to it.
+ */
+static unsigned jpeg_scans(const unsigned char *p, size_t len)
+{
+	unsigned n = 0;
+
+	if (!len || p[0] != 0xff)
+		return 0;
+	for (size_t i = 0; i + 1 < len; i++)
+		n += p[i] == 0xff && p[i + 1] == 0xda;
+	return n;
+}
+
+/*
  * The same from memory, for a picture somebody sent. The size is read before
  * the pixels are: a few kilobytes of png can ask for gigabytes. And the decode
  * holds at most a quarter of `avail` (0: not known) and CHARSIU_IMAGE_MAX_BYTES,
@@ -167,6 +184,7 @@ float *charsiu_image_load_mem(const void *buf, size_t len, const char *name,
 			      size_t errlen)
 {
 	uint64_t cap = CHARSIU_IMAGE_MAX_BYTES, least = (uint64_t)side * side * 64;
+	unsigned scans;
 	int w = 0, h = 0, comp = 0;
 	unsigned char *px;
 	float *out;
@@ -180,6 +198,14 @@ float *charsiu_image_load_mem(const void *buf, size_t len, const char *name,
 	if ((uint64_t)w * (uint64_t)h > CHARSIU_IMAGE_MAX_PIXELS) {
 		snprintf(err, errlen, "%s is %d x %d; the most is %u million "
 			 "pixels", name, w, h, CHARSIU_IMAGE_MAX_PIXELS / 1000000u);
+		return NULL;
+	}
+	scans = jpeg_scans(buf, len);
+	if (scans > CHARSIU_IMAGE_MAX_SCANS ||
+	    (uint64_t)w * (uint64_t)h * scans > CHARSIU_IMAGE_MAX_WORK) {
+		snprintf(err, errlen, "%s is a jpeg of %d x %d in %u scans, too "
+			 "much to decode; save it again as a baseline jpeg",
+			 name, w, h, scans);
 		return NULL;
 	}
 	if (avail && avail / 4 < cap)

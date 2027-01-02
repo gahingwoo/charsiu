@@ -233,6 +233,9 @@ float *charsiu_image_load(const char *path, unsigned side, char *err,
  * is available (0: not known), of which the decode takes a quarter at most */
 #define CHARSIU_IMAGE_MAX_PIXELS 50000000u
 #define CHARSIU_IMAGE_MAX_BYTES (256u << 20)
+/* a progressive jpeg has about 10 scans; and pixels times scans */
+#define CHARSIU_IMAGE_MAX_SCANS 100u
+#define CHARSIU_IMAGE_MAX_WORK 500000000u
 float *charsiu_image_load_mem(const void *buf, size_t len, const char *name,
 			      unsigned side, uint64_t avail, char *err,
 			      size_t errlen);

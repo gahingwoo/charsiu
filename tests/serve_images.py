@@ -91,6 +91,21 @@ def zeros(w, h, mb):
     return b[:12] + ty + struct.pack(">I", zlib.crc32(ty)) + b[33:]
 
 
+def jpeg(side, scans):
+    """a gray progressive jpeg, its AC scan `scans` - 1 times"""
+    def seg(m, d):
+        return bytes([0xff, m]) + struct.pack(">H", len(d) + 2) + d
+    n = ((side + 7) // 8) ** 2
+    ac = seg(0xda, bytes([1, 1, 0, 1, 63, 0])) + \
+        bytes((-(-n // 16384) * 15 + 7) // 8 + 2)
+    return b"\xff\xd8" + seg(0xdb, bytes([0]) + bytes([1] * 64)) + \
+        seg(0xc2, struct.pack(">BHHB", 8, side, side, 1) + bytes([1, 17, 0])) + \
+        seg(0xc4, bytes([0, 1] + [0] * 16)) + \
+        seg(0xc4, bytes([16, 1] + [0] * 15 + [0xe0])) + \
+        seg(0xda, bytes([1, 1, 0, 0, 0, 0])) + bytes(n // 8 + 2) + \
+        ac * (scans - 1) + b"\xff\xd9"
+
+
 def peak_mb(s):
     with open("/proc/%d/status" % s.p.pid) as f:
         return int(f.read().split("VmHWM:")[1].split()[0]) >> 10
@@ -260,6 +275,13 @@ def sees(up, s, model, mm, runner, tmp):
         check("and the server stays small", peak_mb(s) < 400, peak_mb(s))
     x = ask(s, [user(pic(zeros(1000, 1000, 8)), txt("ab"))])
     check("1000 x 1000 at 16 bits is read", x[0] == 200, x)
+    # nor its only slot
+    for side, scans in (64, 5000), (4000, 60):
+        x = ask(s, [user(pic(jpeg(side, scans)), txt("ab"))])
+        check("a %d x %d jpeg in %d scans: 400" % (side, side, scans),
+              x[0] == 400 and "%d scans" % scans in x[1], x)
+    x = ask(s, [user(pic(jpeg(2000, 12)), txt("ab"))])
+    check("2000 x 2000 in 12 scans is read", x[0] == 200, x)
 
     # what is refused, and the server is there afterwards
     big = png(1, w=9000, h=9000, idat=zlib.compress(b"\0" * 1000))
