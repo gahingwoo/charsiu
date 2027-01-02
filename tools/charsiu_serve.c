@@ -305,6 +305,9 @@ static int pic_block(const char *obj, const char *end)
 	const char *type = j_find(obj, end, "type");
 	const char *v = j_find(obj, end, "image_url"), *q;
 
+	/* a client that writes its unset fields too: not a picture */
+	if (v && *v == 'n')
+		v = NULL;
 	if (!v && !j_is(type, "image") && !j_is(type, "image_url") &&
 	    !j_is(type, "input_image"))
 		return 0;

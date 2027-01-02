@@ -172,7 +172,18 @@ def refuses(s, why):
            user(txt("de"))]
     check(why + ", in an earlier turn: 400", ask(s, old)[0] == 400)
     check(why + ", text is answered", ask(s, [user(txt("ab"))])[0] == 200)
+    unset(s, why)
     check(why + ", /health", health(s)["images"] is False, health(s))
+
+
+def unset(s, why):
+    """a client that writes its unset fields as null"""
+    for path in OPENAI, ANTH:
+        x = ask(s, [user(dict(txt("ab"), image_url=None))], path)
+        check("%s, text with a null image_url, %s" % (why, path),
+              x == ask(s, [user(txt("ab"))], path) and x[0] == 200, x)
+    x = ask(s, [user({"type": "image_url", "image_url": None}, txt("ab"))])
+    check(why + ", a picture that is null: 400", x[0] == 400, x)
 
 
 def sees(up, s, model, mm, runner, tmp):
@@ -266,6 +277,8 @@ def sees(up, s, model, mm, runner, tmp):
         ask(s, [user(pic(png(i)), txt("ab"))])
     a = ask(s, talk)
     check("after ten others", a == ask(cold, talk), a)
+
+    unset(s, "a tower")
 
     # a small request does not take the board's memory
     for name, b in ("7000 x 7000 at 16 bits", zeros(7000, 7000, 374)), \
