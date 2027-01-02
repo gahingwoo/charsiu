@@ -603,7 +603,9 @@ int main(void)
 	{
 		static const char *lays[] = { "h", "w", "wh", "wh8", "wh1" };
 		static const unsigned lms[] = { 4, 7, 64, 124, 130 };
-		const struct npu_tensor *g3[3] = { &ts[4], &ts[6], &ts[8] };
+		const struct npu_tensor *g3[3] = { &ts[8], &ts[6], &ts[4] };
+		/* by its name a group's first member: room is kept for the others */
+		snprintf(ts[8].name, sizeof(ts[8].name), "test.attn_q.4096x1024");
 
 		charsiu_threads_start(4);
 		for (unsigned l = 0; l < sizeof(lays) / sizeof(lays[0]); l++)
@@ -628,8 +630,8 @@ int main(void)
 				one(r, &ts[7], 1, 1);
 				one(r, &ts[9], 7, 0);       /* ragged N and K */
 				one(r, &ts[9], 130, 0);
-				grp(r, g3, 3, 64, 0, 0x7, "q,gate,slab");
-				grp(r, g3, 3, 1, 1, 0x7, "q,gate,slab");
+				grp(r, g3, 3, 64, 0, 0x7, "slab,gate,q");
+				grp(r, g3, 3, 1, 1, 0x7, "slab,gate,q");
 				npu3588_report(r);
 				npu3588_close(r);
 			}
@@ -718,7 +720,7 @@ int main(void)
 			"CHARSIU_NPU3588_KDIAG", "CHARSIU_NPU3588_HOST_POOL", "CHARSIU_NPU3588_FUSE",
 			"CHARSIU_NPU3588_STREAM_ROWS",
 		};
-		const struct npu_tensor *g3[3] = { &ts[4], &ts[6], &ts[8] };
+		const struct npu_tensor *g3[3] = { &ts[8], &ts[6], &ts[4] };
 		const unsigned nshape = sizeof(shapes) / sizeof(shapes[0]);
 
 		for (unsigned q = 0; q < sizeof(knobs) / sizeof(knobs[0]); q++)
@@ -786,13 +788,15 @@ int main(void)
 						fails++;
 					}
 				if (nc == 3 && knobs[q].stream >= 1 && !strstr(knobs[q].env, "STREAM_NT")) {
-					unsigned want = knobs[q].fuse ? 1 : 3;
+					/* a K of more slices keeps to the diagonal when that is on */
+					unsigned want = knobs[q].fuse && !(knobs[q].kdiag &&
+						knobs[q].kslice < 1024) ? 1 : 3;
 					unsigned long t0 = 0, t1 = 0;
 
 					npu3588_core_stats(r, 0, NULL, &t0);
-					grp(r, g3, 3, 1, 1, 0x7, "q,gate,slab");
+					grp(r, g3, 3, 1, 1, 0x7, "slab,gate,q");
 					npu3588_core_stats(r, 0, NULL, &t1);
-					printf("  q,gate,slab at M = 1: core 0 ran %lu tasks, want %u  %s\n",
+					printf("  slab,gate,q at M = 1: core 0 ran %lu tasks, want %u  %s\n",
 					       t1 - t0, want, t1 - t0 == want ? "ok" : "FAIL");
 					if (t1 - t0 != want)
 						fails++;
@@ -843,9 +847,9 @@ int main(void)
 				one(r, &ts[7], 64, 0);      /* K = 3072 */
 				one(r, &ts[7], 130, 0);
 				one(r, &ts[9], 7, 0);       /* ragged N and K */
-				grp(r, g3, 3, 1, 1, 0x7, "q,gate,slab");
-				grp(r, g3, 3, 1, 1, 0x7, "q,gate,slab");
-				grp(r, g3, 3, 64, 0, 0x7, "q,gate,slab");
+				grp(r, g3, 3, 1, 1, 0x7, "slab,gate,q");
+				grp(r, g3, 3, 1, 1, 0x7, "slab,gate,q");
+				grp(r, g3, 3, 64, 0, 0x7, "slab,gate,q");
 				/* q and the slab, with gate packed between: not back to back */
 				{
 					const struct npu_tensor *g2[2] = { &ts[4], &ts[8] };
